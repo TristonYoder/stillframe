@@ -1875,7 +1875,7 @@ paths:
       operationId: metrics
       tags: [system]
       description: |
-        Server admin only (give a scraper an admin API key). Prometheus text format: counts of screens, devices,
+        Server admin, or a `monitor` API key (give a scraper a monitor key: it can read this and nothing else). Prometheus text format: counts of screens, devices,
         sockets, API keys and pending sign-in codes, the schema version, uptime, and responses by method and
         status (no paths or ids).
       responses:
@@ -1912,7 +1912,7 @@ paths:
         (default: every team the caller holds that role in; a server admin's default follows every team,
         including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
         and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
-        `role: admin`. A key cannot mint keys. The token (`ssk_` + 48 hex + 8 hex checksum) is returned once and
+        `role: admin`. A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`ssk_` + 48 hex + 8 hex checksum) is returned once and
         only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
         in the audit log.
       requestBody:
@@ -1945,7 +1945,7 @@ paths:
         What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628
         section 5.4). `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A
         wrong, expired or already-approved code is 404 `pairing_not_found` and counts as a failed attempt (same
-        limit and 429 as `claimApiKey`).
+        limit and 429 as `claimApiKey`) and a successful preview is audited.
       parameters:
         - { name: user_code, in: query, required: true, schema: { type: string } }
       responses:
@@ -1958,6 +1958,7 @@ paths:
                 properties:
                   client_name: { type: [string, 'null'] }
                   user_agent: { type: [string, 'null'] }
+                  requester_ip: { type: [string, 'null'], description: 'The requester''s address as the server saw it (null behind a proxy it is not told to trust: see trust_forwarded_for). Show it and ask whether the approver started this on a device in front of them.' }
                   requested_at: { type: string, format: date-time }
                   expires_at: { type: string, format: date-time }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1975,8 +1976,13 @@ paths:
         what was approved; the key is minted when the surface collects it by polling `pollDeviceToken` (once), so
         no usable token is stored and an approval nobody collects expires without creating anything. The
         approver never sees the token. 404
-        `pairing_not_found` for an unknown, expired or already-claimed code. Wrong codes are counted: 8 per person
-        per 15 minutes, then 429 `too_many_attempts` with `params.retry_after_secs` (there is no global lockout).
+        `pairing_not_found` for an unknown, expired or already-claimed code. Every attempt reserves one of 8 per person
+        per 15 minutes before the lookup (so a burst cannot slip past), and a right code gives its attempt back; wrong
+        ones stay counted, a success does not reset them. When the budget is spent: 429 `too_many_attempts` with
+        `params.retry_after_secs`. There is no global lockout. Keys can't claim.
+        `role: admin`, `role: monitor` and `never: true` are refused here (422 `not_via_code`, reason
+        `direct_create_only`): an unauthenticated requester chose the code and the label, so this path never hands out
+        the strongest credentials; make those with `createApiKey`.
       requestBody:
         required: true
         content:
@@ -2002,7 +2008,7 @@ paths:
                     required: [name, role]
                     properties:
                       name: { type: string }
-                      role: { type: string, enum: [viewer, editor, admin] }
+                      role: { type: string, enum: [viewer, editor] }
                       team_ids: { type: [array, 'null'], items: { type: string, format: uuid } }
                       expires_at: { type: [string, 'null'], format: date-time }
                       client_name: { type: [string, 'null'] }
@@ -2038,7 +2044,10 @@ paths:
       tags: [api-keys]
       description: |
         Sets a new expiry (default a year from now; same limits as `createApiKey`) without changing the token.
-        Server admins renew any key, others their own (404 otherwise). Works on expired keys. Audited.
+        Server admins renew any key, others their own (404 otherwise), and only while they still hold at least the
+        key's role on every team it covers (403, reason `rights_lost`): renewing is using the key's rights again, so a
+        person removed from a team cannot keep their key alive. Admin and monitor keys are renewed by server admins
+        only. Works on expired keys. Audited.
       requestBody:
         required: false
         content:
@@ -2066,7 +2075,8 @@ paths:
       tags: [api-keys]
       description: |
         Server admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
-        `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`. Tokens are never recorded.
+        `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`.
+        Tokens are never recorded. Rows are kept for 400 days.
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
         - { name: action, in: query, required: false, schema: { type: string } }
@@ -2101,7 +2111,8 @@ paths:
         `previewApiKeyClaim` then `claimApiKey`), while the surface polls `pollDeviceToken` with `device_code`.
         The form field `client_id` is only a label (max 64 characters) shown, with the User-Agent, to the
         approver as unverified text; `scope` is ignored. Codes last 10 minutes; `user_code` is 8 letters without vowels,
-        shown as XXXX-XXXX. At most 200 are pending at once (429). The response is not cacheable.
+        shown as XXXX-XXXX. At most 200 are pending at once, and one address (when the server knows it) may hold 10
+        (429). The response is not cacheable.
       responses:
         '200':
           description: The codes
@@ -2171,7 +2182,7 @@ paths:
         `kind: single` pairs a single-screen device (claiming creates the node and one screen);
         `kind: node` pairs a multi-output node (claiming creates only the node). With `kind: node`,
         `mode` (player, controller or stage; default player) is the device's mode; `mode` with
-        `kind: single` other than player is 400.
+        `kind: single` other than player is 400. At most 200 codes are pending at once and one address may hold 10 (429).
       requestBody:
         required: false
         content:
@@ -2509,7 +2520,9 @@ paths:
       operationId: openSocket
       tags: [device]
       description: |
-        WebSocket upgrade. Devices and users. Text frames carry `WsServerMessage` (server→client) and
+        WebSocket upgrade. Devices and users. Messages and frames larger than 64 KiB close the socket; device-reported
+        text is cut to 256 characters; a person or key may hold 20 sockets (429 `too_many_sockets`); a user's socket
+        ends when the token it was opened with expires. Text frames carry `WsServerMessage` (server→client) and
         `WsClientMessage` (client→server). Server pings every 20 s; clients reconnect with backoff
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
         node and serves all of its screens, so device-facing messages carry `screen_id`; the server
@@ -4136,10 +4149,11 @@ components:
       type: object
       required: [name]
       properties:
-        name: { type: string, description: 'What it is for, e.g. "Stream Deck"' }
-        role: { type: string, enum: [viewer, editor, admin], default: editor, description: 'viewer sees, editor operates, admin is a server admin (server admins only)' }
+        name: { type: string, maxLength: 80, description: 'What it is for, e.g. "Stream Deck"' }
+        role: { type: string, enum: [viewer, editor, admin, monitor], default: editor, description: 'viewer sees, editor operates, admin is a server admin, monitor may read /v1/metrics and nothing else (admin and monitor: server admins only, and never through a device code)' }
         team_ids:
           type: array
+          maxItems: 1000
           items: { type: string, format: uuid }
         expires_at: { type: string, format: date-time, description: 'Default one year from now. Others may not ask for more than two years (422 `invalid_expiry`, reason `too_far`)' }
         never: { type: boolean, default: false, description: No expiry. Server admins only (403 otherwise) }
@@ -4150,7 +4164,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        role: { type: string, enum: [viewer, editor, admin] }
+        role: { type: string, enum: [viewer, editor, admin, monitor] }
         team_ids:
           type: [array, 'null']
           items: { type: string, format: uuid }

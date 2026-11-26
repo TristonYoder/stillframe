@@ -31,6 +31,7 @@ let
   // lib.optionalAttrs (cfg.maxUploadBytes != null) { "${prefix}_MAX_UPLOAD_BYTES" = toString cfg.maxUploadBytes; }
   // lib.optionalAttrs (cfg.minFreeBytes != null) { "${prefix}_MIN_FREE_BYTES" = toString cfg.minFreeBytes; }
   // lib.optionalAttrs (cfg.listenMode != null) { "${prefix}_LISTEN_MODE" = cfg.listenMode; }
+  // lib.optionalAttrs cfg.trustForwardedFor { "${prefix}_TRUST_FORWARDED_FOR" = "true"; }
   // lib.optionalAttrs (cfg.bootstrapTokenFile != null) {
     "${prefix}_BOOTSTRAP_TOKEN_FILE" = "%d/bootstrap-token";
   }
@@ -103,6 +104,11 @@ in
       default = null;
       example = "660";
       description = "Octal permission bits of the unix socket when `listen` is set (the server's default is 666: every request still needs a token). Use 660 and give the proxy's group access to restrict who can connect.";
+    };
+    trustForwardedFor = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Believe the last X-Forwarded-For hop as the client address (shown to people approving a sign-in code and used for per-address limits). Only enable behind a reverse proxy you control that sets the header.";
     };
     backup.litestream = {
       enable = lib.mkEnableOption "continuous SQLite replication with Litestream (a separate service sharing the server's user)";
@@ -185,11 +191,25 @@ in
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
         ProtectControlGroups = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" "AF_NETLINK" ];
         RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
         LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        CapabilityBoundingSet = "";
         SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" "~@privileged" ];
+        # The state directory (database, blobs, tokens) is the service's own: nobody else on the host reads it. No UMask:
+        # files written into a shared local media library keep their usual permissions.
+        StateDirectoryMode = lib.mkIf (cfg.dataDir == "/var/lib/${slug}") "0700";
       };
     };
 

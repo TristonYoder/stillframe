@@ -80,7 +80,7 @@
 
       devShells = forAllSystems (system: pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go cargo-deny cargo-audit zizmor actionlint ]
+          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go cargo-deny cargo-audit syft zizmor actionlint ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ xcodegen libiconv ];
         };
       });

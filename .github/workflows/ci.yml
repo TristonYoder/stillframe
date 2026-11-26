@@ -63,7 +63,7 @@ jobs:
           nix develop -c zizmor --offline --format plain .github/workflows
 
       - name: SBOM (CycloneDX, from Cargo.lock)
-        run: nix run nixpkgs#syft -- dir:server -o cyclonedx-json=sbom.json
+        run: nix develop -c syft dir:server -o cyclonedx-json=sbom.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -106,7 +106,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -175,30 +174,49 @@ jobs:
           TOKEN=$(cat token) BASE="http://localhost:$PORT" ./scripts/smoke.sh
           rm token
 
-      # Advisory for now: fuzzes every operation against the schema (a fresh container, so nothing real is at risk).
-      - name: API conformance (Schemathesis)
-        if: matrix.arch == 'amd64'
-        continue-on-error: true
+      # The publishing job (the only one that can write packages) pushes exactly this file, so nothing in this job
+      # can change what gets published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar.gz
+          retention-days: 2
+
+  fuzz:
+    # Advisory for now. Fuzzes every operation against the schema, in a throwaway container. The requirements are
+    # pinned with hashes (ci/schemathesis-requirements.txt), and this job cannot write packages.
+    needs: nix
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+
+      - name: Install Schemathesis (hash-checked)
         run: |
-          prefix=$(echo "$SLUG" | tr '[:lower:]' '[:upper:]')
-          docker run -d --name fuzz -p "$PORT:$PORT" -e "${prefix}_BONJOUR=false" "$LOADED"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --no-deps -r ci/schemathesis-requirements.txt
+
+      - name: Fuzz a fresh container
+        run: |
+          slug=$(sed -n 's/^slug *= *"\([^"]*\)".*/\1/p' branding.toml)
+          port=$(sed -n 's/^default_port *= *\([0-9]*\).*/\1/p' branding.toml)
+          prefix=$(echo "$slug" | tr '[:lower:]' '[:upper:]')
+          loaded=$(docker load -i image.tar.gz | sed -n 's/^Loaded image: //p')
+          docker run -d --name fuzz -p "$port:$port" -e "${prefix}_BONJOUR=false" "$loaded"
           trap 'docker rm -f fuzz >/dev/null' EXIT
-          for _ in $(seq 1 30); do curl -sf "http://localhost:$PORT/v1/info" >/dev/null && break; sleep 1; done
+          for _ in $(seq 1 30); do curl -sf "http://localhost:$port/v1/info" >/dev/null && break; sleep 1; done
           docker cp fuzz:/data/bootstrap-token token
-          pipx run schemathesis==4.34.2 run api/openapi.yaml --url "http://localhost:$PORT" \
+          "$RUNNER_TEMP/venv/bin/schemathesis" run api/openapi.yaml --url "http://localhost:$port" \
             --header "Authorization: Bearer $(cat token)" --checks not_a_server_error,response_schema_conformance --max-examples 25
           rm token
-
-      - name: Push arch image
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker tag "$LOADED" "$IMAGE:sha-${GITHUB_SHA::7}-$ARCH"
-          docker push "$IMAGE:sha-${GITHUB_SHA::7}-$ARCH"
 
   publish:
     if: github.event_name != 'pull_request'
@@ -212,7 +230,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Multi-arch manifest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+
+      - name: Push the arch images and the multi-arch manifest
         env:
           OWNER: ${{ github.repository_owner }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -221,8 +243,13 @@ jobs:
           slug=$(sed -n 's/^slug *= *"\([^"]*\)".*/\1/p' branding.toml)
           image="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$slug"
           sha="sha-${GITHUB_SHA::7}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            loaded=$(docker load -i "image-$arch/image.tar.gz" | sed -n 's/^Loaded image: //p')
+            docker tag "$loaded" "$image:$sha-$arch"
+            docker push "$image:$sha-$arch"
+          done
           tags=(-t "$image:$sha")
           [ "$GITHUB_REF" = refs/heads/main ] && tags+=(-t "$image:latest")
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=(-t "$image:${GITHUB_REF#refs/tags/v}"); fi
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker buildx imagetools create "${tags[@]}" "$image:$sha-amd64" "$image:$sha-arm64"
