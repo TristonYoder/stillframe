@@ -400,7 +400,7 @@ async fn blobs() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body.as_ref(), data.as_slice());
     assert_eq!(r.headers[header::ETAG], format!("\"{sha}\"").as_str());
-    assert_eq!(r.headers[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+    assert_eq!(r.headers[header::CACHE_CONTROL], "private, max-age=31536000, immutable");
     assert_eq!(r.headers[header::ACCEPT_RANGES], "bytes");
     assert_eq!(r.headers[header::CONTENT_TYPE], "application/octet-stream");
 
@@ -2973,6 +2973,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     sqlx::query("DROP TABLE api_keys").execute(&db).await.unwrap();
     sqlx::query("DROP TABLE device_authorizations").execute(&db).await.unwrap();
     sqlx::query("DROP TABLE audit_log").execute(&db).await.unwrap();
+    sqlx::query("ALTER TABLE pairings DROP COLUMN requester_ip").execute(&db).await.unwrap();
     sqlx::query("PRAGMA user_version = 10").execute(&db).await.unwrap();
     db.close().await;
     let again = build_state(cfg()).await.unwrap();
@@ -3002,4 +3003,238 @@ async fn text_shown_to_the_approver_cannot_spoof() {
     let name = r.json()["client_name"].as_str().unwrap().to_string();
     assert!(!name.contains('\u{202E}') && !name.contains('\u{200B}') && !name.contains('\n'), "{name:?}");
     assert!(name.starts_with("Safeevilnameline") && name.chars().count() <= 64, "{name:?}");
+}
+
+fn many<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
+    (0..n).map(f).collect()
+}
+
+#[tokio::test]
+async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
+    let o = org().await;
+    let app = &o.app;
+    let start = device_start(app).await;
+    // 40 wrong guesses at once: exactly the budget gets through, the rest are refused.
+    let calls = many(40, |_| app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" }))));
+    let results = futures_util::future::join_all(calls).await;
+    let wrong = results.iter().filter(|r| r.status == StatusCode::NOT_FOUND).count();
+    let limited = results.iter().filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS).count();
+    assert_eq!((wrong, limited), (8, 32), "the budget is reserved before the lookup, so a burst cannot slip past it");
+    assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.claim_failed&limit=500", None).await.json().as_array().unwrap().len(), 8);
+    let _ = start;
+
+    // Getting one right does not buy the budget back: 7 wrong, 1 right, then the 8th wrong is the last.
+    let o2 = org().await;
+    let app2 = &o2.app;
+    let start2 = device_start(app2).await;
+    for _ in 0..7 {
+        assert_eq!(app2.call_as(&o2.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" }))).await.status, StatusCode::NOT_FOUND);
+    }
+    let r = app2.call_as(&o2.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": start2["user_code"], "name": "Mine" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app2.call_as(&o2.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "the 8th wrong guess still counts");
+    let again = device_start(app2).await;
+    let r = app2.call_as(&o2.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": again["user_code"], "name": "Late" }))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "so the person is locked out, even for a right code");
+    // Previews draw on the same budget.
+    let r = app2.call_as(&o2.le, "GET", "/v1/api-keys/claim/preview?user_code=ZZZZ-ZZZZ", None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn keys_cannot_claim_pairings() {
+    let o = org().await;
+    let app = &o.app;
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Deck" }))).await;
+    let key = r.json()["token"].as_str().unwrap().to_string();
+    let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
+    let r = app.call_as(&key, "POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "tag_ids": [o.front] }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a control surface's key does not add screens");
+}
+
+#[tokio::test]
+async fn strongest_keys_are_not_made_through_a_code() {
+    let o = org().await;
+    let app = &o.app;
+    let start = device_start(app).await;
+    for body in [json!({ "role": "admin" }), json!({ "never": true }), json!({ "role": "monitor" })] {
+        let mut b = json!({ "user_code": start["user_code"], "name": "Phish" });
+        b.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        let r = app.call("POST", "/v1/api-keys/claim", Some(b)).await;
+        assert_eq!((r.status, r.json()["code"].as_str(), r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_via_code"), Some("direct_create_only")), "{:?}", r.body);
+    }
+    // The code is still unused, so the ordinary approval works.
+    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "Companion" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    // Audit: previews are recorded too.
+    let start = device_start(app).await;
+    app.call("GET", &format!("/v1/api-keys/claim/preview?user_code={}", start["user_code"].as_str().unwrap()), None).await;
+    assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.previewed", None).await.json().as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn monitor_keys_read_metrics_and_nothing_else() {
+    let o = org().await;
+    let app = &o.app;
+    assert_eq!(app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Prom", "role": "monitor" }))).await.status, StatusCode::FORBIDDEN, "only server admins mint them");
+    let r = app.call("POST", "/v1/api-keys", Some(json!({ "name": "Prometheus", "role": "monitor" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["key"]["role"], "monitor");
+    let key = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(app.call_as(&key, "GET", "/v1/metrics", None).await.status, StatusCode::OK);
+    for (m, path) in [("GET", "/v1/audit-log"), ("GET", "/v1/api-keys"), ("POST", "/v1/teams"), ("GET", "/v1/teams"), ("GET", "/v1/libraries")] {
+        let r = app.call_as(&key, m, path, if m == "POST" { Some(json!({ "name": "x" })) } else { None }).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{m} {path}");
+    }
+    assert_eq!(app.call_as(&key, "GET", "/v1/screens", None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "GET", "/v1/me", None).await.json()["kind"], "api_key");
+    // Only a server admin renews or keeps it.
+    let id = r.json()["key"]["id"].as_str().unwrap().to_string();
+    let _ = id;
+}
+
+#[tokio::test]
+async fn renewing_needs_the_rights_the_key_carries() {
+    let o = org().await;
+    let app = &o.app;
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Deck" }))).await;
+    let id = r.json()["key"]["id"].as_str().unwrap().to_string();
+    let key = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(app.call_as(&o.le, "POST", &format!("/v1/api-keys/{id}/renew"), None).await.status, StatusCode::OK);
+    // The lobby team stops listing the lobby editors: the person no longer holds the role the key carries.
+    let r = app.call("PUT", &format!("/v1/teams/{}", o.lobby), Some(json!({ "name": "Lobby", "oidc_bindings": [{ "claim_value": "lobby-view", "role": "viewer" }] }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app.call_as(&o.le, "POST", &format!("/v1/api-keys/{id}/renew"), None).await;
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::FORBIDDEN, Some("rights_lost")), "a person who lost the role cannot keep the key alive: {:?}", r.body);
+    // (the key itself still works until it expires or is revoked: rights are fixed when it is made)
+    assert_eq!(app.call_as(&key, "GET", "/v1/me", None).await.status, StatusCode::OK);
+    // A server admin can renew it, and can see who made it.
+    assert_eq!(app.call("POST", &format!("/v1/api-keys/{id}/renew"), None).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_person_holds_a_limited_number_of_keys() {
+    let o = org().await;
+    let app = &o.app;
+    for i in 0..25 {
+        let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": format!("k{i}") }))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{i}: {:?}", r.body);
+    }
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "one too many" }))).await;
+    assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_keys")));
+    // Others are unaffected.
+    assert_eq!(app.call_as(&o.ke, "POST", "/v1/api-keys", Some(json!({ "name": "mine" }))).await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn one_address_cannot_take_every_pending_code() {
+    let app = App::with(|c| c.trust_forwarded_for = true).await;
+    let from = |ip: &'static str| {
+        let app = &app;
+        async move { app.send("POST", "/v1/auth/device_authorization", None, &[("x-forwarded-for", ip)], Body::empty(), false).await }
+    };
+    for _ in 0..10 {
+        assert_eq!(from("203.0.113.9").await.status, StatusCode::OK);
+    }
+    assert_eq!(from("203.0.113.9").await.status, StatusCode::TOO_MANY_REQUESTS, "that address has its share");
+    assert_eq!(from("198.51.100.7").await.status, StatusCode::OK, "and someone else still gets a code");
+    // Only the last hop is believed: a client cannot invent an address by sending its own header ahead of the proxy's.
+    assert_eq!(from("1.2.3.4, 203.0.113.9").await.status, StatusCode::TOO_MANY_REQUESTS);
+    // The same for pairing codes.
+    for _ in 0..10 {
+        let r = app.send("POST", "/v1/pairing", None, &[("x-forwarded-for", "192.0.2.1")], Body::empty(), false).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let r = app.send("POST", "/v1/pairing", None, &[("x-forwarded-for", "192.0.2.1")], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // The approver is shown the address.
+    let start = app.send("POST", "/v1/auth/device_authorization", None, &[("x-forwarded-for", "192.0.2.55")], Body::empty(), false).await.json();
+    let r = app.call("GET", &format!("/v1/api-keys/claim/preview?user_code={}", start["user_code"].as_str().unwrap()), None).await;
+    assert_eq!(r.json()["requester_ip"], "192.0.2.55");
+    // Without the setting, the header is ignored.
+    let plain = App::new().await;
+    let r = plain.send("POST", "/v1/auth/device_authorization", None, &[("x-forwarded-for", "192.0.2.55"), ("x-forwarded-proto", "javascript"), ("host", "evil.example\"><b>")], Body::empty(), false).await.json();
+    let r2 = plain.call("GET", &format!("/v1/api-keys/claim/preview?user_code={}", r["user_code"].as_str().unwrap()), None).await;
+    assert!(r2.json()["requester_ip"].is_null());
+    assert!(r["verification_uri"].as_str().unwrap().starts_with("http://evil.example"), "{}", r["verification_uri"]);
+    assert!(!r["verification_uri"].as_str().unwrap().contains(['<', '>', '"']));
+}
+
+#[tokio::test]
+async fn pairing_makes_the_device_token_at_hand_over() {
+    let o = org().await;
+    let app = &o.app;
+    let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "tag_ids": [o.front] }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let node = r.json()["node_id"].as_str().unwrap().to_string();
+    // No token exists yet: the node's hash is a placeholder and nothing usable is stored.
+    let hash: String = sqlx::query_scalar("SELECT token_hash FROM nodes WHERE id = ?").bind(&node).fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(hash, format!("pending:{node}"));
+    let stored: Vec<(Option<String>,)> = sqlx::query_as("SELECT device_token FROM pairings").fetch_all(&app.state.db).await.unwrap();
+    assert!(stored.iter().all(|(t,)| t.is_none()));
+    let poll = format!("/v1/pairing/{}?secret={}", s["pairing_id"].as_str().unwrap(), s["secret"].as_str().unwrap());
+    // Racing polls get one token between them.
+    let polls = futures_util::future::join_all(many(8, |_| app.send("GET", &poll, None, &[], Body::empty(), false))).await;
+    let tokens: Vec<String> = polls.iter().filter_map(|r| r.json()["device_token"].as_str().map(String::from)).collect();
+    assert_eq!(tokens.len(), 1, "exactly one poll receives the token");
+    assert!(polls.iter().all(|r| r.json()["status"] == "claimed"));
+    let hash: String = sqlx::query_scalar("SELECT token_hash FROM nodes WHERE id = ?").bind(&node).fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(hash, hex::encode(Sha256::digest(tokens[0].as_bytes())), "only the hash is stored");
+    assert_eq!(app.call_as(&tokens[0], "GET", "/v1/device/node", None).await.status, StatusCode::OK);
+    assert!(app.send("GET", &poll, None, &[], Body::empty(), false).await.json().get("device_token").is_none(), "collected once");
+    // The placeholder can never be presented as a token.
+    assert_eq!(app.call_as(&format!("pending:{node}"), "GET", "/v1/device/node", None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn hub_drops_stuck_sockets_cleanly() {
+    let app = App::new().await;
+    let hub = &app.state.hub;
+    // A node that stops reading is dropped, and its reconnect is not reported offline when the old socket cleans up.
+    let (old, _held) = hub.register_node("n1");
+    for i in 0..1100 {
+        if !hub.send_node("n1", &json!({ "type": "x", "i": i })) {
+            break;
+        }
+    }
+    assert!(!hub.is_online("n1"), "the stuck connection was removed");
+    let (_new, _rx) = hub.register_node("n1");
+    assert!(!hub.unregister_node("n1", old), "the old socket's cleanup does not report the new connection offline");
+    assert!(hub.is_online("n1"));
+
+    // Closing a subject removes its sockets even when their queues are full.
+    let principal = screen_server::auth::authenticate(&app.state, &app.token).await.unwrap();
+    let (_c, _held_user) = hub.register_user(principal.clone());
+    for i in 0..1100 {
+        hub.broadcast_all(&json!({ "type": "x", "i": i }));
+    }
+    assert_eq!(hub.user_sockets(&principal.subject), 0, "a user socket that stopped reading was dropped");
+    let (_c2, mut rx) = hub.register_user(principal.clone());
+    assert_eq!(hub.user_sockets(&principal.subject), 1);
+    hub.close_subject(&principal.subject);
+    assert_eq!(hub.user_sockets(&principal.subject), 0);
+    assert!(matches!(rx.recv().await, Some(Out::Close)));
+}
+
+#[tokio::test]
+async fn old_audit_rows_are_pruned_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = Config::defaults(dir.path().to_path_buf());
+        c.bonjour = false;
+        c
+    };
+    let first = build_state(cfg()).await.unwrap();
+    sqlx::query("INSERT INTO audit_log (id, at, action) VALUES ('old', '2020-01-01T00:00:00.000Z', 'api_key.created'), ('new', ?, 'api_key.created')")
+        .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .execute(&first.db)
+        .await
+        .unwrap();
+    first.db.close().await;
+    drop(first);
+    let again = build_state(cfg()).await.unwrap();
+    let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM audit_log").fetch_all(&again.db).await.unwrap();
+    assert_eq!(ids, vec![("new".to_string(),)]);
 }

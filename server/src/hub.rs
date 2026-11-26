@@ -61,8 +61,10 @@ impl Hub {
     }
 
     pub fn unregister_node(&self, node_id: &str, conn: u64) -> bool {
+        // A connection dropped for falling behind is already out of the map. Its node is offline only if it has not
+        // reconnected since; a newer socket must not be reported offline.
         if self.overflowed.lock().remove(&conn) {
-            return true;
+            return !self.devices.lock().contains_key(node_id);
         }
         let mut devices = self.devices.lock();
         if devices.get(node_id).is_some_and(|d| d.conn == conn) {
@@ -142,14 +144,22 @@ impl Hub {
         self.users.lock().remove(&conn);
     }
 
-    /// Closes every socket of one subject (a revoked API key).
+    /// Closes every socket of one subject (a revoked API key). A socket whose queue is full cannot take the Close
+    /// message, so it is dropped outright, which ends it too.
     pub fn close_subject(&self, subject: &str) {
-        for u in self.users.lock().values() {
+        self.users.lock().retain(|_, u| {
             if u.principal.subject == subject {
-                // A full queue means the socket is stuck: drop the sender below instead.
                 let _ = push(&u.tx, Out::Close);
+                false
+            } else {
+                true
             }
-        }
+        });
+    }
+
+    /// Open user sockets of one subject.
+    pub fn user_sockets(&self, subject: &str) -> usize {
+        self.users.lock().values().filter(|u| u.principal.subject == subject).count()
     }
 
     fn broadcast_where(&self, msg: &Value, to: impl Fn(&Principal) -> bool) {

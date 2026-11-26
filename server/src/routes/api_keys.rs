@@ -25,6 +25,8 @@ use crate::{
 /// may not ask for more than two years.
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
+/// Active keys one person may hold.
+const MAX_KEYS_PER_PERSON: i64 = 25;
 
 /// Wrong codes allowed per person per window. Only signed-in people can guess, so the limit is per person; a
 /// global lockout would let one account deny everyone else (and ~200 pending codes in a 34-bit space make a
@@ -32,11 +34,21 @@ const MAX_LIFETIME_DAYS: i64 = 730;
 const CLAIM_WINDOW: Duration = Duration::from_secs(15 * 60);
 const CLAIM_MAX_PER_PERSON: u32 = 8;
 
+/// What a key may be: team roles, server admin, or a `monitor` that can read metrics and nothing else.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyRole {
+    Viewer,
+    Editor,
+    Admin,
+    Monitor,
+}
+
 #[derive(Deserialize)]
 pub struct KeyInput {
     name: String,
-    /// viewer, editor (default) or admin (server admins only).
-    role: Option<Role>,
+    /// viewer, editor (default), admin or monitor (admin and monitor: server admins only).
+    role: Option<KeyRole>,
     /// Teams the key acts for. Absent: every team the creator holds the role in (all teams for a server admin).
     team_ids: Option<Vec<String>>,
     /// Default: one year from now.
@@ -135,7 +147,23 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<Grant>
         return Err(ApiError::bad_request("name is too long").because("name_too_long"));
     }
     let expires_at = expiry_for(p, input.expires_at, input.never)?;
-    let role = input.role.unwrap_or(Role::Editor);
+    let wanted_role = input.role.unwrap_or(KeyRole::Editor);
+    // Keys are credentials that outlive sessions: no one gets an unlimited supply.
+    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ?").bind(&p.subject).fetch_one(&s.db).await?;
+    if held >= MAX_KEYS_PER_PERSON {
+        return Err(ApiError::unprocessable("too_many_keys", "you already hold the maximum number of API keys, revoke one first").with("max", MAX_KEYS_PER_PERSON));
+    }
+    if wanted_role == KeyRole::Monitor {
+        if !p.server_admin {
+            return Err(ApiError::forbidden());
+        }
+        return Ok(Grant { name: name.to_string(), role: "monitor".into(), team_ids: None, expires_at, created_by: p.subject.clone(), created_by_name: p.display_name.clone(), client_name: None });
+    }
+    let role = match wanted_role {
+        KeyRole::Viewer => Role::Viewer,
+        KeyRole::Editor => Role::Editor,
+        _ => Role::Admin,
+    };
     let all_teams: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams ORDER BY id").fetch_all(&s.db).await?;
     let known = |id: &str| all_teams.iter().any(|(t,)| t == id);
     let team_ids: Option<Vec<String>> = if role == Role::Admin {
@@ -241,6 +269,23 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Does `p` currently hold at least the key's role on every team the key covers? Server admins always do; admin and
+/// monitor keys can only be renewed by a server admin.
+fn still_holds(p: &Principal, key: &ApiKey) -> bool {
+    if p.server_admin {
+        return true;
+    }
+    let need = match key.role.as_str() {
+        "editor" => Role::Editor,
+        "viewer" => Role::Viewer,
+        _ => return false,
+    };
+    match &key.team_ids {
+        Some(teams) => teams.iter().all(|t| p.role_in(t).is_some_and(|r| r >= need)),
+        None => false,
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct RenewInput {
     expires_at: Option<DateTime<Utc>>,
@@ -256,6 +301,11 @@ pub async fn renew(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
     };
     let key = manageable(&s, &p, &id).await?;
+    // Renewing is exercising the key's rights again: whoever does it must still hold them. Otherwise a person
+    // removed from a team could keep their key alive forever.
+    if !still_holds(&p, &key) {
+        return Err(ApiError::forbidden().because("rights_lost"));
+    }
     let expires_at = expiry_for(&p, input.expires_at, input.never)?;
     sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?").bind(&expires_at).bind(&id).execute(&s.db).await?;
     audit::record(&s, Some(&p), "api_key.renewed", Some(&id), json!({ "name": key.name, "was": key.expires_at, "expires_at": expires_at })).await;
@@ -274,26 +324,28 @@ pub fn normalize_code(code: &str) -> String {
     code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-/// Counts a wrong code for this person and prunes stale entries.
-pub(super) fn note_failure(s: &AppState, person: &str) {
+/// Takes one guess from this person's budget, before the lookup. Check and count happen under one lock, so a burst
+/// of concurrent guesses cannot all pass the check before the first failure is recorded. A guess that turns out to
+/// be right is given back with `release_attempt`; wrong ones stay counted.
+pub(super) fn reserve_attempt(s: &AppState, person: &str) -> ApiResult<()> {
     let mut map = s.claim_failures.lock();
     map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
     let e = map.entry(person.to_string()).or_insert((0, Instant::now()));
+    if e.0 >= CLAIM_MAX_PER_PERSON {
+        let wait = CLAIM_WINDOW.saturating_sub(e.1.elapsed()).as_secs() + 1;
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
+    }
     e.0 += 1;
     if e.0 == CLAIM_MAX_PER_PERSON {
-        tracing::warn!(target: "audit", person, "api key claim lockout: too many wrong codes");
-    }
-}
-
-pub(super) fn check_not_locked(s: &AppState, person: &str) -> ApiResult<()> {
-    let map = s.claim_failures.lock();
-    if let Some((n, since)) = map.get(person) {
-        if since.elapsed() <= CLAIM_WINDOW && *n >= CLAIM_MAX_PER_PERSON {
-            let wait = CLAIM_WINDOW.saturating_sub(since.elapsed()).as_secs() + 1;
-            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
-        }
+        tracing::warn!(target: "audit", person, "code guessing lockout: too many wrong codes");
     }
     Ok(())
+}
+
+pub(super) fn release_attempt(s: &AppState, person: &str) {
+    if let Some(e) = s.claim_failures.lock().get_mut(person) {
+        e.0 = e.0.saturating_sub(1);
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -301,16 +353,17 @@ struct Pending {
     id: String,
     client_name: Option<String>,
     user_agent: Option<String>,
+    requester_ip: Option<String>,
     created_at: String,
     expires_at: String,
 }
 
 /// The unclaimed, unexpired request for a code the person typed. A miss counts against them.
 async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult<Pending> {
-    check_not_locked(s, &p.subject)?;
+    reserve_attempt(s, &p.subject)?;
     let code = normalize_code(user_code);
     let pending: Option<Pending> = sqlx::query_as(
-        "SELECT id, client_name, user_agent, created_at, expires_at FROM device_authorizations \
+        "SELECT id, client_name, user_agent, requester_ip, created_at, expires_at FROM device_authorizations \
          WHERE user_code = ? AND expires_at > ? AND grant_json IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
@@ -318,9 +371,11 @@ async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult
     .fetch_optional(&s.db)
     .await?;
     match pending {
-        Some(p) => Ok(p),
+        Some(found) => {
+            release_attempt(s, &p.subject);
+            Ok(found)
+        }
         None => {
-            note_failure(s, &p.subject);
             audit::record(s, Some(p), "api_key.claim_failed", None, json!({ "reason": "unknown_or_expired_code" })).await;
             Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"))
         }
@@ -338,7 +393,15 @@ pub struct PreviewQuery {
 pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<PreviewQuery>) -> ApiResult<Json<Value>> {
     require_person(&p)?;
     let pending = find_pending(&s, &p, &q.user_code).await?;
-    Ok(Json(json!({ "client_name": pending.client_name, "user_agent": pending.user_agent, "requested_at": pending.created_at, "expires_at": pending.expires_at })))
+    // A probing approver shows up in the log.
+    audit::record(&s, Some(&p), "api_key.previewed", Some(&pending.id), json!({ "client_name": pending.client_name, "requester_ip": pending.requester_ip })).await;
+    Ok(Json(json!({
+        "client_name": pending.client_name,
+        "user_agent": pending.user_agent,
+        "requester_ip": pending.requester_ip,
+        "requested_at": pending.created_at,
+        "expires_at": pending.expires_at,
+    })))
 }
 
 /// Approves the code a control surface is displaying. This only records what the person approved; the surface
@@ -346,6 +409,12 @@ pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error
 /// usable token is stored. The approver never sees the token.
 pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ClaimInput>) -> ApiResult<(StatusCode, Json<Value>)> {
     require_person(&p)?;
+    // An unauthenticated requester chose the label and the code, and the approver sees only text: this path never
+    // hands out the strongest credentials. Server-admin keys and keys that never expire are made with the direct,
+    // authenticated create call.
+    if input.key.never || matches!(input.key.role, Some(KeyRole::Admin | KeyRole::Monitor)) {
+        return Err(ApiError::unprocessable("not_via_code", "admin, monitor and never-expiring keys are created directly, not through a device code").because("direct_create_only"));
+    }
     let pending = find_pending(&s, &p, &input.user_code).await?;
     let mut grant = plan(&s, &p, &input.key).await?;
     grant.client_name = pending.client_name.clone();
@@ -358,8 +427,7 @@ pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJ
     if res.rows_affected() == 0 {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
     }
-    s.claim_failures.lock().remove(&p.subject);
-    audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name })).await;
+    audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
     Ok((StatusCode::CREATED, Json(json!({ "grant": { "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }))))
 }
 

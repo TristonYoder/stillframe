@@ -391,7 +391,26 @@ pub struct ScreenStatus {
     pub updated_at: Option<String>,
 }
 
+/// Longest device-supplied text kept. A player is a device in a public place holding a long-lived token, so what it
+/// reports is untrusted: it is stored, and sent to every viewer.
+pub const MAX_DEVICE_TEXT: usize = 256;
+
+fn clip(s: &mut Option<String>) {
+    if let Some(t) = s {
+        if t.chars().count() > MAX_DEVICE_TEXT {
+            *t = t.chars().take(MAX_DEVICE_TEXT).collect();
+        }
+    }
+}
+
 impl ScreenStatus {
+    /// Cuts every free-text field to `MAX_DEVICE_TEXT`.
+    pub fn clip(&mut self) {
+        for f in [&mut self.item_id, &mut self.app_version, &mut self.os_version, &mut self.model, &mut self.message] {
+            clip(f);
+        }
+    }
+
     pub fn simple(state: ScreenState) -> Self {
         Self {
             state,
@@ -598,6 +617,16 @@ pub struct OutputStatus {
     pub late_frames: Option<i64>,
 }
 
+impl OutputStatus {
+    pub fn clip(&mut self) {
+        if self.key.chars().count() > MAX_DEVICE_TEXT {
+            self.key = self.key.chars().take(MAX_DEVICE_TEXT).collect();
+        }
+        clip(&mut self.format);
+        clip(&mut self.audio_device);
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct NodeStatus {
     pub outputs: Vec<OutputStatus>,
@@ -625,4 +654,26 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_text_is_cut_to_a_sane_length() {
+        let long = "x".repeat(10_000);
+        let mut st = ScreenStatus::simple(ScreenState::Playing);
+        st.model = Some(long.clone());
+        st.message = Some("é".repeat(1000));
+        st.item_id = Some("ok".into());
+        st.clip();
+        assert_eq!(st.model.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(st.message.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(st.item_id.as_deref(), Some("ok"));
+        let mut o = OutputStatus { key: long.clone(), connected: true, format: Some(long.clone()), audio_device: None, dropped_frames: None, late_frames: None };
+        o.clip();
+        assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
+    }
 }

@@ -7,6 +7,7 @@ use axum::{
     },
     response::Response,
 };
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::time::{interval_at, Instant};
@@ -19,8 +20,19 @@ use crate::{
     util::now,
 };
 
+/// Sockets one person or key may hold open at once.
+const MAX_USER_SOCKETS: usize = 20;
+/// Largest message or frame a socket may send. Status reports are a few hundred bytes; the default (16 MiB frames)
+/// would let any paired device push megabytes at the database and every viewer.
+const MAX_MESSAGE: usize = 64 * 1024;
+/// Outputs a node may report.
+const MAX_OUTPUTS: usize = 64;
+
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
-    up.on_upgrade(move |sock| async move {
+    if !p.is_device() && s.hub.user_sockets(&p.subject) >= MAX_USER_SOCKETS {
+        return crate::error::ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_sockets", "too many open connections for this account").into_response();
+    }
+    up.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |sock| async move {
         if p.is_device() {
             device_socket(s, p, sock).await
         } else {
@@ -86,6 +98,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                     match m.kind.as_str() {
                         "status" => {
                             let Some(mut status) = m.status else { continue };
+                            status.clip();
                             // Ownership is the screens table, not the list from connect. A query failure keeps that list.
                             let current = match node_screens(&s, &node_id).await {
                                 Ok(ids) => ids,
@@ -117,7 +130,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                             }
                         }
                         "node_status" => {
-                            let Some(outputs) = m.outputs else { continue };
+                            let Some(mut outputs) = m.outputs else { continue };
+                            outputs.truncate(MAX_OUTPUTS);
+                            outputs.iter_mut().for_each(|o| o.clip());
                             let status = NodeStatus { outputs, updated_at: now() };
                             s.node_statuses.lock().insert(node_id.clone(), status.clone());
                             s.hub.broadcast_all(&json!({
@@ -232,7 +247,11 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(_)) => {}
             },
             // A key's socket ends when the key is revoked (also closed at once) or expires.
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok() && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await),
+            // A key's socket ends when the key is revoked (also closed at once) or expires; a user's when the token
+            // it was opened with expires. Reconnecting needs a fresh one, so removed access does not linger.
+            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok()
+                && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await)
+                && p.token_exp.is_none_or(|e| e > chrono::Utc::now().timestamp()),
             _ = shutdown.changed() => {
                 let _ = sock.send(Message::Close(None)).await;
                 alive = false;

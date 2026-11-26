@@ -21,6 +21,9 @@ use crate::{
 
 const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const MAX_PENDING_PAIRINGS: i64 = 200;
+const MAX_PENDING_PER_IP: i64 = 10;
+/// `nodes.token_hash` of a node whose device has not yet collected its token.
+const PENDING_TOKEN: &str = "pending:";
 
 #[derive(Serialize)]
 pub struct Session {
@@ -46,7 +49,8 @@ struct StartInput {
 }
 
 /// The body is optional: an absent body (or `kind: "single"`) pairs a single-screen device such as an Apple TV.
-pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusCode, Json<Session>)> {
+pub async fn start(State(s): State<AppState>, parts: axum::http::request::Parts, body: Bytes) -> ApiResult<(StatusCode, Json<Session>)> {
+    let ip = super::device_auth::requester_ip(&s, &parts);
     let input: StartInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
         StartInput::default()
     } else {
@@ -67,6 +71,12 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
     if pending >= MAX_PENDING_PAIRINGS {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many pairing codes are waiting, try again shortly"));
     }
+    if let Some(ip) = &ip {
+        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE requester_ip = ? AND expires_at > ? AND node_id IS NULL").bind(ip).bind(now()).fetch_one(&s.db).await?;
+        if mine >= MAX_PENDING_PER_IP {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "this address has too many pairing codes waiting"));
+        }
+    }
 
     let code = loop {
         let code: String = {
@@ -84,7 +94,7 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
     let id = new_id();
     let secret = random_token(32);
     let expires_at = (Utc::now() + Duration::minutes(10)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    sqlx::query("INSERT INTO pairings (id, code, secret_hash, expires_at, kind, mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO pairings (id, code, secret_hash, expires_at, kind, mode, created_at, requester_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&code)
         .bind(sha256_hex(secret.as_bytes()))
@@ -92,6 +102,7 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
         .bind(kind)
         .bind(mode.as_str())
         .bind(now())
+        .bind(&ip)
         .execute(&s.db)
         .await?;
     Ok((StatusCode::CREATED, Json(Session { pairing_id: id, code, secret, expires_at })))
@@ -111,7 +122,8 @@ pub async fn claim(
     p: Principal,
     ApiJson(input): ApiJson<Claim>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    if !p.is_editor_anywhere() || p.is_device() {
+    // People pair players; a control surface's key has no business adding screens.
+    if !p.is_editor_anywhere() || p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
     if input.name.trim().is_empty() {
@@ -119,7 +131,7 @@ pub async fn claim(
     }
     // Wrong codes are counted per person, like key claims (but kept apart from them).
     let person = format!("pairing:{}", p.subject);
-    super::api_keys::check_not_locked(&s, &person)?;
+    super::api_keys::reserve_attempt(&s, &person)?;
     let code = input.code.trim().to_uppercase();
     let pairing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
@@ -129,9 +141,9 @@ pub async fn claim(
     .fetch_optional(&s.db)
     .await?;
     let Some((pairing_id, kind, mode)) = pairing else {
-        super::api_keys::note_failure(&s, &person);
         return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
     };
+    super::api_keys::release_attempt(&s, &person);
     let single = kind == "single";
     if !single && (input.playlist_id.is_some() || input.tag_ids.is_some()) {
         return Err(ApiError::bad_request("tag_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));
@@ -161,7 +173,6 @@ pub async fn claim(
 
     let node_id = new_id();
     let screen_id = single.then(new_id);
-    let token = random_token(32);
     let created = now();
     let mut tx = s.db.begin().await?;
     let outputs = match &screen_id {
@@ -179,7 +190,8 @@ pub async fn claim(
     sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&node_id)
         .bind(input.name.trim())
-        .bind(sha256_hex(token.as_bytes()))
+        // No token exists yet: it is made when the device collects it, so none is ever stored. This value is not a hash of anything.
+        .bind(format!("{PENDING_TOKEN}{node_id}"))
         .bind(outputs)
         .bind(single)
         .bind(&mode)
@@ -208,10 +220,9 @@ pub async fn claim(
         .await?;
         sqlx::query("UPDATE nodes SET assignments_version = 1, applied_assignments_version = 1 WHERE id = ?").bind(&node_id).execute(&mut *tx).await?;
     }
-    let res = sqlx::query("UPDATE pairings SET node_id = ?, screen_id = ?, device_token = ? WHERE id = ? AND node_id IS NULL")
+    let res = sqlx::query("UPDATE pairings SET node_id = ?, screen_id = ? WHERE id = ? AND node_id IS NULL")
         .bind(&node_id)
         .bind(&screen_id)
-        .bind(&token)
         .bind(&pairing_id)
         .execute(&mut *tx)
         .await?;
@@ -244,7 +255,6 @@ struct PairingRow {
     expires_at: String,
     node_id: Option<String>,
     screen_id: Option<String>,
-    device_token: Option<String>,
 }
 
 pub async fn poll(
@@ -253,7 +263,7 @@ pub async fn poll(
     ApiQuery(q): ApiQuery<PollQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: PairingRow =
-        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, device_token FROM pairings WHERE id = ?")
+        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id FROM pairings WHERE id = ?")
             .bind(&id)
             .fetch_optional(&s.db)
             .await?
@@ -267,13 +277,19 @@ pub async fn poll(
         if let Some(screen_id) = row.screen_id {
             v["screen_id"] = serde_json::json!(screen_id);
         }
-        let taken = sqlx::query("UPDATE pairings SET device_token = NULL, token_delivered = 1 WHERE id = ? AND device_token IS NOT NULL")
-            .bind(&id)
+        // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
+        // collected one, so two polls racing get one token between them.
+        let token = random_token(32);
+        let taken = sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ? AND token_hash = ?")
+            .bind(sha256_hex(token.as_bytes()))
+            .bind(&node_id)
+            .bind(format!("{PENDING_TOKEN}{node_id}"))
             .execute(&s.db)
             .await?
             .rows_affected();
         if taken > 0 {
-            v["device_token"] = serde_json::json!(row.device_token);
+            sqlx::query("UPDATE pairings SET token_delivered = 1 WHERE id = ?").bind(&id).execute(&s.db).await?;
+            v["device_token"] = serde_json::json!(token);
         }
         return Ok(Json(v));
     }

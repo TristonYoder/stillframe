@@ -156,6 +156,9 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .busy_timeout(Duration::from_secs(5));
     let db = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
     migrate(&db, &cfg.data_dir).await?;
+    // The audit log is kept for 400 days, not forever.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(400)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(cutoff).execute(&db).await?;
 
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT value FROM settings WHERE key = 'server_id'").fetch_optional(&db).await?;
@@ -280,7 +283,8 @@ async fn snapshot(db: &SqlitePool, data_dir: &std::path::Path, from: i64, to: i6
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!("saved a pre-migration snapshot to {}", path.display());
     let mut old: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-")).collect();
-    old.sort_by_key(|e| e.file_name());
+    // Oldest first by modification time (names carry unpadded version numbers, which sort wrongly as text).
+    old.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     while old.len() > 3 {
         let _ = std::fs::remove_file(old.remove(0).path());
     }

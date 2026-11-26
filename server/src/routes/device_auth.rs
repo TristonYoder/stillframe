@@ -4,7 +4,7 @@
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Form, Json,
 };
@@ -27,6 +27,8 @@ const LIFETIME_SECS: i64 = 600;
 const INTERVAL_SECS: i64 = 5;
 /// A flood of unauthenticated requests must not fill the table.
 const MAX_PENDING: i64 = 200;
+/// ...and one address may hold only a few of those slots, so a single source cannot take them all.
+const MAX_PENDING_PER_IP: i64 = 10;
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Printable, trimmed and short: text a requester supplies for the approver to read.
@@ -41,7 +43,9 @@ fn display_text(raw: &str, max: usize) -> Option<String> {
 /// `POST /v1/auth/device_authorization` (no auth). RFC 8628 section 3.1 sends form fields `client_id` and
 /// `scope`. Control surfaces have no client registry, so `client_id` is only a label shown (as unverified text) to
 /// the person who approves the code, next to the User-Agent; `scope` is ignored.
-pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Response> {
+pub async fn authorize(State(s): State<AppState>, parts: Parts, body: axum::body::Bytes) -> ApiResult<Response> {
+    let headers = &parts.headers;
+    let ip = requester_ip(&s, &parts);
     let form: std::collections::HashMap<String, String> = serde_urlencoded::from_bytes(&body[..body.len().min(4096)]).unwrap_or_default();
     let client_name = form.get("client_id").and_then(|c| display_text(c, 64));
     let user_agent = headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()).and_then(|u| display_text(u, 200));
@@ -53,6 +57,16 @@ pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum
         .await?;
     if pending >= MAX_PENDING {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many sign-in codes are waiting, try again shortly"));
+    }
+    if let Some(ip) = &ip {
+        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_authorizations WHERE requester_ip = ? AND expires_at > ? AND api_key_id IS NULL")
+            .bind(ip)
+            .bind(now())
+            .fetch_one(&s.db)
+            .await?;
+        if mine >= MAX_PENDING_PER_IP {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "this address has too many sign-in codes waiting"));
+        }
     }
     let user_code = loop {
         let code: String = {
@@ -70,13 +84,14 @@ pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum
     let device_code = random_token(32);
     let expires_at = (Utc::now() + Duration::seconds(LIFETIME_SECS)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query(
-        "INSERT INTO device_authorizations (id, device_code_hash, user_code, client_name, user_agent, expires_at, interval_secs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO device_authorizations (id, device_code_hash, user_code, client_name, user_agent, requester_ip, expires_at, interval_secs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(new_id())
     .bind(sha256_hex(device_code.as_bytes()))
     .bind(&user_code)
     .bind(&client_name)
     .bind(&user_agent)
+    .bind(&ip)
     .bind(&expires_at)
     .bind(INTERVAL_SECS)
     .bind(now())
@@ -86,20 +101,39 @@ pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum
     let body = json!({
         "device_code": device_code,
         "user_code": display,
-        "verification_uri": verification_uri(&s, &headers),
+        "verification_uri": verification_uri(&s, headers),
         "expires_in": LIFETIME_SECS,
         "interval": INTERVAL_SECS,
     });
     Ok(no_store((StatusCode::OK, Json(body)).into_response()))
 }
 
+/// The requester's address: the connection's peer, or (only when configured to trust the proxy in front) the last
+/// `X-Forwarded-For` hop. None on a unix socket without a trusted header.
+pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
+    if s.cfg.trust_forwarded_for {
+        if let Some(last) = parts.headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()).and_then(|v| v.rsplit(',').next()) {
+            let ip = last.trim();
+            if ip.parse::<std::net::IpAddr>().is_ok() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string())
+}
+
 /// Where a person enters the code: the public URL if configured, else the host the request came to.
-fn verification_uri(s: &AppState, headers: &HeaderMap) -> String {
+fn verification_uri(s: &AppState, headers: &axum::http::HeaderMap) -> String {
     if let Some(u) = &s.cfg.public_url {
         return u.clone();
     }
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
-    let scheme = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).unwrap_or("http");
+    // Only http and https: this string is shown to people and may be rendered as a link.
+    let scheme = match headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()) {
+        Some("https") => "https",
+        _ => "http",
+    };
+    let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')).collect();
     format!("{scheme}://{host}")
 }
 

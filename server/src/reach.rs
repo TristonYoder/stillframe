@@ -172,6 +172,15 @@ impl Principal {
         Ok(())
     }
 
+    /// Server admin, or a `monitor` key (which may read metrics and nothing else).
+    pub fn require_monitor(&self) -> ApiResult<()> {
+        if self.server_admin || self.monitor {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden())
+        }
+    }
+
     pub fn require_admin(&self) -> ApiResult<()> {
         if self.server_admin {
             Ok(())

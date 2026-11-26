@@ -91,6 +91,10 @@ pub struct Principal {
     pub server_admin: bool,
     pub memberships: Vec<Membership>,
     pub node_id: Option<String>,
+    /// A key that may read metrics and nothing else (the `monitor` key role).
+    pub monitor: bool,
+    /// When the token this principal was built from expires (unix seconds), for OIDC users: their open sockets end then.
+    pub token_exp: Option<i64>,
 }
 
 impl Principal {
@@ -169,7 +173,12 @@ pub const ORGANIZATION_HEADER: &str = "x-organization";
 
 async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Principal, ApiError> {
     let token = bearer(parts).or_else(|| query_token(parts)).ok_or_else(ApiError::unauthorized)?;
-    authenticate(state, &token).await
+    let p = authenticate(state, &token).await?;
+    // A monitor key reads metrics and nothing else, whatever a handler would otherwise let any signed-in caller do.
+    if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
+        return Err(ApiError::forbidden());
+    }
+    Ok(p)
 }
 
 /// A present `X-Organization` header must name this server's org; absent is accepted.
@@ -219,6 +228,8 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
                 server_admin: true,
                 memberships: vec![],
                 node_id: None,
+                monitor: false,
+                token_exp: None,
             });
         }
     }
@@ -255,6 +266,8 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             server_admin: false,
             memberships: vec![],
             node_id: Some(d.node_id),
+            monitor: false,
+            token_exp: None,
         });
     }
 
@@ -276,16 +289,18 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
     }
+    let monitor = role == "monitor";
     let role = match role.as_str() {
         "admin" => Role::Admin,
         "editor" => Role::Editor,
         _ => Role::Viewer,
     };
     let subject = format!("apikey:{id}");
-    let memberships = if role == Role::Admin {
+    let memberships = if role == Role::Admin || monitor {
         vec![]
     } else {
-        let wanted: Option<Vec<String>> = team_ids.as_deref().and_then(|j| serde_json::from_str(j).ok());
+        // NULL means every team. A value that is present but unreadable must not widen into "every team": it means none.
+        let wanted: Option<Vec<String>> = team_ids.as_deref().map(|j| serde_json::from_str(j).unwrap_or_default());
         let teams: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM teams ORDER BY name").fetch_all(&state.db).await?;
         teams
             .into_iter()
@@ -312,6 +327,8 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         server_admin: role == Role::Admin,
         memberships,
         node_id: None,
+        monitor,
+        token_exp: None,
     })
 }
 
@@ -372,6 +389,8 @@ async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result
         server_admin,
         memberships,
         node_id: None,
+        monitor: false,
+        token_exp: claims["exp"].as_i64(),
     })
 }
 
@@ -418,19 +437,29 @@ impl Oidc {
         Ok(Self { issuer, client_id, expected_aud, groups_claim, admin_groups, http, cache: Default::default(), refresh_gate: Mutex::new(()) })
     }
 
-    async fn fetch_keys(&self, known_uri: Option<String>) -> Result<(Option<String>, Vec<(String, DecodingKey)>), reqwest::Error> {
+    /// GET with a size cap: discovery and key documents are small, and a misbehaving endpoint must not make us buffer more.
+    async fn get_limited(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let bytes = self.http.get(url).send().await?.error_for_status()?.bytes().await?;
+        anyhow::ensure!(bytes.len() <= 1 << 20, "response from {url} is larger than 1 MiB");
+        Ok(bytes.to_vec())
+    }
+
+    async fn fetch_keys(&self, known_uri: Option<String>) -> anyhow::Result<(Option<String>, Vec<(String, DecodingKey)>)> {
         let uri = match known_uri {
             Some(u) => u,
             None => {
                 let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
-                let doc: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
+                let doc: Value = serde_json::from_slice(&self.get_limited(&url).await?)?;
+                if let Some(iss) = doc["issuer"].as_str() {
+                    anyhow::ensure!(iss.trim_end_matches('/') == self.issuer.trim_end_matches('/'), "the discovery document names a different issuer");
+                }
                 match doc["jwks_uri"].as_str() {
                     Some(u) => u.to_string(),
                     None => return Ok((None, vec![])),
                 }
             }
         };
-        let set: JwkSet = self.http.get(&uri).send().await?.error_for_status()?.json().await?;
+        let set: JwkSet = serde_json::from_slice(&self.get_limited(&uri).await?)?;
         let keys = set
             .keys
             .iter()
@@ -470,7 +499,8 @@ impl Oidc {
         match self.fetch_keys(uri).await {
             Ok((uri, keys)) => {
                 let mut c = self.cache.lock();
-                if uri.is_some() {
+                // An empty key set (a bad answer, not a real rotation) must not lock everyone out: keep what we had.
+                if uri.is_some() && !keys.is_empty() {
                     c.jwks_uri = uri;
                     c.keys = keys.into_iter().collect();
                 }

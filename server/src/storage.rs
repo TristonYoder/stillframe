@@ -176,8 +176,25 @@ pub enum Backend {
     S3(Box<S3>),
 }
 
+/// Removes `http(s)://...` from error text. A failed request's error names its URL, and a presigned URL carries the
+/// access key id and a signature, which must not reach whoever triggered the call.
+fn scrub_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = [rest.find("http://"), rest.find("https://")].into_iter().flatten().min() {
+        out.push_str(&rest[..i]);
+        out.push_str("<url>");
+        let tail = &rest[i..];
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>')).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn s3_err(e: impl std::fmt::Display) -> ApiError {
-    ApiError::unprocessable("storage_unreachable", format!("S3: {e}")).because("s3").with("detail", e.to_string())
+    let text = scrub_urls(&e.to_string());
+    ApiError::unprocessable("storage_unreachable", format!("S3: {text}")).because("s3").with("detail", text)
 }
 
 impl S3 {
@@ -197,7 +214,14 @@ impl S3 {
             prefix: if prefix.is_empty() { String::new() } else { format!("{prefix}/") },
             cdn: cfg.cdn_base_url.as_ref().map(|c| c.trim_end_matches('/').to_string()),
             part_size: cfg.part_size_mib.unwrap_or(DEFAULT_PART_SIZE_MIB) * MIB,
-            http: reqwest::Client::new(),
+            // Bounded and without redirects: a bucket endpoint is configuration, and a slow or hostile one must not hold
+            // requests forever or bounce them elsewhere.
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(900))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(ApiError::internal)?,
         })
     }
 
@@ -754,7 +778,17 @@ mod tests {
         assert_eq!(info(Some(hash)).sha(), Some("ef".repeat(32)), "metadata wins over a bare composite");
     }
 
-    use super::{complete_body, within, xml_field, xml_root_is};
+    use super::{complete_body, scrub_urls, within, xml_field, xml_root_is};
+
+    #[test]
+    fn urls_are_removed_from_s3_errors() {
+        let e = "error sending request for url (https://b.s3.example/key?X-Amz-Credential=AKIAXXX%2F20261126&X-Amz-Signature=abc): connection refused";
+        let t = scrub_urls(e);
+        assert_eq!(t, "error sending request for url (<url>): connection refused");
+        assert!(!t.contains("AKIA") && !t.contains("Signature"));
+        assert_eq!(scrub_urls("no url here"), "no url here");
+        assert_eq!(scrub_urls("a http://x/y b https://z c"), "a <url> b <url> c");
+    }
 
     #[test]
     fn s3_xml_is_parsed_and_written_properly() {

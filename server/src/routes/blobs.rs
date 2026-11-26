@@ -23,7 +23,8 @@ use crate::{
 };
 
 const READ_BUF: usize = 256 * 1024;
-const CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+// Private: these bytes were fetched with credentials, so a shared cache in front of the server must not keep them.
+const CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 
 pub async fn put(
     State(s): State<AppState>,

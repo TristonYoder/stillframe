@@ -140,10 +140,10 @@ pub async fn count_requests(State(s): State<AppState>, req: axum::extract::Reque
     resp
 }
 
-/// Prometheus text exposition. Server admins only (a scraper uses an admin API key). Gauges are read at scrape time.
+/// Prometheus text exposition. Server admins and `monitor` keys only (give a scraper a monitor key). Gauges are read at scrape time.
 pub async fn metrics(State(s): State<AppState>, p: Principal) -> ApiResult<axum::response::Response> {
     use std::fmt::Write;
-    p.require_admin()?;
+    p.require_monitor()?;
     let slug = crate::BRAND_SLUG;
     let count = |sql: &'static str| {
         let db = s.db.clone();

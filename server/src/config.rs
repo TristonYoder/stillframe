@@ -34,6 +34,9 @@ pub struct Config {
     /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
     /// able to connect, and every request still needs a token. Use 660 with a shared group to restrict it.
     pub listen_mode: u32,
+    /// Trust the last `X-Forwarded-For` hop as the client address (`<SLUG>_TRUST_FORWARDED_FOR`). Only turn this on behind
+    /// a proxy you control that sets the header; otherwise anyone could claim any address.
+    pub trust_forwarded_for: bool,
 }
 
 impl Config {
@@ -58,6 +61,7 @@ impl Config {
             max_upload_bytes: 64 * 1024 * 1024 * 1024,
             min_free_bytes: 512 * 1024 * 1024,
             listen_mode: 0o666,
+            trust_forwarded_for: false,
             default_timezone: iana_time_zone::get_timezone().ok().filter(|t| t.parse::<chrono_tz::Tz>().is_ok()).unwrap_or_else(|| "UTC".into()),
         }
     }
@@ -147,6 +151,9 @@ impl Config {
         }
         if let Some(v) = get("min_free_bytes") {
             cfg.min_free_bytes = v.parse()?;
+        }
+        if let Some(b) = get("trust_forwarded_for") {
+            cfg.trust_forwarded_for = matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
         if let Some(v) = get("listen_mode") {
             cfg.listen_mode = u32::from_str_radix(v.trim_start_matches("0o"), 8)?;
