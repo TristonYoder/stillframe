@@ -14,7 +14,15 @@ pub enum Out {
     Close,
 }
 
-type Tx = mpsc::UnboundedSender<Out>;
+/// Messages a socket may have queued. A client that stops reading is dropped rather than letting its queue grow.
+const QUEUE: usize = 1024;
+
+type Tx = mpsc::Sender<Out>;
+
+/// Queues `msg`; false when the connection is gone or too far behind (the caller then drops it).
+fn push(tx: &Tx, msg: Out) -> bool {
+    tx.try_send(msg).is_ok()
+}
 
 struct Device {
     conn: u64,
@@ -33,24 +41,29 @@ pub struct Hub {
     devices: Mutex<HashMap<String, Device>>,
     users: Mutex<HashMap<u64, UserConn>>,
     next: AtomicU64,
+    /// Node connections dropped for falling behind; their socket task still has to unregister.
+    overflowed: Mutex<HashSet<u64>>,
 }
 
 impl Hub {
     /// One socket per node; it serves every screen of that node.
-    pub fn register_node(&self, node_id: &str) -> (u64, mpsc::UnboundedReceiver<Out>) {
+    pub fn register_node(&self, node_id: &str) -> (u64, mpsc::Receiver<Out>) {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(QUEUE);
         let old = self
             .devices
             .lock()
             .insert(node_id.to_string(), Device { conn, tx, subs: HashSet::new() });
         if let Some(old) = old {
-            let _ = old.tx.send(Out::Close);
+            let _ = push(&old.tx, Out::Close);
         }
         (conn, rx)
     }
 
     pub fn unregister_node(&self, node_id: &str, conn: u64) -> bool {
+        if self.overflowed.lock().remove(&conn) {
+            return true;
+        }
         let mut devices = self.devices.lock();
         if devices.get(node_id).is_some_and(|d| d.conn == conn) {
             devices.remove(node_id);
@@ -64,14 +77,32 @@ impl Hub {
         self.devices.lock().contains_key(node_id)
     }
 
+    /// (connected nodes, connected user sockets), for metrics.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.devices.lock().len(), self.users.lock().len())
+    }
+
     pub fn online_nodes(&self) -> Vec<String> {
         self.devices.lock().keys().cloned().collect()
     }
 
     pub fn send_node(&self, node_id: &str, msg: &Value) -> bool {
-        match self.devices.lock().get(node_id) {
-            Some(d) => d.tx.send(Out::Msg(msg.to_string())).is_ok(),
-            None => false,
+        let mut devices = self.devices.lock();
+        let ok = match devices.get(node_id) {
+            Some(d) => push(&d.tx, Out::Msg(msg.to_string())),
+            None => return false,
+        };
+        if !ok {
+            self.drop_node(&mut devices, node_id);
+        }
+        ok
+    }
+
+    /// Removes a node connection that is gone or hopelessly behind. Dropping its sender ends its socket task.
+    fn drop_node(&self, devices: &mut HashMap<String, Device>, node_id: &str) {
+        if let Some(d) = devices.remove(node_id) {
+            tracing::warn!(node_id, "dropping a node socket that stopped reading");
+            self.overflowed.lock().insert(d.conn);
         }
     }
 
@@ -83,22 +114,26 @@ impl Hub {
     /// Sends `msg` to every online node watching `screen_id`, except `except` (the node that plays it).
     pub fn send_subscribers(&self, screen_id: &str, except: Option<&str>, msg: &Value) {
         let text = msg.to_string();
-        for (id, d) in self.devices.lock().iter() {
-            if d.subs.contains(screen_id) && except != Some(id.as_str()) {
-                let _ = d.tx.send(Out::Msg(text.clone()));
-            }
+        let mut devices = self.devices.lock();
+        let stuck: Vec<String> = devices
+            .iter()
+            .filter(|(id, d)| d.subs.contains(screen_id) && except != Some(id.as_str()) && !push(&d.tx, Out::Msg(text.clone())))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stuck {
+            self.drop_node(&mut devices, &id);
         }
     }
 
     pub fn close_node(&self, node_id: &str) {
         if let Some(d) = self.devices.lock().get(node_id) {
-            let _ = d.tx.send(Out::Close);
+            let _ = push(&d.tx, Out::Close);
         }
     }
 
-    pub fn register_user(&self, principal: Principal) -> (u64, mpsc::UnboundedReceiver<Out>) {
+    pub fn register_user(&self, principal: Principal) -> (u64, mpsc::Receiver<Out>) {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(QUEUE);
         self.users.lock().insert(conn, UserConn { principal, tx });
         (conn, rx)
     }
@@ -111,18 +146,17 @@ impl Hub {
     pub fn close_subject(&self, subject: &str) {
         for u in self.users.lock().values() {
             if u.principal.subject == subject {
-                let _ = u.tx.send(Out::Close);
+                // A full queue means the socket is stuck: drop the sender below instead.
+                let _ = push(&u.tx, Out::Close);
             }
         }
     }
 
     fn broadcast_where(&self, msg: &Value, to: impl Fn(&Principal) -> bool) {
         let text = msg.to_string();
-        for u in self.users.lock().values() {
-            if to(&u.principal) {
-                let _ = u.tx.send(Out::Msg(text.clone()));
-            }
-        }
+        let mut users = self.users.lock();
+        // Dropping the entry drops its sender, which ends a user socket that stopped reading.
+        users.retain(|_, u| !to(&u.principal) || push(&u.tx, Out::Msg(text.clone())));
     }
 
     pub fn broadcast_team(&self, team_id: &str, msg: &Value) {

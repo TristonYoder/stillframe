@@ -275,7 +275,7 @@ pub fn normalize_code(code: &str) -> String {
 }
 
 /// Counts a wrong code for this person and prunes stale entries.
-fn note_failure(s: &AppState, person: &str) {
+pub(super) fn note_failure(s: &AppState, person: &str) {
     let mut map = s.claim_failures.lock();
     map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
     let e = map.entry(person.to_string()).or_insert((0, Instant::now()));
@@ -285,7 +285,7 @@ fn note_failure(s: &AppState, person: &str) {
     }
 }
 
-fn check_not_locked(s: &AppState, person: &str) -> ApiResult<()> {
+pub(super) fn check_not_locked(s: &AppState, person: &str) -> ApiResult<()> {
     let map = s.claim_failures.lock();
     if let Some((n, since)) = map.get(person) {
         if since.elapsed() <= CLAIM_WINDOW && *n >= CLAIM_MAX_PER_PERSON {

@@ -1,4 +1,4 @@
-use axum::{extract::State, Json};
+use axum::{extract::State, response::IntoResponse, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -107,4 +107,62 @@ pub async fn patch_me(State(s): State<AppState>, p: Principal, ApiJson(input): A
         .await?;
     }
     me(State(s), p).await
+}
+
+/// Liveness and database reachability, for container and gateway health checks. No auth, no detail.
+pub async fn healthz(State(s): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+    match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&s.db).await {
+        Ok(_) => (axum::http::StatusCode::OK, Json(json!({ "status": "ok" }))),
+        Err(_) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "status": "unavailable" }))),
+    }
+}
+
+/// Counts every response by method and status class for `/v1/metrics`.
+pub async fn count_requests(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let method = req.method().as_str().to_string();
+    let resp = next.run(req).await;
+    *s.requests.lock().entry((method, resp.status().as_u16())).or_insert(0) += 1;
+    resp
+}
+
+/// Prometheus text exposition. Server admins only (a scraper uses an admin API key). Gauges are read at scrape time.
+pub async fn metrics(State(s): State<AppState>, p: Principal) -> ApiResult<axum::response::Response> {
+    use std::fmt::Write;
+    p.require_admin()?;
+    let slug = crate::BRAND_SLUG;
+    let count = |sql: &'static str| {
+        let db = s.db.clone();
+        async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&db).await.unwrap_or(0) }
+    };
+    let screens = count("SELECT COUNT(*) FROM screens").await;
+    let nodes = count("SELECT COUNT(*) FROM nodes").await;
+    let keys = count("SELECT COUNT(*) FROM api_keys").await;
+    let pending = {
+        let db = s.db.clone();
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM device_authorizations WHERE expires_at > ? AND api_key_id IS NULL").bind(crate::util::now()).fetch_one(&db).await.unwrap_or(0)
+    };
+    let schema: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&s.db).await.unwrap_or(0);
+    let (node_sockets, user_sockets) = s.hub.counts();
+    let online = s.hub.online_nodes().len();
+    let mut out = String::new();
+    let mut gauge = |name: &str, help: &str, v: i64| {
+        let _ = writeln!(out, "# HELP {slug}_{name} {help}\n# TYPE {slug}_{name} gauge\n{slug}_{name} {v}");
+    };
+    gauge("screens", "Screens known to the server", screens);
+    gauge("nodes", "Paired devices", nodes);
+    gauge("nodes_online", "Devices with a live socket", online as i64);
+    gauge("node_sockets", "Open device sockets", node_sockets as i64);
+    gauge("user_sockets", "Open user and API key sockets", user_sockets as i64);
+    gauge("api_keys", "API keys, including expired ones", keys);
+    gauge("device_codes_pending", "Sign-in codes waiting to be claimed", pending);
+    gauge("db_schema_version", "SQLite schema version", schema);
+    gauge("uptime_seconds", "Seconds since start", s.started.elapsed().as_secs() as i64);
+    let _ = writeln!(out, "# HELP {slug}_build_info Version\n# TYPE {slug}_build_info gauge\n{slug}_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "# HELP {slug}_http_responses_total Responses by method and status\n# TYPE {slug}_http_responses_total counter");
+    let mut rows: Vec<_> = s.requests.lock().iter().map(|((m, st), n)| (m.clone(), *st, *n)).collect();
+    rows.sort();
+    for (m, st, n) in rows {
+        let _ = writeln!(out, "{slug}_http_responses_total{{method=\"{m}\",status=\"{st}\"}} {n}");
+    }
+    Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], out).into_response())
 }

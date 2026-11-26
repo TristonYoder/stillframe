@@ -26,6 +26,9 @@ pub struct Inner {
     pub devices: Mutex<HashMap<String, DeviceInfo>>,
     pub touched: Mutex<HashMap<String, std::time::Instant>>,
     /// Failed API-key claims per person: (count, window start). Slows down guessing of codes.
+    /// Responses by (method, status), for `/v1/metrics`. Labels stay coarse on purpose: no paths, no ids.
+    pub requests: Mutex<HashMap<(String, u16), u64>>,
+    pub started: std::time::Instant,
     pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     pub statuses: Mutex<HashMap<String, ScreenStatus>>,
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
@@ -152,7 +155,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
     let db = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
-    migrate(&db).await?;
+    migrate(&db, &cfg.data_dir).await?;
 
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT value FROM settings WHERE key = 'server_id'").fetch_optional(&db).await?;
@@ -203,6 +206,8 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         devices: Mutex::default(),
         touched: Mutex::default(),
         claim_failures: Mutex::default(),
+        requests: Mutex::default(),
+        started: std::time::Instant::now(),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),
         shutdown,
@@ -241,13 +246,54 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_api_keys.sql"),
 ];
 
-async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
+/// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a
+/// newer schema corrupts data), and takes a snapshot with `VACUUM INTO` before changing the schema of an existing
+/// database, keeping the last three in `<data dir>/backups`.
+async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<()> {
     let (current,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(db).await?;
+    let latest = MIGRATIONS.len() as i64;
+    anyhow::ensure!(
+        current <= latest,
+        "the database is at schema version {current} but this server only knows version {latest}: it was written by a newer server. Run the newer server, or restore a backup"
+    );
+    if current > 0 && current < latest {
+        snapshot(db, data_dir, current, latest).await?;
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let mut tx = db.begin().await?;
         sqlx::raw_sql(sql).execute(&mut *tx).await?;
         sqlx::raw_sql(&format!("PRAGMA user_version = {}", i + 1)).execute(&mut *tx).await?;
         tx.commit().await?;
     }
+    restrict_db_files(data_dir);
     Ok(())
+}
+
+async fn snapshot(db: &SqlitePool, data_dir: &std::path::Path, from: i64, to: i64) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = data_dir.join("backups");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let name = format!("pre-migrate-v{from}-to-v{to}-{}.sqlite", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
+    let path = dir.join(&name);
+    sqlx::query("VACUUM INTO ?").bind(path.to_string_lossy().to_string()).execute(db).await?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    tracing::info!("saved a pre-migration snapshot to {}", path.display());
+    let mut old: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-")).collect();
+    old.sort_by_key(|e| e.file_name());
+    while old.len() > 3 {
+        let _ = std::fs::remove_file(old.remove(0).path());
+    }
+    Ok(())
+}
+
+/// The database holds token hashes and library credentials: owner-only, whatever the umask was.
+fn restrict_db_files(data_dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm"] {
+        let path = data_dir.join(name);
+        if path.exists() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 }

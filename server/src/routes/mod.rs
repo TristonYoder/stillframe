@@ -33,6 +33,8 @@ use crate::{error::ApiError, state::AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/healthz", get(system::healthz))
+        .route("/v1/metrics", get(system::metrics))
         .route("/v1/info", get(system::info))
         .route("/v1/auth/config", get(system::auth_config))
         .route("/v1/me", get(system::me).patch(system::patch_me))
@@ -120,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))
         .route("/v1/ws", get(ws::upgrade))
         .fallback(|| async { ApiError::not_found() })
+        .layer(axum::middleware::from_fn_with_state(state.clone(), system::count_requests))
         .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
             tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
         }))

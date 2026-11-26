@@ -33,7 +33,7 @@ info:
     - Auth: `Authorization: Bearer <token>`. Token is an OIDC JWT (users), the
       bootstrap token (server admin), a device token (paired screens), or an API key (`ssk_...`, for
       control surfaces such as Bitfocus Companion; see `/v1/api-keys`).
-      Blob GET and the WebSocket also accept `?token=` for clients that cannot set headers.
+      `?token=` is accepted only on blob GET/HEAD and the WebSocket upgrade (clients that cannot set headers) and ignored elsewhere.
     - A node is a paired device (an Apple TV, or a Mac/iPad that drives several outputs). A node owns the
       device token and one WebSocket, and plays one or more Screens through `program` outputs (every
       program output of a Screen shows identical frames, and all of them are on one node).
@@ -1858,6 +1858,32 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /healthz:
+    get:
+      operationId: healthz
+      tags: [system]
+      security: []
+      description: Liveness plus a database check, for container, proxy and gateway health checks. 200 `{status: ok}`, 503 when the database is unreachable. No auth, no detail.
+      responses:
+        '200': { description: Healthy }
+        '503': { description: The database is unreachable }
+
+  /v1/metrics:
+    get:
+      operationId: metrics
+      tags: [system]
+      description: |
+        Server admin only (give a scraper an admin API key). Prometheus text format: counts of screens, devices,
+        sockets, API keys and pending sign-in codes, the schema version, uptime, and responses by method and
+        status (no paths or ids).
+      responses:
+        '200':
+          description: Metrics
+          content:
+            text/plain:
+              schema: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   /v1/api-keys:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1907,6 +1933,34 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/api-keys/claim/preview:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: previewApiKeyClaim
+      tags: [api-keys]
+      description: |
+        What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628
+        section 5.4). `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A
+        wrong, expired or already-approved code is 404 `pairing_not_found` and counts as a failed attempt (same
+        limit and 429 as `claimApiKey`).
+      parameters:
+        - { name: user_code, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The requester
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  client_name: { type: [string, 'null'] }
+                  user_agent: { type: [string, 'null'] }
+                  requested_at: { type: string, format: date-time }
+                  expires_at: { type: string, format: date-time }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/api-keys/claim:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1914,11 +1968,13 @@ paths:
       operationId: claimApiKey
       tags: [api-keys]
       description: |
-        Claims the `user_code` a control surface is displaying (see `startDeviceAuthorization`). Case, dashes and
-        spaces don't matter. The body is `createApiKey`'s plus `user_code`, with the same limits. The surface
-        collects the key by polling `pollDeviceToken` (once); the claimer never sees the token. 404
+        Approves the `user_code` a control surface is displaying (see `startDeviceAuthorization`). Case, dashes and
+        spaces don't matter. The body is `createApiKey`'s plus `user_code`, with the same limits. This records
+        what was approved; the key is minted when the surface collects it by polling `pollDeviceToken` (once), so
+        no usable token is stored and an approval nobody collects expires without creating anything. The
+        approver never sees the token. 404
         `pairing_not_found` for an unknown, expired or already-claimed code. Wrong codes are counted: 8 per person
-        per 15 minutes (60 in total) and further claims get 429 `too_many_attempts` with `params.retry_after_secs`.
+        per 15 minutes, then 429 `too_many_attempts` with `params.retry_after_secs` (there is no global lockout).
       requestBody:
         required: true
         content:
@@ -1932,14 +1988,22 @@ paths:
                     user_code: { type: string, description: 'As displayed, e.g. BCDF-GHJK' }
       responses:
         '201':
-          description: The key (without its token)
+          description: What was approved
           content:
             application/json:
               schema:
                 type: object
-                required: [key]
+                required: [grant]
                 properties:
-                  key: { $ref: '#/components/schemas/ApiKey' }
+                  grant:
+                    type: object
+                    required: [name, role]
+                    properties:
+                      name: { type: string }
+                      role: { type: string, enum: [viewer, editor, admin] }
+                      team_ids: { type: [array, 'null'], items: { type: string, format: uuid } }
+                      expires_at: { type: [string, 'null'], format: date-time }
+                      client_name: { type: [string, 'null'] }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
@@ -2032,8 +2096,9 @@ paths:
       description: |
         OAuth 2.0 Device Authorization Grant (RFC 8628 section 3.1) for control surfaces. The surface shows
         `user_code` to a person, who enters it where `verification_uri` says (Studio, API keys; it calls
-        `claimApiKey`), while the surface polls `pollDeviceToken` with `device_code`. The request body
-        (`client_id`, `scope`) is ignored. Codes last 10 minutes; `user_code` is 8 letters without vowels,
+        `previewApiKeyClaim` then `claimApiKey`), while the surface polls `pollDeviceToken` with `device_code`.
+        The form field `client_id` is only a label (max 64 characters) shown, with the User-Agent, to the
+        approver as unverified text; `scope` is ignored. Codes last 10 minutes; `user_code` is 8 letters without vowels,
         shown as XXXX-XXXX. At most 200 are pending at once (429). The response is not cacheable.
       responses:
         '200':

@@ -486,16 +486,44 @@ pub async fn copy_into(from: &Path, to: &Path) -> ApiResult<()> {
     Ok(())
 }
 
+/// `root` joined with a library-relative path, refusing anything that resolves outside `root`: `..`, absolute
+/// paths, and symlinks planted inside the library. Checked on every access, not only when the library is created.
+/// A swap between this check and the open is still possible for someone who can write to the directory; only a
+/// handle-based API (openat2, cap-std) closes that, which is a larger change (see Tooling Review 2.6).
+pub fn within(root: &Path, rel: &str) -> ApiResult<PathBuf> {
+    use std::path::Component;
+    let escapes = || ApiError::bad_request("path leaves the library").because("path_escapes_library");
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(escapes());
+    }
+    let full = root.join(rel_path);
+    let root_c = std::fs::canonicalize(root)?;
+    // The deepest ancestor that exists decides: a symlink anywhere on the way shows up in its canonical form.
+    let mut probe = full.as_path();
+    loop {
+        match std::fs::canonicalize(probe) {
+            Ok(c) if c.starts_with(&root_c) => return Ok(full),
+            Ok(_) => return Err(escapes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return Err(escapes()),
+            },
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl Backend {
-    pub fn local_path(&self, path: &str) -> Option<PathBuf> {
+    pub fn local_path(&self, path: &str) -> ApiResult<Option<PathBuf>> {
         match self {
-            Backend::Local(root) => Some(root.join(path)),
-            _ => None,
+            Backend::Local(root) => within(root, path).map(Some),
+            _ => Ok(None),
         }
     }
 
     pub async fn mkdir(&self, path: &str) -> ApiResult<()> {
-        if let Some(p) = self.local_path(path) {
+        if let Some(p) = self.local_path(path)? {
             tokio::fs::create_dir_all(p).await?;
         }
         Ok(())
@@ -511,7 +539,7 @@ impl Backend {
                 }
                 Ok(())
             }
-            Backend::Local(root) => copy_into(src, &root.join(path)).await,
+            Backend::Local(root) => copy_into(src, &within(root, path)?).await,
             Backend::S3(b) => b.put_file(path, src, sha).await,
         }
     }
@@ -521,7 +549,7 @@ impl Backend {
     pub async fn fetch_local(&self, s: &AppState, path: &str, sha: &str) -> ApiResult<(PathBuf, bool)> {
         match self {
             Backend::Managed => Ok((s.blob_path(sha), false)),
-            Backend::Local(root) => Ok((root.join(path), false)),
+            Backend::Local(root) => Ok((within(root, path)?, false)),
             Backend::S3(b) => {
                 let tmp = s.tmp_dir().join(new_id());
                 if let Err(e) = b.download(path, &tmp).await {
@@ -537,7 +565,7 @@ impl Backend {
     pub async fn delete_file(&self, path: &str) -> ApiResult<()> {
         match self {
             Backend::Managed => Ok(()),
-            Backend::Local(root) => match tokio::fs::remove_file(root.join(path)).await {
+            Backend::Local(root) => match tokio::fs::remove_file(within(root, path)?).await {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
             },
@@ -549,11 +577,11 @@ impl Backend {
         match self {
             Backend::Managed => Ok(()),
             Backend::Local(root) => {
-                let dest = root.join(to);
+                let (src, dest) = (within(root, from)?, within(root, to)?);
                 if let Some(dir) = dest.parent() {
                     tokio::fs::create_dir_all(dir).await?;
                 }
-                tokio::fs::rename(root.join(from), dest).await?;
+                tokio::fs::rename(src, dest).await?;
                 Ok(())
             }
             Backend::S3(b) => {
@@ -567,7 +595,7 @@ impl Backend {
         match self {
             Backend::Managed => Ok(()),
             Backend::Local(root) => {
-                let (src, dest) = (root.join(from), root.join(to));
+                let (src, dest) = (within(root, from)?, within(root, to)?);
                 if let Some(dir) = dest.parent() {
                     tokio::fs::create_dir_all(dir).await?;
                 }
@@ -591,7 +619,7 @@ impl Backend {
     pub async fn remove_dir(&self, path: &str) -> ApiResult<()> {
         match self {
             Backend::Managed => Ok(()),
-            Backend::Local(root) => match tokio::fs::remove_dir_all(root.join(path)).await {
+            Backend::Local(root) => match tokio::fs::remove_dir_all(within(root, path.trim_matches('/')).and_then(|p| if path.trim_matches('/').is_empty() { Err(ApiError::bad_request("refusing to remove the library root").because("path_escapes_library")) } else { Ok(p) })?).await {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
             },
@@ -667,5 +695,33 @@ mod tests {
         assert!(info(None).matches_composite(&composite));
         assert!(!info(Some("AAAA")).matches_composite(&composite));
         assert_eq!(info(Some(hash)).sha(), Some("ef".repeat(32)), "metadata wins over a bare composite");
+    }
+
+    use super::within;
+
+    #[test]
+    fn local_library_paths_cannot_leave_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("sub").join("link.mp4")).unwrap();
+        std::fs::write(root.join("sub").join("ok.mp4"), b"x").unwrap();
+
+        // Ordinary paths, including ones that do not exist yet, resolve inside the library.
+        assert_eq!(within(&root, "sub/ok.mp4").unwrap(), root.join("sub/ok.mp4"));
+        assert_eq!(within(&root, "sub/new/deeper.mp4").unwrap(), root.join("sub/new/deeper.mp4"));
+        assert!(within(&root, "").is_ok());
+        // `..`, absolute paths, and anything through or onto a symlink that leaves the library are refused.
+        for bad in ["../outside/secret", "/etc/passwd", "sub/../../outside", "escape", "escape/secret", "escape/new.mp4", "sub/link.mp4"] {
+            let e = within(&root, bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+            assert_eq!(e.reason, Some("path_escapes_library"), "{bad}");
+        }
+        // A symlink that stays inside the library is fine.
+        std::os::unix::fs::symlink(root.join("sub"), root.join("alias")).unwrap();
+        assert!(within(&root, "alias/ok.mp4").is_ok());
     }
 }

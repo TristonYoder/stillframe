@@ -1132,7 +1132,7 @@ async fn put_a(app: &App, token: &str, base: i64, list: Value) -> Resp {
     app.call_as(token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": list }))).await
 }
 
-async fn recv_json(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>) -> Value {
+async fn recv_json(rx: &mut tokio::sync::mpsc::Receiver<Out>) -> Value {
     let Some(Out::Msg(m)) = rx.recv().await else { panic!("no message") };
     serde_json::from_str(&m).unwrap()
 }
@@ -2834,4 +2834,141 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
     // The same issuer's token for another application is refused, even from a real admin.
     assert_eq!(me(idp.token_for("some-other-app", "u1", &["admins"])).await, StatusCode::UNAUTHORIZED);
     assert_eq!(me(idp.token_for("screen-api-extra", "u1", &["admins"])).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
+    let app = App::new().await;
+    let t = app.token.clone();
+    let r = app.send("GET", &format!("/v1/me?token={t}"), None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a token in the URL is ignored on ordinary routes");
+    let r = app.send("GET", "/v1/me", Some(&t), &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let sha = app.upload(b"hello").await;
+    let r = app.send("GET", &format!("/v1/blobs/{sha}?token={t}"), None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::OK, "blob reads still accept it");
+    let r = app.send("PUT", &format!("/v1/blobs/{sha}?token={t}"), None, &[], Body::from("x"), false).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "but writes do not");
+}
+
+#[tokio::test]
+async fn health_and_metrics() {
+    let o = org().await;
+    let app = &o.app;
+    let r = app.send("GET", "/healthz", None, &[], Body::empty(), false).await;
+    assert_eq!((r.status, r.json()["status"].as_str()), (StatusCode::OK, Some("ok")));
+    assert_eq!(app.call_as(&o.le, "GET", "/v1/metrics", None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.send("GET", "/v1/metrics", None, &[], Body::empty(), false).await.status, StatusCode::UNAUTHORIZED);
+    let r = app.call("GET", "/v1/metrics", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let text = String::from_utf8(r.body.to_vec()).unwrap();
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 11", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    assert!(!text.contains("/v1/"), "no paths or ids in labels");
+}
+
+#[tokio::test]
+async fn uploads_are_bounded() {
+    let app = App::with(|c| {
+        c.max_upload_bytes = 100;
+        c.min_free_bytes = 0;
+    })
+    .await;
+    let big = vec![7u8; 500];
+    let sha = hex::encode(Sha256::digest(&big));
+    // Declared too large: refused before reading.
+    let r = app.send("PUT", &format!("/v1/blobs/{sha}"), Some(&app.token), &[("content-length", "500")], Body::from(big.clone()), false).await;
+    assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("upload_too_large")));
+    // No Content-Length: still stopped as the body grows, and nothing is left behind.
+    let r = app.send("PUT", &format!("/v1/blobs/{sha}"), Some(&app.token), &[], Body::from_stream(futures_util::stream::iter(big.chunks(50).map(|c| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(c))).collect::<Vec<_>>())), false).await;
+    assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("upload_too_large")));
+    assert_eq!(std::fs::read_dir(app.state.tmp_dir()).unwrap().count(), 0);
+    // A small one is fine.
+    let small = vec![1u8; 40];
+    let sha = hex::encode(Sha256::digest(&small));
+    let r = app.send("PUT", &format!("/v1/blobs/{sha}"), Some(&app.token), &[], Body::from(small), false).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn pairing_and_claims_are_bounded() {
+    let o = org().await;
+    let app = &o.app;
+    // Wrong pairing codes are counted per person.
+    for _ in 0..8 {
+        let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.front] }))).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.front] }))).await;
+    assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts")));
+    // ...separately from key claims, and from other people.
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "BBBB-BBBB", "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = app.call_as(&o.ke, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.back] }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // The unauthenticated start is capped.
+    for _ in 0..200 {
+        let r = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let r = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_socket_that_stops_reading_is_dropped() {
+    let app = App::new().await;
+    let principal = screen_server::auth::authenticate(&app.state, &app.token).await.unwrap();
+    let (_conn, mut rx) = app.state.hub.register_user(principal.clone());
+    let (_conn2, mut healthy) = app.state.hub.register_user(principal);
+    for i in 0..1100 {
+        app.state.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": i }));
+        // The healthy socket keeps up.
+        while let Ok(Out::Msg(_)) = healthy.try_recv() {}
+    }
+    let mut got = 0;
+    while let Some(Out::Msg(_)) = rx.recv().await {
+        got += 1;
+    }
+    assert_eq!(got, 1024, "the stuck socket got its queue's worth, then its sender was dropped");
+    app.state.hub.broadcast_all(&json!({ "type": "node_updated" }));
+    assert!(matches!(healthy.try_recv(), Ok(Out::Msg(_))), "everyone else is unaffected");
+}
+
+#[tokio::test]
+async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = Config::defaults(dir.path().to_path_buf());
+        c.bonjour = false;
+        c
+    };
+    let first = build_state(cfg()).await.unwrap();
+    let mode = std::fs::metadata(dir.path().join("db.sqlite")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the database is owner-only");
+    let db = first.db.clone();
+    drop(first);
+
+    // A database one version behind is migrated, after a snapshot of the old one.
+    sqlx::query("DROP TABLE api_keys").execute(&db).await.unwrap();
+    sqlx::query("DROP TABLE device_authorizations").execute(&db).await.unwrap();
+    sqlx::query("DROP TABLE audit_log").execute(&db).await.unwrap();
+    sqlx::query("PRAGMA user_version = 10").execute(&db).await.unwrap();
+    db.close().await;
+    let again = build_state(cfg()).await.unwrap();
+    let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(snaps.len(), 1);
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v11-"));
+    assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
+    assert_eq!(v, 11);
+
+    // A database from a newer server is refused, and left alone.
+    sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
+    again.db.close().await;
+    drop(again);
+    let err = build_state(cfg()).await.err().expect("must refuse").to_string();
+    assert!(err.contains("newer server"), "{err}");
 }

@@ -44,13 +44,16 @@ pub async fn put(
     }
 
     let len: Option<i64> = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    if len.is_some_and(|l| l as u64 > s.cfg.max_upload_bytes) {
+        return Err(too_large(s.cfg.max_upload_bytes));
+    }
     if let (Some(len), Some(free)) = (len, crate::storage::disk_free(&s.cfg.data_dir)) {
-        if free < len {
+        if free < len.saturating_add(s.cfg.min_free_bytes) {
             return Err(library::insufficient(free));
         }
     }
     let tmp = s.tmp_dir().join(new_id());
-    let result = write_stream(&tmp, body).await;
+    let result = write_stream(&s, &tmp, body).await;
     let (hash, size) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -72,7 +75,13 @@ pub async fn put(
     Ok((StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response())
 }
 
-async fn write_stream(tmp: &std::path::Path, body: Body) -> ApiResult<(String, u64)> {
+fn too_large(max: u64) -> ApiError {
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "upload_too_large", "the upload is larger than this server accepts").with("max_bytes", max)
+}
+
+/// Streams the body to `tmp`, hashing as it goes. A body with no Content-Length is held to the upload ceiling and
+/// to the free-space reserve as it grows, so no one can fill the volume with a chunked upload.
+async fn write_stream(s: &AppState, tmp: &std::path::Path, body: Body) -> ApiResult<(String, u64)> {
     let file = tokio::fs::File::create(tmp).await?;
     let mut out = BufWriter::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
@@ -81,7 +90,19 @@ async fn write_stream(tmp: &std::path::Path, body: Body) -> ApiResult<(String, u
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ApiError::bad_request(format!("upload interrupted: {e}")).because("upload_interrupted"))?;
         hasher.update(&chunk);
+        let before = size;
         size += chunk.len() as u64;
+        if size > s.cfg.max_upload_bytes {
+            return Err(too_large(s.cfg.max_upload_bytes));
+        }
+        // Every 64 MiB: is there still room beyond the reserve?
+        if before >> 26 != size >> 26 {
+            if let Some(free) = crate::storage::disk_free(&s.cfg.data_dir) {
+                if free < s.cfg.min_free_bytes {
+                    return Err(library::insufficient(free));
+                }
+            }
+        }
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
@@ -107,8 +128,10 @@ async fn locate(s: &AppState, sha: &str) -> ApiResult<Located> {
         let lib = library::library(s, &lib_id).await?;
         match lib.backend()? {
             Backend::Local(root) => {
-                if let Ok(f) = tokio::fs::File::open(root.join(&path)).await {
-                    return Ok(Located::File(f));
+                if let Ok(p) = crate::storage::within(&root, &path) {
+                    if let Ok(f) = tokio::fs::File::open(p).await {
+                        return Ok(Located::File(f));
+                    }
                 }
             }
             Backend::S3(b) => return Ok(Located::Redirect(b.get_url(&path))),

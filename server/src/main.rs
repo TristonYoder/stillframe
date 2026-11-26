@@ -28,9 +28,9 @@ async fn main() -> anyhow::Result<()> {
         let listener = tokio::net::UnixListener::bind(path)?;
         // connect(2) needs write permission. A reverse proxy runs as another user, and systemd's
         // umask would otherwise leave the socket owner-only.
-        // Safe because every request still needs a bearer token; revisit this mode if a gateway ever
-        // passes trusted identity over the socket instead.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+        // Safe by default because every request still needs a bearer token; set listen_mode (e.g. 660) to restrict it,
+        // and restrict it if a gateway ever passes trusted identity over the socket instead.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(cfg.listen_mode))?;
         tracing::info!("{BRAND_SLUG} server {version} listening on unix:{path}");
         if cfg.bonjour {
             tracing::info!("bonjour is not advertised on a unix socket");

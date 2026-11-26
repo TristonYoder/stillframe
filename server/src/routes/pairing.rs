@@ -21,6 +21,7 @@ use crate::{
 };
 
 const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const MAX_PENDING_PAIRINGS: i64 = 200;
 
 #[derive(Serialize)]
 pub struct Session {
@@ -62,6 +63,11 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
     };
     let cutoff = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM pairings WHERE expires_at < ?").bind(cutoff).execute(&s.db).await?;
+    // Unauthenticated, so bounded: a flood must not fill the table.
+    let (pending,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL").bind(now()).fetch_one(&s.db).await?;
+    if pending >= MAX_PENDING_PAIRINGS {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many pairing codes are waiting, try again shortly"));
+    }
 
     let code = loop {
         let code: String = {
@@ -113,6 +119,9 @@ pub async fn claim(
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
+    // Wrong codes are counted per person, like key claims (but kept apart from them).
+    let person = format!("pairing:{}", p.subject);
+    super::api_keys::check_not_locked(&s, &person)?;
     let code = input.code.trim().to_uppercase();
     let pairing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
@@ -121,7 +130,10 @@ pub async fn claim(
     .bind(now())
     .fetch_optional(&s.db)
     .await?;
-    let (pairing_id, kind, mode) = pairing.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"))?;
+    let Some((pairing_id, kind, mode)) = pairing else {
+        super::api_keys::note_failure(&s, &person);
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
+    };
     let single = kind == "single";
     if !single && (input.playlist_id.is_some() || input.tag_ids.is_some()) {
         return Err(ApiError::bad_request("tag_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));

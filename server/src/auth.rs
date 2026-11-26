@@ -190,7 +190,17 @@ fn bearer(parts: &Parts) -> Option<String> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
 }
 
+/// `?token=` exists for clients that cannot set headers: a media player fetching a blob, and a WebSocket upgrade.
+/// Anywhere else a token in a URL would only leak into proxy logs and referrers, so it is ignored there.
+fn query_token_allowed(parts: &Parts) -> bool {
+    let path = parts.uri.path();
+    path == "/v1/ws" || (matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) && path.starts_with("/v1/blobs/"))
+}
+
 fn query_token(parts: &Parts) -> Option<String> {
+    if !query_token_allowed(parts) {
+        return None;
+    }
     parts
         .uri
         .query()?
