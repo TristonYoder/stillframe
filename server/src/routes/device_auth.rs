@@ -33,16 +33,35 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Printable, trimmed and short: text a requester supplies for the approver to read.
 fn display_text(raw: &str, max: usize) -> Option<String> {
-    // Control characters, and the invisible formatting ones that can reorder or hide text on screen (bidi overrides
-    // and isolates, zero-width characters, the byte order mark), could make an approval prompt read as something else.
-    let spoof = |c: char| {
+    // Characters that are invisible or can reorder or hide text, in any script: controls, format characters (bidi
+    // overrides and isolates, zero-width characters, joiners, variation selectors, annotation and interlinear marks,
+    // tag characters), and fillers. Real whitespace of every width is turned into one plain space and collapsed, so a
+    // label cannot be padded with wide spaces. (Look-alike letters from other scripts are not detected.)
+    let invisible = |c: char| {
         c.is_control()
             || matches!(c,
-                '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{2800}'
-                | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+                '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
     };
-    let t: String = raw.chars().filter(|c| !spoof(*c)).take(max).collect::<String>().trim().to_string();
+    let mut out = String::new();
+    let mut last_space = true;
+    for c in raw.chars().filter(|c| !invisible(*c) || c.is_whitespace()) {
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+        if out.chars().count() >= max {
+            break;
+        }
+    }
+    let t = out.trim().to_string();
     (!t.is_empty()).then_some(t)
 }
 
@@ -123,21 +142,27 @@ pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
         // A proxy may append its own header line or extend the existing one: either way the closest proxy's entry is the
         // last element of the last line. (The first line is whatever the client sent.)
         if let Some(last) = parts.headers.get_all("x-forwarded-for").iter().next_back().and_then(|h| h.to_str().ok()).and_then(|v| v.rsplit(',').next()) {
-            let ip = last.trim();
-            if ip.parse::<std::net::IpAddr>().is_ok() {
-                return Some(ip.to_string());
+            if let Ok(ip) = last.trim().parse::<std::net::IpAddr>() {
+                return Some(ip.to_canonical().to_string());
+            }
+            // A proxy that appends `ip:port` or a name: fall back to the peer address, and say so once.
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("trust_forwarded_for is on but X-Forwarded-For does not end in a plain IP address; using the connection's address");
             }
         }
     }
-    parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string())
+    parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_canonical().to_string())
 }
 
 /// Do two addresses count as one source? IPv4 by address, IPv6 by /64 (a client typically owns a whole /64).
 pub fn same_source(a: &str, b: &str) -> bool {
     use std::net::{IpAddr, Ipv6Addr};
     let prefix = |ip: Ipv6Addr| ip.segments()[..4].to_vec();
-    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+    // Compare canonical forms: an IPv4-mapped IPv6 address is the IPv4 address, not a member of one shared /64.
+    match (a.parse::<IpAddr>().map(|i| i.to_canonical()), b.parse::<IpAddr>().map(|i| i.to_canonical())) {
         (Ok(IpAddr::V6(x)), Ok(IpAddr::V6(y))) => prefix(x) == prefix(y),
+        (Ok(x), Ok(y)) => x == y,
         _ => a == b,
     }
 }
@@ -230,7 +255,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     // The per-person cap is checked again here (keys are minted now, not when approved, so approvals made in
     // parallel must not add up to more than the cap) and the insert happens under the same lock.
     let _gate = s.key_gate.lock().await;
-    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ?").bind(&grant.created_by).fetch_one(&s.db).await?;
+    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&s.db).await?;
     if held >= super::api_keys::MAX_KEYS_PER_PERSON {
         return Ok(oauth_error("access_denied", "the person who approved this holds too many API keys"));
     }

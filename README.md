@@ -57,11 +57,16 @@ Upgrading to this release also drops existing media and empties playlists: uploa
 
 Control surfaces such as the Bitfocus Companion module sign in with an API key instead of a person's token. A surface asks for a code (`POST /v1/auth/device_authorization`, the OAuth 2.0 device grant, RFC 8628), shows it, and a signed-in person approves it with `POST /v1/api-keys/claim`; the surface then collects the key once from `POST /v1/auth/token`. The key is minted at that moment, so no usable token is stored, and only its SHA-256 is kept.
 
-- **What a key can do.** Viewer or editor on chosen teams, never more than the person who approved it. Server-admin keys, `monitor` keys (read `/v1/metrics` and nothing else, for Prometheus) and keys that never expire are made only with the direct, authenticated `POST /v1/api-keys`, never through a code: an unauthenticated requester chose the code and the label, so that path does not hand out the strongest credentials. A person may hold 25 keys. A key cannot make or manage keys, add screens, or read the audit log.
+- **What a key can do.** Viewer or editor on chosen teams, never more than the person who approved it. Server-admin keys, `monitor` keys (read `/v1/metrics` and nothing else, for Prometheus) and keys that never expire are made only with the direct, authenticated `POST /v1/api-keys`, never through a code: an unauthenticated requester chose the code and the label, so that path does not hand out the strongest credentials. A person may hold 25 unexpired keys. A key cannot make or manage keys, add screens, or read the audit log.
 - **Approving safely.** `GET /v1/api-keys/claim/preview` shows what is asking (its label and User-Agent are unverified text; the requester's address is shown when the server knows it, see `SIMPLESCREEN_TRUST_FORWARDED_FOR`). Confirm that the device is the one in front of you: a code relayed to you by someone else is the way this flow is attacked.
+- **Operations.** Creating, renewing and revoking keys are limited to 60 per person per 15 minutes; the audit log is kept 400 days and at most 200,000 rows.
 - **Guessing.** Each attempt uses one of 8 per person per 15 minutes, reserved before the lookup; a right code gives its attempt back, wrong ones stay counted. Unauthenticated codes are capped at 200 pending, 10 per address.
 - **Lifetime.** Keys expire after a year (`POST /v1/api-keys/{id}/renew`). Renewing needs the rights the key carries, so a person removed from a team cannot keep their key alive. Revoking (`DELETE /v1/api-keys/{id}`) closes the key's sockets. Roles are fixed when a key is made, so a key outlives its owner leaving a team until it expires or is revoked: review keys when people leave.
 - **Format.** `ssk_` followed by 56 hex characters (the last 8 are a checksum), so secret scanners can match `ssk_[0-9a-f]{56}`. Server admins read the audit log at `GET /v1/audit-log` (kept 400 days).
+
+## Upgrading from a development build
+
+Migrations are applied in order and recorded in `PRAGMA user_version`. `0011` and `0012` belong to this release and are now frozen. A database that already ran an earlier development draft of `0011` (before the API-key work was merged) can miss columns or tables, and must be recreated: this only concerns developer machines, not a database upgraded from a released version (the upgrade path from schema 7 and from 10 is tested).
 
 ## Health, metrics and backups
 

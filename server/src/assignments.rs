@@ -196,6 +196,9 @@ pub async fn targets(s: &AppState, node_id: &str, screen_id: &str, read: bool) -
     Ok(found.is_some())
 }
 
+/// Assignments one node may hold (one per output, and outputs are capped at 64).
+const MAX_ASSIGNMENTS: usize = 64;
+
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_assignments", msg)
 }
@@ -225,6 +228,16 @@ async fn check(
 ) -> ApiResult<()> {
     let mode = Mode::parse(&node.mode);
     let outputs = crate::routes::nodes::outputs_of(node);
+
+    // Bounded input: a player is untrusted, and these lists are stored and sent to every viewer. Off entries need no
+    // matching output, so without limits they would take any amount of data.
+    if set.len() > MAX_ASSIGNMENTS {
+        return Err(invalid("too many assignments").because("too_many_assignments").with("max", MAX_ASSIGNMENTS));
+    }
+    let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
+    if set.iter().any(|a| long(&a.output_key) || a.settings.format.as_deref().is_some_and(long) || a.settings.audio.as_ref().and_then(|x| x.device.as_deref()).is_some_and(long)) {
+        return Err(invalid("an assignment field is too long").because("assignment_too_long").with("max", crate::models::MAX_DEVICE_TEXT));
+    }
 
     let mut keys = HashSet::new();
     for a in set {

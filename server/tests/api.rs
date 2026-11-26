@@ -2889,7 +2889,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 11", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 12", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2983,15 +2983,16 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     sqlx::query("DROP TABLE device_authorizations").execute(&db).await.unwrap();
     sqlx::query("DROP TABLE audit_log").execute(&db).await.unwrap();
     sqlx::query("ALTER TABLE pairings DROP COLUMN requester_ip").execute(&db).await.unwrap();
+    sqlx::query("ALTER TABLE screens DROP COLUMN created_by_node").execute(&db).await.unwrap();
     sqlx::query("PRAGMA user_version = 10").execute(&db).await.unwrap();
     db.close().await;
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v11-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v12-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 11);
+    assert_eq!(v, 12);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
@@ -3006,13 +3007,15 @@ async fn text_shown_to_the_approver_cannot_spoof() {
     let o = org().await;
     let app = &o.app;
     // A bidi override, a zero-width space, a newline and an over-long name.
-    // Also an Arabic letter mark, a soft hyphen, a tag character, a Braille blank and a line separator.
-    let nasty = format!("Safe%E2%80%AEevil%E2%80%8Bname%D8%9C%C2%AD%F3%A0%81%81%E2%A0%80%E2%80%A8%0Aline{}", "x".repeat(200));
+    // Also an Arabic letter mark, a soft hyphen, a tag character, a Braille blank, a line separator, deprecated format
+    // characters, a variation selector, wide spaces and a no-break space.
+    let nasty = format!("Safe%E2%80%AEevil%E2%80%8Bname%D8%9C%C2%AD%F3%A0%81%81%E2%A0%80%E2%80%A8%E2%81%AA%E2%81%AF%EF%B8%8F%E3%80%80%E2%80%83%C2%A0%0Aline{}", "x".repeat(200));
     let start = device_start_as(app, &nasty).await;
     let r = app.call_as(&o.le, "GET", &format!("/v1/api-keys/claim/preview?user_code={}", start["user_code"].as_str().unwrap()), None).await;
     let name = r.json()["client_name"].as_str().unwrap().to_string();
     assert!(!name.contains(['\u{202E}', '\u{200B}', '\n', '\u{061C}', '\u{00AD}', '\u{E0041}', '\u{2800}', '\u{2028}']), "{name:?}");
-    assert!(name.starts_with("Safeevilnameline") && name.chars().count() <= 64, "{name:?}");
+    assert!(name.starts_with("Safeevilname line"), "wide spaces collapse to one plain space: {name:?}");
+    assert!(name.chars().count() <= 64 && !name.contains(['\u{206A}', '\u{206F}', '\u{FE0F}', '\u{3000}', '\u{2003}', '\u{00A0}']), "{name:?}");
 }
 
 fn many<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
@@ -3352,17 +3355,12 @@ async fn a_device_cannot_bloat_the_database_over_http() {
     let fine: Vec<Value> = (0..64).map(out).collect();
     assert_eq!(app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!(fine))).await.status, StatusCode::OK);
     // And a device may own only so many screens.
-    let mut made = 0;
-    for i in 0..70 {
+    for i in 0..64 {
         let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": format!("o{i}"), "name": format!("S{i}") }))).await;
-        if r.status == StatusCode::CREATED {
-            made += 1;
-        } else {
-            assert_eq!(r.json()["code"], "too_many_screens", "{i}: {:?}", r.body);
-            break;
-        }
+        assert_eq!(r.status, StatusCode::CREATED, "{i}: {:?}", r.body);
     }
-    assert_eq!(made, 64);
+    let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": "o0", "name": "one more" }))).await;
+    assert_eq!(r.json()["code"], "too_many_screens", "{:?}", r.body);
 }
 
 #[tokio::test]
@@ -3389,4 +3387,98 @@ async fn user_socket_cap_is_atomic() {
     let handles: Vec<_> = (0..40).map(|_| app.state.hub.try_register_user(principal.clone(), 20)).collect();
     assert_eq!(handles.iter().filter(|h| h.is_some()).count(), 20);
     assert_eq!(app.state.hub.user_sockets(&principal.subject), 20);
+}
+
+#[tokio::test]
+async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (_node, token) = pair_node(&app, &g, "Mini").await;
+    let out = |i: usize| json!({ "key": format!("o{i}"), "kind": "display", "name": format!("Out {i}"), "role": "program" });
+    let outs: Vec<Value> = (0..64).map(out).collect();
+    assert_eq!(app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!(outs))).await.status, StatusCode::OK);
+    let base = app.call_as(&token, "GET", "/v1/device/assignments", None).await.json()["version"].as_i64().unwrap();
+    let off = |i: usize| json!({ "output_key": format!("o{i}"), "job": "off" });
+    // Too many entries, and an over-long key, are refused (off entries need no matching output).
+    let many: Vec<Value> = (0..65).map(off).collect();
+    let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": many }))).await;
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_assignments")), "{:?}", r.body);
+    let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": [{ "output_key": "x".repeat(300), "job": "off" }] }))).await;
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("assignment_too_long")));
+    let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": [{ "output_key": "o1", "job": "off", "settings": { "format": "y".repeat(300) } }] }))).await;
+    assert_eq!(r.json()["reason"], "assignment_too_long");
+
+    // A device makes at most 64 screens in its life: releasing one (an `off` assignment) does not free its place.
+    let mut made = 0;
+    for i in 0..70 {
+        let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": format!("o{}", i % 64), "name": format!("S{i}") }))).await;
+        if r.status == StatusCode::CREATED {
+            made += 1;
+            let v = app.call_as(&token, "GET", "/v1/device/assignments", None).await.json()["version"].as_i64().unwrap();
+            let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": v, "assignments": [off(i % 64)] }))).await;
+            assert_eq!(r.status, StatusCode::OK, "{i}: {:?}", r.body);
+        } else {
+            assert_eq!(r.json()["code"], "too_many_screens", "{i}: {:?}", r.body);
+            break;
+        }
+    }
+    assert_eq!(made, 64, "release-and-recreate does not get round the cap");
+}
+
+#[tokio::test]
+async fn key_operations_are_rate_limited_and_the_cap_ignores_expired_keys() {
+    let o = org().await;
+    let app = &o.app;
+    // 60 create/revoke operations per 15 minutes, then 429, instead of unlimited audit rows.
+    let mut ops = 0;
+    loop {
+        let r = app.call_as(&o.lv, "POST", "/v1/api-keys", Some(json!({ "name": "x", "role": "viewer" }))).await;
+        if r.status != StatusCode::CREATED {
+            assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts")), "{:?}", r.body);
+            break;
+        }
+        ops += 1;
+        let id = r.json()["key"]["id"].as_str().unwrap().to_string();
+        ops += 1;
+        if app.call_as(&o.lv, "DELETE", &format!("/v1/api-keys/{id}"), None).await.status != StatusCode::NO_CONTENT {
+            break;
+        }
+        assert!(ops <= 200, "no limit hit");
+    }
+    assert_eq!(ops, 60);
+    // Expired keys do not use up the cap on keys a person may hold.
+    for i in 0..25 {
+        assert_eq!(app.call_as(&o.ke, "POST", "/v1/api-keys", Some(json!({ "name": format!("k{i}") }))).await.status, StatusCode::CREATED);
+    }
+    assert_eq!(app.call_as(&o.ke, "POST", "/v1/api-keys", Some(json!({ "name": "26th" }))).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    sqlx::query("UPDATE api_keys SET expires_at = '2001-01-01T00:00:00.000Z' WHERE created_by = 'u-kitchen'").execute(&app.state.db).await.unwrap();
+    assert_eq!(app.call_as(&o.ke, "POST", "/v1/api-keys", Some(json!({ "name": "fresh" }))).await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn ipv4_clients_on_a_dual_stack_bind_are_not_one_source() {
+    let app = App::with(|c| c.trust_forwarded_for = true).await;
+    let from = |ip: String| {
+        let app = &app;
+        async move { app.send("POST", "/v1/auth/device_authorization", None, &[("x-forwarded-for", ip.as_str())], Body::empty(), false).await.status }
+    };
+    // Fourteen different IPv4 clients seen as IPv4-mapped IPv6 addresses: each is its own source.
+    for i in 1..=14 {
+        assert_eq!(from(format!("::ffff:203.0.113.{i}")).await, StatusCode::OK, "{i}");
+    }
+    // The two spellings of one address are one source.
+    for _ in 0..10 {
+        assert_eq!(from("198.51.100.1".into()).await, StatusCode::OK);
+    }
+    assert_eq!(from("::ffff:198.51.100.1".into()).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn previews_audit_once_even_in_a_burst() {
+    let o = org().await;
+    let app = &o.app;
+    let start = device_start(app).await;
+    let uri = format!("/v1/api-keys/claim/preview?user_code={}", start["user_code"].as_str().unwrap());
+    futures_util::future::join_all(many(8, |_| app.call_as(&o.le, "GET", &uri, None))).await;
+    assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.previewed", None).await.json().as_array().unwrap().len(), 1);
 }

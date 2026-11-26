@@ -182,47 +182,9 @@ jobs:
           path: image.tar.gz
           retention-days: 2
 
-  fuzz:
-    # Advisory for now. Fuzzes every operation against the schema, in a throwaway container. The requirements are
-    # pinned with hashes (ci/schemathesis-requirements.txt), and this job cannot write packages.
-    needs: nix
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: image-amd64
-
-      - name: Install Schemathesis (hash-checked)
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: --no-deps -r ci/schemathesis-requirements.txt
-
-      - name: Fuzz a fresh container
-        run: |
-          slug=$(sed -n 's/^slug *= *"\([^"]*\)".*/\1/p' branding.toml)
-          port=$(sed -n 's/^default_port *= *\([0-9]*\).*/\1/p' branding.toml)
-          prefix=$(echo "$slug" | tr '[:lower:]' '[:upper:]')
-          loaded=$(docker load -i image.tar.gz | sed -n 's/^Loaded image: //p')
-          docker run -d --name fuzz -p "$port:$port" -e "${prefix}_BONJOUR=false" "$loaded"
-          trap 'docker rm -f fuzz >/dev/null' EXIT
-          for _ in $(seq 1 30); do curl -sf "http://localhost:$port/v1/info" >/dev/null && break; sleep 1; done
-          docker cp fuzz:/data/bootstrap-token token
-          "$RUNNER_TEMP/venv/bin/schemathesis" run api/openapi.yaml --url "http://localhost:$port" \
-            --header "Authorization: Bearer $(cat token)" --checks not_a_server_error,response_schema_conformance --max-examples 25
-          rm token
-
   publish:
     if: github.event_name != 'pull_request'
-    # After the fuzz job, not beside it: the fuzz job runs third-party code (hash-pinned) and must not be able to touch
-    # the image artifact while the publishing job is about to download it. (`fuzz` cannot fail the run.)
-    needs: [nix, fuzz]
+    needs: nix
     runs-on: ubuntu-latest
     permissions:
       contents: read

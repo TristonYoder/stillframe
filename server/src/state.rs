@@ -253,6 +253,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_media_uploads.sql"),
     include_str!("../migrations/0010_source_sha256.sql"),
     include_str!("../migrations/0011_api_keys.sql"),
+    include_str!("../migrations/0012_limits_and_index.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

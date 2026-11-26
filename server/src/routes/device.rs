@@ -443,10 +443,6 @@ pub async fn create_screen(
     if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
         return Err(ApiError::bad_request("name is too long").because("name_too_long"));
     }
-    let (owned,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screens WHERE node_id = ?").bind(&node_id).fetch_one(&s.db).await?;
-    if owned >= MAX_OUTPUTS as i64 {
-        return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", MAX_OUTPUTS));
-    }
     let node = super::nodes::fetch_row(&s, &node_id).await.map_err(|_| ApiError::unauthorized())?;
     if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
         return Err(ApiError::unprocessable("job_not_allowed_in_mode", "only player devices own screens").because("screens_need_player"));
@@ -461,6 +457,12 @@ pub async fn create_screen(
     output.screen_id = Some(id.clone());
     output.role = crate::models::OutputRole::Program;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    // Counted for life (screens this device ever created, released or not), inside the write transaction, so neither
+    // releasing and recreating nor a burst of requests gets round the cap.
+    let (made,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?").bind(&node_id).bind(&node_id).fetch_one(&mut *tx).await?;
+    if made >= MAX_OUTPUTS as i64 {
+        return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", MAX_OUTPUTS));
+    }
     let taken: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
     )
@@ -472,9 +474,10 @@ pub async fn create_screen(
         return Err(conflict());
     }
     let stamp = now();
-    sqlx::query("INSERT INTO screens (id, name, node_id, created_at) VALUES (?, ?, ?, ?)")
+    sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(name)
+        .bind(&node_id)
         .bind(&node_id)
         .bind(&stamp)
         .execute(&mut *tx)

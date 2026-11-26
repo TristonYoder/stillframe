@@ -153,7 +153,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     let expires_at = expiry_for(p, input.expires_at, input.never, via_claim)?;
     let wanted_role = input.role.unwrap_or(KeyRole::Editor);
     // Keys are credentials that outlive sessions: no one gets an unlimited supply.
-    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ?").bind(&p.subject).fetch_one(&s.db).await?;
+    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
     if held >= MAX_KEYS_PER_PERSON {
         return Err(ApiError::unprocessable("too_many_keys", "you already hold the maximum number of API keys, revoke one first").with("max", MAX_KEYS_PER_PERSON));
     }
@@ -226,6 +226,7 @@ pub async fn insert_key<'e>(ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>
 /// Direct create: validates, mints and returns the key with its token (shown once).
 async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKey, String)> {
     // The per-person cap is checked in `plan` and the row inserted below: hold one lock across both.
+    reserve(s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let _gate = s.key_gate.lock().await;
     let grant = plan(s, p, input, false).await?;
     let id = new_id();
@@ -272,6 +273,7 @@ async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> 
 /// Revokes a key. Its open sockets close at once and its next request is refused.
 pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let key = manageable(&s, &p, &id).await?;
+    reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     sqlx::query("DELETE FROM api_keys WHERE id = ?").bind(&id).execute(&s.db).await?;
     s.hub.close_subject(&format!("apikey:{id}"));
     s.touched.lock().remove(&format!("apikey:{id}"));
@@ -311,6 +313,7 @@ pub async fn renew(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
     };
     let key = manageable(&s, &p, &id).await?;
+    reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     // Renewing is exercising the key's rights again: whoever does it must still hold them. Otherwise a person
     // removed from a team could keep their key alive forever.
     if !still_holds(&p, &key) {
@@ -337,18 +340,27 @@ pub fn normalize_code(code: &str) -> String {
 /// Takes one guess from this person's budget, before the lookup. Check and count happen under one lock, so a burst
 /// of concurrent guesses cannot all pass the check before the first failure is recorded. A guess that turns out to
 /// be right is given back with `release_attempt`; wrong ones stay counted.
-pub(super) fn reserve_attempt(s: &AppState, person: &str) -> ApiResult<()> {
-    reserve(s, person, CLAIM_MAX_PER_PERSON)
+pub(super) fn reserve_attempt(s: &AppState, kind: &str, person: &str) -> ApiResult<()> {
+    reserve(s, kind, person, CLAIM_MAX_PER_PERSON)
 }
 
 /// Previews are cheaper than guesses (a right code is the common case) but not free: a person may look at a code at
 /// most this often, so previewing cannot be used to write the audit log or hammer the database.
 const PREVIEW_MAX_PER_PERSON: u32 = 30;
 
-fn reserve(s: &AppState, person: &str, max: u32) -> ApiResult<()> {
+/// Creating, renewing and revoking keys each write an audit row: one person may do this only so often.
+const KEY_OPS_MAX_PER_PERSON: u32 = 60;
+
+/// Budgets live in one map, keyed by kind and subject with a separator that cannot appear in a kind, so a person
+/// whose subject looks like another kind's key can never spend someone else's budget.
+fn budget_key(kind: &str, subject: &str) -> String {
+    format!("{kind}\u{1f}{subject}")
+}
+
+fn reserve(s: &AppState, kind: &str, person: &str, max: u32) -> ApiResult<()> {
     let mut map = s.claim_failures.lock();
     map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
-    let e = map.entry(person.to_string()).or_insert((0, Instant::now()));
+    let e = map.entry(budget_key(kind, person)).or_insert((0, Instant::now()));
     if e.0 >= max {
         let wait = CLAIM_WINDOW.saturating_sub(e.1.elapsed()).as_secs() + 1;
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
@@ -360,8 +372,8 @@ fn reserve(s: &AppState, person: &str, max: u32) -> ApiResult<()> {
     Ok(())
 }
 
-pub(super) fn release_attempt(s: &AppState, person: &str) {
-    if let Some(e) = s.claim_failures.lock().get_mut(person) {
+pub(super) fn release_attempt(s: &AppState, kind: &str, person: &str) {
+    if let Some(e) = s.claim_failures.lock().get_mut(&budget_key(kind, person)) {
         e.0 = e.0.saturating_sub(1);
     }
 }
@@ -378,7 +390,7 @@ struct Pending {
 
 /// The unclaimed, unexpired request for a code the person typed. A miss counts against them.
 async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult<Pending> {
-    reserve_attempt(s, &p.subject)?;
+    reserve_attempt(s, "guess", &p.subject)?;
     let code = normalize_code(user_code);
     let pending: Option<Pending> = sqlx::query_as(
         "SELECT id, client_name, user_agent, requester_ip, created_at, expires_at FROM device_authorizations \
@@ -390,7 +402,7 @@ async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult
     .await?;
     match pending {
         Some(found) => {
-            release_attempt(s, &p.subject);
+            release_attempt(s, "guess", &p.subject);
             Ok(found)
         }
         None => {
@@ -410,13 +422,10 @@ pub struct PreviewQuery {
 /// as a failed attempt, like a claim.
 pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<PreviewQuery>) -> ApiResult<Json<Value>> {
     require_person(&p)?;
-    reserve(&s, &format!("preview:{}", p.subject), PREVIEW_MAX_PER_PERSON)?;
+    reserve(&s, "preview", &p.subject, PREVIEW_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &q.user_code).await?;
     // A probing approver shows up in the log, once per code (so it cannot be made to write without limit).
-    let seen: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM audit_log WHERE action = 'api_key.previewed' AND target = ? LIMIT 1").bind(&pending.id).fetch_optional(&s.db).await?;
-    if seen.is_none() {
-        audit::record(&s, Some(&p), "api_key.previewed", Some(&pending.id), json!({ "client_name": pending.client_name, "requester_ip": pending.requester_ip })).await;
-    }
+    audit::record_once(&s, &p, "api_key.previewed", &pending.id, json!({ "client_name": pending.client_name, "requester_ip": pending.requester_ip })).await;
     Ok(Json(json!({
         "client_name": pending.client_name,
         "user_agent": pending.user_agent,
@@ -484,4 +493,17 @@ pub async fn audit_log(State(s): State<AppState>, p: Principal, crate::error::Ap
             .map(|r| json!({ "id": r.id, "at": r.at, "actor": r.actor, "actor_name": r.actor_name, "action": r.action, "target": r.target, "detail": serde_json::from_str::<Value>(&r.detail).unwrap_or_else(|_| json!({})) }))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::budget_key;
+
+    #[test]
+    fn budgets_of_different_kinds_never_share_a_key() {
+        // A subject that imitates another kind's key spends nothing of anyone else's.
+        assert_ne!(budget_key("guess", "pairing\u{1f}u-lobby"), budget_key("pairing", "u-lobby"));
+        assert_ne!(budget_key("guess", "preview:u-view"), budget_key("preview", "u-view"));
+        assert_eq!(budget_key("guess", "u1"), budget_key("guess", "u1"));
+    }
 }

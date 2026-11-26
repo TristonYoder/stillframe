@@ -32,6 +32,49 @@ async fn send(sock: &mut WebSocket, m: Message) -> bool {
     tokio::time::timeout(SEND_TIMEOUT, sock.send(m)).await.is_ok_and(|r| r.is_ok())
 }
 
+/// A sliding allowance for one socket: `RATE` messages per second on average with a burst of `BURST`; a flood of
+/// `CLOSE_AFTER` dropped messages in a row ends the connection.
+const RATE: f64 = 20.0;
+const BURST: f64 = 60.0;
+const CLOSE_AFTER: u32 = 600;
+
+enum Admit {
+    Yes,
+    Drop,
+    Close,
+}
+
+struct RateLimiter {
+    tokens: f64,
+    at: std::time::Instant,
+    dropped: u32,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self { tokens: BURST, at: std::time::Instant::now(), dropped: 0 }
+    }
+}
+
+impl RateLimiter {
+    fn admit(&mut self) -> Admit {
+        let now = std::time::Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * RATE).min(BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.dropped = 0;
+            return Admit::Yes;
+        }
+        self.dropped += 1;
+        if self.dropped >= CLOSE_AFTER {
+            Admit::Close
+        } else {
+            Admit::Drop
+        }
+    }
+}
+
 /// Outputs a node may report.
 const MAX_OUTPUTS: usize = 64;
 
@@ -84,6 +127,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     let mut last_write = std::time::Instant::now();
     let mut reported_info = (None, None, None);
     let mut applied_version = -1;
+    let mut limiter = RateLimiter::default();
     while alive {
         tokio::select! {
             out = rx.recv() => match out {
@@ -95,6 +139,17 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    // A player may report a few times a second. Beyond that its messages are dropped, and a socket that
+                    // keeps flooding is closed: each message costs queries and a broadcast to every viewer.
+                    match limiter.admit() {
+                        Admit::Yes => {}
+                        Admit::Drop => continue,
+                        Admit::Close => {
+                            tracing::warn!(node_id, "closing a device socket that is flooding");
+                            alive = false;
+                            continue;
+                        }
+                    }
                     let Ok(m) = serde_json::from_str::<ClientMessage>(&text) else { continue };
                     if let Some(v) = m.assignments_version {
                         if v != applied_version {
@@ -269,4 +324,32 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
     }
     s.hub.unregister_user(conn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flooding_device_is_dropped_then_closed() {
+        let mut l = RateLimiter::default();
+        let mut admitted = 0;
+        let mut closed_at = None;
+        for i in 0..2000 {
+            match l.admit() {
+                Admit::Yes => admitted += 1,
+                Admit::Drop => {}
+                Admit::Close => {
+                    closed_at = Some(i);
+                    break;
+                }
+            }
+        }
+        assert!(admitted >= 60 && admitted < 70, "the burst gets through, the rest does not ({admitted})");
+        assert!(closed_at.is_some(), "a sustained flood ends the connection");
+        // An ordinary player (a message every 100 ms) is never limited.
+        let mut calm = RateLimiter::default();
+        calm.at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        assert!(matches!(calm.admit(), Admit::Yes));
+    }
 }

@@ -132,8 +132,7 @@ pub async fn claim(
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
     // Wrong codes are counted per person, like key claims (but kept apart from them).
-    let person = format!("pairing:{}", p.subject);
-    super::api_keys::reserve_attempt(&s, &person)?;
+    super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
     let code = input.code.trim().to_uppercase();
     let pairing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
@@ -145,7 +144,7 @@ pub async fn claim(
     let Some((pairing_id, kind, mode)) = pairing else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
     };
-    super::api_keys::release_attempt(&s, &person);
+    super::api_keys::release_attempt(&s, "pairing", &p.subject);
     let single = kind == "single";
     if !single && (input.playlist_id.is_some() || input.tag_ids.is_some()) {
         return Err(ApiError::bad_request("tag_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));

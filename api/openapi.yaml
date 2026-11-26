@@ -1908,7 +1908,9 @@ paths:
       operationId: createApiKey
       tags: [api-keys]
       description: |
-        Mints a key for an unattended control surface. It acts with `role` (default `editor`) on `team_ids`
+        Mints a key for an unattended control surface. Creating, renewing and revoking keys share a budget of 60
+        operations per person per 15 minutes (429 `too_many_attempts`), because each writes an audit row. Expired
+        keys do not count toward the 25-key cap. It acts with `role` (default `editor`) on `team_ids`
         (default: every team the caller holds that role in; a server admin's default follows every team,
         including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
         and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
@@ -2409,7 +2411,9 @@ paths:
       operationId: putDeviceAssignments
       tags: [device]
       description: |
-        Device token only. Full replace of the node's assignments; omitted outputs lose their job. The
+        Device token only (and the same limits apply to `putNodeAssignments`): at most 64 assignments (422
+        reason `too_many_assignments`), and no `output_key`, `settings.format` or `settings.audio.device` longer
+        than 256 characters (reason `assignment_too_long`). Full replace of the node's assignments; omitted outputs lose their job. The
         device's own change counts as applied (`applied_assignments_version` follows). A change made on
         the device can only rearrange the screens the node is already assigned to (any job): move them
         between its outputs, swap them, change their settings, or turn outputs off. Any other

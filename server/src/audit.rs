@@ -37,11 +37,36 @@ pub async fn record_as(s: &AppState, sub: Option<&str>, name: Option<&str>, acti
     }
 }
 
-/// Days the audit log is kept.
+/// Days the audit log is kept, and the most rows it may hold (whichever bites first).
 pub const RETENTION_DAYS: i64 = 400;
+pub const MAX_ROWS: i64 = 200_000;
 
 pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(cutoff).execute(&s.db).await?;
+    sqlx::query("DELETE FROM audit_log WHERE rowid <= (SELECT MAX(rowid) FROM audit_log) - ?").bind(MAX_ROWS).execute(&s.db).await?;
     Ok(())
+}
+
+/// Records an event unless one with the same action and target exists (one atomic statement, so concurrent callers
+/// cannot each add one).
+pub async fn record_once(s: &AppState, actor: &Principal, action: &str, target: &str, detail: Value) {
+    let res = sqlx::query(
+        "INSERT INTO audit_log (id, at, actor, actor_name, action, target, detail) \
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE action = ? AND target = ?)",
+    )
+    .bind(new_id())
+    .bind(now())
+    .bind(&actor.subject)
+    .bind(&actor.display_name)
+    .bind(action)
+    .bind(target)
+    .bind(detail.to_string())
+    .bind(action)
+    .bind(target)
+    .execute(&s.db)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!("audit write failed: {e}");
+    }
 }
