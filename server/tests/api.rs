@@ -2849,6 +2849,12 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
     assert_eq!(r.status, StatusCode::OK, "blob reads still accept it");
     let r = app.send("PUT", &format!("/v1/blobs/{sha}?token={t}"), None, &[], Body::from("x"), false).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "but writes do not");
+    // Blobs can't run as a page in a browser, whatever content type was declared for them.
+    let r = app.send("GET", &format!("/v1/blobs/{sha}"), Some(&t), &[], Body::empty(), false).await;
+    assert_eq!(r.headers["x-content-type-options"], "nosniff");
+    assert_eq!(r.headers["content-security-policy"], "sandbox; default-src 'none'");
+    assert_eq!(r.headers["content-disposition"], "attachment");
+    assert_eq!(app.send("GET", "/v1/info", None, &[], Body::empty(), false).await.headers["x-content-type-options"], "nosniff");
 }
 
 #[tokio::test]

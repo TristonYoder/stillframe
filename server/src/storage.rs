@@ -95,14 +95,79 @@ pub fn composite_checksum(part_shas: &[String]) -> ApiResult<String> {
     Ok(format!("{}-{}", base64::engine::general_purpose::STANDARD.encode(h.finalize()), part_shas.len()))
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+/// Text of the first `<tag>` element in an S3 XML response (entities decoded), or None. Parsed, not searched, so
+/// attributes, namespaces, CDATA and escaped text in other S3-compatible stores' responses all work.
+fn xml_field(body: &str, tag: &str) -> Option<String> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(body);
+    let mut inside = false;
+    let mut out = String::new();
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) if e.local_name().as_ref() == tag => {
+                inside = true;
+                out.clear();
+            }
+            Event::Text(t) if inside => out.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)),
+            Event::CData(t) if inside => out.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0)),
+            Event::GeneralRef(r) if inside => {
+                if let Some(c) = r.resolve_char_ref().ok().flatten() {
+                    out.push(c);
+                } else {
+                    out.push_str(match r.as_ref() {
+                        "amp" => "&",
+                        "lt" => "<",
+                        "gt" => ">",
+                        "quot" => "\"",
+                        "apos" => "'",
+                        _ => return None,
+                    });
+                }
+            }
+            Event::End(e) if inside && e.local_name().as_ref() == tag => return Some(out),
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
 }
 
-fn xml_field(body: &str, tag: &str) -> Option<String> {
-    let start = body.find(&format!("<{tag}>"))? + tag.len() + 2;
-    let end = body[start..].find(&format!("</{tag}>"))? + start;
-    Some(body[start..end].replace("&quot;", "\"").replace("&#34;", "\"").replace("&amp;", "&"))
+/// True when the response's root element is `<name>` (S3 reports some failures as an `<Error>` body with a 200).
+fn xml_root_is(body: &str, name: &str) -> bool {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(body);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => return e.local_name().as_ref() == name,
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// The `CompleteMultipartUpload` request body.
+fn complete_body(parts: &[(u16, String, Option<String>)]) -> ApiResult<String> {
+    use quick_xml::{escape::partial_escape, events::BytesText, Writer};
+    // ETags keep their literal double quotes (only `&`, `<` and `>` are escaped): that is what S3 itself and the
+    // AWS SDKs send, and not every S3-compatible store decodes `&quot;`.
+    let text = |t: &str| BytesText::from_escaped(partial_escape(t).into_owned());
+    let mut w = Writer::new(Vec::new());
+    w.create_element("CompleteMultipartUpload")
+        .with_attribute(("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/"))
+        .write_inner_content(|w| {
+            for (n, etag, checksum) in parts {
+                w.create_element("Part").write_inner_content(|w| {
+                    w.create_element("PartNumber").write_text_content(text(&n.to_string()))?;
+                    w.create_element("ETag").write_text_content(text(etag))?;
+                    if let Some(c) = checksum {
+                        w.create_element("ChecksumSHA256").write_text_content(text(c))?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(|e| ApiError::internal(e))?;
+    String::from_utf8(w.into_inner()).map_err(|e| ApiError::internal(e))
 }
 
 pub enum Backend {
@@ -202,19 +267,11 @@ impl S3 {
     pub async fn complete_multipart(&self, path: &str, upload_id: &str, parts: &[(u16, String, Option<String>)]) -> ApiResult<()> {
         let key = self.key(path);
         let action = rusty_s3::actions::CompleteMultipartUpload::new(&self.bucket, Some(&self.creds), &key, upload_id, std::iter::empty());
-        let mut body = String::from("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
-        for (n, etag, checksum) in parts {
-            body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag>", xml_escape(etag)));
-            if let Some(c) = checksum {
-                body.push_str(&format!("<ChecksumSHA256>{c}</ChecksumSHA256>"));
-            }
-            body.push_str("</Part>");
-        }
-        body.push_str("</CompleteMultipartUpload>");
+        let body = complete_body(parts)?;
         let resp = self.http.post(action.sign(PRESIGN_TTL)).body(body).send().await.map_err(s3_err)?;
         let status = resp.status();
         let text = resp.text().await.map_err(s3_err)?;
-        if !status.is_success() || text.contains("<Error>") {
+        if !status.is_success() || xml_root_is(&text, "Error") {
             let code = xml_field(&text, "Code").unwrap_or_else(|| status.to_string());
             return Err(ApiError::unprocessable("upload_incomplete", format!("S3 refused to join the parts: {code}")).because("s3_refused").with("detail", &code));
         }
@@ -697,7 +754,25 @@ mod tests {
         assert_eq!(info(Some(hash)).sha(), Some("ef".repeat(32)), "metadata wins over a bare composite");
     }
 
-    use super::within;
+    use super::{complete_body, within, xml_field, xml_root_is};
+
+    #[test]
+    fn s3_xml_is_parsed_and_written_properly() {
+        // Entities, namespaces, attributes and CDATA, as other S3-compatible stores send them.
+        let body = r#"<?xml version="1.0"?><CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>&quot;ab&amp;cd&#34;</ETag><Other a="1"><ETag>second</ETag></Other></CopyPartResult>"#;
+        assert_eq!(xml_field(body, "ETag").as_deref(), Some("\"ab&cd\""));
+        assert_eq!(xml_field("<A><Code><![CDATA[NoSuch<Key>]]></Code></A>", "Code").as_deref(), Some("NoSuch<Key>"));
+        assert_eq!(xml_field("<A></A>", "Code"), None);
+        assert_eq!(xml_field("<A><Code>x", "Code"), None, "unterminated");
+        assert!(xml_root_is("<?xml version=\"1.0\"?><Error><Code>X</Code></Error>", "Error"));
+        assert!(!xml_root_is("<CompleteMultipartUploadResult><Error>no</Error></CompleteMultipartUploadResult>", "Error"), "only the root counts");
+        // Text is escaped on the way out, so an ETag can never break the document.
+        let out = complete_body(&[(1, "\"a<b>&c\"".into(), Some("sum".into())), (2, "e2".into(), None)]).unwrap();
+        assert!(out.starts_with("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber>"), "{out}");
+        assert!(out.contains("<ETag>\"a&lt;b&gt;&amp;c\"</ETag>"), "quotes stay literal, the rest is escaped: {out}");
+        assert!(out.contains("<ChecksumSHA256>sum</ChecksumSHA256></Part><Part><PartNumber>2</PartNumber><ETag>e2</ETag></Part>"), "{out}");
+        assert_eq!(xml_field(&out, "ETag").as_deref(), Some("\"a<b>&c\""), "round trip");
+    }
 
     #[test]
     fn local_library_paths_cannot_leave_the_library() {
