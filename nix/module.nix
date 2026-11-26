@@ -223,6 +223,7 @@ in
         DynamicUser = true;
         User = slug;
         StateDirectory = slug;
+        StateDirectoryMode = "0700";
         EnvironmentFile = lib.mkIf (ls.environmentFile != null) (toString ls.environmentFile);
         Restart = "on-failure";
         RestartSec = 5;

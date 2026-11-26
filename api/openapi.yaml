@@ -1945,7 +1945,8 @@ paths:
         What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628
         section 5.4). `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A
         wrong, expired or already-approved code is 404 `pairing_not_found` and counts as a failed attempt (same
-        limit and 429 as `claimApiKey`) and a successful preview is audited.
+        limit and 429 as `claimApiKey`) and a successful preview is audited, once per code. Previews also have a
+        budget of 30 per person per 15 minutes (429 `too_many_attempts`) so they cannot be used to write the audit log.
       parameters:
         - { name: user_code, in: query, required: true, schema: { type: string } }
       responses:
@@ -1982,7 +1983,8 @@ paths:
         `params.retry_after_secs`. There is no global lockout. Keys can't claim.
         `role: admin`, `role: monitor` and `never: true` are refused here (422 `not_via_code`, reason
         `direct_create_only`): an unauthenticated requester chose the code and the label, so this path never hands out
-        the strongest credentials; make those with `createApiKey`.
+        the strongest credentials; make those with `createApiKey`. Through a code, a server admin's default is the list
+        of teams that exist now (not "every team, later ones too") and the two-year expiry limit applies to them too.
       requestBody:
         required: true
         content:
@@ -2138,7 +2140,8 @@ paths:
         `device_code`. 200 returns the API key once as `access_token` (token type Bearer). Otherwise 400 with the
         RFC's `error`: `authorization_pending` (keep polling), `slow_down` (polled inside `interval`; add 5 s),
         `expired_token` (ask for a new code), `invalid_grant` (unknown, or the key was already collected),
-        `unsupported_grant_type`, `invalid_request`. Errors here use `error` and `error_description`, not `Error`.
+        `unsupported_grant_type`, `invalid_request`, `access_denied` (the approver already holds the maximum number of
+        keys: keys are minted at collection, so the cap is enforced here too). Errors here use `error` and `error_description`, not `Error`.
       requestBody:
         required: true
         content:
@@ -2343,7 +2346,9 @@ paths:
       description: |
         Device token only. Replaces the node's reported output map (the node is authoritative).
         Never deletes screens: a screen whose output disappears stays in Studio. Output keys must be
-        unique and any `screen_id` must be one of the node's screens (422 `invalid_outputs`).
+        unique and any `screen_id` must be one of the node's screens (422 `invalid_outputs`). A device is
+        untrusted input: at most 64 outputs (reason `too_many_outputs`), and no key, name, format or audio
+        device longer than 256 characters (reason `output_too_long`).
         User sockets in the team get `node_updated`.
       requestBody:
         required: true
@@ -2370,7 +2375,8 @@ paths:
         outputs (as its program output), with no Studio approval. It grants nothing and plays nothing
         until an admin tags it; admins get an `untagged_screen` notice. 422 `unknown_output` if
         `output_key` is not in the node's outputs; 409 `output_has_screen` if that output already plays
-        a screen. The matching output's `screen_id` is filled in. Admins get `screen_updated` and
+        a screen; 422 `too_many_screens` once the device owns 64; the name may be at most 256 characters. The
+        matching output's `screen_id` is filled in. Admins get `screen_updated` and
         everyone gets `node_updated`.
       requestBody:
         required: true
