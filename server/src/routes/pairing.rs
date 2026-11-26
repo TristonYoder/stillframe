@@ -6,7 +6,6 @@ use axum::{
     Json,
 };
 use chrono::{Duration, SecondsFormat, Utc};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -71,8 +70,7 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
 
     let code = loop {
         let code: String = {
-            let mut rng = rand::thread_rng();
-            (0..6).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect()
+            (0..6).map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char).collect()
         };
         let (taken,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE code = ? AND expires_at > ?")
             .bind(&code)

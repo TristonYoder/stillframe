@@ -1,6 +1,5 @@
 use base64::Engine;
 use chrono::{SecondsFormat, Utc};
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 pub fn now() -> String {
@@ -13,7 +12,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::fill(&mut buf[..]);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 

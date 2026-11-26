@@ -51,9 +51,8 @@ const KEY_CHECK_LEN: usize = 8; // 4 bytes of SHA-256 over prefix + body, hex
 /// A new key: `ssk_` + 192 random bits (hex) + an 8 hex checksum. The checksum lets a typo or a scanner's false
 /// positive be refused (and recognised by secret scanners) without a database lookup; it adds no secrecy.
 pub fn generate_key() -> String {
-    use rand::RngCore;
     let mut raw = [0u8; KEY_BODY_LEN / 2];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::fill(&mut raw[..]);
     let body = hex::encode(raw);
     format!("{KEY_PREFIX}{body}{}", key_checksum(&body))
 }

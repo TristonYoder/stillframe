@@ -9,7 +9,6 @@ use axum::{
     Form, Json,
 };
 use chrono::{Duration, SecondsFormat, Utc};
-use rand::Rng;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -54,8 +53,7 @@ pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum
     }
     let user_code = loop {
         let code: String = {
-            let mut rng = rand::thread_rng();
-            (0..8).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect()
+            (0..8).map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char).collect()
         };
         let (taken,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_authorizations WHERE user_code = ? AND expires_at > ?")
             .bind(&code)
