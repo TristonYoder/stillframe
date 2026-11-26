@@ -312,6 +312,60 @@ pub async fn update(
     Ok(Json(fetch(&s, &id).await?))
 }
 
+#[derive(Deserialize)]
+pub struct EntryPatch {
+    enabled: Option<bool>,
+    /// Dates (YYYY-MM-DD) to add to a weekly entry's `skip_dates`.
+    #[serde(default)]
+    skip_add: Vec<String>,
+    /// Dates to remove from `skip_dates`.
+    #[serde(default)]
+    skip_remove: Vec<String>,
+}
+
+/// Quick toggles for control surfaces: enable or disable an entry, skip or unskip single dates.
+pub async fn patch(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<EntryPatch>,
+) -> ApiResult<Json<Entry>> {
+    let current = fetch(&s, &id).await?;
+    p.require(&current.team_id, Role::Editor)?;
+    let mut entry = current.clone();
+    if let Some(e) = input.enabled {
+        entry.enabled = e;
+    }
+    if !input.skip_add.is_empty() || !input.skip_remove.is_empty() {
+        if entry.kind != EntryKind::Weekly {
+            return Err(invalid("skip dates only apply to weekly entries").because("skip_not_weekly"));
+        }
+        for d in input.skip_add.iter().chain(&input.skip_remove) {
+            if schedule::parse_date(d).is_none() {
+                return Err(invalid("dates must be YYYY-MM-DD").because("date_invalid"));
+            }
+        }
+        entry.skip_dates.retain(|d| !input.skip_remove.contains(d));
+        entry.skip_dates.extend(input.skip_add.iter().cloned());
+        entry.skip_dates.sort();
+        entry.skip_dates.dedup();
+    }
+    let w = World::load(&s).await?;
+    let clashes = clashes_with(&s, &w, &entry).await?;
+    if !clashes.is_empty() {
+        return Err(conflict(clashes));
+    }
+    sqlx::query("UPDATE schedule_entries SET enabled = ?, skip_dates = ?, updated_at = ? WHERE id = ?")
+        .bind(entry.enabled)
+        .bind(serde_json::to_string(&entry.skip_dates)?)
+        .bind(now())
+        .bind(&id)
+        .execute(&s.db)
+        .await?;
+    changed(&s, &p, &current.team_id).await?;
+    Ok(Json(fetch(&s, &id).await?))
+}
+
 pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let current = fetch(&s, &id).await?;
     p.require(&current.team_id, Role::Editor)?;

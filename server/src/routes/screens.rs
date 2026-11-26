@@ -394,8 +394,14 @@ pub struct BulkOverride {
     tag_ids: Vec<String>,
     playlist_id: Option<String>,
     until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Each screen's override ends at its own next schedule change (ignored when `until` is set).
+    #[serde(default)]
+    until_next_change: bool,
     #[serde(default)]
     clear: bool,
+    /// Every screen the caller operates.
+    #[serde(default)]
+    all: bool,
 }
 
 pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<BulkOverride>) -> ApiResult<Json<Value>> {
@@ -417,7 +423,7 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     let mut by_tag: Vec<&String> = w
         .screen_tags
         .iter()
-        .filter(|(id, t)| t.iter().any(|x| tags.contains(x)) && p.operates_screen(&w, id))
+        .filter(|(id, t)| (input.all || t.iter().any(|x| tags.contains(x))) && p.operates_screen(&w, id))
         .map(|(id, _)| id)
         .collect();
     by_tag.sort();
@@ -450,7 +456,12 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
             });
             continue;
         } else {
-            set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), input.until).await?;
+            let until = match (input.until, input.until_next_change) {
+                (Some(u), _) => Some(u),
+                (None, true) => schedule::next_change(&schedule::base_timeline(&s, &row, chrono::Utc::now()).await?),
+                (None, false) => None,
+            };
+            set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until).await?;
         }
         done.push(fetch_row(&s, &id).await?);
     }
@@ -550,11 +561,87 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
     if cmd.step_index.is_some_and(|i| i < 0) {
         return Err(ApiError::bad_request("step_index must not be negative").because("step_index_invalid"));
     }
+    if cmd.on.is_some() && !matches!(cmd.name, CommandName::Blackout) {
+        return Err(ApiError::bad_request("on only applies to blackout").because("on_invalid"));
+    }
+    let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
+    if !online {
+        return Err(ApiError::conflict("screen_offline", "screen is offline"));
+    }
+    // The player toggles blackout. For an explicit state, skip the send when it already matches.
+    if let (CommandName::Blackout, Some(want)) = (cmd.name, cmd.on) {
+        let now_on = s.statuses.lock().get(&row.id).and_then(|st| st.blackout).unwrap_or(false);
+        if now_on == want {
+            return Ok(StatusCode::ACCEPTED);
+        }
+    }
+    let wire = ScreenCommand { on: None, ..cmd.clone() };
     let delivered = row.node_id.as_deref().is_some_and(|n| {
-        s.hub.send_node(n, &json!({ "type": "command", "screen_id": row.id, "command": cmd }))
+        s.hub.send_node(n, &json!({ "type": "command", "screen_id": row.id, "command": wire }))
     });
     if !delivered {
         return Err(ApiError::conflict("screen_offline", "screen is offline"));
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+pub struct BulkCommand {
+    #[serde(default)]
+    screen_ids: Vec<String>,
+    #[serde(default)]
+    tag_ids: Vec<String>,
+    /// Every screen the caller operates.
+    #[serde(default)]
+    all: bool,
+    command: ScreenCommand,
+}
+
+/// Sends one command to many screens: those in `screen_ids`, those carrying any of `tag_ids`, or (`all`) every
+/// screen the caller operates. Offline screens are reported, not failed.
+pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<BulkCommand>) -> ApiResult<Json<Value>> {
+    super::assignments::require_user(&p)?;
+    let w = World::load(&s).await?;
+    let mut targets: Vec<String> = vec![];
+    for id in &input.screen_ids {
+        if !w.screen_tags.contains_key(id) || !p.sees_screen(&w, id) {
+            return Err(ApiError::not_found());
+        }
+        if !p.operates_screen(&w, id) {
+            return Err(ApiError::forbidden());
+        }
+        if !targets.contains(id) {
+            targets.push(id.clone());
+        }
+    }
+    let tags: HashSet<&String> = input.tag_ids.iter().collect();
+    let mut matched: Vec<&String> = w
+        .screen_tags
+        .iter()
+        .filter(|(id, t)| (input.all || t.iter().any(|x| tags.contains(x))) && p.operates_screen(&w, id))
+        .map(|(id, _)| id)
+        .collect();
+    matched.sort();
+    for id in matched {
+        if !targets.contains(id) {
+            targets.push(id.clone());
+        }
+    }
+    if targets.is_empty() {
+        return Err(ApiError::unprocessable("no_screens", "no screens you operate match"));
+    }
+    let mut delivered = vec![];
+    let mut offline = vec![];
+    for id in targets {
+        let row = fetch_row(&s, &id).await?;
+        match send_command(&s, &row, &input.command) {
+            Ok(_) => {
+                notices::log(&s, &id, "command", &Actor::of(&p, &w, &id), json!({ "command": input.command })).await;
+                delivered.push(id);
+            }
+            Err(e) if e.code == "screen_offline" => offline.push(id),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Json(json!({ "delivered": delivered, "offline": offline })))
 }

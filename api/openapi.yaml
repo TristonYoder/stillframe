@@ -1463,6 +1463,46 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /v1/screens/commands:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: sendScreenCommands
+      tags: [screens]
+      description: |
+        Sends one command to many screens: those in `screen_ids`, those carrying any of `tag_ids`, and with
+        `all: true` every screen the caller operates. Same validation as `sendScreenCommand`. Every named screen
+        must be one the caller operates (403 otherwise); screens matched by tag or `all` that the caller doesn't
+        operate are left out. Offline screens are listed in `offline`, not failed. Each delivery is logged to the
+        screen's activity log. 422 `no_screens` when nothing matches. For control surfaces (panic blackout, identify all).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command]
+              properties:
+                screen_ids: { type: array, items: { type: string, format: uuid } }
+                tag_ids: { type: array, items: { type: string, format: uuid } }
+                all: { type: boolean, default: false }
+                command: { $ref: '#/components/schemas/ScreenCommand' }
+      responses:
+        '200':
+          description: Which screens received the command
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [delivered, offline]
+                properties:
+                  delivered: { type: array, items: { type: string, format: uuid } }
+                  offline: { type: array, items: { type: string, format: uuid } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/screens/{screenId}/override:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1670,6 +1710,32 @@ paths:
         content:
           application/json:
             schema: { $ref: '#/components/schemas/ScheduleEntryInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleEntry' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    patch:
+      operationId: patchScheduleEntry
+      tags: [schedule]
+      description: |
+        Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates
+        of a weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Same 409 `schedule_conflict` as an update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                skip_add: { type: array, items: { type: string, format: date } }
+                skip_remove: { type: array, items: { type: string, format: date } }
       responses:
         '200':
           description: Updated
@@ -3346,7 +3412,9 @@ components:
           items: { type: string, format: uuid }
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
         until: { type: [string, 'null'], format: date-time }
+        until_next_change: { type: boolean, default: false, description: Each screen's override ends at its own next schedule change (ignored when `until` is set) }
         clear: { type: boolean, default: false, description: Clear the overrides instead }
+        all: { type: boolean, default: false, description: Every screen the caller operates, in addition to the lists above }
 
     BulkOverrideResult:
       type: object
@@ -3753,6 +3821,11 @@ components:
         name: { $ref: '#/components/schemas/CommandName' }
         item_index: { type: integer, description: Target item (with name=go or jump; required for jump) }
         step_index: { type: integer, description: Optional page within a sequence item (with name=jump) }
+        on:
+          type: boolean
+          description: |
+            With name=blackout only (400 otherwise): the wanted state. Players only toggle, so the server compares
+            with the screen's reported `status.blackout` and delivers the command only when it differs. Absent = toggle.
 
     PairingKind:
       type: string

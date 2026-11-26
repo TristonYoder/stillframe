@@ -2476,3 +2476,80 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn bulk_commands_blackout_state_and_schedule_patch() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (node_id, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!([
+        { "key": "a", "kind": "display", "name": "A", "role": "program" },
+        { "key": "b", "kind": "display", "name": "B", "role": "program" },
+    ])))
+    .await;
+    let mk = |key: &str| json!({ "output_key": key, "name": key });
+    let a = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("a"))).await.json()["id"].as_str().unwrap().to_string();
+    let b = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("b"))).await.json()["id"].as_str().unwrap().to_string();
+
+    // Offline screens are reported, not failed.
+    let r = app.call("POST", "/v1/screens/commands", Some(json!({ "all": true, "command": { "name": "next" } }))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["offline"].as_array().unwrap().len(), 2);
+    assert_eq!(r.json()["delivered"].as_array().unwrap().len(), 0);
+
+    let (_conn, mut rx) = app.state.hub.register_node(&node_id);
+    let r = app.call("POST", "/v1/screens/commands", Some(json!({ "all": true, "command": { "name": "identify" } }))).await;
+    assert_eq!(r.json()["delivered"].as_array().unwrap().len(), 2);
+    for _ in 0..2 {
+        let Some(Out::Msg(m)) = rx.recv().await else { panic!("no message") };
+        assert_eq!(serde_json::from_str::<Value>(&m).unwrap()["command"]["name"], "identify");
+    }
+
+    // Explicit blackout state: not forwarded when it already matches, and `on` never reaches the device.
+    let r = app.call("POST", &format!("/v1/screens/{a}/command"), Some(json!({ "name": "blackout", "on": false }))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let r = app.call("POST", &format!("/v1/screens/{a}/command"), Some(json!({ "name": "blackout", "on": true }))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let Some(Out::Msg(m)) = rx.recv().await else { panic!("no message") };
+    let m: Value = serde_json::from_str(&m).unwrap();
+    assert_eq!(m["command"]["name"], "blackout");
+    assert!(m["command"].get("on").is_none());
+    assert!(rx.try_recv().is_err());
+    app.state.statuses.lock().insert(
+        a.clone(),
+        screen_server::models::ScreenStatus { blackout: Some(true), ..screen_server::models::ScreenStatus::simple(screen_server::models::ScreenState::Playing) },
+    );
+    let r = app.call("POST", &format!("/v1/screens/{a}/command"), Some(json!({ "name": "blackout", "on": true }))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert!(rx.try_recv().is_err());
+    let r = app.call("POST", &format!("/v1/screens/{a}/command"), Some(json!({ "name": "next", "on": true }))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = app.call("POST", "/v1/screens/commands", Some(json!({ "screen_ids": [], "command": { "name": "next" } }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = b;
+
+    // Bulk override accepts `all` and `until_next_change`.
+    let r = app.call("POST", "/v1/screens/overrides", Some(json!({ "all": true, "playlist_id": null, "until_next_change": true }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json()["screens"].as_array().unwrap().len(), 2);
+    let r = app.call("POST", "/v1/screens/overrides", Some(json!({ "all": true, "clear": true }))).await;
+    assert_eq!(r.json()["screens"].as_array().unwrap().len(), 2);
+
+    // Schedule quick toggles.
+    let r = app.call("PUT", &format!("/v1/screens/{a}/tags"), Some(json!({ "tag_ids": [app.tag(&g)] }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let r = app.call("POST", "/v1/schedule", Some(json!({
+        "team_id": g, "playlist_id": null, "screen_ids": [a], "kind": "weekly",
+        "days": [1, 2, 3], "start_time": "08:00", "end_time": "09:00",
+    }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let r = app.call("PATCH", &format!("/v1/schedule/{id}"), Some(json!({ "enabled": false, "skip_add": ["2027-01-04", "2027-01-04"] }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    assert_eq!(r.json()["enabled"], false);
+    assert_eq!(r.json()["skip_dates"], json!(["2027-01-04"]));
+    let r = app.call("PATCH", &format!("/v1/schedule/{id}"), Some(json!({ "skip_remove": ["2027-01-04"] }))).await;
+    assert!(r.json().get("skip_dates").is_none());
+    let r = app.call("PATCH", &format!("/v1/schedule/{id}"), Some(json!({ "skip_add": ["nope"] }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+}

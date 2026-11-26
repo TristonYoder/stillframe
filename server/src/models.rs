@@ -524,6 +524,10 @@ pub struct ScreenCommand {
     pub item_index: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_index: Option<i64>,
+    /// With `blackout`: the wanted state. The player only toggles, so the server sends the command only when the
+    /// screen's reported state differs. Never forwarded to the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
