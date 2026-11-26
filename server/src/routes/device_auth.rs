@@ -35,7 +35,13 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 fn display_text(raw: &str, max: usize) -> Option<String> {
     // Control characters, and the invisible formatting ones that can reorder or hide text on screen (bidi overrides
     // and isolates, zero-width characters, the byte order mark), could make an approval prompt read as something else.
-    let spoof = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    let spoof = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{2800}'
+                | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+    };
     let t: String = raw.chars().filter(|c| !spoof(*c)).take(max).collect::<String>().trim().to_string();
     (!t.is_empty()).then_some(t)
 }
@@ -46,6 +52,8 @@ fn display_text(raw: &str, max: usize) -> Option<String> {
 pub async fn authorize(State(s): State<AppState>, parts: Parts, body: axum::body::Bytes) -> ApiResult<Response> {
     let headers = &parts.headers;
     let ip = requester_ip(&s, &parts);
+    // Count-then-insert under one lock, so a burst cannot all pass the caps.
+    let _gate = s.code_gate.lock().await;
     let form: std::collections::HashMap<String, String> = serde_urlencoded::from_bytes(&body[..body.len().min(4096)]).unwrap_or_default();
     let client_name = form.get("client_id").and_then(|c| display_text(c, 64));
     let user_agent = headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()).and_then(|u| display_text(u, 200));
@@ -59,11 +67,11 @@ pub async fn authorize(State(s): State<AppState>, parts: Parts, body: axum::body
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many sign-in codes are waiting, try again shortly"));
     }
     if let Some(ip) = &ip {
-        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_authorizations WHERE requester_ip = ? AND expires_at > ? AND api_key_id IS NULL")
-            .bind(ip)
+        let others: Vec<(String,)> = sqlx::query_as("SELECT requester_ip FROM device_authorizations WHERE requester_ip IS NOT NULL AND expires_at > ? AND api_key_id IS NULL")
             .bind(now())
-            .fetch_one(&s.db)
+            .fetch_all(&s.db)
             .await?;
+        let mine = others.iter().filter(|(o,)| same_source(o, ip)).count() as i64;
         if mine >= MAX_PENDING_PER_IP {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "this address has too many sign-in codes waiting"));
         }
@@ -112,7 +120,9 @@ pub async fn authorize(State(s): State<AppState>, parts: Parts, body: axum::body
 /// `X-Forwarded-For` hop. None on a unix socket without a trusted header.
 pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
     if s.cfg.trust_forwarded_for {
-        if let Some(last) = parts.headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()).and_then(|v| v.rsplit(',').next()) {
+        // A proxy may append its own header line or extend the existing one: either way the closest proxy's entry is the
+        // last element of the last line. (The first line is whatever the client sent.)
+        if let Some(last) = parts.headers.get_all("x-forwarded-for").iter().next_back().and_then(|h| h.to_str().ok()).and_then(|v| v.rsplit(',').next()) {
             let ip = last.trim();
             if ip.parse::<std::net::IpAddr>().is_ok() {
                 return Some(ip.to_string());
@@ -120,6 +130,16 @@ pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
         }
     }
     parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string())
+}
+
+/// Do two addresses count as one source? IPv4 by address, IPv6 by /64 (a client typically owns a whole /64).
+pub fn same_source(a: &str, b: &str) -> bool {
+    use std::net::{IpAddr, Ipv6Addr};
+    let prefix = |ip: Ipv6Addr| ip.segments()[..4].to_vec();
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(IpAddr::V6(x)), Ok(IpAddr::V6(y))) => prefix(x) == prefix(y),
+        _ => a == b,
+    }
 }
 
 /// Where a person enters the code: the public URL if configured, else the host the request came to.
@@ -207,6 +227,13 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     // happen at most once even if two polls race; the token exists only in this response.
     let key_id = new_id();
     let token = generate_key();
+    // The per-person cap is checked again here (keys are minted now, not when approved, so approvals made in
+    // parallel must not add up to more than the cap) and the insert happens under the same lock.
+    let _gate = s.key_gate.lock().await;
+    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ?").bind(&grant.created_by).fetch_one(&s.db).await?;
+    if held >= super::api_keys::MAX_KEYS_PER_PERSON {
+        return Ok(oauth_error("access_denied", "the person who approved this holds too many API keys"));
+    }
     let mut tx = s.db.begin().await?;
     let marked = sqlx::query("UPDATE device_authorizations SET api_key_id = ? WHERE id = ? AND api_key_id IS NULL").bind(&key_id).bind(&row.id).execute(&mut *tx).await?.rows_affected();
     if marked == 0 {

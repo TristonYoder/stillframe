@@ -390,7 +390,8 @@ async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result
         memberships,
         node_id: None,
         monitor: false,
-        token_exp: claims["exp"].as_i64(),
+        // A NumericDate may be fractional (RFC 7519): floor it, so a socket still ends at the token's expiry.
+        token_exp: claims["exp"].as_i64().or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
     })
 }
 

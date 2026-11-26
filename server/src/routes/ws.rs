@@ -25,6 +25,13 @@ const MAX_USER_SOCKETS: usize = 20;
 /// Largest message or frame a socket may send. Status reports are a few hundred bytes; the default (16 MiB frames)
 /// would let any paired device push megabytes at the database and every viewer.
 const MAX_MESSAGE: usize = 64 * 1024;
+/// How long one write to a client may take. A client that stops reading must not hold its connection and task forever.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn send(sock: &mut WebSocket, m: Message) -> bool {
+    tokio::time::timeout(SEND_TIMEOUT, sock.send(m)).await.is_ok_and(|r| r.is_ok())
+}
+
 /// Outputs a node may report.
 const MAX_OUTPUTS: usize = 64;
 
@@ -70,7 +77,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         s.broadcast_screen(id, &json!({ "type": "screen_online", "screen_id": id })).await;
     }
     let hello = json!({ "type": "hello", "server_id": s.server_id }).to_string();
-    let mut alive = sock.send(Message::Text(hello.into())).await.is_ok();
+    let mut alive = send(&mut sock, Message::Text(hello.into())).await;
 
     let mut shutdown = s.shutdown.subscribe();
     let mut tick = interval_at(Instant::now() + Duration::from_secs(20), Duration::from_secs(20));
@@ -80,9 +87,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     while alive {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(Out::Msg(text)) => alive = sock.send(Message::Text(text.into())).await.is_ok(),
+                Some(Out::Msg(text)) => alive = send(&mut sock, Message::Text(text.into())).await,
                 Some(Out::Close) | None => {
-                    let _ = sock.send(Message::Close(None)).await;
+                    let _ = send(&mut sock, Message::Close(None)).await;
                     alive = false;
                 }
             },
@@ -146,9 +153,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok(),
+            _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await,
             _ = shutdown.changed() => {
-                let _ = sock.send(Message::Close(None)).await;
+                let _ = send(&mut sock, Message::Close(None)).await;
                 alive = false;
             }
         }
@@ -206,9 +213,12 @@ async fn touch_last_seen(s: &AppState, node_id: &str) {
 }
 
 async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
-    let (conn, mut rx) = s.hub.register_user(p.clone());
+    let Some((conn, mut rx)) = s.hub.try_register_user(p.clone(), MAX_USER_SOCKETS) else {
+        let _ = send(&mut sock, Message::Close(None)).await;
+        return;
+    };
     let hello = json!({ "type": "hello", "server_id": s.server_id }).to_string();
-    let mut alive = sock.send(Message::Text(hello.into())).await.is_ok();
+    let mut alive = send(&mut sock, Message::Text(hello.into())).await;
     let w = crate::reach::World::load(&s).await.unwrap_or_default();
     for node_id in s.hub.online_nodes() {
         if !alive {
@@ -230,7 +240,7 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             }
         }
         for m in msgs {
-            alive = alive && sock.send(Message::Text(m.to_string().into())).await.is_ok();
+            alive = alive && send(&mut sock, Message::Text(m.to_string().into())).await;
         }
     }
 
@@ -239,7 +249,7 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     while alive {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(Out::Msg(text)) => alive = sock.send(Message::Text(text.into())).await.is_ok(),
+                Some(Out::Msg(text)) => alive = send(&mut sock, Message::Text(text.into())).await,
                 Some(Out::Close) | None => alive = false,
             },
             msg = sock.recv() => match msg {
@@ -249,11 +259,11 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             // A key's socket ends when the key is revoked (also closed at once) or expires.
             // A key's socket ends when the key is revoked (also closed at once) or expires; a user's when the token
             // it was opened with expires. Reconnecting needs a fresh one, so removed access does not linger.
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok()
+            _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await
                 && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await)
                 && p.token_exp.is_none_or(|e| e > chrono::Utc::now().timestamp()),
             _ = shutdown.changed() => {
-                let _ = sock.send(Message::Close(None)).await;
+                let _ = send(&mut sock, Message::Close(None)).await;
                 alive = false;
             }
         }

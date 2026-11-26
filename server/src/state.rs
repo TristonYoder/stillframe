@@ -29,6 +29,10 @@ pub struct Inner {
     /// Responses by (method, status), for `/v1/metrics`. Labels stay coarse on purpose: no paths, no ids.
     pub requests: Mutex<HashMap<(String, u16), u64>>,
     pub started: std::time::Instant,
+    /// Serialises "count, then insert" for unauthenticated codes, so a burst cannot all pass the cap together.
+    pub code_gate: tokio::sync::Mutex<()>,
+    /// The same for API keys: the per-person cap is checked and the row inserted under this lock.
+    pub key_gate: tokio::sync::Mutex<()>,
     pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     pub statuses: Mutex<HashMap<String, ScreenStatus>>,
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
@@ -211,6 +215,8 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         claim_failures: Mutex::default(),
         requests: Mutex::default(),
         started: std::time::Instant::now(),
+        code_gate: tokio::sync::Mutex::new(()),
+        key_gate: tokio::sync::Mutex::new(()),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),
         shutdown,

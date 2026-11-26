@@ -140,6 +140,18 @@ impl Hub {
         (conn, rx)
     }
 
+    /// Registers a user socket unless the subject already holds `max` (count and insert under one lock).
+    pub fn try_register_user(&self, principal: Principal, max: usize) -> Option<(u64, mpsc::Receiver<Out>)> {
+        let mut users = self.users.lock();
+        if users.values().filter(|u| u.principal.subject == principal.subject).count() >= max {
+            return None;
+        }
+        let conn = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(QUEUE);
+        users.insert(conn, UserConn { principal, tx });
+        Some((conn, rx))
+    }
+
     pub fn unregister_user(&self, conn: u64) {
         self.users.lock().remove(&conn);
     }

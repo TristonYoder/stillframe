@@ -51,6 +51,7 @@ struct StartInput {
 /// The body is optional: an absent body (or `kind: "single"`) pairs a single-screen device such as an Apple TV.
 pub async fn start(State(s): State<AppState>, parts: axum::http::request::Parts, body: Bytes) -> ApiResult<(StatusCode, Json<Session>)> {
     let ip = super::device_auth::requester_ip(&s, &parts);
+    let _gate = s.code_gate.lock().await;
     let input: StartInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
         StartInput::default()
     } else {
@@ -72,7 +73,8 @@ pub async fn start(State(s): State<AppState>, parts: axum::http::request::Parts,
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many pairing codes are waiting, try again shortly"));
     }
     if let Some(ip) = &ip {
-        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE requester_ip = ? AND expires_at > ? AND node_id IS NULL").bind(ip).bind(now()).fetch_one(&s.db).await?;
+        let others: Vec<(String,)> = sqlx::query_as("SELECT requester_ip FROM pairings WHERE requester_ip IS NOT NULL AND expires_at > ? AND node_id IS NULL").bind(now()).fetch_all(&s.db).await?;
+        let mine = others.iter().filter(|(o,)| super::device_auth::same_source(o, ip)).count() as i64;
         if mine >= MAX_PENDING_PER_IP {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "this address has too many pairing codes waiting"));
         }
@@ -255,6 +257,8 @@ struct PairingRow {
     expires_at: String,
     node_id: Option<String>,
     screen_id: Option<String>,
+    /// Only set on rows written before tokens were minted at hand-over; delivered once and cleared.
+    device_token: Option<String>,
 }
 
 pub async fn poll(
@@ -263,7 +267,7 @@ pub async fn poll(
     ApiQuery(q): ApiQuery<PollQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: PairingRow =
-        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id FROM pairings WHERE id = ?")
+        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, device_token FROM pairings WHERE id = ?")
             .bind(&id)
             .fetch_optional(&s.db)
             .await?
@@ -290,6 +294,16 @@ pub async fn poll(
         if taken > 0 {
             sqlx::query("UPDATE pairings SET token_delivered = 1 WHERE id = ?").bind(&id).execute(&s.db).await?;
             v["device_token"] = serde_json::json!(token);
+        } else if let Some(old) = &row.device_token {
+            // A pairing made before this change still holds its token: hand it over once and clear it.
+            let cleared = sqlx::query("UPDATE pairings SET device_token = NULL, token_delivered = 1 WHERE id = ? AND device_token IS NOT NULL")
+                .bind(&id)
+                .execute(&s.db)
+                .await?
+                .rows_affected();
+            if cleared > 0 {
+                v["device_token"] = serde_json::json!(old);
+            }
         }
         return Ok(Json(v));
     }

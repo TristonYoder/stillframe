@@ -218,7 +218,8 @@ impl S3 {
             // requests forever or bounce them elsewhere.
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(900))
+                // Idle time, not total time: a large object may legitimately take long, a stalled peer may not.
+                .read_timeout(std::time::Duration::from_secs(120))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(ApiError::internal)?,

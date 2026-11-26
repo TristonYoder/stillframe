@@ -378,12 +378,24 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
     Ok(Json(json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens })))
 }
 
+/// Outputs (and so screens) one device may have.
+const MAX_OUTPUTS: usize = 64;
+
 pub async fn put_outputs(
     State(s): State<AppState>,
     p: Principal,
     ApiJson(outputs): ApiJson<Vec<Output>>,
 ) -> ApiResult<Json<crate::models::Node>> {
     let node_id = device_node(&p)?;
+    // A player is a device in a public place holding a long-lived token: what it reports is untrusted, stored, and
+    // sent to every viewer. Same limits as the socket path.
+    if outputs.len() > MAX_OUTPUTS {
+        return Err(ApiError::unprocessable("invalid_outputs", "too many outputs").because("too_many_outputs").with("max", MAX_OUTPUTS));
+    }
+    let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
+    if outputs.iter().any(|o| long(&o.key) || long(&o.name) || o.format.as_deref().is_some_and(long) || o.audio_device.as_deref().is_some_and(long)) {
+        return Err(ApiError::unprocessable("invalid_outputs", "an output field is too long").because("output_too_long").with("max", crate::models::MAX_DEVICE_TEXT));
+    }
     let mut keys = HashSet::new();
     for o in &outputs {
         if o.key.trim().is_empty() || o.name.trim().is_empty() {
@@ -427,6 +439,13 @@ pub async fn create_screen(
     let name = input.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
+    }
+    if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
+        return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+    }
+    let (owned,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screens WHERE node_id = ?").bind(&node_id).fetch_one(&s.db).await?;
+    if owned >= MAX_OUTPUTS as i64 {
+        return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", MAX_OUTPUTS));
     }
     let node = super::nodes::fetch_row(&s, &node_id).await.map_err(|_| ApiError::unauthorized())?;
     if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
