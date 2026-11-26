@@ -7,6 +7,7 @@ use axum::{extract::FromRequestParts, http::request::Parts};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -43,6 +44,44 @@ pub enum Kind {
 
 /// Every API key token starts with this, so it is never mistaken for a device token or a JWT.
 pub const KEY_PREFIX: &str = "ssk_";
+
+const KEY_BODY_LEN: usize = 48; // 24 random bytes, hex
+const KEY_CHECK_LEN: usize = 8; // 4 bytes of SHA-256 over prefix + body, hex
+
+/// A new key: `ssk_` + 192 random bits (hex) + an 8 hex checksum. The checksum lets a typo or a scanner's false
+/// positive be refused (and recognised by secret scanners) without a database lookup; it adds no secrecy.
+pub fn generate_key() -> String {
+    use rand::RngCore;
+    let mut raw = [0u8; KEY_BODY_LEN / 2];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let body = hex::encode(raw);
+    format!("{KEY_PREFIX}{body}{}", key_checksum(&body))
+}
+
+fn key_checksum(body: &str) -> String {
+    hex::encode(&sha2::Sha256::digest(format!("{KEY_PREFIX}{body}").as_bytes())[..KEY_CHECK_LEN / 2])
+}
+
+/// True when `token` has the key shape and its checksum matches.
+pub fn key_well_formed(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix(KEY_PREFIX) else { return false };
+    if rest.len() != KEY_BODY_LEN + KEY_CHECK_LEN || !rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return false;
+    }
+    let (body, check) = rest.split_at(KEY_BODY_LEN);
+    bool::from(key_checksum(body).as_bytes().ct_eq(check.as_bytes()))
+}
+
+/// Whether the key behind a socket still exists and hasn't expired.
+pub async fn key_still_valid(state: &AppState, subject: &str) -> bool {
+    let Some(id) = subject.strip_prefix("apikey:") else { return true };
+    let row: Result<Option<(Option<String>,)>, _> = sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = ?").bind(id).fetch_optional(&state.db).await;
+    match row {
+        Ok(Some((exp,))) => exp.is_none_or(|e| e.as_str() > now().as_str()),
+        Ok(None) => false,
+        Err(_) => true, // a failed read must not drop a live socket
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Principal {
@@ -177,6 +216,9 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
 
     let hash = sha256_hex(token.as_bytes());
     if token.starts_with(KEY_PREFIX) {
+        if !key_well_formed(token) {
+            return Err(ApiError::unauthorized());
+        }
         return key_principal(state, &hash).await;
     }
     let cached = state.devices.lock().get(&hash).cloned();

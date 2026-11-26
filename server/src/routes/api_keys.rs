@@ -1,22 +1,36 @@
 //! API keys for control surfaces. A key is minted by a signed-in person, directly or by claiming a code that
-//! the surface displayed (like pairing a device). It never exceeds what its creator held when it was minted.
+//! the surface displayed (RFC 8628, see `device_auth`). It never exceeds what its creator held when it was minted.
+
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as Days, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
 
 use crate::{
-    auth::{Kind, Principal, Role, KEY_PREFIX},
+    audit,
+    auth::{generate_key, Kind, Principal, Role},
     error::{ApiError, ApiJson, ApiResult},
     state::AppState,
-    util::{new_id, now, random_token, sha256_hex},
+    util::{new_id, now, sha256_hex},
 };
+
+/// A key lasts a year unless told otherwise; only server admins may mint one that never expires, and others
+/// may not ask for more than two years.
+const DEFAULT_LIFETIME_DAYS: i64 = 365;
+const MAX_LIFETIME_DAYS: i64 = 730;
+
+/// Failed claims allowed per person per window, and across everyone.
+const CLAIM_WINDOW: Duration = Duration::from_secs(15 * 60);
+const CLAIM_MAX_PER_PERSON: u32 = 8;
+const CLAIM_MAX_TOTAL: u32 = 60;
+const GLOBAL_KEY: &str = "*";
 
 #[derive(Deserialize)]
 pub struct KeyInput {
@@ -25,7 +39,11 @@ pub struct KeyInput {
     role: Option<Role>,
     /// Teams the key acts for. Absent: every team the creator holds the role in (all teams for a server admin).
     team_ids: Option<Vec<String>>,
+    /// Default: one year from now.
     expires_at: Option<DateTime<Utc>>,
+    /// No expiry. Server admins only.
+    #[serde(default)]
+    never: bool,
 }
 
 #[derive(Serialize, FromRow, Clone)]
@@ -70,16 +88,37 @@ fn role_name(r: Role) -> &'static str {
     }
 }
 
+fn iso(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// The expiry to store: the requested one within the caller's limits, or the default.
+fn expiry_for(p: &Principal, expires_at: Option<DateTime<Utc>>, never: bool) -> ApiResult<Option<String>> {
+    if never {
+        if !p.server_admin {
+            return Err(ApiError::forbidden());
+        }
+        return Ok(None);
+    }
+    let now = Utc::now();
+    match expires_at {
+        None => Ok(Some(iso(now + Days::days(DEFAULT_LIFETIME_DAYS)))),
+        Some(e) if e <= now => Err(ApiError::unprocessable("invalid_expiry", "expires_at must be in the future").because("in_the_past")),
+        Some(e) if !p.server_admin && e > now + Days::days(MAX_LIFETIME_DAYS) => {
+            Err(ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away").because("too_far").with("max_days", MAX_LIFETIME_DAYS))
+        }
+        Some(e) => Ok(Some(iso(e))),
+    }
+}
+
 /// Validates the request against what `p` holds and inserts the key. Returns the key and its token (shown once).
-async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKey, String)> {
+async fn mint(s: &AppState, p: &Principal, input: &KeyInput, via: &str) -> ApiResult<(ApiKey, String)> {
     require_person(p)?;
     let name = input.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
-    if input.expires_at.is_some_and(|e| e <= Utc::now()) {
-        return Err(ApiError::unprocessable("invalid_expiry", "expires_at must be in the future"));
-    }
+    let expires_at = expiry_for(p, input.expires_at, input.never)?;
     let role = input.role.unwrap_or(Role::Editor);
     let all_teams: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams ORDER BY id").fetch_all(&s.db).await?;
     let known = |id: &str| all_teams.iter().any(|(t,)| t == id);
@@ -111,7 +150,7 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
         return Err(ApiError::unprocessable("no_teams", format!("you hold no team with the {} role", role_name(role))));
     }
     let id = new_id();
-    let token = format!("{KEY_PREFIX}{}", random_token(32));
+    let token = generate_key();
     sqlx::query(
         "INSERT INTO api_keys (id, name, token_hash, role, team_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -123,9 +162,10 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     .bind(&p.subject)
     .bind(&p.display_name)
     .bind(now())
-    .bind(input.expires_at.map(|e| e.to_rfc3339_opts(SecondsFormat::Millis, true)))
+    .bind(&expires_at)
     .execute(&s.db)
     .await?;
+    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": name, "role": role_name(role), "team_ids": team_ids, "expires_at": expires_at, "via": via })).await;
     Ok((fetch(s, &id).await?, token))
 }
 
@@ -135,7 +175,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<ApiKey> {
 }
 
 pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<KeyInput>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let (key, token) = mint(&s, &p, &input).await?;
+    let (key, token) = mint(&s, &p, &input, "direct").await?;
     Ok((StatusCode::CREATED, Json(json!({ "key": key, "token": token }))))
 }
 
@@ -153,46 +193,146 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
 
-/// A server admin revokes any key; others revoke their own. Takes effect on the key's next request.
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    require_person(&p)?;
-    let key = fetch(&s, &id).await?;
+/// A key the caller may manage: a server admin's any, otherwise their own (404 for the rest).
+async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> {
+    require_person(p)?;
+    let key = fetch(s, id).await?;
     if !p.server_admin && key.created_by != p.subject {
         return Err(ApiError::not_found());
     }
+    Ok(key)
+}
+
+/// Revokes a key. Its open sockets close at once and its next request is refused.
+pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    let key = manageable(&s, &p, &id).await?;
     sqlx::query("DELETE FROM api_keys WHERE id = ?").bind(&id).execute(&s.db).await?;
+    s.hub.close_subject(&format!("apikey:{id}"));
+    s.touched.lock().remove(&format!("apikey:{id}"));
+    audit::record(&s, Some(&p), "api_key.revoked", Some(&id), json!({ "name": key.name, "created_by": key.created_by })).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+pub struct RenewInput {
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    never: bool,
+}
+
+/// Sets a new expiry (default: a year from now) without changing the token.
+pub async fn renew(State(s): State<AppState>, p: Principal, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<ApiKey>> {
+    let input: RenewInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RenewInput::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
+    };
+    let key = manageable(&s, &p, &id).await?;
+    let expires_at = expiry_for(&p, input.expires_at, input.never)?;
+    sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?").bind(&expires_at).bind(&id).execute(&s.db).await?;
+    audit::record(&s, Some(&p), "api_key.renewed", Some(&id), json!({ "name": key.name, "was": key.expires_at, "expires_at": expires_at })).await;
+    Ok(Json(fetch(&s, &id).await?))
 }
 
 #[derive(Deserialize)]
 pub struct ClaimInput {
-    code: String,
+    /// What the surface displays (`user_code` of RFC 8628). Case, dashes and spaces don't matter.
+    user_code: String,
     #[serde(flatten)]
     key: KeyInput,
 }
 
-/// Claims the code a control surface is displaying. The surface collects the key by polling `/v1/pairing/{id}`.
+pub fn normalize_code(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Counts a failed claim and refuses further attempts once the limits are hit.
+fn note_failure(s: &AppState, person: &str) {
+    let mut map = s.claim_failures.lock();
+    for key in [person, GLOBAL_KEY] {
+        let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
+        if e.1.elapsed() > CLAIM_WINDOW {
+            *e = (0, Instant::now());
+        }
+        e.0 += 1;
+    }
+}
+
+fn check_not_locked(s: &AppState, person: &str) -> ApiResult<()> {
+    let map = s.claim_failures.lock();
+    for (key, max) in [(person, CLAIM_MAX_PER_PERSON), (GLOBAL_KEY, CLAIM_MAX_TOTAL)] {
+        if let Some((n, since)) = map.get(key) {
+            if since.elapsed() <= CLAIM_WINDOW && *n >= max {
+                let wait = CLAIM_WINDOW.saturating_sub(since.elapsed()).as_secs() + 1;
+                return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Claims the code a control surface is displaying. The surface collects the key by polling the token endpoint
+/// with its `device_code`; the claimer never sees the token.
 pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ClaimInput>) -> ApiResult<(StatusCode, Json<Value>)> {
     require_person(&p)?;
-    let code = input.code.trim().to_uppercase();
-    let pairing: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM pairings WHERE code = ? AND kind = 'control' AND expires_at > ? AND api_key_id IS NULL ORDER BY created_at DESC LIMIT 1",
+    check_not_locked(&s, &p.subject)?;
+    let code = normalize_code(&input.user_code);
+    let pending: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM device_authorizations WHERE user_code = ? AND expires_at > ? AND api_key_id IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
     .bind(now())
     .fetch_optional(&s.db)
     .await?;
-    let (pairing_id,) = pairing.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"))?;
-    let (key, token) = mint(&s, &p, &input.key).await?;
-    let res = sqlx::query("UPDATE pairings SET api_key_id = ?, api_key_token = ? WHERE id = ? AND api_key_id IS NULL")
+    let Some((auth_id,)) = pending else {
+        note_failure(&s, &p.subject);
+        audit::record(&s, Some(&p), "api_key.claim_failed", None, json!({ "reason": "unknown_or_expired_code" })).await;
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
+    };
+    let (key, token) = mint(&s, &p, &input.key, "claim").await?;
+    let res = sqlx::query("UPDATE device_authorizations SET api_key_id = ?, api_key_token = ? WHERE id = ? AND api_key_id IS NULL")
         .bind(&key.id)
         .bind(&token)
-        .bind(&pairing_id)
+        .bind(&auth_id)
         .execute(&s.db)
         .await?;
     if res.rows_affected() == 0 {
         sqlx::query("DELETE FROM api_keys WHERE id = ?").bind(&key.id).execute(&s.db).await?;
         return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
     }
+    s.claim_failures.lock().remove(&p.subject);
     Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    limit: Option<i64>,
+    action: Option<String>,
+}
+
+/// Server admins read the audit log, newest first.
+pub async fn audit_log(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<AuditQuery>) -> ApiResult<Json<Vec<Value>>> {
+    p.require_admin()?;
+    #[derive(FromRow)]
+    struct Row {
+        id: String,
+        at: String,
+        actor: Option<String>,
+        actor_name: Option<String>,
+        action: String,
+        target: Option<String>,
+        detail: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, at, actor, actor_name, action, target, detail FROM audit_log WHERE (?1 IS NULL OR action = ?1) ORDER BY at DESC, rowid DESC LIMIT ?2",
+    )
+    .bind(&q.action)
+    .bind(q.limit.unwrap_or(100).clamp(1, 1000))
+    .fetch_all(&s.db)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| json!({ "id": r.id, "at": r.at, "actor": r.actor, "actor_name": r.actor_name, "action": r.action, "target": r.target, "detail": serde_json::from_str::<Value>(&r.detail).unwrap_or_else(|_| json!({})) }))
+            .collect(),
+    ))
 }

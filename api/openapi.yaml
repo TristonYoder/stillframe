@@ -1884,7 +1884,9 @@ paths:
         (default: every team the caller holds that role in; a server admin's default follows every team,
         including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
         and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
-        `role: admin`. A key cannot mint keys. The token is returned once.
+        `role: admin`. A key cannot mint keys. The token (`ssk_` + 48 hex + 8 hex checksum) is returned once and
+        only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
+        in the audit log.
       requestBody:
         required: true
         content:
@@ -1912,10 +1914,11 @@ paths:
       operationId: claimApiKey
       tags: [api-keys]
       description: |
-        Claims the code a control surface is displaying (`POST /v1/pairing` with `kind: control`). The body is
-        `createApiKey`'s plus `code`, with the same limits. The surface collects the key by polling
-        `/v1/pairing/{pairingId}` (once); the claimer never sees the token. 404 `pairing_not_found` for an
-        unknown, expired, already-claimed or non-control code.
+        Claims the `user_code` a control surface is displaying (see `startDeviceAuthorization`). Case, dashes and
+        spaces don't matter. The body is `createApiKey`'s plus `user_code`, with the same limits. The surface
+        collects the key by polling `pollDeviceToken` (once); the claimer never sees the token. 404
+        `pairing_not_found` for an unknown, expired or already-claimed code. Wrong codes are counted: 8 per person
+        per 15 minutes (60 in total) and further claims get 429 `too_many_attempts` with `params.retry_after_secs`.
       requestBody:
         required: true
         content:
@@ -1924,9 +1927,9 @@ paths:
               allOf:
                 - { $ref: '#/components/schemas/ApiKeyInput' }
                 - type: object
-                  required: [code]
+                  required: [user_code]
                   properties:
-                    code: { type: string }
+                    user_code: { type: string, description: 'As displayed, e.g. BCDF-GHJK' }
       responses:
         '201':
           description: The key (without its token)
@@ -1957,6 +1960,140 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/api-keys/{keyId}/renew:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: renewApiKey
+      tags: [api-keys]
+      description: |
+        Sets a new expiry (default a year from now; same limits as `createApiKey`) without changing the token.
+        Server admins renew any key, others their own (404 otherwise). Works on expired keys. Audited.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expires_at: { type: string, format: date-time }
+                never: { type: boolean, default: false }
+      responses:
+        '200':
+          description: The key
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiKey' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/audit-log:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listAuditLog
+      tags: [api-keys]
+      description: |
+        Server admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
+        `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`. Tokens are never recorded.
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: action, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: Events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, at, action, detail]
+                  properties:
+                    id: { type: string, format: uuid }
+                    at: { type: string, format: date-time }
+                    actor: { type: [string, 'null'] }
+                    actor_name: { type: [string, 'null'] }
+                    action: { type: string }
+                    target: { type: [string, 'null'] }
+                    detail: { type: object }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/auth/device_authorization:
+    post:
+      operationId: startDeviceAuthorization
+      tags: [api-keys]
+      security: []
+      description: |
+        OAuth 2.0 Device Authorization Grant (RFC 8628 section 3.1) for control surfaces. The surface shows
+        `user_code` to a person, who enters it where `verification_uri` says (Studio, API keys; it calls
+        `claimApiKey`), while the surface polls `pollDeviceToken` with `device_code`. The request body
+        (`client_id`, `scope`) is ignored. Codes last 10 minutes; `user_code` is 8 letters without vowels,
+        shown as XXXX-XXXX. At most 200 are pending at once (429). The response is not cacheable.
+      responses:
+        '200':
+          description: The codes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_code, user_code, verification_uri, expires_in, interval]
+                properties:
+                  device_code: { type: string }
+                  user_code: { type: string }
+                  verification_uri: { type: string }
+                  expires_in: { type: integer }
+                  interval: { type: integer, description: Seconds between polls }
+
+  /v1/auth/token:
+    post:
+      operationId: pollDeviceToken
+      tags: [api-keys]
+      security: []
+      description: |
+        RFC 8628 section 3.4. Form-encoded `grant_type=urn:ietf:params:oauth:grant-type:device_code` and
+        `device_code`. 200 returns the API key once as `access_token` (token type Bearer). Otherwise 400 with the
+        RFC's `error`: `authorization_pending` (keep polling), `slow_down` (polled inside `interval`; add 5 s),
+        `expired_token` (ask for a new code), `invalid_grant` (unknown, or the key was already collected),
+        `unsupported_grant_type`, `invalid_request`. Errors here use `error` and `error_description`, not `Error`.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, device_code]
+              properties:
+                grant_type: { type: string, enum: ['urn:ietf:params:oauth:grant-type:device_code'] }
+                device_code: { type: string }
+      responses:
+        '200':
+          description: The key, once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [Bearer] }
+                  key_id: { type: string, format: uuid }
+        '400':
+          description: An RFC 6749 error
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string }
+                  error_description: { type: string }
+
   /v1/pairing:
     post:
       operationId: startPairing
@@ -1967,8 +2104,7 @@ paths:
         `kind: single` pairs a single-screen device (claiming creates the node and one screen);
         `kind: node` pairs a multi-output node (claiming creates only the node). With `kind: node`,
         `mode` (player, controller or stage; default player) is the device's mode; `mode` with
-        `kind: single` other than player is 400. `kind: control` is a control surface asking for an API
-        key; it is claimed with `claimApiKey`, not `claimPairing` (`mode` is 400).
+        `kind: single` other than player is 400.
       requestBody:
         required: false
         content:
@@ -2026,9 +2162,7 @@ paths:
       operationId: pollPairing
       tags: [pairing]
       security: []
-      description: |
-        Device or control surface polls (~2 s). `device_token` (or, for `kind: control`, `api_key`) is returned
-        once, on the first poll after claim.
+      description: Device polls (~2 s). `device_token` is returned once, on the first poll after claim.
       responses:
         '200':
           description: Status
@@ -3940,7 +4074,8 @@ components:
         team_ids:
           type: array
           items: { type: string, format: uuid }
-        expires_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: 'Default one year from now. Others may not ask for more than two years (422 `invalid_expiry`, reason `too_far`)' }
+        never: { type: boolean, default: false, description: No expiry. Server admins only (403 otherwise) }
 
     ApiKey:
       type: object
@@ -3961,8 +4096,8 @@ components:
 
     PairingKind:
       type: string
-      enum: [single, node, control]
-      description: single (default) claims a node plus its one screen; node claims just a multi-output node; control hands an API key to a control surface
+      enum: [single, node]
+      description: single (default) claims a node plus its one screen; node claims just a multi-output node
 
     PairingStartInput:
       type: object
@@ -4004,8 +4139,6 @@ components:
         node_id: { type: string, format: uuid }
         screen_id: { type: string, format: uuid, description: Only for single pairings }
         device_token: { type: string, description: Returned once }
-        key_id: { type: string, format: uuid, description: Control pairings only }
-        api_key: { type: string, description: Control pairings only. The key, returned once }
 
     ManifestAsset:
       type: object

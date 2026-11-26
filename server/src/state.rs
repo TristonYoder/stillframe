@@ -25,6 +25,8 @@ pub struct Inner {
     pub oidc: Option<Oidc>,
     pub devices: Mutex<HashMap<String, DeviceInfo>>,
     pub touched: Mutex<HashMap<String, std::time::Instant>>,
+    /// Failed API-key claims per person: (count, window start). Slows down guessing of codes.
+    pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     pub statuses: Mutex<HashMap<String, ScreenStatus>>,
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
     pub shutdown: watch::Sender<bool>,
@@ -202,6 +204,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         oidc,
         devices: Mutex::default(),
         touched: Mutex::default(),
+        claim_failures: Mutex::default(),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),
         shutdown,

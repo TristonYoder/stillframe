@@ -1,5 +1,6 @@
 mod api_keys;
 mod blobs;
+mod device_auth;
 mod device;
 mod floor_plans;
 mod folders;
@@ -99,6 +100,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/floor-plans/{id}", put(floor_plans::update).delete(floor_plans::delete))
         .route("/v1/api-keys", get(api_keys::list).post(api_keys::create))
         .route("/v1/api-keys/claim", post(api_keys::claim))
+        .route("/v1/api-keys/{id}/renew", post(api_keys::renew))
+        .route("/v1/audit-log", get(api_keys::audit_log))
+        .route("/v1/auth/device_authorization", post(device_auth::authorize))
+        .route("/v1/auth/token", post(device_auth::token))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))

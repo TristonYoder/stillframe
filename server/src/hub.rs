@@ -107,6 +107,15 @@ impl Hub {
         self.users.lock().remove(&conn);
     }
 
+    /// Closes every socket of one subject (a revoked API key).
+    pub fn close_subject(&self, subject: &str) {
+        for u in self.users.lock().values() {
+            if u.principal.subject == subject {
+                let _ = u.tx.send(Out::Close);
+            }
+        }
+    }
+
     fn broadcast_where(&self, msg: &Value, to: impl Fn(&Principal) -> bool) {
         let text = msg.to_string();
         for u in self.users.lock().values() {

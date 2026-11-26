@@ -231,7 +231,8 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok(),
+            // A key's socket ends when the key is revoked (also closed at once) or expires.
+            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok() && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await),
             _ = shutdown.changed() => {
                 let _ = sock.send(Message::Close(None)).await;
                 alive = false;

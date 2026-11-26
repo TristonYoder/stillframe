@@ -2554,43 +2554,75 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+const DEVICE_GRANT: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code";
+
+async fn device_start(app: &App) -> Value {
+    let r = app.send("POST", "/v1/auth/device_authorization", None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
+    r.json()
+}
+
+/// One poll of the token endpoint. Clears the throttle first so tests need not sleep.
+async fn device_poll(app: &App, device_code: &str, unthrottled: bool) -> Resp {
+    if unthrottled {
+        sqlx::query("UPDATE device_authorizations SET last_polled_at = NULL").execute(&app.state.db).await.unwrap();
+    }
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    app.send("POST", "/v1/auth/token", None, &form, Body::from(format!("{DEVICE_GRANT}&device_code={device_code}")), false).await
+}
+
 #[tokio::test]
-async fn api_keys_and_control_pairing() {
+async fn api_keys_and_device_code_claim() {
     let o = org().await;
     let app = &o.app;
     let (s_front, _) = pair_tagged(app, "Front", json!([o.front])).await;
     let (s_back, _) = pair_tagged(app, "Back", json!([o.back])).await;
 
-    // A surface asks for a code. Device claiming refuses control codes, and the key claim refuses device codes.
-    let start = app.send("POST", "/v1/pairing", None, &[], Body::from(json!({ "kind": "control" }).to_string()), true).await;
-    assert_eq!(start.status, StatusCode::CREATED, "{:?}", start.body);
-    let start = start.json();
-    let poll = format!("/v1/pairing/{}?secret={}", start["pairing_id"].as_str().unwrap(), start["secret"].as_str().unwrap());
-    assert_eq!(app.send("GET", &poll, None, &[], Body::empty(), false).await.json()["status"], "pending");
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": start["code"], "name": "X" }))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let dev = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "code": dev["code"], "name": "X" }))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "code": "ZZZZZZ", "name": "X" }))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // RFC 8628: the surface asks for a code and polls with the device code.
+    let start = device_start(app).await;
+    let user_code = start["user_code"].as_str().unwrap().to_string();
+    let device_code = start["device_code"].as_str().unwrap().to_string();
+    assert_eq!(user_code.len(), 9, "XXXX-XXXX: {user_code}");
+    assert!(user_code.chars().all(|c| c == '-' || "BCDFGHJKLMNPQRSTVWXZ".contains(c)));
+    assert_eq!((start["expires_in"].as_i64(), start["interval"].as_i64()), (Some(600), Some(5)));
+    assert!(start["verification_uri"].as_str().unwrap().starts_with("http"));
 
-    // A lobby editor claims it. The key is theirs to hand over once, and covers only their team.
-    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "code": start["code"], "name": "Stream Deck" }))).await;
+    let r = device_poll(app, &device_code, true).await;
+    assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::BAD_REQUEST, Some("authorization_pending")));
+    let r = device_poll(app, &device_code, false).await;
+    assert_eq!(r.json()["error"], "slow_down", "polling inside the interval is told to slow down");
+    let interval: i64 = sqlx::query_scalar("SELECT interval_secs FROM device_authorizations").fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(interval, 10, "and the interval grows by five seconds");
+    assert_eq!(device_poll(app, "nonsense", true).await.json()["error"], "invalid_grant");
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let r = app.send("POST", "/v1/auth/token", None, &form, Body::from("grant_type=password&device_code=x"), false).await;
+    assert_eq!(r.json()["error"], "unsupported_grant_type");
+
+    // A wrong code is refused (and counted); a lobby editor claims the right one, any case, dash optional.
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "BBBB-BBBB", "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let typed = user_code.replace('-', " ").to_lowercase();
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": typed, "name": "Stream Deck" }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(r.json()["key"]["team_ids"], json!([o.lobby]));
     assert_eq!(r.json()["key"]["role"], "editor");
-    assert!(r.json().get("token").is_none(), "the editor never sees the token, the surface does");
+    assert!(r.json().get("token").is_none(), "the claimer never sees the token");
     let key_id = r.json()["key"]["id"].as_str().unwrap().to_string();
-    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "code": start["code"], "name": "Again" }))).await;
+    let exp = chrono::DateTime::parse_from_rfc3339(r.json()["key"]["expires_at"].as_str().unwrap()).unwrap();
+    let days = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days();
+    assert!((363..=365).contains(&days), "a key lasts a year by default, got {days} days");
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": user_code, "name": "Again" }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is claimed once");
-    let got = app.send("GET", &poll, None, &[], Body::empty(), false).await.json();
-    assert_eq!(got["status"], "claimed");
-    let key = got["api_key"].as_str().unwrap().to_string();
-    assert!(key.starts_with("ssk_"));
-    let again = app.send("GET", &poll, None, &[], Body::empty(), false).await.json();
-    assert_eq!(again["status"], "claimed");
-    assert!(again.get("api_key").is_none(), "delivered once");
+
+    // The surface collects the key once, with no-store headers, in RFC 6749 shape.
+    let r = device_poll(app, &device_code, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
+    assert_eq!(r.json()["token_type"], "Bearer");
+    let key = r.json()["access_token"].as_str().unwrap().to_string();
+    assert!(screen_server::auth::key_well_formed(&key) && key.len() == 60 && key.starts_with("ssk_"));
+    assert_eq!(device_poll(app, &device_code, true).await.json()["error"], "invalid_grant", "delivered once");
 
     // The key acts as an editor of the lobby team, and nothing else.
     let me = app.call_as(&key, "GET", "/v1/me", None).await.json();
@@ -2602,30 +2634,33 @@ async fn api_keys_and_control_pairing() {
     let r = app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/override"), Some(json!({ "playlist_id": null }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let r = app.call_as(&key, "POST", "/v1/screens/commands", Some(json!({ "all": true, "command": { "name": "next" } }))).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["offline"], json!([s_front]));
     assert_eq!(app.call_as(&key, "POST", "/v1/teams", Some(json!({ "name": "Nope" }))).await.status, StatusCode::FORBIDDEN);
     assert_eq!(app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/tags"), Some(json!({ "tag_ids": [] }))).await.status, StatusCode::FORBIDDEN);
 
-    // A key can't mint, list or revoke keys, or change the user profile.
+    // A key can't mint, list, renew or revoke keys, read the audit log, or change the profile.
     assert_eq!(app.call_as(&key, "POST", "/v1/api-keys", Some(json!({ "name": "Child" }))).await.status, StatusCode::FORBIDDEN);
     assert_eq!(app.call_as(&key, "GET", "/v1/api-keys", None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "POST", &format!("/v1/api-keys/{key_id}/renew"), None).await.status, StatusCode::FORBIDDEN);
     assert_eq!(app.call_as(&key, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "GET", "/v1/audit-log", None).await.status, StatusCode::FORBIDDEN);
     assert_eq!(app.call_as(&key, "PATCH", "/v1/me", Some(json!({ "timezone": "UTC" }))).await.status, StatusCode::FORBIDDEN);
 
     // Minting is capped by what the creator holds.
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Admin key", "role": "admin" }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Forever", "never": true }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only server admins mint keys that never expire");
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Kitchen", "team_ids": [o.kitchen] }))).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json()["code"], "team_not_held");
     let r = app.call_as(&o.lv, "POST", "/v1/api-keys", Some(json!({ "name": "Editor key" }))).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "a viewer holds no team as editor");
-    assert_eq!(r.json()["code"], "no_teams");
+    assert_eq!(r.json()["code"], "no_teams", "a viewer holds no team as editor");
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Late", "expires_at": "2001-01-01T00:00:00Z" }))).await;
-    assert_eq!(r.json()["code"], "invalid_expiry");
-    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": " " }))).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!((r.json()["code"].as_str(), r.json()["reason"].as_str()), (Some("invalid_expiry"), Some("in_the_past")));
+    let far = (chrono::Utc::now() + chrono::Duration::days(1000)).to_rfc3339();
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Far", "expires_at": far }))).await;
+    assert_eq!((r.json()["code"].as_str(), r.json()["reason"].as_str()), (Some("invalid_expiry"), Some("too_far")));
+    assert_eq!(app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": " " }))).await.status, StatusCode::BAD_REQUEST);
 
     // A viewer key sees but doesn't operate.
     let r = app.call_as(&o.lv, "POST", "/v1/api-keys", Some(json!({ "name": "Display", "role": "viewer" }))).await;
@@ -2635,32 +2670,48 @@ async fn api_keys_and_control_pairing() {
     let r = app.call_as(&viewer, "PUT", &format!("/v1/screens/{s_front}/override"), Some(json!({ "playlist_id": null }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // An expiring key stops working.
+    // Malformed and wrong keys never reach the database: a flipped checksum character is refused.
+    let mut bad = key.clone();
+    let last = bad.pop().unwrap();
+    bad.push(if last == '0' { '1' } else { '0' });
+    assert!(!screen_server::auth::key_well_formed(&bad));
+    assert_eq!(app.call_as(&bad, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.call_as("ssk_nonsense", "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    let unknown = screen_server::auth::generate_key();
+    assert_eq!(app.call_as(&unknown, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+
+    // Expiry: an expired key stops working, and renewing it brings it back with the same token.
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Short", "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339() }))).await;
-    assert_eq!(r.status, StatusCode::CREATED);
     let short_id = r.json()["key"]["id"].as_str().unwrap().to_string();
     let short = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::OK);
-    sqlx_expire(&app.state, &short_id).await;
+    sqlx::query("UPDATE api_keys SET expires_at = '2001-01-01T00:00:00.000Z' WHERE id = ?").bind(&short_id).execute(&app.state.db).await.unwrap();
     assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.call_as(&o.ke, "POST", &format!("/v1/api-keys/{short_id}/renew"), None).await.status, StatusCode::NOT_FOUND, "someone else's key");
+    let r = app.call_as(&o.le, "POST", &format!("/v1/api-keys/{short_id}/renew"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::OK);
 
-    // Listing: people see their own keys, admins see all, and the hash and token never appear.
+    // Listing: people see their own keys, admins see all, and no token or hash ever appears.
     let mine = app.call_as(&o.le, "GET", "/v1/api-keys", None).await.json();
     assert_eq!(mine.as_array().unwrap().len(), 2);
     assert!(mine.as_array().unwrap().iter().all(|k| k["created_by"] == "u-lobby" && k.get("token").is_none() && k.get("token_hash").is_none()));
-    assert!(mine[0]["last_used_at"].is_string() || mine.as_array().unwrap().iter().any(|k| k["last_used_at"].is_string()));
+    assert!(mine.as_array().unwrap().iter().any(|k| k["last_used_at"].is_string()));
     assert_eq!(app.call("GET", "/v1/api-keys", None).await.json().as_array().unwrap().len(), 3);
 
-    // Revoking: not someone else's key, but your own, or any as admin.
+    // Revoking closes the key's open sockets at once, and the next request is refused.
+    let principal = screen_server::auth::authenticate(&app.state, &key).await.unwrap();
+    let (_conn, mut rx) = app.state.hub.register_user(principal);
     assert_eq!(app.call_as(&o.ke, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NOT_FOUND);
     assert_eq!(app.call_as(&o.le, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NO_CONTENT);
+    assert!(matches!(rx.recv().await, Some(Out::Close)), "the live socket is told to close");
     assert_eq!(app.call_as(&key, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(app.call("DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NOT_FOUND);
 
-    // An admin's keys: editor on every team (including later ones), or full server admin.
-    let r = app.call("POST", "/v1/api-keys", Some(json!({ "name": "Ops" }))).await;
+    // An admin's keys: editor on every team (including later ones), never-expiring, or full server admin.
+    let r = app.call("POST", "/v1/api-keys", Some(json!({ "name": "Ops", "never": true }))).await;
     assert_eq!(r.status, StatusCode::CREATED);
-    assert!(r.json()["key"]["team_ids"].is_null());
+    assert!(r.json()["key"]["team_ids"].is_null() && r.json()["key"]["expires_at"].is_null());
     let ops = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(ids(&app.call_as(&ops, "GET", "/v1/screens", None).await.json()).len(), 2);
     assert_eq!(app.call_as(&ops, "POST", "/v1/teams", Some(json!({ "name": "Late team" }))).await.status, StatusCode::FORBIDDEN, "an editor key is not a server admin");
@@ -2669,10 +2720,53 @@ async fn api_keys_and_control_pairing() {
     assert_eq!(app.call_as(&root, "POST", "/v1/teams", Some(json!({ "name": "Made by key" }))).await.status, StatusCode::CREATED);
     assert_eq!(app.call_as(&root, "GET", "/v1/me", None).await.json()["server_admin"], true);
 
-    // Garbage with the key prefix is just unauthorized.
-    assert_eq!(app.call_as("ssk_nonsense", "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    // The audit log records the lifecycle for server admins only.
+    assert_eq!(app.call_as(&o.le, "GET", "/v1/audit-log", None).await.status, StatusCode::FORBIDDEN);
+    let log = app.call("GET", "/v1/audit-log?limit=500", None).await.json();
+    let actions: Vec<&str> = log.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for a in ["api_key.created", "api_key.revoked", "api_key.renewed", "api_key.claim_failed"] {
+        assert!(actions.contains(&a), "missing {a} in {actions:?}");
+    }
+    let created = log.as_array().unwrap().iter().find(|e| e["action"] == "api_key.created" && e["detail"]["via"] == "claim").unwrap();
+    assert_eq!(created["actor"], "u-lobby");
+    assert_eq!(created["target"], key_id.as_str());
+    assert!(!serde_json::to_string(&log).unwrap().contains(&key), "the token is never logged");
+    assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.revoked", None).await.json().as_array().unwrap().len(), 1);
 }
 
-async fn sqlx_expire(state: &AppState, id: &str) {
-    sqlx::query("UPDATE api_keys SET expires_at = '2001-01-01T00:00:00.000Z' WHERE id = ?").bind(id).execute(&state.db).await.unwrap();
+#[tokio::test]
+async fn claim_guessing_is_limited() {
+    let o = org().await;
+    let app = &o.app;
+    let start = device_start(app).await;
+    // Eight wrong codes in a row lock that person out for a while, even for the right code.
+    for _ in 0..8 {
+        let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" }))).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "too_many_attempts");
+    assert!(r.json()["params"]["retry_after_secs"].as_u64().unwrap() > 0);
+    // Someone else is unaffected, and a success clears their own count.
+    let r = app.call_as(&o.ke, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "Kitchen deck" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let log = app.call("GET", "/v1/audit-log?action=api_key.claim_failed", None).await.json();
+    assert_eq!(log.as_array().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn device_codes_expire_and_pending_requests_are_capped() {
+    let app = App::new().await;
+    let start = device_start(&app).await;
+    let device_code = start["device_code"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE device_authorizations SET expires_at = '2001-01-01T00:00:00.000Z'").execute(&app.state.db).await.unwrap();
+    assert_eq!(device_poll(&app, &device_code, true).await.json()["error"], "expired_token");
+    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "an expired code can't be claimed");
+    for _ in 0..200 {
+        device_start(&app).await;
+    }
+    let r = app.send("POST", "/v1/auth/device_authorization", None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "unauthenticated requests can't fill the table");
 }
