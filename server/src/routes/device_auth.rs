@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    audit,
+    auth::generate_key,
     error::{ApiError, ApiResult},
     state::AppState,
     util::{new_id, now, random_token, sha256_hex},
@@ -28,9 +30,19 @@ const INTERVAL_SECS: i64 = 5;
 const MAX_PENDING: i64 = 200;
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
-/// `POST /v1/auth/device_authorization` (no auth). RFC 8628 §3.1 sends form fields `client_id` and `scope`;
-/// control surfaces have no client registry, so the body is ignored.
-pub async fn authorize(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+/// Printable, trimmed and short: text a requester supplies for the approver to read.
+fn display_text(raw: &str, max: usize) -> Option<String> {
+    let t: String = raw.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// `POST /v1/auth/device_authorization` (no auth). RFC 8628 section 3.1 sends form fields `client_id` and
+/// `scope`. Control surfaces have no client registry, so `client_id` is only a label shown (as unverified text) to
+/// the person who approves the code, next to the User-Agent; `scope` is ignored.
+pub async fn authorize(State(s): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Response> {
+    let form: std::collections::HashMap<String, String> = serde_urlencoded::from_bytes(&body[..body.len().min(4096)]).unwrap_or_default();
+    let client_name = form.get("client_id").and_then(|c| display_text(c, 64));
+    let user_agent = headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()).and_then(|u| display_text(u, 200));
     let cutoff = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM device_authorizations WHERE expires_at < ?").bind(cutoff).execute(&s.db).await?;
     let (pending,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_authorizations WHERE expires_at > ? AND api_key_id IS NULL")
@@ -56,15 +68,19 @@ pub async fn authorize(State(s): State<AppState>, headers: HeaderMap) -> ApiResu
     };
     let device_code = random_token(32);
     let expires_at = (Utc::now() + Duration::seconds(LIFETIME_SECS)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    sqlx::query("INSERT INTO device_authorizations (id, device_code_hash, user_code, expires_at, interval_secs, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(new_id())
-        .bind(sha256_hex(device_code.as_bytes()))
-        .bind(&user_code)
-        .bind(&expires_at)
-        .bind(INTERVAL_SECS)
-        .bind(now())
-        .execute(&s.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO device_authorizations (id, device_code_hash, user_code, client_name, user_agent, expires_at, interval_secs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id())
+    .bind(sha256_hex(device_code.as_bytes()))
+    .bind(&user_code)
+    .bind(&client_name)
+    .bind(&user_agent)
+    .bind(&expires_at)
+    .bind(INTERVAL_SECS)
+    .bind(now())
+    .execute(&s.db)
+    .await?;
     let display = format!("{}-{}", &user_code[..4], &user_code[4..]);
     let body = json!({
         "device_code": device_code,
@@ -109,8 +125,8 @@ struct Row {
     expires_at: String,
     interval_secs: i64,
     last_polled_at: Option<String>,
+    grant_json: Option<String>,
     api_key_id: Option<String>,
-    api_key_token: Option<String>,
 }
 
 /// `POST /v1/auth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code` (form-encoded, no auth).
@@ -122,29 +138,21 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         return Ok(oauth_error("invalid_request", "device_code is required"));
     };
     let row: Option<Row> = sqlx::query_as(
-        "SELECT id, expires_at, interval_secs, last_polled_at, api_key_id, api_key_token FROM device_authorizations WHERE device_code_hash = ?",
+        "SELECT id, expires_at, interval_secs, last_polled_at, grant_json, api_key_id FROM device_authorizations WHERE device_code_hash = ?",
     )
     .bind(sha256_hex(code.as_bytes()))
     .fetch_optional(&s.db)
     .await?;
     let Some(row) = row else { return Ok(oauth_error("invalid_grant", "unknown device_code")) };
 
+    // Handed over already: the code is spent (RFC 8628 section 3.5 leaves this to the server).
     if row.api_key_id.is_some() {
-        // Deliver once: clear the token as we hand it over. A second poll is an invalid grant.
-        let taken = sqlx::query("UPDATE device_authorizations SET api_key_token = NULL WHERE id = ? AND api_key_token IS NOT NULL")
-            .bind(&row.id)
-            .execute(&s.db)
-            .await?
-            .rows_affected();
-        return Ok(match (taken, row.api_key_token) {
-            (1.., Some(token)) => no_store((StatusCode::OK, Json(json!({ "access_token": token, "token_type": "Bearer", "key_id": row.api_key_id }))).into_response()),
-            _ => oauth_error("invalid_grant", "the key was already collected"),
-        });
+        return Ok(oauth_error("invalid_grant", "the key was already collected"));
     }
     if row.expires_at.as_str() <= now().as_str() {
         return Ok(oauth_error("expired_token", "the code expired, request a new one"));
     }
-    // Polling faster than `interval` is told to slow down, and the interval grows by 5 s each time (RFC 8628 §3.5).
+    // Polling faster than `interval` is told to slow down, and the interval grows by 5 s each time (RFC 8628 section 3.5).
     let too_fast = row
         .last_polled_at
         .as_deref()
@@ -155,5 +163,30 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         return Ok(oauth_error("slow_down", "poll less often"));
     }
     sqlx::query("UPDATE device_authorizations SET last_polled_at = ? WHERE id = ?").bind(now()).bind(&row.id).execute(&s.db).await?;
-    Ok(oauth_error("authorization_pending", "waiting for a person to claim the code"))
+
+    let Some(grant) = row.grant_json.as_deref().and_then(|j| serde_json::from_str::<super::api_keys::Grant>(j).ok()) else {
+        return Ok(oauth_error("authorization_pending", "waiting for a person to claim the code"));
+    };
+
+    // Approved: mint the key now. Marking the row first (in one transaction with the insert) makes the hand-over
+    // happen at most once even if two polls race; the token exists only in this response.
+    let key_id = new_id();
+    let token = generate_key();
+    let mut tx = s.db.begin().await?;
+    let marked = sqlx::query("UPDATE device_authorizations SET api_key_id = ? WHERE id = ? AND api_key_id IS NULL").bind(&key_id).bind(&row.id).execute(&mut *tx).await?.rows_affected();
+    if marked == 0 {
+        return Ok(oauth_error("invalid_grant", "the key was already collected"));
+    }
+    super::api_keys::insert_key(&mut *tx, &key_id, &token, &grant).await?;
+    tx.commit().await?;
+    audit::record_as(
+        &s,
+        Some(&grant.created_by),
+        grant.created_by_name.as_deref(),
+        "api_key.created",
+        Some(&key_id),
+        json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "via": "claim", "client_name": grant.client_name }),
+    )
+    .await;
+    Ok(no_store((StatusCode::OK, Json(json!({ "access_token": token, "token_type": "Bearer", "key_id": key_id }))).into_response()))
 }

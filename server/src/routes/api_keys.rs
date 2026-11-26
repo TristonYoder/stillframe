@@ -26,11 +26,11 @@ use crate::{
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
 
-/// Failed claims allowed per person per window, and across everyone.
+/// Wrong codes allowed per person per window. Only signed-in people can guess, so the limit is per person; a
+/// global lockout would let one account deny everyone else (and ~200 pending codes in a 34-bit space make a
+/// few guesses per account worthless).
 const CLAIM_WINDOW: Duration = Duration::from_secs(15 * 60);
 const CLAIM_MAX_PER_PERSON: u32 = 8;
-const CLAIM_MAX_TOTAL: u32 = 60;
-const GLOBAL_KEY: &str = "*";
 
 #[derive(Deserialize)]
 pub struct KeyInput {
@@ -111,12 +111,28 @@ fn expiry_for(p: &Principal, expires_at: Option<DateTime<Utc>>, never: bool) -> 
     }
 }
 
-/// Validates the request against what `p` holds and inserts the key. Returns the key and its token (shown once).
-async fn mint(s: &AppState, p: &Principal, input: &KeyInput, via: &str) -> ApiResult<(ApiKey, String)> {
+/// What a person approved: validated against what they hold, stored with a pending device code (or minted at once
+/// for a direct create). The key itself is generated only when it is handed over.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Grant {
+    pub name: String,
+    pub role: String,
+    pub team_ids: Option<Vec<String>>,
+    pub expires_at: Option<String>,
+    pub created_by: String,
+    pub created_by_name: Option<String>,
+    pub client_name: Option<String>,
+}
+
+/// Validates the request against what `p` holds.
+async fn plan(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<Grant> {
     require_person(p)?;
     let name = input.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
+    }
+    if name.chars().count() > 80 {
+        return Err(ApiError::bad_request("name is too long").because("name_too_long"));
     }
     let expires_at = expiry_for(p, input.expires_at, input.never)?;
     let role = input.role.unwrap_or(Role::Editor);
@@ -149,23 +165,35 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput, via: &str) -> ApiRe
     if role != Role::Admin && team_ids.as_ref().is_some_and(|t| t.is_empty()) {
         return Err(ApiError::unprocessable("no_teams", format!("you hold no team with the {} role", role_name(role))));
     }
-    let id = new_id();
-    let token = generate_key();
+    Ok(Grant { name: name.to_string(), role: role_name(role).to_string(), team_ids, expires_at, created_by: p.subject.clone(), created_by_name: p.display_name.clone(), client_name: None })
+}
+
+/// Inserts the key row for a grant. Only the SHA-256 of the token is stored.
+pub async fn insert_key<'e>(ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>, id: &str, token: &str, g: &Grant) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO api_keys (id, name, token_hash, role, team_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&id)
-    .bind(name)
+    .bind(id)
+    .bind(&g.name)
     .bind(sha256_hex(token.as_bytes()))
-    .bind(role_name(role))
-    .bind(team_ids.as_ref().map(serde_json::to_string).transpose()?)
-    .bind(&p.subject)
-    .bind(&p.display_name)
+    .bind(&g.role)
+    .bind(g.team_ids.as_ref().and_then(|t| serde_json::to_string(t).ok()))
+    .bind(&g.created_by)
+    .bind(&g.created_by_name)
     .bind(now())
-    .bind(&expires_at)
-    .execute(&s.db)
+    .bind(&g.expires_at)
+    .execute(ex)
     .await?;
-    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": name, "role": role_name(role), "team_ids": team_ids, "expires_at": expires_at, "via": via })).await;
+    Ok(())
+}
+
+/// Direct create: validates, mints and returns the key with its token (shown once).
+async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKey, String)> {
+    let grant = plan(s, p, input).await?;
+    let id = new_id();
+    let token = generate_key();
+    insert_key(&s.db, &id, &token, &grant).await?;
+    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
 
@@ -175,7 +203,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<ApiKey> {
 }
 
 pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<KeyInput>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let (key, token) = mint(&s, &p, &input, "direct").await?;
+    let (key, token) = mint(&s, &p, &input).await?;
     Ok((StatusCode::CREATED, Json(json!({ "key": key, "token": token }))))
 }
 
@@ -246,62 +274,93 @@ pub fn normalize_code(code: &str) -> String {
     code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-/// Counts a failed claim and refuses further attempts once the limits are hit.
+/// Counts a wrong code for this person and prunes stale entries.
 fn note_failure(s: &AppState, person: &str) {
     let mut map = s.claim_failures.lock();
-    for key in [person, GLOBAL_KEY] {
-        let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
-        if e.1.elapsed() > CLAIM_WINDOW {
-            *e = (0, Instant::now());
-        }
-        e.0 += 1;
+    map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
+    let e = map.entry(person.to_string()).or_insert((0, Instant::now()));
+    e.0 += 1;
+    if e.0 == CLAIM_MAX_PER_PERSON {
+        tracing::warn!(target: "audit", person, "api key claim lockout: too many wrong codes");
     }
 }
 
 fn check_not_locked(s: &AppState, person: &str) -> ApiResult<()> {
     let map = s.claim_failures.lock();
-    for (key, max) in [(person, CLAIM_MAX_PER_PERSON), (GLOBAL_KEY, CLAIM_MAX_TOTAL)] {
-        if let Some((n, since)) = map.get(key) {
-            if since.elapsed() <= CLAIM_WINDOW && *n >= max {
-                let wait = CLAIM_WINDOW.saturating_sub(since.elapsed()).as_secs() + 1;
-                return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
-            }
+    if let Some((n, since)) = map.get(person) {
+        if since.elapsed() <= CLAIM_WINDOW && *n >= CLAIM_MAX_PER_PERSON {
+            let wait = CLAIM_WINDOW.saturating_sub(since.elapsed()).as_secs() + 1;
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
         }
     }
     Ok(())
 }
 
-/// Claims the code a control surface is displaying. The surface collects the key by polling the token endpoint
-/// with its `device_code`; the claimer never sees the token.
-pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ClaimInput>) -> ApiResult<(StatusCode, Json<Value>)> {
-    require_person(&p)?;
-    check_not_locked(&s, &p.subject)?;
-    let code = normalize_code(&input.user_code);
-    let pending: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM device_authorizations WHERE user_code = ? AND expires_at > ? AND api_key_id IS NULL ORDER BY created_at DESC LIMIT 1",
+#[derive(sqlx::FromRow)]
+struct Pending {
+    id: String,
+    client_name: Option<String>,
+    user_agent: Option<String>,
+    created_at: String,
+    expires_at: String,
+}
+
+/// The unclaimed, unexpired request for a code the person typed. A miss counts against them.
+async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult<Pending> {
+    check_not_locked(s, &p.subject)?;
+    let code = normalize_code(user_code);
+    let pending: Option<Pending> = sqlx::query_as(
+        "SELECT id, client_name, user_agent, created_at, expires_at FROM device_authorizations \
+         WHERE user_code = ? AND expires_at > ? AND grant_json IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
     .bind(now())
     .fetch_optional(&s.db)
     .await?;
-    let Some((auth_id,)) = pending else {
-        note_failure(&s, &p.subject);
-        audit::record(&s, Some(&p), "api_key.claim_failed", None, json!({ "reason": "unknown_or_expired_code" })).await;
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
-    };
-    let (key, token) = mint(&s, &p, &input.key, "claim").await?;
-    let res = sqlx::query("UPDATE device_authorizations SET api_key_id = ?, api_key_token = ? WHERE id = ? AND api_key_id IS NULL")
-        .bind(&key.id)
-        .bind(&token)
-        .bind(&auth_id)
+    match pending {
+        Some(p) => Ok(p),
+        None => {
+            note_failure(s, &p.subject);
+            audit::record(s, Some(p), "api_key.claim_failed", None, json!({ "reason": "unknown_or_expired_code" })).await;
+            Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PreviewQuery {
+    user_code: String,
+}
+
+/// What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628 section 5.4).
+/// `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A wrong code counts
+/// as a failed attempt, like a claim.
+pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<PreviewQuery>) -> ApiResult<Json<Value>> {
+    require_person(&p)?;
+    let pending = find_pending(&s, &p, &q.user_code).await?;
+    Ok(Json(json!({ "client_name": pending.client_name, "user_agent": pending.user_agent, "requested_at": pending.created_at, "expires_at": pending.expires_at })))
+}
+
+/// Approves the code a control surface is displaying. This only records what the person approved; the surface
+/// collects the key by polling the token endpoint with its `device_code`, and the key is minted then, so no
+/// usable token is stored. The approver never sees the token.
+pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ClaimInput>) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_person(&p)?;
+    let pending = find_pending(&s, &p, &input.user_code).await?;
+    let mut grant = plan(&s, &p, &input.key).await?;
+    grant.client_name = pending.client_name.clone();
+    let res = sqlx::query("UPDATE device_authorizations SET grant_json = ?, approved_at = ? WHERE id = ? AND grant_json IS NULL")
+        .bind(serde_json::to_string(&grant)?)
+        .bind(now())
+        .bind(&pending.id)
         .execute(&s.db)
         .await?;
     if res.rows_affected() == 0 {
-        sqlx::query("DELETE FROM api_keys WHERE id = ?").bind(&key.id).execute(&s.db).await?;
         return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
     }
     s.claim_failures.lock().remove(&p.subject);
-    Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
+    audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name })).await;
+    Ok((StatusCode::CREATED, Json(json!({ "grant": { "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }))))
 }
 
 #[derive(Deserialize)]

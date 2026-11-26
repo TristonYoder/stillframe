@@ -369,11 +369,14 @@ async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result
 pub struct Oidc {
     pub issuer: String,
     pub client_id: Option<String>,
-    pub audience: Option<String>,
+    /// What `aud` must contain: `audience`, else `client_id`. Never absent: the server refuses to start without one.
+    expected_aud: String,
     pub groups_claim: String,
     pub admin_groups: Vec<String>,
     http: reqwest::Client,
-    cache: Mutex<KeyCache>,
+    cache: parking_lot::Mutex<KeyCache>,
+    /// One JWKS fetch at a time. Validations that hit the key cache never wait on it.
+    refresh_gate: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -384,59 +387,88 @@ struct KeyCache {
 }
 
 impl Oidc {
+    /// Fails when neither `audience` nor `client_id` is given: without one, any token the issuer signed for some
+    /// other application would be accepted here.
     pub fn new(
         issuer: String,
         client_id: Option<String>,
         audience: Option<String>,
         groups_claim: String,
         admin_groups: Vec<String>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        let expected_aud = audience
+            .clone()
+            .or_else(|| client_id.clone())
+            .filter(|a| !a.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("OIDC is configured without an audience or client id: set oidc_audience or oidc_client_id so tokens meant for other applications are refused"))?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .user_agent(format!("{}-server", crate::BRAND_SLUG))
             .build()
             .expect("http client");
-        Self { issuer, client_id, audience, groups_claim, admin_groups, http, cache: Mutex::default() }
+        Ok(Self { issuer, client_id, expected_aud, groups_claim, admin_groups, http, cache: Default::default(), refresh_gate: Mutex::new(()) })
     }
 
-    async fn refresh(&self, cache: &mut KeyCache) {
-        cache.fetched = Some(Instant::now());
-        if let Err(e) = self.fetch_keys(cache).await {
-            tracing::warn!("jwks fetch failed: {e}");
-        }
-    }
-
-    async fn fetch_keys(&self, cache: &mut KeyCache) -> Result<(), reqwest::Error> {
-        if cache.jwks_uri.is_none() {
-            let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
-            let doc: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
-            cache.jwks_uri = doc["jwks_uri"].as_str().map(String::from);
-        }
-        let Some(uri) = cache.jwks_uri.clone() else { return Ok(()) };
-        let set: JwkSet = self.http.get(uri).send().await?.error_for_status()?.json().await?;
-        cache.keys.clear();
-        for jwk in &set.keys {
-            if let Ok(key) = DecodingKey::from_jwk(jwk) {
-                cache.keys.insert(jwk.common.key_id.clone().unwrap_or_default(), key);
+    async fn fetch_keys(&self, known_uri: Option<String>) -> Result<(Option<String>, Vec<(String, DecodingKey)>), reqwest::Error> {
+        let uri = match known_uri {
+            Some(u) => u,
+            None => {
+                let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
+                let doc: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
+                match doc["jwks_uri"].as_str() {
+                    Some(u) => u.to_string(),
+                    None => return Ok((None, vec![])),
+                }
             }
-        }
-        Ok(())
+        };
+        let set: JwkSet = self.http.get(&uri).send().await?.error_for_status()?.json().await?;
+        let keys = set
+            .keys
+            .iter()
+            .filter_map(|jwk| DecodingKey::from_jwk(jwk).ok().map(|k| (jwk.common.key_id.clone().unwrap_or_default(), k)))
+            .collect();
+        Ok((Some(uri), keys))
     }
 
-    async fn key_for(&self, kid: Option<&str>) -> Option<DecodingKey> {
-        let mut cache = self.cache.lock().await;
-        let lookup = |c: &KeyCache| match kid {
+    fn lookup(&self, kid: Option<&str>) -> Option<DecodingKey> {
+        let c = self.cache.lock();
+        match kid {
             Some(k) => c.keys.get(k).cloned(),
             None if c.keys.len() == 1 => c.keys.values().next().cloned(),
             None => None,
-        };
-        if let Some(k) = lookup(&cache) {
+        }
+    }
+
+    /// The signing key for `kid`. A miss refreshes the key set, at most once a minute, with a single fetch in
+    /// flight; the cache lock is never held across the network call.
+    async fn key_for(&self, kid: Option<&str>) -> Option<DecodingKey> {
+        if let Some(k) = self.lookup(kid) {
             return Some(k);
         }
-        if cache.fetched.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-            self.refresh(&mut cache).await;
+        let _gate = self.refresh_gate.lock().await;
+        // Another request may have refreshed while we waited.
+        if let Some(k) = self.lookup(kid) {
+            return Some(k);
         }
-        lookup(&cache)
+        let uri = {
+            let mut c = self.cache.lock();
+            if c.fetched.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return None;
+            }
+            c.fetched = Some(Instant::now());
+            c.jwks_uri.clone()
+        };
+        match self.fetch_keys(uri).await {
+            Ok((uri, keys)) => {
+                let mut c = self.cache.lock();
+                if uri.is_some() {
+                    c.jwks_uri = uri;
+                    c.keys = keys.into_iter().collect();
+                }
+            }
+            Err(e) => tracing::warn!("jwks fetch failed: {e}"),
+        }
+        self.lookup(kid)
     }
 
     pub async fn validate(&self, token: &str) -> Result<Value, ApiError> {
@@ -458,10 +490,9 @@ impl Oidc {
         let key = self.key_for(header.kid.as_deref()).await.ok_or_else(ApiError::unauthorized)?;
         let mut v = Validation::new(header.alg);
         v.set_issuer(&[&self.issuer]);
-        match self.audience.as_ref().or(self.client_id.as_ref()) {
-            Some(a) => v.set_audience(&[a]),
-            None => v.validate_aud = false,
-        }
+        v.set_audience(&[&self.expected_aud]);
+        v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        v.validate_nbf = true;
         decode::<Value>(token, &key, &v).map(|d| d.claims).map_err(|e| {
             tracing::debug!("jwt rejected: {e}");
             ApiError::unauthorized()

@@ -175,15 +175,13 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         }
     }
 
-    let oidc = cfg.oidc_issuer.clone().map(|issuer| {
-        Oidc::new(
-            issuer,
-            cfg.oidc_client_id.clone(),
-            cfg.oidc_audience.clone(),
-            cfg.oidc_groups_claim.clone(),
-            cfg.oidc_admin_groups.clone(),
-        )
-    });
+    let oidc = cfg
+        .oidc_issuer
+        .clone()
+        .map(|issuer| {
+            Oidc::new(issuer, cfg.oidc_client_id.clone(), cfg.oidc_audience.clone(), cfg.oidc_groups_claim.clone(), cfg.oidc_admin_groups.clone())
+        })
+        .transpose()?;
 
     let bootstrap = match &cfg.bootstrap_token_file {
         Some(path) => Some(std::fs::read_to_string(path)?.trim().to_string()),

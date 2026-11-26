@@ -13,17 +13,21 @@ CREATE TABLE api_keys (
   last_used_at TEXT
 );
 
--- OAuth 2.0 Device Authorization Grant (RFC 8628): a control surface shows `user_code`, a signed-in person
--- claims it, and the surface collects the key once with `device_code`.
+-- OAuth 2.0 Device Authorization Grant (RFC 8628): a control surface shows `user_code`, a signed-in person approves
+-- it (recording a grant), and the surface collects the key once with `device_code`. The key is minted at that moment,
+-- so no usable token is ever stored.
 CREATE TABLE device_authorizations (
   id TEXT PRIMARY KEY,
   device_code_hash TEXT NOT NULL UNIQUE,
   user_code TEXT NOT NULL,       -- normalized: upper case, no dash
+  client_name TEXT,              -- what the requester called itself (unverified, shown to the approver)
+  user_agent TEXT,
   expires_at TEXT NOT NULL,
   interval_secs INTEGER NOT NULL,
   last_polled_at TEXT,
-  api_key_id TEXT,
-  api_key_token TEXT,            -- cleared when delivered
+  grant_json TEXT,               -- set when approved: name, role, team_ids, expires_at, created_by, created_by_name
+  approved_at TEXT,
+  api_key_id TEXT,               -- set when the key was minted and handed over
   created_at TEXT NOT NULL
 );
 CREATE INDEX device_authorizations_user_code ON device_authorizations(user_code);

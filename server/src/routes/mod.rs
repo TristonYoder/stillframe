@@ -100,6 +100,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/floor-plans/{id}", put(floor_plans::update).delete(floor_plans::delete))
         .route("/v1/api-keys", get(api_keys::list).post(api_keys::create))
         .route("/v1/api-keys/claim", post(api_keys::claim))
+        .route("/v1/api-keys/claim/preview", get(api_keys::claim_preview))
         .route("/v1/api-keys/{id}/renew", post(api_keys::renew))
         .route("/v1/audit-log", get(api_keys::audit_log))
         .route("/v1/auth/device_authorization", post(device_auth::authorize))

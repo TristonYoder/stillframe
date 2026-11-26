@@ -1515,6 +1515,8 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
 
 // MARK: Tags, reach and clashes
 
+const TEST_CLIENT_ID: &str = "screen-test";
+
 /// A local OIDC provider: discovery and JWKS on loopback, Ed25519 tokens signed with a key made per run.
 struct Idp {
     issuer: String,
@@ -1541,10 +1543,14 @@ impl Idp {
     }
 
     fn token(&self, sub: &str, groups: &[&str]) -> String {
+        self.token_for(TEST_CLIENT_ID, sub, groups)
+    }
+
+    fn token_for(&self, aud: &str, sub: &str, groups: &[&str]) -> String {
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
         header.kid = Some("test".into());
         let exp = chrono::Utc::now().timestamp() + 3600;
-        let claims = json!({ "sub": sub, "iss": self.issuer, "exp": exp, "name": sub, "groups": groups });
+        let claims = json!({ "sub": sub, "iss": self.issuer, "aud": aud, "exp": exp, "name": sub, "groups": groups });
         jsonwebtoken::encode(&header, &claims, &jsonwebtoken::EncodingKey::from_ed_der(&self.pkcs8)).unwrap()
     }
 }
@@ -1567,6 +1573,7 @@ async fn org() -> Org {
     let mut cfg = Config::defaults(dir.path().to_path_buf());
     cfg.bonjour = false;
     cfg.oidc_issuer = Some(idp.issuer.clone());
+    cfg.oidc_client_id = Some(TEST_CLIENT_ID.into());
     cfg.oidc_admin_groups = vec!["admins".into()];
     let state = build_state(cfg).await.unwrap();
     let app = App { router: router(state.clone()), token: idp.token("u-admin", &["admins"]), state, tags: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
@@ -2554,10 +2561,15 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+fn key_less() -> String {
+    String::new()
+}
+
 const DEVICE_GRANT: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code";
 
 async fn device_start(app: &App) -> Value {
-    let r = app.send("POST", "/v1/auth/device_authorization", None, &[], Body::empty(), false).await;
+    let form = [("content-type", "application/x-www-form-urlencoded"), ("user-agent", "Companion/5.1")];
+    let r = app.send("POST", "/v1/auth/device_authorization", None, &form, Body::from("client_id=Stream%20Deck%20at%20FOH&scope=x"), false).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
     r.json()
@@ -2599,30 +2611,48 @@ async fn api_keys_and_device_code_claim() {
     let r = app.send("POST", "/v1/auth/token", None, &form, Body::from("grant_type=password&device_code=x"), false).await;
     assert_eq!(r.json()["error"], "unsupported_grant_type");
 
-    // A wrong code is refused (and counted); a lobby editor claims the right one, any case, dash optional.
+    // The approver can see what is asking before confirming, and a wrong code is refused (and counted).
+    let r = app.call_as(&o.le, "GET", "/v1/api-keys/claim/preview?user_code=BBBB-BBBB", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = app.call_as(&o.le, "GET", &format!("/v1/api-keys/claim/preview?user_code={}", user_code.to_lowercase()), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!((r.json()["client_name"].as_str(), r.json()["user_agent"].as_str()), (Some("Stream Deck at FOH"), Some("Companion/5.1")));
+    assert!(app.call_as(&key_less(), "GET", "/v1/api-keys/claim/preview?user_code=X", None).await.status == StatusCode::UNAUTHORIZED);
     let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "BBBB-BBBB", "name": "X" }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // A lobby editor approves it (any case, dash optional). That records a grant; no key exists yet.
     let typed = user_code.replace('-', " ").to_lowercase();
     let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": typed, "name": "Stream Deck" }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    assert_eq!(r.json()["key"]["team_ids"], json!([o.lobby]));
-    assert_eq!(r.json()["key"]["role"], "editor");
-    assert!(r.json().get("token").is_none(), "the claimer never sees the token");
-    let key_id = r.json()["key"]["id"].as_str().unwrap().to_string();
-    let exp = chrono::DateTime::parse_from_rfc3339(r.json()["key"]["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(r.json()["grant"]["team_ids"], json!([o.lobby]));
+    assert_eq!(r.json()["grant"]["role"], "editor");
+    assert_eq!(r.json()["grant"]["client_name"], "Stream Deck at FOH");
+    assert!(r.json().get("token").is_none() && r.json().get("key").is_none(), "the approver never sees a key");
+    let exp = chrono::DateTime::parse_from_rfc3339(r.json()["grant"]["expires_at"].as_str().unwrap()).unwrap();
     let days = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days();
     assert!((363..=365).contains(&days), "a key lasts a year by default, got {days} days");
+    assert_eq!(app.call_as(&o.le, "GET", "/v1/api-keys", None).await.json().as_array().unwrap().len(), 0, "nothing is minted until collected");
     let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": user_code, "name": "Again" }))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is claimed once");
-
-    // The surface collects the key once, with no-store headers, in RFC 6749 shape.
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is approved once");
+    // No usable token is stored anywhere while the key waits to be collected.
+    let stored: Vec<(String,)> = sqlx::query_as("SELECT grant_json FROM device_authorizations WHERE grant_json IS NOT NULL").fetch_all(&app.state.db).await.unwrap();
+    assert!(stored.iter().all(|(g,)| !g.contains("ssk_")));
     let r = device_poll(app, &device_code, true).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    // The surface collected the key: once, with no-store headers, in RFC 6749 shape.
     assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
     assert_eq!(r.json()["token_type"], "Bearer");
     let key = r.json()["access_token"].as_str().unwrap().to_string();
+    let key_id = r.json()["key_id"].as_str().unwrap().to_string();
     assert!(screen_server::auth::key_well_formed(&key) && key.len() == 60 && key.starts_with("ssk_"));
     assert_eq!(device_poll(app, &device_code, true).await.json()["error"], "invalid_grant", "delivered once");
+    let hashed: Option<(String,)> = sqlx::query_as("SELECT token_hash FROM api_keys WHERE id = ?").bind(&key_id).fetch_optional(&app.state.db).await.unwrap();
+    assert_eq!(hashed.unwrap().0.len(), 64, "only a SHA-256 is stored");
+    let mine = app.call_as(&o.le, "GET", "/v1/api-keys", None).await.json();
+    assert_eq!(mine[0]["id"], key_id.as_str());
+    assert_eq!(mine[0]["created_by"], "u-lobby");
 
     // The key acts as an editor of the lobby team, and nothing else.
     let me = app.call_as(&key, "GET", "/v1/me", None).await.json();
@@ -2724,12 +2754,13 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(app.call_as(&o.le, "GET", "/v1/audit-log", None).await.status, StatusCode::FORBIDDEN);
     let log = app.call("GET", "/v1/audit-log?limit=500", None).await.json();
     let actions: Vec<&str> = log.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
-    for a in ["api_key.created", "api_key.revoked", "api_key.renewed", "api_key.claim_failed"] {
+    for a in ["api_key.created", "api_key.approved", "api_key.revoked", "api_key.renewed", "api_key.claim_failed"] {
         assert!(actions.contains(&a), "missing {a} in {actions:?}");
     }
     let created = log.as_array().unwrap().iter().find(|e| e["action"] == "api_key.created" && e["detail"]["via"] == "claim").unwrap();
-    assert_eq!(created["actor"], "u-lobby");
+    assert_eq!(created["actor"], "u-lobby", "the approver is the actor even though the key is minted at collection");
     assert_eq!(created["target"], key_id.as_str());
+    assert_eq!(created["detail"]["client_name"], "Stream Deck at FOH");
     assert!(!serde_json::to_string(&log).unwrap().contains(&key), "the token is never logged");
     assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.revoked", None).await.json().as_array().unwrap().len(), 1);
 }
@@ -2762,6 +2793,13 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
     let device_code = start["device_code"].as_str().unwrap().to_string();
     sqlx::query("UPDATE device_authorizations SET expires_at = '2001-01-01T00:00:00.000Z'").execute(&app.state.db).await.unwrap();
     assert_eq!(device_poll(&app, &device_code, true).await.json()["error"], "expired_token");
+    // An approved code that is never collected expires without minting anything.
+    let start = device_start(&app).await;
+    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "Never collected" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    sqlx::query("UPDATE device_authorizations SET expires_at = '2001-01-01T00:00:00.000Z'").execute(&app.state.db).await.unwrap();
+    assert_eq!(device_poll(&app, start["device_code"].as_str().unwrap(), true).await.json()["error"], "expired_token");
+    assert_eq!(app.call("GET", "/v1/api-keys", None).await.json().as_array().unwrap().len(), 0, "no key was minted");
     let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "user_code": start["user_code"], "name": "X" }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "an expired code can't be claimed");
     for _ in 0..200 {
@@ -2769,4 +2807,31 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
     }
     let r = app.send("POST", "/v1/auth/device_authorization", None, &[], Body::empty(), false).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "unauthenticated requests can't fill the table");
+}
+
+#[tokio::test]
+async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
+    // Without an audience or client id the server refuses to start: it could not tell its tokens from anyone's.
+    let idp = Idp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::defaults(dir.path().to_path_buf());
+    cfg.bonjour = false;
+    cfg.oidc_issuer = Some(idp.issuer.clone());
+    let err = build_state(cfg).await.err().expect("startup must fail").to_string();
+    assert!(err.contains("audience"), "{err}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::defaults(dir.path().to_path_buf());
+    cfg.bonjour = false;
+    cfg.oidc_issuer = Some(idp.issuer.clone());
+    cfg.oidc_audience = Some("screen-api".into());
+    cfg.oidc_admin_groups = vec!["admins".into()];
+    let state = build_state(cfg).await.unwrap();
+    let app = App { router: router(state.clone()), token: String::new(), state, tags: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
+    let app = &app;
+    let me = |token: String| async move { app.call_as(&token, "GET", "/v1/me", None).await.status };
+    assert_eq!(me(idp.token_for("screen-api", "u1", &["admins"])).await, StatusCode::OK);
+    // The same issuer's token for another application is refused, even from a real admin.
+    assert_eq!(me(idp.token_for("some-other-app", "u1", &["admins"])).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(idp.token_for("screen-api-extra", "u1", &["admins"])).await, StatusCode::UNAUTHORIZED);
 }
