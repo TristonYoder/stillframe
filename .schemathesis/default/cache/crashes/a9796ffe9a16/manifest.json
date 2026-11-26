@@ -1,0 +1,8 @@
+{
+  "format_version": 1,
+  "schemathesis_version": "4.34.2",
+  "schema_location": "../../../../../api/openapi.yaml",
+  "base_url": "http://127.0.0.1:18420",
+  "created_at": "2026-11-26T18:37:19.772184+00:00",
+  "tls_verify": true
+}

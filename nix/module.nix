@@ -3,6 +3,10 @@
 let
   cfg = config.services.${slug};
   prefix = lib.toUpper slug;
+  ls = cfg.backup.litestream;
+  litestreamConfig = pkgs.writeText "${slug}-litestream.yml" (builtins.toJSON {
+    dbs = [{ path = "${cfg.dataDir}/db.sqlite"; replicas = ls.replicas; }];
+  });
   env = {
     "${prefix}_PORT" = toString cfg.port;
     "${prefix}_BIND" = cfg.bind;
@@ -24,6 +28,9 @@ let
   // lib.optionalAttrs (cfg.libraryRoots != [ ]) {
     "${prefix}_LIBRARY_ROOTS" = lib.concatStringsSep "," cfg.libraryRoots;
   }
+  // lib.optionalAttrs (cfg.maxUploadBytes != null) { "${prefix}_MAX_UPLOAD_BYTES" = toString cfg.maxUploadBytes; }
+  // lib.optionalAttrs (cfg.minFreeBytes != null) { "${prefix}_MIN_FREE_BYTES" = toString cfg.minFreeBytes; }
+  // lib.optionalAttrs (cfg.listenMode != null) { "${prefix}_LISTEN_MODE" = cfg.listenMode; }
   // lib.optionalAttrs (cfg.bootstrapTokenFile != null) {
     "${prefix}_BOOTSTRAP_TOKEN_FILE" = "%d/bootstrap-token";
   }
@@ -80,6 +87,41 @@ in
       type = lib.types.nullOr lib.types.path;
       default = null;
     };
+    maxUploadBytes = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 10737418240;
+      description = "Largest single upload, in bytes (the server's default is 64 GiB). Bodies without a Content-Length are held to it as they stream.";
+    };
+    minFreeBytes = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Free space an upload must leave on the data volume, in bytes (the server's default is 512 MiB).";
+    };
+    listenMode = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[0-7]{3,4}");
+      default = null;
+      example = "660";
+      description = "Octal permission bits of the unix socket when `listen` is set (the server's default is 666: every request still needs a token). Use 660 and give the proxy's group access to restrict who can connect.";
+    };
+    backup.litestream = {
+      enable = lib.mkEnableOption "continuous SQLite replication with Litestream (a separate service sharing the server's user)";
+      replicas = lib.mkOption {
+        type = lib.types.listOf (lib.types.attrsOf lib.types.anything);
+        default = [ ];
+        example = lib.literalExpression ''[ { url = "s3://my-bucket/simplescreen"; } ]'';
+        description = ''
+          Litestream replica definitions (see https://litestream.io/reference/config/). Do not put credentials here:
+          the config lands in the world-readable Nix store. Give them to the service with `environmentFile`.
+          Local library directories and media blobs are not in the database and are not covered: back those up separately.
+        '';
+      };
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "File of KEY=value lines (for example LITESTREAM_ACCESS_KEY_ID and LITESTREAM_SECRET_ACCESS_KEY), read by systemd.";
+      };
+    };
     oidc = {
       issuer = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
       clientId = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
@@ -98,6 +140,21 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.oidc.issuer == null || cfg.oidc.clientId != null || cfg.oidc.audience != null;
+        message = "services.${slug}.oidc.issuer is set without oidc.clientId or oidc.audience: the server refuses to start, because it could not tell tokens meant for it from tokens the issuer signed for other applications.";
+      }
+      {
+        assertion = !ls.enable || ls.replicas != [ ];
+        message = "services.${slug}.backup.litestream.enable needs at least one replica.";
+      }
+      {
+        assertion = !ls.enable || cfg.dataDir == "/var/lib/${slug}";
+        message = "services.${slug}.backup.litestream shares the server's DynamicUser state directory, which needs the default dataDir.";
+      }
+    ];
+
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = lib.optional (cfg.listen == null) cfg.port;
       allowedUDPPorts = lib.optional cfg.bonjour 5353;
@@ -112,6 +169,8 @@ in
       serviceConfig = {
         ExecStart = lib.getExe cfg.package;
         DynamicUser = true;
+        # With Litestream both units must resolve to one dynamic user, so name it (the default is the unit name).
+        User = lib.mkIf ls.enable slug;
         StateDirectory = lib.mkIf (cfg.dataDir == "/var/lib/${slug}") slug;
         RuntimeDirectory = slug;
         ReadWritePaths = lib.optional (cfg.dataDir != "/var/lib/${slug}") cfg.dataDir ++ cfg.libraryRoots;
@@ -128,6 +187,33 @@ in
         ProtectKernelTunables = true;
         ProtectControlGroups = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" "AF_NETLINK" ];
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        SystemCallArchitectures = "native";
+      };
+    };
+
+    systemd.services."${slug}-litestream" = lib.mkIf ls.enable {
+      description = "${slug} database replication (Litestream)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "${slug}.service" ];
+      bindsTo = [ "${slug}.service" ];
+      serviceConfig = {
+        ExecStart = "${lib.getExe pkgs.litestream} replicate -config ${litestreamConfig}";
+        DynamicUser = true;
+        User = slug;
+        StateDirectory = slug;
+        EnvironmentFile = lib.mkIf (ls.environmentFile != null) (toString ls.environmentFile);
+        Restart = "on-failure";
+        RestartSec = 5;
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         RestrictNamespaces = true;
         LockPersonality = true;
         SystemCallArchitectures = "native";

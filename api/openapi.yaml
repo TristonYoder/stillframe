@@ -1863,7 +1863,9 @@ paths:
       operationId: healthz
       tags: [system]
       security: []
-      description: Liveness plus a database check, for container, proxy and gateway health checks. 200 `{status: ok}`, 503 when the database is unreachable. No auth, no detail.
+      description: |
+        Liveness plus a database check, for container, proxy and gateway health checks. 200 with `status: ok`,
+        503 when the database is unreachable. No auth, no detail.
       responses:
         '200': { description: Healthy }
         '503': { description: The database is unreachable }

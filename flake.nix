@@ -80,7 +80,7 @@
 
       devShells = forAllSystems (system: pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go ]
+          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go cargo-deny cargo-audit zizmor actionlint ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ xcodegen libiconv ];
         };
       });
@@ -97,12 +97,21 @@
                 package = self.packages.${system}.server;
                 bonjour = false;
                 orgName = "Grace Church";
+                # Continuous replication of the database, to a local directory for the test.
+                backup.litestream = {
+                  enable = true;
+                  replicas = [ { type = "file"; path = "/var/lib/${slug}-replica"; } ];
+                };
               };
+              systemd.tmpfiles.rules = [ "d /var/lib/${slug}-replica 0777 root root -" ];
             };
             testScript = ''
               machine.wait_for_unit("${slug}.service")
               machine.wait_for_open_port(${toString port})
+              machine.succeed("curl -sf http://localhost:${toString port}/healthz | grep ok")
               machine.succeed("curl -sf http://localhost:${toString port}/v1/info | grep ${slug}")
+              machine.wait_for_unit("${slug}-litestream.service")
+              machine.wait_until_succeeds("find /var/lib/${slug}-replica -type f | grep -q .")
               machine.succeed(
                 "curl -sf -H \"Authorization: Bearer $(cat /var/lib/${slug}/bootstrap-token)\" "
                 "http://localhost:${toString port}/v1/me/organizations | grep 'Grace Church'"
