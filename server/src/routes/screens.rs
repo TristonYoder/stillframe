@@ -435,6 +435,7 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     if targets.is_empty() {
         return Err(ApiError::unprocessable("no_screens", "no screens you operate match"));
     }
+    crate::limits::charge_rows(&s, &p, targets.len())?;
     if let (false, Some(pl)) = (input.clear, &input.playlist_id) {
         let team: Option<(String,)> = sqlx::query_as("SELECT team_id FROM playlists WHERE id = ?").bind(pl).fetch_optional(&s.db).await?;
         if !team.is_some_and(|(t,)| p.edits_team(&t)) {
@@ -630,6 +631,7 @@ pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input
     if targets.is_empty() {
         return Err(ApiError::unprocessable("no_screens", "no screens you operate match"));
     }
+    crate::limits::charge_rows(&s, &p, targets.len())?;
     let mut delivered = vec![];
     let mut offline = vec![];
     for id in targets {

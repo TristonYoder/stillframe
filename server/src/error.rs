@@ -111,10 +111,14 @@ pub struct ApiJson<T>(pub T);
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        // Parse to a value first so the limits in `limits` apply to every body, then to the target type.
-        let Json(value) = Json::<Value>::from_request(req, state).await.map_err(|e| ApiError::bad_request(e.body_text()).because("invalid_body"))?;
-        crate::limits::check_json(&value)?;
-        serde_json::from_value::<T>(value)
+        // Check the raw bytes against the limits in `limits` (no tree is built), then parse into the target type.
+        let json = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|m| m.contains("json"));
+        if !json {
+            return Err(ApiError::bad_request("expected a JSON body (Content-Type: application/json)").because("invalid_body"));
+        }
+        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|e| ApiError::bad_request(e.body_text()).because("invalid_body"))?;
+        crate::limits::check_json(&bytes)?;
+        serde_json::from_slice::<T>(&bytes)
             .map(Self)
             .map_err(|e| ApiError::bad_request(format!("Failed to deserialize the JSON body into the target type: {e}")).because("invalid_body"))
     }

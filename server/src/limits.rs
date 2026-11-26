@@ -12,8 +12,6 @@
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use serde_json::Value;
-
 use crate::{
     auth::{Kind, Principal},
     error::{ApiError, ApiResult},
@@ -52,44 +50,112 @@ fn too_big(code: &'static str, msg: String, field: Option<&str>, max: usize) -> 
     ApiError::bad_request(msg).because(code).with("field", field.unwrap_or("")).with("max", max)
 }
 
-fn walk(v: &Value, key: Option<&str>, depth: usize, nodes: &mut usize) -> ApiResult<()> {
-    *nodes += 1;
-    if depth > MAX_DEPTH || *nodes > MAX_JSON_NODES {
-        return Err(ApiError::bad_request("the request body is too deeply nested or too large").because("too_complex"));
-    }
-    match v {
-        Value::String(s) => {
-            let cap = string_cap(key);
-            // Bytes bound characters, so only count characters when the byte length could exceed the cap.
-            if s.len() > cap && s.chars().count() > cap {
-                return Err(too_big("field_too_long", format!("{} is longer than {cap} characters", key.unwrap_or("a value")), key, cap));
-            }
-        }
-        Value::Array(a) => {
-            let cap = array_cap(key);
-            if a.len() > cap {
-                return Err(too_big("too_many_items", format!("{} has more than {cap} entries", key.unwrap_or("a list")), key, cap));
-            }
-            for x in a {
-                walk(x, key, depth + 1, nodes)?;
-            }
-        }
-        Value::Object(m) => {
-            for (k, x) in m {
-                if k.len() > 256 {
-                    return Err(too_big("field_too_long", "a field name is too long".into(), None, 256));
-                }
-                walk(x, Some(k), depth + 1, nodes)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+/// Validates a JSON body while it is read, without building a tree: a hostile body is refused at its first violation
+/// and costs no more memory than its own bytes. Also refuses an object that repeats a key, so a parser further up the
+/// line and this one cannot disagree about which value counted.
+struct Check<'a> {
+    key: Option<String>,
+    depth: usize,
+    nodes: &'a std::cell::Cell<usize>,
+    fail: &'a std::cell::RefCell<Option<ApiError>>,
 }
 
-/// Rejects a JSON body with a string, list or nesting beyond the limits above. Applied to every `ApiJson` body.
-pub fn check_json(v: &Value) -> ApiResult<()> {
-    walk(v, None, 0, &mut 0)
+impl<'a> Check<'a> {
+    fn bad<E: serde::de::Error>(&self, e: ApiError) -> E {
+        *self.fail.borrow_mut() = Some(e);
+        E::custom("limit")
+    }
+    fn child(&self, key: Option<String>) -> Check<'a> {
+        Check { key, depth: self.depth + 1, nodes: self.nodes, fail: self.fail }
+    }
+    fn tick<E: serde::de::Error>(&self) -> Result<(), E> {
+        self.nodes.set(self.nodes.get() + 1);
+        if self.depth > MAX_DEPTH || self.nodes.get() > MAX_JSON_NODES {
+            return Err(self.bad(ApiError::bad_request("the request body is too deeply nested or too large").because("too_complex")));
+        }
+        Ok(())
+    }
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for Check<'a> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.tick()
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+        self.tick()?;
+        let cap = string_cap(self.key.as_deref());
+        // Bytes bound characters, so only count characters when the byte length could exceed the cap.
+        if v.len() > cap && v.chars().count() > cap {
+            let k = self.key.as_deref();
+            return Err(self.bad(too_big("field_too_long", format!("{} is longer than {cap} characters", k.unwrap_or("a value")), k, cap)));
+        }
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.tick()?;
+        let cap = array_cap(self.key.as_deref());
+        let mut n = 0;
+        while seq.next_element_seed(self.child(self.key.clone()))?.is_some() {
+            n += 1;
+            if n > cap {
+                let k = self.key.as_deref();
+                return Err(self.bad(too_big("too_many_items", format!("{} has more than {cap} entries", k.unwrap_or("a list")), k, cap)));
+            }
+        }
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.tick()?;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(k) = map.next_key::<String>()? {
+            if k.len() > 256 {
+                return Err(self.bad(too_big("field_too_long", "a field name is too long".into(), None, 256)));
+            }
+            if !seen.insert(k.clone()) {
+                return Err(self.bad(ApiError::bad_request(format!("{k} appears twice")).because("duplicate_field")));
+            }
+            map.next_value_seed(self.child(Some(k)))?;
+        }
+        Ok(())
+    }
+}
+
+/// Rejects a JSON body with a string, list or nesting beyond the limits above, or a repeated key. Applied to every
+/// `ApiJson` body before it is deserialised into its type.
+pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
+    let (nodes, fail) = (std::cell::Cell::new(0), std::cell::RefCell::new(None));
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let r = serde::de::DeserializeSeed::deserialize(Check { key: None, depth: 0, nodes: &nodes, fail: &fail }, &mut de).and_then(|_| de.end());
+    if let Some(e) = fail.into_inner() {
+        return Err(e);
+    }
+    r.map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")).because("invalid_body"))
 }
 
 // ---- budgets ------------------------------------------------------------------------------------------------------
@@ -110,7 +176,9 @@ impl Budgets {
         let mut map = self.map.lock();
         if map.len() > 20_000 {
             // Forget buckets that have been idle long enough to be full again.
-            map.retain(|_, (tokens, at)| *tokens < burst || at.elapsed() < Duration::from_secs(600));
+            // A bucket untouched for long enough to be full again carries no information.
+            let idle = Duration::from_secs_f64((burst / rate).max(1.0));
+            map.retain(|_, (_, at)| at.elapsed() < idle);
         }
         let now = Instant::now();
         let e = map.entry(key.to_string()).or_insert((burst, now));
@@ -133,20 +201,41 @@ fn limited(wait: u64) -> ApiError {
 /// tightest allowance, people and keys a roomier one that still stops a loop from writing thousands of rows a second.
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device { (5.0, 20.0) } else { (40.0, 200.0) };
-    s.budgets.admit(&format!("w\u{1f}{}", p.subject), rate, burst).map_err(limited)
+    s.budgets.admit(&format!("w\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
+    // A key also spends its maker's allowance, so twenty-five keys are not twenty-five allowances.
+    if let Some(o) = &p.owner {
+        s.budgets.admit(&format!("w\u{1f}{o}"), 40.0, 200.0).map_err(limited)?;
+    }
+    Ok(())
+}
+
+/// A request that writes one row per target costs one extra token per ten targets, so a bulk call is paid for by the
+/// rows it makes and not only by being one request.
+pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
+    for _ in 0..(rows / 10).min(100) {
+        admit_write(s, p)?;
+    }
+    Ok(())
 }
 
 /// Opening sockets, per principal: a connect and disconnect loop costs a broadcast to every viewer each time.
 pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device { (0.5, 5.0) } else { (2.0, 10.0) };
-    s.budgets.admit(&format!("c\u{1f}{}", p.subject), rate, burst).map_err(limited)
+    s.budgets.admit(&format!("c\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
+    if let Some(o) = &p.owner {
+        s.budgets.admit(&format!("c\u{1f}{o}"), 2.0, 10.0).map_err(limited)?;
+    }
+    Ok(())
 }
 
 // ---- expensive requests -------------------------------------------------------------------------------------------
 
 /// Permits for requests that cost a lot by nature (usage reports, timelines, previews): a few at once, the rest are
 /// told to come back, instead of every worker being pinned by whoever asks most.
-pub const HEAVY_PERMITS: usize = 4;
+/// Heavy reads run on the same threads as everything else, so leave at least one core free.
+pub fn heavy_permits() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 4)
+}
 
 pub async fn heavy(s: &AppState) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
     match tokio::time::timeout(Duration::from_secs(3), s.heavy.acquire()).await {
@@ -221,4 +310,32 @@ pub async fn run(s: AppState) {
 /// Seconds since the epoch of `now()`, for tests of retention.
 pub fn _now() -> String {
     now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_are_checked_without_a_tree_and_repeated_keys_are_refused() {
+        assert!(check_json(br#"{"name":"ok","items":[1,2,3]}"#).is_ok());
+        let reason = |b: &[u8]| check_json(b).unwrap_err().reason.map(String::from);
+        assert_eq!(reason(br#"{"role":"viewer","role":"monitor"}"#).as_deref(), Some("duplicate_field"));
+        assert_eq!(reason(format!(r#"{{"name":"{}"}}"#, "x".repeat(300)).as_bytes()).as_deref(), Some("field_too_long"));
+        let long = format!("[{}]", vec!["0"; 2001].join(","));
+        assert_eq!(reason(long.as_bytes()).as_deref(), Some("too_many_items"));
+        assert_eq!(reason("[".repeat(100).as_bytes()).as_deref(), Some("too_complex"));
+        assert_eq!(reason(b"{not json").as_deref(), Some("invalid_body"));
+    }
+
+    #[test]
+    fn idle_buckets_are_forgotten() {
+        let b = Budgets::default();
+        for i in 0..20_100 {
+            let _ = b.admit(&format!("k{i}"), 1000.0, 1.0);
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let _ = b.admit("again", 1000.0, 1.0);
+        assert!(b.map.lock().len() < 5, "idle buckets are dropped once they would be full again");
+    }
 }

@@ -95,6 +95,8 @@ pub struct Principal {
     pub monitor: bool,
     /// When the token this principal was built from expires (unix seconds), for OIDC users: their open sockets end then.
     pub token_exp: Option<i64>,
+    /// For an API key, the person who made it: budgets are shared with them so many keys are not many allowances.
+    pub owner: Option<String>,
 }
 
 impl Principal {
@@ -234,6 +236,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
                 node_id: None,
                 monitor: false,
                 token_exp: None,
+                owner: None,
             });
         }
     }
@@ -272,6 +275,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             node_id: Some(d.node_id),
             monitor: false,
             token_exp: None,
+            owner: None,
         });
     }
 
@@ -287,9 +291,9 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
 /// The principal for an API key: its role on its teams, at the key's own pace (no identity provider involved).
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, String, String, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT id, name, role, team_ids, expires_at FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
-    let (id, name, role, team_ids, expires_at) = row.ok_or_else(ApiError::unauthorized)?;
+    let row: Option<(String, String, String, Option<String>, Option<String>, String)> =
+        sqlx::query_as("SELECT id, name, role, team_ids, expires_at, created_by FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
+    let (id, name, role, team_ids, expires_at, owner) = row.ok_or_else(ApiError::unauthorized)?;
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
     }
@@ -333,6 +337,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         node_id: None,
         monitor,
         token_exp: None,
+        owner: Some(owner),
     })
 }
 
@@ -396,6 +401,7 @@ async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result
         monitor: false,
         // A NumericDate may be fractional (RFC 7519): floor it, so a socket still ends at the token's expiry.
         token_exp: claims["exp"].as_i64().or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
+        owner: None,
     })
 }
 

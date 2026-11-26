@@ -221,7 +221,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         started: std::time::Instant::now(),
         code_gate: tokio::sync::Mutex::new(()),
         budgets: Default::default(),
-        heavy: tokio::sync::Semaphore::new(crate::limits::HEAVY_PERMITS),
+        heavy: tokio::sync::Semaphore::new(crate::limits::heavy_permits()),
         key_gate: tokio::sync::Mutex::new(()),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),

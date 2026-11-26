@@ -3504,3 +3504,28 @@ async fn previews_audit_once_even_in_a_burst() {
     futures_util::future::join_all(many(8, |_| app.call_as(&o.le, "GET", &uri, None))).await;
     assert_eq!(app.call("GET", "/v1/audit-log?action=api_key.previewed", None).await.json().as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused() {
+    let o = org().await;
+    let app = &o.app;
+    let mut keys = vec![];
+    for i in 0..3 {
+        let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": format!("k{i}"), "role": "editor" }))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        keys.push(r.json()["token"].as_str().unwrap().to_string());
+    }
+    app.state.budgets.clear();
+    let mut ok = 0;
+    for n in 0..600 {
+        let r = app.call_as(&keys[n % 3], "POST", "/v1/tags", Some(json!({ "team_id": o.lobby, "name": format!("t{n}") }))).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        ok += 1;
+    }
+    assert!((190..=260).contains(&ok), "three keys from one person get about one allowance (200 burst), not three: {ok}");
+    app.state.budgets.clear();
+    let r = app.send("POST", "/v1/api-keys", Some(&o.le), &[("content-type", "application/json")], Body::from(r#"{"name":"d","role":"viewer","role":"editor"}"#), true).await;
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("duplicate_field")), "{:?}", r.body);
+}
