@@ -402,7 +402,9 @@ pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResu
     }
     for (id, entry) in by_playlist.iter_mut() {
         let text = &items_json[id];
-        entry.3 = ids.iter().map(|m| text.matches(m.as_str()).count() as i64).sum();
+        // One pass over the text: every UUID-shaped token that is one of the media ids counts once. (Counting each id's
+        // occurrences separately is O(media x text), and one request could burn many seconds of CPU.)
+        entry.3 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).filter(|t| t.len() == 36 && ids.contains(&t.to_string())).count() as i64;
     }
     let mut list: Vec<serde_json::Value> = by_playlist
         .into_iter()

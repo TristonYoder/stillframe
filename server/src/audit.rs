@@ -44,7 +44,15 @@ pub const MAX_ROWS: i64 = 200_000;
 pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(cutoff).execute(&s.db).await?;
-    sqlx::query("DELETE FROM audit_log WHERE rowid <= (SELECT MAX(rowid) FROM audit_log) - ?").bind(MAX_ROWS).execute(&s.db).await?;
+    // Over the cap the oldest rows go, except the creation of keys that can administer or monitor the server: churn
+    // by an ordinary account must not be able to push those out of the record.
+    sqlx::query(
+        "DELETE FROM audit_log WHERE rowid <= (SELECT MAX(rowid) FROM audit_log) - ? \
+         AND NOT (action = 'api_key.created' AND json_extract(detail, '$.role') IN ('admin', 'monitor'))",
+    )
+    .bind(MAX_ROWS)
+    .execute(&s.db)
+    .await?;
     Ok(())
 }
 

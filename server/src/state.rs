@@ -31,6 +31,10 @@ pub struct Inner {
     pub started: std::time::Instant,
     /// Serialises "count, then insert" for unauthenticated codes, so a burst cannot all pass the cap together.
     pub code_gate: tokio::sync::Mutex<()>,
+    /// Token buckets per principal for writes and socket connects (see `limits`).
+    pub budgets: crate::limits::Budgets,
+    /// Permits for requests that are expensive by nature (see `limits::heavy`).
+    pub heavy: tokio::sync::Semaphore,
     /// The same for API keys: the per-person cap is checked and the row inserted under this lock.
     pub key_gate: tokio::sync::Mutex<()>,
     pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
@@ -216,6 +220,8 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         requests: Mutex::default(),
         started: std::time::Instant::now(),
         code_gate: tokio::sync::Mutex::new(()),
+        budgets: Default::default(),
+        heavy: tokio::sync::Semaphore::new(crate::limits::HEAVY_PERMITS),
         key_gate: tokio::sync::Mutex::new(()),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),

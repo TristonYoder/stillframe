@@ -96,6 +96,7 @@ async fn check_parent(s: &AppState, team_id: &str, parent: Option<&str>, moving:
 
 pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<FolderInput>) -> ApiResult<(StatusCode, Json<Folder>)> {
     s.require_team(&p, &input.team_id, Role::Editor).await?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM playlist_folders", crate::limits::MAX_PLAYLIST_FOLDERS, "playlist folders").await?;
     let name = clean_name(&input.name)?;
     check_parent(&s, &input.team_id, input.parent_id.as_deref(), None).await?;
     let position = match input.position {

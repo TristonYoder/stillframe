@@ -184,7 +184,7 @@ jobs:
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: nix
+    needs: [nix, supply-chain]
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -2531,7 +2531,8 @@ paths:
       tags: [device]
       description: |
         WebSocket upgrade. Devices and users. Messages and frames larger than 64 KiB close the socket; device-reported
-        text is cut to 256 characters; a person or key may hold 20 sockets (429 `too_many_sockets`); a user's socket
+        text is cut to 256 characters; a person or key may hold 20 sockets (429 `too_many_sockets`), and opening sockets
+        is itself budgeted (429 `rate_limited`); a user's socket
         ends when the token it was opened with expires. Text frames carry `WsServerMessage` (server→client) and
         `WsClientMessage` (client→server). Server pings every 20 s; clients reconnect with backoff
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
@@ -2694,8 +2695,9 @@ components:
             Stable machine code. Clients word their own messages from `code`, `reason` and `params`;
             `message` is English for logs and API users. Codes and the reasons each can carry:
             - `audio_conflict`: `one_output`, `other_device`
-            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `kind_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `part_size_invalid`, `path_only_local`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `s3_only_s3`, `s3_settings_incomplete`, `scope_invalid`, `screen_access_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `upload_interrupted`
+            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `kind_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `part_size_invalid`, `path_only_local`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `s3_only_s3`, `s3_settings_incomplete`, `scope_invalid`, `screen_access_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`, `upload_interrupted`
             - `blob_missing`: `file`, `image`, `thumbnail`
+            - `busy`: the server is working on other large reads; retry shortly (503)
             - `control_needs_input`
             - `file_too_large`
             - `forbidden`
@@ -2724,6 +2726,8 @@ components:
             - `output_has_screen`
             - `pairing_not_found`
             - `path_not_allowed`: `path_not_absolute`, `path_outside_roots`
+            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`)
+            - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
             - `playlist_unavailable`: `not_on_screen`, `not_team_playlist`
             - `schedule_conflict`
             - `screen_id_required`

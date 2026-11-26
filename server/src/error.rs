@@ -111,10 +111,12 @@ pub struct ApiJson<T>(pub T);
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(Self(v)),
-            Err(e) => Err(ApiError::bad_request(e.body_text()).because("invalid_body")),
-        }
+        // Parse to a value first so the limits in `limits` apply to every body, then to the target type.
+        let Json(value) = Json::<Value>::from_request(req, state).await.map_err(|e| ApiError::bad_request(e.body_text()).because("invalid_body"))?;
+        crate::limits::check_json(&value)?;
+        serde_json::from_value::<T>(value)
+            .map(Self)
+            .map_err(|e| ApiError::bad_request(format!("Failed to deserialize the JSON body into the target type: {e}")).because("invalid_body"))
     }
 }
 

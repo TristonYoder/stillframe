@@ -89,6 +89,7 @@ pub async fn create(
         return Err(ApiError::forbidden());
     }
     validate(&mut input)?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM teams", crate::limits::MAX_TEAMS, "teams").await?;
     let id = new_id();
     sqlx::query("INSERT INTO teams (id, name, oidc_bindings, created_at) VALUES (?, ?, ?, ?)")
         .bind(&id)

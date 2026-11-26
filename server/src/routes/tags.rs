@@ -64,6 +64,7 @@ pub struct TagInput {
 
 pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<TagInput>) -> ApiResult<(StatusCode, Json<Tag>)> {
     p.require_admin()?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM tags", crate::limits::MAX_TAGS, "tags").await?;
     let name = clean_name(&input.name)?;
     let id = new_id();
     sqlx::query("INSERT INTO tags (id, name, color, created_at) VALUES (?, ?, ?, ?)")

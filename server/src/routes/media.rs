@@ -91,6 +91,7 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
 }
 
 pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let _heavy = crate::limits::heavy(&s).await?;
     let (m, _) = visible(&s, &p, &id).await?;
     Ok(Json(library::usage(&s, &p, &[m.id]).await?))
 }
@@ -379,6 +380,7 @@ pub async fn create(
     ApiJson(input): ApiJson<MediaInput>,
 ) -> ApiResult<(StatusCode, Json<Media>)> {
     check_sha(&input.sha256)?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM media", crate::limits::MAX_MEDIA, "media files").await?;
     if input.mime.trim().is_empty() {
         return Err(ApiError::bad_request("mime is required").because("mime_required"));
     }

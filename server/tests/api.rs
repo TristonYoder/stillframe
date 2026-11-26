@@ -2720,7 +2720,7 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(app.call_as(&unknown, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
 
     // Expiry: an expired key stops working, and renewing it brings it back with the same token.
-    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Short", "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339() }))).await;
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Short", "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339() }))).await;
     let short_id = r.json()["key"]["id"].as_str().unwrap().to_string();
     let short = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::OK);
@@ -3351,16 +3351,37 @@ async fn a_device_cannot_bloat_the_database_over_http() {
     let mut long = out(1);
     long["name"] = json!("x".repeat(300));
     let r = app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!([long]))).await;
-    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("output_too_long")));
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("field_too_long")), "the body limit catches long names");
     let fine: Vec<Value> = (0..64).map(out).collect();
     assert_eq!(app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!(fine))).await.status, StatusCode::OK);
     // And a device may own only so many screens.
     for i in 0..64 {
+        app.state.budgets.clear(); // the write budget has its own test
         let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": format!("o{i}"), "name": format!("S{i}") }))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{i}: {:?}", r.body);
     }
     let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": "o0", "name": "one more" }))).await;
     assert_eq!(r.json()["code"], "too_many_screens", "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn writes_are_budgeted_per_principal_and_reads_are_not() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (_node, token) = pair_node(&app, &g, "Mini").await;
+    let mut limited = None;
+    for i in 0..40 {
+        let r = app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!([]))).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(i);
+            assert_eq!(r.json()["code"], "rate_limited");
+            break;
+        }
+    }
+    assert!(matches!(limited, Some(n) if (15..=30).contains(&n)), "a device gets a burst of about 20 writes, got {limited:?}");
+    for _ in 0..60 {
+        assert_eq!(app.call_as(&token, "GET", "/v1/device/node", None).await.status, StatusCode::OK, "reads are not budgeted");
+    }
 }
 
 #[tokio::test]
@@ -3402,15 +3423,16 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
     // Too many entries, and an over-long key, are refused (off entries need no matching output).
     let many: Vec<Value> = (0..65).map(off).collect();
     let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": many }))).await;
-    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_assignments")), "{:?}", r.body);
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("too_many_items")), "{:?}", r.body);
     let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": [{ "output_key": "x".repeat(300), "job": "off" }] }))).await;
-    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("assignment_too_long")));
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("assignment_too_long")), "{:?}", r.body);
     let r = app.call_as(&token, "PUT", "/v1/device/assignments", Some(json!({ "base_version": base, "assignments": [{ "output_key": "o1", "job": "off", "settings": { "format": "y".repeat(300) } }] }))).await;
-    assert_eq!(r.json()["reason"], "assignment_too_long");
+    assert!(matches!(r.json()["reason"].as_str(), Some("field_too_long" | "assignment_too_long")), "{:?}", r.body);
 
     // A device makes at most 64 screens in its life: releasing one (an `off` assignment) does not free its place.
     let mut made = 0;
     for i in 0..70 {
+        app.state.budgets.clear(); // the write budget has its own test
         let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": format!("o{}", i % 64), "name": format!("S{i}") }))).await;
         if r.status == StatusCode::CREATED {
             made += 1;

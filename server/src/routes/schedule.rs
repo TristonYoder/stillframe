@@ -231,6 +231,7 @@ pub async fn create(
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
     s.require_team(&p, &input.team_id, Role::Editor).await?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM schedule_entries", crate::limits::MAX_SCHEDULE_ENTRIES, "schedule entries").await?;
     let w = World::load(&s).await?;
     validate(&s, &w, &mut input).await?;
     let id = new_id();
@@ -416,6 +417,7 @@ fn grouped(map: BTreeMap<(String, String), Vec<Range>>) -> Vec<EntryRanges> {
 }
 
 pub async fn preview(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<PreviewInput>) -> ApiResult<Json<Preview>> {
+    let _heavy = crate::limits::heavy(&s).await?;
     let PreviewInput { entry: mut input, entry_id } = input;
     s.require_team(&p, &input.team_id, Role::Editor).await?;
     let w = World::load(&s).await?;
@@ -520,6 +522,7 @@ pub struct Timeline {
 }
 
 pub async fn timeline(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<TimelineQuery>) -> ApiResult<Json<Timeline>> {
+    let _heavy = crate::limits::heavy(&s).await?;
     if let Some(t) = &q.team_id {
         s.require_team(&p, t, Role::Viewer).await?;
     }

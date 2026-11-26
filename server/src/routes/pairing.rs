@@ -131,6 +131,8 @@ pub async fn claim(
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM nodes", crate::limits::MAX_NODES, "devices").await?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM screens", crate::limits::MAX_SCREENS, "screens").await?;
     // Wrong codes are counted per person, like key claims (but kept apart from them).
     super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
     let code = input.code.trim().to_uppercase();

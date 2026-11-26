@@ -116,6 +116,7 @@ pub async fn create(
     ApiJson(input): ApiJson<FolderInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     super::assignments::require_user(&p)?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM media_folders", crate::limits::MAX_MEDIA_FOLDERS, "media folders").await?;
     let name = library::check_name(&input.name)?;
     let lib = library::library(&s, &input.library_id).await?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
@@ -329,6 +330,8 @@ pub async fn put_grants(
             return Err(ApiError::unprocessable("unknown_team", format!("team {t} does not exist")).with("team", t));
         }
     }
+    // Anyone who can edit a folder manages who else reaches it: grants are the folder's owners, there is no single owner
+    // to protect. Limiting this to "teams you edit" blocked ordinary sharing, so it is a documented decision, not a gap.
     let mut tx = s.db.begin().await?;
     sqlx::query("DELETE FROM media_folder_grants WHERE folder_id = ?").bind(&id).execute(&mut *tx).await?;
     for t in &new {
@@ -341,6 +344,7 @@ pub async fn put_grants(
 }
 
 pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let _heavy = crate::limits::heavy(&s).await?;
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;

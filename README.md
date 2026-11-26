@@ -68,6 +68,17 @@ Control surfaces such as the Bitfocus Companion module sign in with an API key i
 
 Migrations are applied in order and recorded in `PRAGMA user_version`. `0011` and `0012` belong to this release and are now frozen. A database that already ran an earlier development draft of `0011` (before the API-key work was merged) can miss columns or tables, and must be recreated: this only concerns developer machines, not a database upgraded from a released version (the upgrade path from schema 7 and from 10 is tested).
 
+## Limits
+
+Every principal is budgeted so one client cannot exhaust the server: writes (a paired player 5 per second with a burst
+of 20, people and keys 40 per second with a burst of 200) and new sockets answer `429 rate_limited` with
+`retry_after_secs`; the heavy reads (library usage, schedule preview and timeline) share four slots and answer
+`503 busy` when none frees up in three seconds. Request bodies are scanned before they are used: long strings are
+`400 field_too_long`, long lists `400 too_many_items`, deep or huge JSON `400 too_complex`. Each kind of object has a
+ceiling (for example 5,000 screens, 1,000 nodes, 200,000 media) and creating past it is `422 quota_exceeded`. An hourly
+sweep trims old screen events, resolved notices, long-expired keys and the audit log. Granting a media folder to
+another team is open to anyone who can edit the folder, by design.
+
 ## Health, metrics and backups
 
 - `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.

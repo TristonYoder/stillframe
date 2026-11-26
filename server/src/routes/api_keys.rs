@@ -118,6 +118,7 @@ fn expiry_for(p: &Principal, expires_at: Option<DateTime<Utc>>, never: bool, cap
     match expires_at {
         None => Ok(Some(iso(now + Days::days(DEFAULT_LIFETIME_DAYS)))),
         Some(e) if e <= now => Err(ApiError::unprocessable("invalid_expiry", "expires_at must be in the future").because("in_the_past")),
+        Some(e) if e < now + Days::minutes(5) => Err(ApiError::unprocessable("invalid_expiry", "expires_at must be at least five minutes away").because("too_soon")),
         Some(e) if (capped || !p.server_admin) && e > now + Days::days(MAX_LIFETIME_DAYS) => {
             Err(ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away").because("too_far").with("max_days", MAX_LIFETIME_DAYS))
         }
@@ -446,6 +447,8 @@ pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJ
     if input.key.never || matches!(input.key.role, Some(KeyRole::Admin | KeyRole::Monitor)) {
         return Err(ApiError::unprocessable("not_via_code", "admin, monitor and never-expiring keys are created directly, not through a device code").because("direct_create_only"));
     }
+    // Approving a code is making a key: it draws on the same budget as creating one, and is never refunded.
+    reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &input.user_code).await?;
     let mut grant = plan(&s, &p, &input.key, true).await?;
     grant.client_name = pending.client_name.clone();

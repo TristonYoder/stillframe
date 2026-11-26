@@ -185,6 +185,9 @@ in
         Restart = "on-failure";
         RestartSec = 2;
         LimitNOFILE = 1048576;
+        # Ceilings so a runaway request cannot take the whole host; generous for a screen server.
+        TasksMax = 4096;
+        MemoryMax = "2G";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;

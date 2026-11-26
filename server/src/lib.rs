@@ -5,6 +5,7 @@ pub mod bonjour;
 pub mod config;
 pub mod error;
 pub mod hub;
+pub mod limits;
 pub mod library;
 pub mod models;
 pub mod notices;

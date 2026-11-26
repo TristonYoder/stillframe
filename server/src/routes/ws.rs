@@ -79,6 +79,10 @@ impl RateLimiter {
 const MAX_OUTPUTS: usize = 64;
 
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
+    // Connecting costs a broadcast to every viewer, so it has a budget too.
+    if let Err(e) = crate::limits::admit_connect(&s, &p) {
+        return e.into_response();
+    }
     if !p.is_device() && s.hub.user_sockets(&p.subject) >= MAX_USER_SOCKETS {
         return crate::error::ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_sockets", "too many open connections for this account").into_response();
     }

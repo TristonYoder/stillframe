@@ -178,6 +178,10 @@ async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Princip
     if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
         return Err(ApiError::forbidden());
     }
+    // Every write draws on its principal's budget, so no credential can write at unbounded speed.
+    if !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        crate::limits::admit_write(state, &p)?;
+    }
     Ok(p)
 }
 

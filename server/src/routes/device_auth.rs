@@ -255,6 +255,10 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     // The per-person cap is checked again here (keys are minted now, not when approved, so approvals made in
     // parallel must not add up to more than the cap) and the insert happens under the same lock.
     let _gate = s.key_gate.lock().await;
+    // Minting counts as a key operation of the approver too (it is the second half of approving).
+    if s.budgets.admit(&format!("km\u{1f}{}", grant.created_by), 60.0 / 900.0, 60.0).is_err() {
+        return Ok(oauth_error("access_denied", "the person who approved this has made too many keys recently"));
+    }
     let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&s.db).await?;
     if held >= super::api_keys::MAX_KEYS_PER_PERSON {
         return Ok(oauth_error("access_denied", "the person who approved this holds too many API keys"));

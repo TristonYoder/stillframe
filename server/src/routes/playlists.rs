@@ -297,6 +297,7 @@ pub async fn create(
     ApiJson(mut input): ApiJson<PlaylistInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
     s.require_team(&p, &input.team_id, Role::Editor).await?;
+    crate::limits::quota(&s, "SELECT COUNT(*) FROM playlists", crate::limits::MAX_PLAYLISTS, "playlists").await?;
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
