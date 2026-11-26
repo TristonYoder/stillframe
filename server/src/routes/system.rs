@@ -121,7 +121,12 @@ pub async fn healthz(State(s): State<AppState>) -> (axum::http::StatusCode, Json
 /// treating API output as a page: stored media can carry any content type a client declared, and a blob URL may
 /// carry a `?token=`, so a blob opened in a browser must not run as HTML on this origin.
 pub async fn count_requests(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let method = req.method().as_str().to_string();
+    // Only the standard methods get their own label: the method string is client input, and an unbounded label set
+    // would let anyone grow this map without limit.
+    let method = match req.method().as_str() {
+        m @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") => m.to_string(),
+        _ => "OTHER".to_string(),
+    };
     let blob = req.uri().path().starts_with("/v1/blobs/");
     let mut resp = next.run(req).await;
     *s.requests.lock().entry((method, resp.status().as_u16())).or_insert(0) += 1;

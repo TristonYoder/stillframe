@@ -31,7 +31,10 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Printable, trimmed and short: text a requester supplies for the approver to read.
 fn display_text(raw: &str, max: usize) -> Option<String> {
-    let t: String = raw.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string();
+    // Control characters, and the invisible formatting ones that can reorder or hide text on screen (bidi overrides
+    // and isolates, zero-width characters, the byte order mark), could make an approval prompt read as something else.
+    let spoof = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    let t: String = raw.chars().filter(|c| !spoof(*c)).take(max).collect::<String>().trim().to_string();
     (!t.is_empty()).then_some(t)
 }
 

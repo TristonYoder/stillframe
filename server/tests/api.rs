@@ -2567,6 +2567,12 @@ fn key_less() -> String {
 
 const DEVICE_GRANT: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code";
 
+async fn device_start_as(app: &App, client_id: &str) -> Value {
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let r = app.send("POST", "/v1/auth/device_authorization", None, &form, Body::from(format!("client_id={client_id}")), false).await;
+    r.json()
+}
+
 async fn device_start(app: &App) -> Value {
     let form = [("content-type", "application/x-www-form-urlencoded"), ("user-agent", "Companion/5.1")];
     let r = app.send("POST", "/v1/auth/device_authorization", None, &form, Body::from("client_id=Stream%20Deck%20at%20FOH&scope=x"), false).await;
@@ -2855,6 +2861,12 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
     assert_eq!(r.headers["content-security-policy"], "sandbox; default-src 'none'");
     assert_eq!(r.headers["content-disposition"], "attachment");
     assert_eq!(app.send("GET", "/v1/info", None, &[], Body::empty(), false).await.headers["x-content-type-options"], "nosniff");
+    // The metrics map can't be grown with invented methods.
+    for m in ["FOO", "BAR", "BAZ"] {
+        app.send(m, "/healthz", None, &[], Body::empty(), false).await;
+    }
+    let text = String::from_utf8(app.call("GET", "/v1/metrics", None).await.body.to_vec()).unwrap();
+    assert!(text.contains("method=\"OTHER\"") && !text.contains("FOO"), "{text}");
 }
 
 #[tokio::test]
@@ -2977,4 +2989,17 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     drop(again);
     let err = build_state(cfg()).await.err().expect("must refuse").to_string();
     assert!(err.contains("newer server"), "{err}");
+}
+
+#[tokio::test]
+async fn text_shown_to_the_approver_cannot_spoof() {
+    let o = org().await;
+    let app = &o.app;
+    // A bidi override, a zero-width space, a newline and an over-long name.
+    let nasty = format!("Safe%E2%80%AEevil%E2%80%8Bname%0Aline{}", "x".repeat(200));
+    let start = device_start_as(app, &nasty).await;
+    let r = app.call_as(&o.le, "GET", &format!("/v1/api-keys/claim/preview?user_code={}", start["user_code"].as_str().unwrap()), None).await;
+    let name = r.json()["client_name"].as_str().unwrap().to_string();
+    assert!(!name.contains('\u{202E}') && !name.contains('\u{200B}') && !name.contains('\n'), "{name:?}");
+    assert!(name.starts_with("Safeevilnameline") && name.chars().count() <= 64, "{name:?}");
 }

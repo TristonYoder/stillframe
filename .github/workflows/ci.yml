@@ -83,12 +83,13 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # tufin/oasdiff v1.41.0, pinned by digest
       - name: Breaking changes against the base branch
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git show "origin/$BASE_REF:api/openapi.yaml" > "$RUNNER_TEMP/base.yaml"
-          docker run --rm -v "$RUNNER_TEMP:/base:ro" -v "$PWD/api:/head:ro" tufin/oasdiff:v1.41.0 breaking /base/base.yaml /head/openapi.yaml --fail-on ERR
+          docker run --rm -v "$RUNNER_TEMP:/base:ro" -v "$PWD/api:/head:ro" tufin/oasdiff@sha256:cb7cd2acde680a724c9d08c27bc687c83628c02c5869ead033b857935fb4e9f4 breaking /base/base.yaml /head/openapi.yaml --fail-on ERR
 
   nix:
     needs: test
