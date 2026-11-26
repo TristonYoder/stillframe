@@ -23,8 +23,8 @@ Environment variables (or a TOML file via `SIMPLESCREEN_CONFIG` using the same k
 | `SIMPLESCREEN_DATA_DIR` | ./data | `db.sqlite`, `blobs/`, `tmp/` |
 | `SIMPLESCREEN_BOOTSTRAP_TOKEN_FILE` | | static server-admin bearer token |
 | `SIMPLESCREEN_OIDC_ISSUER` | | enables OIDC sign-in |
-| `SIMPLESCREEN_OIDC_CLIENT_ID` | | |
-| `SIMPLESCREEN_OIDC_AUDIENCE` | client id | expected `aud` |
+| `SIMPLESCREEN_OIDC_CLIENT_ID` | | set this or the audience: with OIDC on, the server refuses to start without one |
+| `SIMPLESCREEN_OIDC_AUDIENCE` | client id | expected `aud`; tokens the issuer signed for other applications are refused |
 | `SIMPLESCREEN_OIDC_GROUPS_CLAIM` | groups | |
 | `SIMPLESCREEN_OIDC_ADMIN_GROUPS` | | comma list, grants server admin |
 | `SIMPLESCREEN_OIDC_TOKEN_TYPE` | access_token | or `id_token` |
@@ -34,6 +34,9 @@ Environment variables (or a TOML file via `SIMPLESCREEN_CONFIG` using the same k
 | `SIMPLESCREEN_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
 | `SIMPLESCREEN_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info` |
 | `SIMPLESCREEN_LIBRARY_ROOTS` | | comma-separated absolute directories that local media libraries may live under |
+| `SIMPLESCREEN_MAX_UPLOAD_BYTES` | 64 GiB | largest single upload; a body without a Content-Length is held to it as it streams |
+| `SIMPLESCREEN_MIN_FREE_BYTES` | 512 MiB | free space an upload must leave on the data volume |
+| `SIMPLESCREEN_LISTEN_MODE` | 666 | octal permission bits of the unix socket; use 660 with a shared group to restrict who can connect |
 
 The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, server admin). People belong to **Teams**; a team's `oidc_bindings` map sign-in groups (the IdP groups claim) to viewer, editor or admin. Server admins (`OIDC_ADMIN_GROUPS` or the bootstrap token) manage teams and settings. Screens, devices and floor plans belong to the organization; teams own content. Server admins tag screens and give each team the tags it reaches, and a team's playlists show on a screen only when they share a tag with it. An untagged screen plays nothing until an admin tags it.
 
@@ -48,6 +51,19 @@ Media lives in folders of **libraries**, which server admins add in Studio:
 - **S3:** a bucket (AWS or any S3-compatible store) with an optional key prefix and CDN URL. Players download from S3 or the CDN directly, so they need internet access to it. Studio uploads straight to the bucket, in parts for files over the part size (64 MiB by default, up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and `s3:ListBucket` on the prefix.
 
 Upgrading to this release also drops existing media and empties playlists: upload the files again into library folders.
+
+## API keys
+
+Control surfaces such as the Bitfocus Companion module sign in with an API key instead of a person's token. A surface asks for a code (`POST /v1/auth/device_authorization`, the OAuth 2.0 device grant, RFC 8628), shows it, and a signed-in person approves it with `POST /v1/api-keys/claim`; the surface then collects the key once from `POST /v1/auth/token`. The key is minted at that moment, so no usable token is stored, and only its SHA-256 is kept. A key acts as viewer or editor on chosen teams (never more than the person who approved it), expires after a year unless renewed (`POST /v1/api-keys/{id}/renew`), and is revoked with `DELETE /v1/api-keys/{id}`, which also closes its sockets. Keys look like `ssk_` followed by 56 hex characters (the last 8 are a checksum), so secret scanners can match `ssk_[0-9a-f]{56}`. Server admins read the audit log at `GET /v1/audit-log`. Wrong codes are limited to 8 per person per 15 minutes.
+
+Roles are fixed when a key is made, so a key outlives its owner leaving a team until it is revoked: review keys when people leave.
+
+## Health, metrics and backups
+
+- `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.
+- `GET /v1/metrics` (server admin, so give a scraper an admin API key) is Prometheus text: screens, devices, sockets, API keys, pending codes, schema version, uptime and responses by method and status.
+- Before applying a migration to an existing database the server saves a snapshot to `<data dir>/backups` (the last three are kept), and it refuses to start on a database written by a newer server. `db.sqlite` is owner-only.
+- Continuous replication: on NixOS set `services.simplescreen.backup.litestream.enable = true;` with `replicas` (Litestream replica definitions; put credentials in `environmentFile`, not in the config). Elsewhere run [Litestream](https://litestream.io) against `db.sqlite`. Media blobs and local library directories are not in the database: back them up separately.
 
 ## NixOS
 
