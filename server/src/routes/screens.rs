@@ -92,7 +92,7 @@ pub async fn to_screen(s: &AppState, row: ScreenRow) -> ApiResult<Screen> {
 }
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
-    sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
@@ -348,7 +348,7 @@ pub async fn set_override_row(
 }
 
 pub async fn clear_override_row(s: &AppState, w: &World, p: &Principal, row: &ScreenRow) -> ApiResult<()> {
-    sqlx::query(&format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?")).bind(&row.id).execute(&s.db).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"))).bind(&row.id).execute(&s.db).await?;
     notices::log(s, &row.id, "override_cleared", &Actor::of(p, w, &row.id), json!({})).await;
     changed(s, row, 0).await;
     Ok(())

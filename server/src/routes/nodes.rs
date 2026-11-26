@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<NodeRow> {
-    sqlx::query_as(&format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
@@ -56,7 +56,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Node>>> {
     super::assignments::require_user(&p)?;
-    let rows: Vec<NodeRow> = sqlx::query_as(&format!("SELECT {NODE_COLUMNS} FROM nodes ORDER BY name")).fetch_all(&s.db).await?;
+    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NODE_COLUMNS} FROM nodes ORDER BY name"))).fetch_all(&s.db).await?;
     let mut out = vec![];
     for row in rows {
         out.push(to_node(&s, row).await?);

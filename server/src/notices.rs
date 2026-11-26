@@ -59,7 +59,7 @@ pub async fn create(
         .bind(now())
         .execute(&s.db)
         .await?;
-    let n: Notice = sqlx::query_as(&format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?")).bind(&id).fetch_one(&s.db).await?;
+    let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"))).bind(&id).fetch_one(&s.db).await?;
     s.hub.send_user(user_sub, &json!({ "type": "notice", "notice": n.to_json() }));
     Ok(())
 }
@@ -75,7 +75,7 @@ pub async fn create_media(s: &AppState, user_sub: &str, media_id: &str, detail: 
         .bind(now())
         .execute(&s.db)
         .await?;
-    let n: Notice = sqlx::query_as(&format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?")).bind(&id).fetch_one(&s.db).await?;
+    let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"))).bind(&id).fetch_one(&s.db).await?;
     s.hub.send_user(Some(user_sub), &json!({ "type": "notice", "notice": n.to_json() }));
     Ok(())
 }

@@ -103,7 +103,7 @@ pub async fn summaries(s: &AppState, team_id: Option<&str>) -> ApiResult<Vec<Sum
 
 pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
     let row: Option<PlaylistRow> =
-        sqlx::query_as(&format!("SELECT {PLAYLIST_COLUMNS} FROM playlists WHERE id = ?"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PLAYLIST_COLUMNS} FROM playlists WHERE id = ?")))
             .bind(id)
             .fetch_optional(&s.db)
             .await?;
@@ -396,7 +396,7 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     p.require(&current.team_id, Role::Editor)?;
     let w = World::load(&s).await?;
     let affected = w.playlist_screens(&id);
-    sqlx::query(&format!("UPDATE screens SET {} WHERE override_playlist_id = ?", schedule::CLEAR_OVERRIDE))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {} WHERE override_playlist_id = ?", schedule::CLEAR_OVERRIDE)))
         .bind(&id)
         .execute(&s.db)
         .await?;

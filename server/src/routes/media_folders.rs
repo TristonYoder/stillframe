@@ -247,9 +247,9 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
         p.require_admin()?;
     }
     let sub = tree.subtree(&id);
-    let files: Vec<Media> = sqlx::query_as(&format!(
+    let files: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media WHERE folder_id IN (SELECT value FROM json_each(?))"
-    ))
+    )))
     .bind(serde_json::to_string(&sub)?)
     .fetch_all(&s.db)
     .await?;

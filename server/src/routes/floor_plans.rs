@@ -67,7 +67,7 @@ async fn check_blob(s: &AppState, input: &FloorPlanInput) -> ApiResult<()> {
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<FloorPlan> {
-    sqlx::query_as(&format!("SELECT {COLUMNS} FROM floor_plans WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM floor_plans WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
@@ -80,7 +80,7 @@ fn broadcast(s: &AppState) {
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<FloorPlan>>> {
     super::assignments::require_user(&p)?;
-    let rows = sqlx::query_as(&format!("SELECT {COLUMNS} FROM floor_plans ORDER BY position, created_at"))
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM floor_plans ORDER BY position, created_at")))
         .fetch_all(&s.db)
         .await?;
     Ok(Json(rows))

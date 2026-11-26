@@ -85,7 +85,7 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<Entry> {
-    let row: Option<EntryRow> = sqlx::query_as(&format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE id = ?"))
+    let row: Option<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?;

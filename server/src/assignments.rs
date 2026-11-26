@@ -170,7 +170,7 @@ const COLUMNS: &str = "output_key, job, screen_id, settings, updated_by, updated
 
 pub async fn load(s: &AppState, node_id: &str) -> ApiResult<Vec<Assignment>> {
     let rows: Vec<AssignmentRow> =
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key")).bind(node_id).fetch_all(&s.db).await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"))).bind(node_id).fetch_all(&s.db).await?;
     Ok(rows.into_iter().map(to_assignment).collect())
 }
 
@@ -186,9 +186,9 @@ pub async fn body(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> 
 /// Does `node_id` hold a control assignment targeting `screen_id`? (`read` also accepts confidence.)
 pub async fn targets(s: &AppState, node_id: &str, screen_id: &str, read: bool) -> ApiResult<bool> {
     let jobs = if read { "('control', 'confidence')" } else { "('control')" };
-    let found: Option<(i64,)> = sqlx::query_as(&format!(
+    let found: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM assignments WHERE node_id = ? AND screen_id = ? AND job IN {jobs} LIMIT 1"
-    ))
+    )))
     .bind(node_id)
     .bind(screen_id)
     .fetch_optional(&s.db)
@@ -476,7 +476,7 @@ pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
 pub async fn sync_reported_outputs(tx: &mut Transaction<'_, Sqlite>, node_id: &str) -> ApiResult<()> {
     let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?").bind(node_id).fetch_one(&mut **tx).await?;
     let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
-    let rows: Vec<AssignmentRow> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"))
+    let rows: Vec<AssignmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key")))
         .bind(node_id)
         .fetch_all(&mut **tx)
         .await?;

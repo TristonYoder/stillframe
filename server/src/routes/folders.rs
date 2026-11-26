@@ -28,7 +28,7 @@ pub struct Folder {
 const COLUMNS: &str = "id, team_id, parent_id, name, position, created_at";
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<Folder> {
-    sqlx::query_as(&format!("SELECT {COLUMNS} FROM playlist_folders WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM playlist_folders WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
@@ -61,9 +61,9 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     if let Some(t) = &q.team_id {
         s.require_team(&p, t, Role::Viewer).await?;
     }
-    let rows: Vec<Folder> = sqlx::query_as(&format!(
+    let rows: Vec<Folder> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM playlist_folders WHERE (?1 IS NULL OR team_id = ?1) ORDER BY position, name"
-    ))
+    )))
     .bind(&q.team_id)
     .fetch_all(&s.db)
     .await?;

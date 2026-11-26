@@ -38,7 +38,7 @@ async fn device_screen(s: &AppState, p: &Principal, explicit: Option<&str>) -> A
         return if row.node_id.as_deref() == Some(node_id) { Ok(row) } else { Err(ApiError::not_found()) };
     }
     let mut rows: Vec<ScreenRow> =
-        sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? LIMIT 2")).bind(node_id).fetch_all(&s.db).await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? LIMIT 2"))).bind(node_id).fetch_all(&s.db).await?;
     if rows.len() == 1 {
         Ok(rows.remove(0))
     } else {
@@ -263,10 +263,10 @@ pub async fn manifest(
     let mut media: Vec<Media> = vec![];
     let mut assets = vec![];
     if !playlists.is_empty() {
-        let all: Vec<Media> = sqlx::query_as(&format!(
+        let all: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEDIA_COLUMNS} FROM media WHERE missing_at IS NULL AND id IN (SELECT media_id FROM playlist_media WHERE playlist_id IN \
              (SELECT value FROM json_each(?)))"
-        ))
+        )))
         .bind(serde_json::to_string(&available)?)
         .fetch_all(&s.db)
         .await?;
@@ -372,7 +372,7 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
     let node_id = device_node(&p)?;
     let row = super::nodes::fetch_row(&s, node_id).await.map_err(|_| ApiError::unauthorized())?;
     let rows: Vec<ScreenRow> =
-        sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? ORDER BY name, id")).bind(node_id).fetch_all(&s.db).await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? ORDER BY name, id"))).bind(node_id).fetch_all(&s.db).await?;
     let w = World::load(&s).await?;
     let screens: Vec<Screen> = super::screens::views(&s, &w, rows).await?;
     Ok(Json(json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens })))

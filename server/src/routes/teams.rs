@@ -51,7 +51,7 @@ fn to_team((id, name, bindings, screen_access, created_at, tags): Row) -> Team {
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<Team> {
-    let row: Option<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM teams WHERE id = ?"))
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM teams WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?;
@@ -76,7 +76,7 @@ fn validate(input: &mut TeamInput) -> ApiResult<()> {
 }
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Team>>> {
-    let rows: Vec<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM teams ORDER BY name")).fetch_all(&s.db).await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM teams ORDER BY name"))).fetch_all(&s.db).await?;
     Ok(Json(rows.into_iter().filter(|r| p.can_view(&r.0)).map(to_team).collect()))
 }
 
@@ -193,7 +193,7 @@ pub async fn put_tags(
 pub async fn reach_matrix(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     let w = World::load(&s).await?;
-    let rows: Vec<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM teams ORDER BY name")).fetch_all(&s.db).await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM teams ORDER BY name"))).fetch_all(&s.db).await?;
     let teams: Vec<Value> = rows
         .into_iter()
         .map(to_team)

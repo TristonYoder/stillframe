@@ -198,7 +198,7 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<ApiKey> {
-    let key: Option<ApiKey> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM api_keys WHERE id = ?")).bind(id).fetch_optional(&s.db).await?;
+    let key: Option<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys WHERE id = ?"))).bind(id).fetch_optional(&s.db).await?;
     Ok(key.ok_or_else(ApiError::not_found)?.parse())
 }
 
@@ -211,9 +211,9 @@ pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): Api
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
     let rows: Vec<ApiKey> = if p.server_admin {
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id")).fetch_all(&s.db).await?
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"))).fetch_all(&s.db).await?
     } else {
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id")))
             .bind(&p.subject)
             .fetch_all(&s.db)
             .await?

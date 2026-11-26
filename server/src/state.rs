@@ -261,8 +261,8 @@ async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let mut tx = db.begin().await?;
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
-        sqlx::raw_sql(&format!("PRAGMA user_version = {}", i + 1)).execute(&mut *tx).await?;
+        sqlx::raw_sql(*sql).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {}", i + 1))).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     restrict_db_files(data_dir);

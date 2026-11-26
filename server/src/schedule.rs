@@ -341,7 +341,7 @@ pub fn parse_tz(name: &str) -> Option<Tz> {
 
 pub async fn team_entries(s: &AppState, team_id: &str) -> ApiResult<Vec<Entry>> {
     let rows: Vec<EntryRow> =
-        sqlx::query_as(&format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE team_id = ? ORDER BY created_at"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE team_id = ? ORDER BY created_at")))
             .bind(team_id)
             .fetch_all(&s.db)
             .await?;
@@ -349,14 +349,14 @@ pub async fn team_entries(s: &AppState, team_id: &str) -> ApiResult<Vec<Entry>> 
 }
 
 pub async fn all_entries(s: &AppState) -> ApiResult<Vec<Entry>> {
-    let rows: Vec<EntryRow> = sqlx::query_as(&format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries ORDER BY created_at"))
+    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries ORDER BY created_at")))
         .fetch_all(&s.db)
         .await?;
     Ok(rows.into_iter().map(EntryRow::into_entry).collect())
 }
 
 pub async fn all_screens(s: &AppState) -> ApiResult<Vec<ScreenRow>> {
-    Ok(sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens ORDER BY name, id")).fetch_all(&s.db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens ORDER BY name, id"))).fetch_all(&s.db).await?)
 }
 
 pub fn screen_override(row: &ScreenRow) -> Option<Override> {
@@ -560,7 +560,7 @@ async fn tick(
             .fetch_all(&s.db)
             .await?;
     for (id,) in &expired {
-        sqlx::query(&format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?")).bind(id).execute(&s.db).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"))).bind(id).execute(&s.db).await?;
         s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id })).await;
     }
 

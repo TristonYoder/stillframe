@@ -23,10 +23,10 @@ pub struct ListQuery {
 
 pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<ListQuery>) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
-    let rows: Vec<Notice> = sqlx::query_as(&format!(
+    let rows: Vec<Notice> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTICE_COLUMNS} FROM notices WHERE (user_sub = ?1 OR (user_sub IS NULL AND ?2)) \
          AND (?3 OR (resolved_at IS NULL AND dismissed_at IS NULL)) ORDER BY created_at DESC, id"
-    ))
+    )))
     .bind(&p.subject)
     .bind(p.server_admin)
     .bind(q.all)

@@ -43,7 +43,7 @@ async fn to_json(s: &AppState, p: &Principal, lib: &LibraryRow) -> ApiResult<Val
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
     let rows: Vec<LibraryRow> =
-        sqlx::query_as(&format!("SELECT {LIBRARY_COLUMNS} FROM libraries ORDER BY position, name COLLATE NOCASE"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {LIBRARY_COLUMNS} FROM libraries ORDER BY position, name COLLATE NOCASE")))
             .fetch_all(&s.db)
             .await?;
     let mut out = vec![];

@@ -46,11 +46,11 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
         None => p.memberships.iter().map(|m| m.team_id.clone()).collect(),
     };
     let used = library::used_by_teams(&s, &teams).await?;
-    let rows: Vec<Media> = sqlx::query_as(&format!(
+    let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media WHERE (?1 IS NULL OR folder_id = ?1) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR source_sha256 = ?3)
          ORDER BY path COLLATE NOCASE"
-    ))
+    )))
     .bind(&q.folder_id)
     .bind(&q.kind)
     .bind(&q.source_sha256)

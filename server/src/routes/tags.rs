@@ -29,7 +29,7 @@ pub struct Tag {
 const COLUMNS: &str = "id, name, color, created_at";
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<Tag> {
-    sqlx::query_as(&format!("SELECT {COLUMNS} FROM tags WHERE id = ?")).bind(id).fetch_optional(&s.db).await?.ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM tags WHERE id = ?"))).bind(id).fetch_optional(&s.db).await?.ok_or_else(ApiError::not_found)
 }
 
 fn exists(e: sqlx::Error) -> ApiError {
@@ -53,7 +53,7 @@ fn changed(s: &AppState) {
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Tag>>> {
     super::assignments::require_user(&p)?;
-    Ok(Json(sqlx::query_as(&format!("SELECT {COLUMNS} FROM tags ORDER BY name COLLATE NOCASE")).fetch_all(&s.db).await?))
+    Ok(Json(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM tags ORDER BY name COLLATE NOCASE"))).fetch_all(&s.db).await?))
 }
 
 #[derive(Deserialize)]

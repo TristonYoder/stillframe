@@ -49,7 +49,7 @@ impl LibraryRow {
 }
 
 pub async fn library(s: &AppState, id: &str) -> ApiResult<LibraryRow> {
-    sqlx::query_as(&format!("SELECT {LIBRARY_COLUMNS} FROM libraries WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {LIBRARY_COLUMNS} FROM libraries WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
@@ -239,7 +239,7 @@ impl Tree {
 }
 
 pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
-    sqlx::query_as(&format!("SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?"))
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?")))
         .bind(id)
         .fetch_optional(&s.db)
         .await?
