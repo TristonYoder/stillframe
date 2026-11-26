@@ -2553,3 +2553,126 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     let r = app.call("PATCH", &format!("/v1/schedule/{id}"), Some(json!({ "skip_add": ["nope"] }))).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn api_keys_and_control_pairing() {
+    let o = org().await;
+    let app = &o.app;
+    let (s_front, _) = pair_tagged(app, "Front", json!([o.front])).await;
+    let (s_back, _) = pair_tagged(app, "Back", json!([o.back])).await;
+
+    // A surface asks for a code. Device claiming refuses control codes, and the key claim refuses device codes.
+    let start = app.send("POST", "/v1/pairing", None, &[], Body::from(json!({ "kind": "control" }).to_string()), true).await;
+    assert_eq!(start.status, StatusCode::CREATED, "{:?}", start.body);
+    let start = start.json();
+    let poll = format!("/v1/pairing/{}?secret={}", start["pairing_id"].as_str().unwrap(), start["secret"].as_str().unwrap());
+    assert_eq!(app.send("GET", &poll, None, &[], Body::empty(), false).await.json()["status"], "pending");
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": start["code"], "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let dev = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
+    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "code": dev["code"], "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = app.call("POST", "/v1/api-keys/claim", Some(json!({ "code": "ZZZZZZ", "name": "X" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // A lobby editor claims it. The key is theirs to hand over once, and covers only their team.
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "code": start["code"], "name": "Stream Deck" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["key"]["team_ids"], json!([o.lobby]));
+    assert_eq!(r.json()["key"]["role"], "editor");
+    assert!(r.json().get("token").is_none(), "the editor never sees the token, the surface does");
+    let key_id = r.json()["key"]["id"].as_str().unwrap().to_string();
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "code": start["code"], "name": "Again" }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is claimed once");
+    let got = app.send("GET", &poll, None, &[], Body::empty(), false).await.json();
+    assert_eq!(got["status"], "claimed");
+    let key = got["api_key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("ssk_"));
+    let again = app.send("GET", &poll, None, &[], Body::empty(), false).await.json();
+    assert_eq!(again["status"], "claimed");
+    assert!(again.get("api_key").is_none(), "delivered once");
+
+    // The key acts as an editor of the lobby team, and nothing else.
+    let me = app.call_as(&key, "GET", "/v1/me", None).await.json();
+    assert_eq!(me["kind"], "api_key");
+    assert_eq!(me["server_admin"], false);
+    assert_eq!(me["memberships"].as_array().unwrap().len(), 1);
+    assert_eq!(ids(&app.call_as(&key, "GET", "/v1/screens", None).await.json()), vec![s_front.clone()]);
+    assert_eq!(app.call_as(&key, "GET", &format!("/v1/screens/{s_back}"), None).await.status, StatusCode::NOT_FOUND);
+    let r = app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/override"), Some(json!({ "playlist_id": null }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app.call_as(&key, "POST", "/v1/screens/commands", Some(json!({ "all": true, "command": { "name": "next" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["offline"], json!([s_front]));
+    assert_eq!(app.call_as(&key, "POST", "/v1/teams", Some(json!({ "name": "Nope" }))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/tags"), Some(json!({ "tag_ids": [] }))).await.status, StatusCode::FORBIDDEN);
+
+    // A key can't mint, list or revoke keys, or change the user profile.
+    assert_eq!(app.call_as(&key, "POST", "/v1/api-keys", Some(json!({ "name": "Child" }))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "GET", "/v1/api-keys", None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "PATCH", "/v1/me", Some(json!({ "timezone": "UTC" }))).await.status, StatusCode::FORBIDDEN);
+
+    // Minting is capped by what the creator holds.
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Admin key", "role": "admin" }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Kitchen", "team_ids": [o.kitchen] }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "team_not_held");
+    let r = app.call_as(&o.lv, "POST", "/v1/api-keys", Some(json!({ "name": "Editor key" }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "a viewer holds no team as editor");
+    assert_eq!(r.json()["code"], "no_teams");
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Late", "expires_at": "2001-01-01T00:00:00Z" }))).await;
+    assert_eq!(r.json()["code"], "invalid_expiry");
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": " " }))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // A viewer key sees but doesn't operate.
+    let r = app.call_as(&o.lv, "POST", "/v1/api-keys", Some(json!({ "name": "Display", "role": "viewer" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let viewer = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(app.call_as(&viewer, "GET", &format!("/v1/screens/{s_front}"), None).await.status, StatusCode::OK);
+    let r = app.call_as(&viewer, "PUT", &format!("/v1/screens/{s_front}/override"), Some(json!({ "playlist_id": null }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // An expiring key stops working.
+    let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Short", "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339() }))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let short_id = r.json()["key"]["id"].as_str().unwrap().to_string();
+    let short = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::OK);
+    sqlx_expire(&app.state, &short_id).await;
+    assert_eq!(app.call_as(&short, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+
+    // Listing: people see their own keys, admins see all, and the hash and token never appear.
+    let mine = app.call_as(&o.le, "GET", "/v1/api-keys", None).await.json();
+    assert_eq!(mine.as_array().unwrap().len(), 2);
+    assert!(mine.as_array().unwrap().iter().all(|k| k["created_by"] == "u-lobby" && k.get("token").is_none() && k.get("token_hash").is_none()));
+    assert!(mine[0]["last_used_at"].is_string() || mine.as_array().unwrap().iter().any(|k| k["last_used_at"].is_string()));
+    assert_eq!(app.call("GET", "/v1/api-keys", None).await.json().as_array().unwrap().len(), 3);
+
+    // Revoking: not someone else's key, but your own, or any as admin.
+    assert_eq!(app.call_as(&o.ke, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.call_as(&o.le, "DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(app.call_as(&key, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.call("DELETE", &format!("/v1/api-keys/{key_id}"), None).await.status, StatusCode::NOT_FOUND);
+
+    // An admin's keys: editor on every team (including later ones), or full server admin.
+    let r = app.call("POST", "/v1/api-keys", Some(json!({ "name": "Ops" }))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert!(r.json()["key"]["team_ids"].is_null());
+    let ops = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(ids(&app.call_as(&ops, "GET", "/v1/screens", None).await.json()).len(), 2);
+    assert_eq!(app.call_as(&ops, "POST", "/v1/teams", Some(json!({ "name": "Late team" }))).await.status, StatusCode::FORBIDDEN, "an editor key is not a server admin");
+    let r = app.call("POST", "/v1/api-keys", Some(json!({ "name": "Root", "role": "admin" }))).await;
+    let root = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(app.call_as(&root, "POST", "/v1/teams", Some(json!({ "name": "Made by key" }))).await.status, StatusCode::CREATED);
+    assert_eq!(app.call_as(&root, "GET", "/v1/me", None).await.json()["server_admin"], true);
+
+    // Garbage with the key prefix is just unauthorized.
+    assert_eq!(app.call_as("ssk_nonsense", "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn sqlx_expire(state: &AppState, id: &str) {
+    sqlx::query("UPDATE api_keys SET expires_at = '2001-01-01T00:00:00.000Z' WHERE id = ?").bind(id).execute(&state.db).await.unwrap();
+}

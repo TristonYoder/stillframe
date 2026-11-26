@@ -31,7 +31,8 @@ info:
     - Media blobs are content-addressed by lowercase hex SHA-256 and immutable.
     - Errors always use the `Error` schema.
     - Auth: `Authorization: Bearer <token>`. Token is an OIDC JWT (users), the
-      bootstrap token (server admin), or a device token (paired screens).
+      bootstrap token (server admin), a device token (paired screens), or an API key (`ssk_...`, for
+      control surfaces such as Bitfocus Companion; see `/v1/api-keys`).
       Blob GET and the WebSocket also accept `?token=` for clients that cannot set headers.
     - A node is a paired device (an Apple TV, or a Mac/iPad that drives several outputs). A node owns the
       device token and one WebSocket, and plays one or more Screens through `program` outputs (every
@@ -58,6 +59,7 @@ tags:
   - name: nodes
   - name: screens
   - name: pairing
+  - name: api-keys
   - name: device
   - name: schedule
   - name: floor-plans
@@ -1856,6 +1858,105 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/api-keys:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listApiKeys
+      tags: [api-keys]
+      description: |
+        Server admins see every key, everyone else their own. Never includes the token. Not available to
+        devices or API keys (403).
+      responses:
+        '200':
+          description: Keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ApiKey' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createApiKey
+      tags: [api-keys]
+      description: |
+        Mints a key for an unattended control surface. It acts with `role` (default `editor`) on `team_ids`
+        (default: every team the caller holds that role in; a server admin's default follows every team,
+        including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
+        and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
+        `role: admin`. A key cannot mint keys. The token is returned once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApiKeyInput' }
+      responses:
+        '201':
+          description: The key and its token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, token]
+                properties:
+                  key: { $ref: '#/components/schemas/ApiKey' }
+                  token: { type: string, description: Shown once }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/api-keys/claim:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: claimApiKey
+      tags: [api-keys]
+      description: |
+        Claims the code a control surface is displaying (`POST /v1/pairing` with `kind: control`). The body is
+        `createApiKey`'s plus `code`, with the same limits. The surface collects the key by polling
+        `/v1/pairing/{pairingId}` (once); the claimer never sees the token. 404 `pairing_not_found` for an
+        unknown, expired, already-claimed or non-control code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/ApiKeyInput' }
+                - type: object
+                  required: [code]
+                  properties:
+                    code: { type: string }
+      responses:
+        '201':
+          description: The key (without its token)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key]
+                properties:
+                  key: { $ref: '#/components/schemas/ApiKey' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/api-keys/{keyId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: revokeApiKey
+      tags: [api-keys]
+      description: A server admin revokes any key, others their own (404 otherwise). The key stops working on its next request.
+      responses:
+        '204': { description: Revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/pairing:
     post:
       operationId: startPairing
@@ -1866,7 +1967,8 @@ paths:
         `kind: single` pairs a single-screen device (claiming creates the node and one screen);
         `kind: node` pairs a multi-output node (claiming creates only the node). With `kind: node`,
         `mode` (player, controller or stage; default player) is the device's mode; `mode` with
-        `kind: single` other than player is 400.
+        `kind: single` other than player is 400. `kind: control` is a control surface asking for an API
+        key; it is claimed with `claimApiKey`, not `claimPairing` (`mode` is 400).
       requestBody:
         required: false
         content:
@@ -1924,7 +2026,9 @@ paths:
       operationId: pollPairing
       tags: [pairing]
       security: []
-      description: Device polls (~2 s). `device_token` is returned once, on the first poll after claim.
+      description: |
+        Device or control surface polls (~2 s). `device_token` (or, for `kind: control`, `api_key`) is returned
+        once, on the first poll after claim.
       responses:
         '200':
           description: Status
@@ -2544,7 +2648,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [user, bootstrap, device]
+          enum: [user, bootstrap, device, api_key]
         subject: { type: string }
         display_name: { type: string }
         email: { type: string }
@@ -3827,10 +3931,38 @@ components:
             With name=blackout only (400 otherwise): the wanted state. Players only toggle, so the server compares
             with the screen's reported `status.blackout` and delivers the command only when it differs. Absent = toggle.
 
+    ApiKeyInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, description: 'What it is for, e.g. "Stream Deck"' }
+        role: { type: string, enum: [viewer, editor, admin], default: editor, description: 'viewer sees, editor operates, admin is a server admin (server admins only)' }
+        team_ids:
+          type: array
+          items: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+
+    ApiKey:
+      type: object
+      required: [id, name, role, created_by, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role: { type: string, enum: [viewer, editor, admin] }
+        team_ids:
+          type: [array, 'null']
+          items: { type: string, format: uuid }
+          description: null = every team, now and later (server admins' keys)
+        created_by: { type: string }
+        created_by_name: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, 'null'], format: date-time }
+        last_used_at: { type: [string, 'null'], format: date-time }
+
     PairingKind:
       type: string
-      enum: [single, node]
-      description: single (default) claims a node plus its one screen; node claims just a multi-output node
+      enum: [single, node, control]
+      description: single (default) claims a node plus its one screen; node claims just a multi-output node; control hands an API key to a control surface
 
     PairingStartInput:
       type: object
@@ -3872,6 +4004,8 @@ components:
         node_id: { type: string, format: uuid }
         screen_id: { type: string, format: uuid, description: Only for single pairings }
         device_token: { type: string, description: Returned once }
+        key_id: { type: string, format: uuid, description: Control pairings only }
+        api_key: { type: string, description: Control pairings only. The key, returned once }
 
     ManifestAsset:
       type: object

@@ -1,3 +1,4 @@
+mod api_keys;
 mod blobs;
 mod device;
 mod floor_plans;
@@ -96,6 +97,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/schedule/{id}", put(schedule::update).patch(schedule::patch).delete(schedule::delete))
         .route("/v1/floor-plans", get(floor_plans::list).post(floor_plans::create))
         .route("/v1/floor-plans/{id}", put(floor_plans::update).delete(floor_plans::delete))
+        .route("/v1/api-keys", get(api_keys::list).post(api_keys::create))
+        .route("/v1/api-keys/claim", post(api_keys::claim))
+        .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))
         .route("/v1/pairing/{id}", get(pairing::poll))

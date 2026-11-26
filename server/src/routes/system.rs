@@ -87,7 +87,7 @@ pub struct MePatch {
 }
 
 pub async fn patch_me(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<MePatch>) -> ApiResult<Json<Value>> {
-    if p.is_device() {
+    if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
     if let Some(tz) = &input.timezone {

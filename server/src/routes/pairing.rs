@@ -36,6 +36,8 @@ enum PairingKind {
     #[default]
     Single,
     Node,
+    /// A control surface (Companion) asking for an API key. Claimed with `POST /v1/api-keys/claim`.
+    Control,
 }
 
 #[derive(Deserialize, Default)]
@@ -53,12 +55,16 @@ pub async fn start(State(s): State<AppState>, body: Bytes) -> ApiResult<(StatusC
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
     };
     let mode = input.mode.unwrap_or_default();
+    if matches!(input.kind, PairingKind::Control) && input.mode.is_some() {
+        return Err(ApiError::bad_request("mode only applies to kind node").because("mode_needs_node"));
+    }
     if matches!(input.kind, PairingKind::Single) && mode != crate::assignments::Mode::Player {
         return Err(ApiError::bad_request("mode only applies to kind node; single-screen devices are players").because("mode_needs_node"));
     }
     let kind = match input.kind {
         PairingKind::Single => "single",
         PairingKind::Node => "node",
+        PairingKind::Control => "control",
     };
     let cutoff = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM pairings WHERE expires_at < ?").bind(cutoff).execute(&s.db).await?;
@@ -115,7 +121,7 @@ pub async fn claim(
     }
     let code = input.code.trim().to_uppercase();
     let pairing: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
+        "SELECT id, kind, mode FROM pairings WHERE code = ? AND kind != 'control' AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
     .bind(now())
@@ -235,6 +241,8 @@ struct PairingRow {
     node_id: Option<String>,
     screen_id: Option<String>,
     device_token: Option<String>,
+    api_key_id: Option<String>,
+    api_key_token: Option<String>,
 }
 
 pub async fn poll(
@@ -243,7 +251,7 @@ pub async fn poll(
     ApiQuery(q): ApiQuery<PollQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: PairingRow =
-        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, device_token FROM pairings WHERE id = ?")
+        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, device_token, api_key_id, api_key_token FROM pairings WHERE id = ?")
             .bind(&id)
             .fetch_optional(&s.db)
             .await?
@@ -251,6 +259,19 @@ pub async fn poll(
     let given = sha256_hex(q.secret.as_bytes());
     if !bool::from(given.as_bytes().ct_eq(row.secret_hash.as_bytes())) {
         return Err(ApiError::not_found());
+    }
+    if let Some(key_id) = row.api_key_id {
+        // The key is handed over once; a repeat poll says claimed without it.
+        let mut v = serde_json::json!({ "status": "claimed", "key_id": key_id });
+        let taken = sqlx::query("UPDATE pairings SET api_key_token = NULL, token_delivered = 1 WHERE id = ? AND api_key_token IS NOT NULL")
+            .bind(&id)
+            .execute(&s.db)
+            .await?
+            .rows_affected();
+        if taken > 0 {
+            v["api_key"] = serde_json::json!(row.api_key_token);
+        }
+        return Ok(Json(v));
     }
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });

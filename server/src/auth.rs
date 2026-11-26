@@ -38,7 +38,11 @@ pub enum Kind {
     User,
     Bootstrap,
     Device,
+    ApiKey,
 }
+
+/// Every API key token starts with this, so it is never mistaken for a device token or a JWT.
+pub const KEY_PREFIX: &str = "ssk_";
 
 #[derive(Clone, Debug)]
 pub struct Principal {
@@ -77,6 +81,10 @@ impl Principal {
 
     pub fn is_device(&self) -> bool {
         self.kind == Kind::Device
+    }
+
+    pub fn is_key(&self) -> bool {
+        self.kind == Kind::ApiKey
     }
 }
 
@@ -168,6 +176,9 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
     }
 
     let hash = sha256_hex(token.as_bytes());
+    if token.starts_with(KEY_PREFIX) {
+        return key_principal(state, &hash).await;
+    }
     let cached = state.devices.lock().get(&hash).cloned();
     let device = match cached {
         Some(d) => Some(d),
@@ -203,6 +214,54 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
         }
     }
     Err(ApiError::unauthorized())
+}
+
+/// The principal for an API key: its role on its teams, at the key's own pace (no identity provider involved).
+async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, name, role, team_ids, expires_at FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
+    let (id, name, role, team_ids, expires_at) = row.ok_or_else(ApiError::unauthorized)?;
+    if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
+        return Err(ApiError::unauthorized());
+    }
+    let role = match role.as_str() {
+        "admin" => Role::Admin,
+        "editor" => Role::Editor,
+        _ => Role::Viewer,
+    };
+    let subject = format!("apikey:{id}");
+    let memberships = if role == Role::Admin {
+        vec![]
+    } else {
+        let wanted: Option<Vec<String>> = team_ids.as_deref().and_then(|j| serde_json::from_str(j).ok());
+        let teams: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM teams ORDER BY name").fetch_all(&state.db).await?;
+        teams
+            .into_iter()
+            .filter(|(tid, _)| wanted.as_ref().is_none_or(|w| w.contains(tid)))
+            .map(|(team_id, team_name)| Membership { team_id, team_name, role })
+            .collect()
+    };
+    let due = {
+        let mut touched = state.touched.lock();
+        let due = touched.get(&subject).is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        if due {
+            touched.insert(subject.clone(), Instant::now());
+        }
+        due
+    };
+    if due {
+        let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?").bind(now()).bind(&id).execute(&state.db).await;
+    }
+    Ok(Principal {
+        kind: Kind::ApiKey,
+        subject,
+        display_name: Some(format!("{name} (API key)")),
+        email: None,
+        server_admin: role == Role::Admin,
+        memberships,
+        node_id: None,
+    })
 }
 
 async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result<Principal, ApiError> {
