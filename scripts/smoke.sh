@@ -46,7 +46,7 @@ rm -f "$file"
 
 folder="$(req POST /v1/media-folders 201 "${auth[@]}" "${json[@]}" \
   -d '{"library_id":"managed","name":"Smoke '"$RANDOM"'"}' | jq -r .id)"
-req PUT "/v1/media-folders/$folder/content-groups" 200 "${auth[@]}" "${json[@]}" -d '{"content_group_ids":["'"$content_group"'"]}' >/dev/null
+req PUT "/v1/libraries/managed/teams" 200 "${auth[@]}" "${json[@]}" -d '{"team_ids":["'"$team"'"]}' >/dev/null
 echo "folder:   $folder"
 req POST /v1/media/uploads 200 "${auth[@]}" "${json[@]}" \
   -d '{"folder_id":"'"$folder"'","name":"smoke.png","sha256":"'"$sha"'","size":4096,"mime":"image/png"}' | jq -e '.already_present == true' >/dev/null
@@ -55,7 +55,7 @@ media="$(req POST /v1/media 201 "${auth[@]}" "${json[@]}" \
 echo "media:    $media"
 
 playlist="$(req POST /v1/playlists 201 "${auth[@]}" "${json[@]}" \
-  -d '{"team_id":"'"$team"'","name":"Smoke","items":[{"kind":"image","media_id":"'"$media"'"}]}' | jq -r .id)"
+  -d '{"team_ids":["'"$team"'"],"name":"Smoke","items":[{"kind":"image","media_id":"'"$media"'"}]}' | jq -r .id)"
 req PUT "/v1/playlists/$playlist/content-groups" 200 "${auth[@]}" "${json[@]}" -d '{"content_group_ids":["'"$content_group"'"]}' >/dev/null
 echo "playlist: $playlist"
 
