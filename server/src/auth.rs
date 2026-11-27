@@ -119,6 +119,18 @@ impl Principal {
         }
     }
 
+    /// Editor (or server admin) in at least one of `teams`. 404 if the caller is in none of them, 403 if only a viewer.
+    pub fn require_edit_any(&self, teams: &[String]) -> Result<(), ApiError> {
+        if self.server_admin || teams.iter().any(|t| self.role_in(t).is_some_and(|r| r >= Role::Editor)) {
+            return Ok(());
+        }
+        if teams.iter().any(|t| self.role_in(t).is_some()) {
+            Err(ApiError::forbidden())
+        } else {
+            Err(ApiError::not_found())
+        }
+    }
+
     pub fn is_editor_anywhere(&self) -> bool {
         self.server_admin || self.memberships.iter().any(|m| m.role >= Role::Editor)
     }

@@ -125,12 +125,11 @@ impl Access {
     }
 }
 
-/// A snapshot of every folder with its tags and grants.
+/// A snapshot of every folder and of which teams each library lists. A team reaches a folder when its library lists it.
 #[derive(Default)]
 pub struct Tree {
     pub folders: HashMap<String, FolderRow>,
-    pub tags: HashMap<String, HashSet<String>>,
-    pub grants: HashMap<String, HashSet<String>>,
+    pub library_teams: HashMap<String, HashSet<String>>,
 }
 
 impl Tree {
@@ -139,13 +138,9 @@ impl Tree {
         let rows: Vec<FolderRow> =
             sqlx::query_as("SELECT id, library_id, parent_id, name, created_at FROM media_folders").fetch_all(&s.db).await?;
         t.folders = rows.into_iter().map(|f| (f.id.clone(), f)).collect();
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT folder_id, tag_id FROM media_folder_tags").fetch_all(&s.db).await?;
-        for (f, tag) in rows {
-            t.tags.entry(f).or_default().insert(tag);
-        }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT folder_id, team_id FROM media_folder_grants").fetch_all(&s.db).await?;
-        for (f, team) in rows {
-            t.grants.entry(f).or_default().insert(team);
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT library_id, team_id FROM library_teams").fetch_all(&s.db).await?;
+        for (lib, team) in rows {
+            t.library_teams.entry(lib).or_default().insert(team);
         }
         Ok(t)
     }
@@ -189,28 +184,17 @@ impl Tree {
         out
     }
 
-    pub fn inherited_tags(&self, id: &str) -> HashSet<String> {
-        self.ancestors(id).iter().flat_map(|a| self.tags.get(&a.id).into_iter().flatten().cloned()).collect()
+    /// Teams a library lists.
+    pub fn teams_of_library(&self, library: &str) -> HashSet<String> {
+        self.library_teams.get(library).cloned().unwrap_or_default()
     }
 
-    pub fn inherited_teams(&self, id: &str) -> HashSet<String> {
-        self.ancestors(id).iter().flat_map(|a| self.grants.get(&a.id).into_iter().flatten().cloned()).collect()
-    }
-
+    /// Whether the folder's library lists `team`: the one rule for adding a library's media to a playlist.
     pub fn team_reaches(&self, w: &World, team: &str, folder: &str) -> bool {
-        let Some(info) = w.teams.get(team) else { return false };
-        if !self.folders.contains_key(folder) {
+        if !w.teams.contains_key(team) {
             return false;
         }
-        if info.all {
-            return true;
-        }
-        let mut chain = vec![folder.to_string()];
-        chain.extend(self.ancestors(folder).iter().map(|a| a.id.clone()));
-        chain.iter().any(|f| {
-            self.grants.get(f).is_some_and(|g| g.contains(team))
-                || self.tags.get(f).is_some_and(|t| !t.is_disjoint(&info.tags))
-        })
+        self.folders.get(folder).is_some_and(|f| self.library_teams.get(&f.library_id).is_some_and(|t| t.contains(team)))
     }
 
     pub fn access(&self, p: &Principal, w: &World, folder: &str) -> Access {
@@ -250,7 +234,7 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
 pub async fn used_by_teams(s: &AppState, teams: &[String]) -> ApiResult<HashSet<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT pm.media_id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
-         WHERE pl.team_id IN (SELECT value FROM json_each(?))",
+         WHERE pl.id IN (SELECT playlist_id FROM playlist_teams WHERE team_id IN (SELECT value FROM json_each(?)))",
     )
     .bind(serde_json::to_string(teams)?)
     .fetch_all(&s.db)
@@ -297,7 +281,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
         lib.backend()?.delete_file(&m.path).await?;
     }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT pl.id, pl.team_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
+        "SELECT pl.id, pl.home_team_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
     .bind(&m.id)
     .fetch_all(&s.db)
@@ -335,17 +319,20 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
 
 /// Bumps every playlist using `media_id` so screens refetch their manifests.
 pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()> {
-    let users: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT pl.id, pl.team_id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
+    let users: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT pm.playlist_id FROM playlist_media pm WHERE pm.media_id = ?",
     )
     .bind(media_id)
     .fetch_all(&s.db)
     .await?;
-    for (pl, team) in &users {
+    for (pl,) in &users {
         let (version,): (i64,) =
             sqlx::query_as("UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version").bind(pl).fetch_one(&s.db).await?;
         s.notify_screens_for_playlist(pl, version).await;
-        s.hub.broadcast_team(team, &json!({ "type": "schedule_changed", "team_id": team }));
+        let teams: Vec<(String,)> = sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ?").bind(pl).fetch_all(&s.db).await?;
+        for (team,) in &teams {
+            s.hub.broadcast_team(team, &json!({ "type": "schedule_changed", "team_id": team }));
+        }
     }
     Ok(())
 }
@@ -382,8 +369,8 @@ pub fn changed(s: &AppState, folder_id: Option<&str>) {
 /// Playlists using any of `media_ids`, for the delete confirmation.
 pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResult<serde_json::Value> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT pl.id, pl.name, pl.team_id, t.name, pm.media_id FROM playlist_media pm
-         JOIN playlists pl ON pl.id = pm.playlist_id JOIN teams t ON t.id = pl.team_id
+        "SELECT pl.id, pl.name, pl.home_team_id, t.name, pm.media_id FROM playlist_media pm
+         JOIN playlists pl ON pl.id = pm.playlist_id JOIN teams t ON t.id = pl.home_team_id
          WHERE pm.media_id IN (SELECT value FROM json_each(?))",
     )
     .bind(serde_json::to_string(media_ids)?)

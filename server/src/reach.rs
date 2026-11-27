@@ -30,7 +30,8 @@ pub struct World {
     pub teams: HashMap<String, TeamInfo>,
     pub screen_tags: HashMap<String, HashSet<String>>,
     pub playlist_tags: HashMap<String, HashSet<String>>,
-    pub playlist_team: HashMap<String, String>,
+    /// Every team a playlist is assigned to (always at least one).
+    pub playlist_teams: HashMap<String, HashSet<String>>,
 }
 
 impl World {
@@ -54,10 +55,14 @@ impl World {
         for (screen, tag) in rows {
             w.screen_tags.entry(screen).or_default().insert(tag);
         }
-        let playlists: Vec<(String, String)> = sqlx::query_as("SELECT id, team_id FROM playlists").fetch_all(&s.db).await?;
-        for (id, team) in playlists {
+        let playlists: Vec<(String,)> = sqlx::query_as("SELECT id FROM playlists").fetch_all(&s.db).await?;
+        for (id,) in playlists {
             w.playlist_tags.insert(id.clone(), HashSet::new());
-            w.playlist_team.insert(id, team);
+            w.playlist_teams.insert(id, HashSet::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT playlist_id, team_id FROM playlist_teams").fetch_all(&s.db).await?;
+        for (pl, team) in rows {
+            w.playlist_teams.entry(pl).or_default().insert(team);
         }
         let rows: Vec<(String, String)> = sqlx::query_as("SELECT playlist_id, tag_id FROM playlist_tags").fetch_all(&s.db).await?;
         for (pl, tag) in rows {
@@ -110,6 +115,16 @@ impl World {
         self.screen_tags.keys().filter(|s| self.available(playlist, s)).cloned().collect()
     }
 
+    pub fn playlist_in_team(&self, playlist: &str, team: &str) -> bool {
+        self.playlist_teams.get(playlist).is_some_and(|t| t.contains(team))
+    }
+
+    pub fn playlist_team_ids(&self, playlist: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self.playlist_teams.get(playlist).into_iter().flatten().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Whether `team` may put `tag` on its playlists or entries.
     pub fn team_holds(&self, team: &str, tag: &str) -> bool {
         self.teams.get(team).is_some_and(|t| t.all || t.tags.contains(tag))
@@ -159,6 +174,16 @@ impl Principal {
 
     pub fn edits_team(&self, team: &str) -> bool {
         self.role_in(team).is_some_and(|r| r >= Role::Editor)
+    }
+
+    /// Editor of any team the playlist is assigned to, or server admin.
+    pub fn edits_playlist(&self, w: &World, playlist: &str) -> bool {
+        self.server_admin || w.playlist_teams.get(playlist).is_some_and(|t| t.iter().any(|team| self.edits_team(team)))
+    }
+
+    /// Member of any team the playlist is assigned to.
+    pub fn views_playlist(&self, w: &World, playlist: &str) -> bool {
+        w.playlist_teams.get(playlist).is_some_and(|t| t.iter().any(|team| self.can_view(team)))
     }
 
     /// 404 if the caller can't see the screen, 403 if they see it but can't operate it.

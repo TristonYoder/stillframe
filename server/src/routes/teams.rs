@@ -130,7 +130,7 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
         return Err(ApiError::forbidden());
     }
     let (n,): (i64,) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM playlists WHERE team_id = ?1)
+        "SELECT (SELECT COUNT(*) FROM playlist_teams WHERE team_id = ?1)
          + (SELECT COUNT(*) FROM playlist_folders WHERE team_id = ?1)",
     )
     .bind(&id)

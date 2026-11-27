@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    auth::{Principal, Role},
+    auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{
         Bed, ItemKind, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem, PlaylistRow, PlaylistUpdate,
@@ -32,7 +32,7 @@ pub struct ListQuery {
 #[derive(Serialize)]
 pub struct Summary {
     id: String,
-    team_id: String,
+    team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folder_id: Option<String>,
     tag_ids: Vec<String>,
@@ -43,9 +43,9 @@ pub struct Summary {
     updated_at: String,
 }
 
-/// Viewers of the owning team, and anyone who reaches a screen the playlist is available on.
-pub fn visible(p: &Principal, w: &World, playlist: &str, team: &str) -> bool {
-    p.can_view(team) || w.playlist_screens(playlist).iter().any(|s| p.sees_screen(w, s))
+/// Members of any team the playlist is assigned to, and anyone who reaches a screen it is available on.
+pub fn visible(p: &Principal, w: &World, playlist: &str) -> bool {
+    p.views_playlist(w, playlist) || w.playlist_screens(playlist).iter().any(|s| p.sees_screen(w, s))
 }
 
 pub async fn list(
@@ -62,7 +62,7 @@ pub async fn list(
     let w = if wide { Some(World::load(&s).await?) } else { None };
     Ok(Json(
         all.into_iter()
-            .filter(|r| p.can_view(&r.team_id) || w.as_ref().is_some_and(|w| visible(&p, w, &r.id, &r.team_id)))
+            .filter(|r| r.team_ids.iter().any(|t| p.can_view(t)) || w.as_ref().is_some_and(|w| visible(&p, w, &r.id)))
             .collect(),
     ))
 }
@@ -73,23 +73,31 @@ async fn tag_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
 
+async fn team_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ? ORDER BY team_id").bind(playlist).fetch_all(&s.db).await?;
+    Ok(rows.into_iter().map(|(t,)| t).collect())
+}
+
 pub async fn summaries(s: &AppState, team_id: Option<&str>) -> ApiResult<Vec<Summary>> {
     let rows: Vec<(String, String, Option<String>, String, i64, i64, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT p.id, p.team_id, p.folder_id, p.name, p.version, json_array_length(p.items),
+        "SELECT p.id, (SELECT json_group_array(team_id) FROM (SELECT team_id FROM playlist_teams WHERE playlist_id = p.id ORDER BY team_id)),
+                p.folder_id, p.name, p.version, json_array_length(p.items),
                 COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
                           WHERE pm.playlist_id = p.id), 0),
                 p.updated_at,
                 (SELECT json_group_array(tag_id) FROM (SELECT tag_id FROM playlist_tags WHERE playlist_id = p.id ORDER BY tag_id))
-         FROM playlists p WHERE (?1 IS NULL OR p.team_id = ?1) ORDER BY p.name",
+         FROM playlists p WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM playlist_teams pt WHERE pt.playlist_id = p.id AND pt.team_id = ?1))
+         ORDER BY p.name",
     )
     .bind(team_id)
     .fetch_all(&s.db)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, team_id, folder_id, name, version, item_count, total_bytes, updated_at, tags)| Summary {
+        .map(|(id, teams, folder_id, name, version, item_count, total_bytes, updated_at, tags)| Summary {
             id,
-            team_id,
+            team_ids: serde_json::from_str(&teams).unwrap_or_default(),
             folder_id,
             tag_ids: tags.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
             name,
@@ -109,25 +117,29 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
             .await?;
     let row = row.ok_or_else(ApiError::not_found)?;
     let tags = tag_ids(s, id).await?;
-    Ok(row.into_playlist(tags)?)
+    let teams = team_ids(s, id).await?;
+    Ok(row.into_playlist(tags, teams)?)
 }
 
 pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Playlist>> {
     let pl = fetch(&s, &id).await?;
-    if !p.can_view(&pl.team_id) {
+    if !pl.team_ids.iter().any(|t| p.can_view(t)) {
         let w = World::load(&s).await?;
-        if !visible(&p, &w, &pl.id, &pl.team_id) {
+        if !visible(&p, &w, &pl.id) {
             return Err(ApiError::not_found());
         }
     }
     Ok(Json(pl))
 }
 
-async fn check_folder(s: &AppState, team_id: &str, folder: Option<&str>) -> ApiResult<()> {
+/// A playlist's folder is one of its teams' folders.
+async fn check_folder(s: &AppState, team_ids: &[String], folder: Option<&str>) -> ApiResult<()> {
     let Some(f) = folder else { return Ok(()) };
-    let found: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM playlist_folders WHERE id = ? AND team_id = ?").bind(f).bind(team_id).fetch_optional(&s.db).await?;
-    found.map(|_| ()).ok_or_else(|| ApiError::unprocessable("invalid_folder", "folder does not exist in the team").because("folder_unknown"))
+    let found: Option<(String,)> = sqlx::query_as("SELECT team_id FROM playlist_folders WHERE id = ?").bind(f).fetch_optional(&s.db).await?;
+    match found {
+        Some((team,)) if team_ids.contains(&team) => Ok(()),
+        _ => Err(ApiError::unprocessable("invalid_folder", "folder does not exist in the team").because("folder_unknown")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,8 +154,8 @@ pub async fn patch(
     ApiJson(input): ApiJson<PlaylistPatch>,
 ) -> ApiResult<Json<Playlist>> {
     let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
-    check_folder(&s, &current.team_id, input.folder_id.as_deref()).await?;
+    p.require_edit_any(&current.team_ids)?;
+    check_folder(&s, &current.team_ids, input.folder_id.as_deref()).await?;
     sqlx::query("UPDATE playlists SET folder_id = ? WHERE id = ?").bind(&input.folder_id).bind(&id).execute(&s.db).await?;
     s.notify_screens_for_playlist(&id, current.version).await;
     Ok(Json(fetch(&s, &id).await?))
@@ -161,12 +173,12 @@ pub async fn put_tags(
     ApiJson(input): ApiJson<TagIds>,
 ) -> ApiResult<Json<Value>> {
     let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
+    p.require_edit_any(&current.team_ids)?;
     let tags = reach::check_tags(&s, &input.tag_ids).await?;
     let w = World::load(&s).await?;
     if !p.server_admin {
-        if let Some(t) = tags.iter().find(|t| !w.team_holds(&current.team_id, t)) {
-            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by the playlist's team")).because("tag_not_held").with("tag", t));
+        if let Some(t) = tags.iter().find(|t| !current.team_ids.iter().any(|team| w.team_holds(team, t))) {
+            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by any of the playlist's teams")).because("tag_not_held").with("tag", t));
         }
     }
     let before = w.playlist_screens(&id);
@@ -194,25 +206,93 @@ pub async fn put_tags(
     Ok(Json(json!({ "playlist": fetch(&s, &id).await?, "clashes": clashes, "warnings": warnings })))
 }
 
+/// A playlist always has at least one team; each must exist, and the caller must edit at least one of them
+/// (server admins: any). Returned in the order given, without repeats.
+async fn check_teams(s: &AppState, p: &Principal, ids: &[String], keep_own: bool) -> ApiResult<Vec<String>> {
+    let mut teams: Vec<String> = vec![];
+    for id in ids {
+        if !teams.contains(id) {
+            teams.push(id.clone());
+        }
+    }
+    if teams.is_empty() {
+        return Err(ApiError::unprocessable("playlist_needs_team", "a playlist must be shared with at least one team"));
+    }
+    for t in &teams {
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM teams WHERE id = ?").bind(t).fetch_optional(&s.db).await?;
+        if found.is_none() {
+            return Err(ApiError::unprocessable("unknown_team", format!("team {t} does not exist")).with("team", t));
+        }
+    }
+    if keep_own && !p.server_admin && !teams.iter().any(|t| p.edits_team(t)) {
+        return Err(ApiError::unprocessable("playlist_needs_your_team", "keep at least one team you edit, or you could not change the playlist again"));
+    }
+    if !keep_own {
+        p.require_edit_any(&teams)?;
+    }
+    Ok(teams)
+}
+
+#[derive(Deserialize)]
+pub struct TeamIdsBody {
+    team_ids: Vec<String>,
+}
+
+/// Replaces the teams a playlist is shared with. The caller must edit one of the playlist's current teams and one of
+/// the new ones, and the last team cannot be removed.
+pub async fn put_teams(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<TeamIdsBody>,
+) -> ApiResult<Json<Playlist>> {
+    let current = fetch(&s, &id).await?;
+    p.require_edit_any(&current.team_ids)?;
+    let teams = check_teams(&s, &p, &input.team_ids, true).await?;
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM playlist_teams WHERE playlist_id = ?").bind(&id).execute(&mut *tx).await?;
+    for team in &teams {
+        sqlx::query("INSERT INTO playlist_teams (playlist_id, team_id) VALUES (?, ?)").bind(&id).bind(team).execute(&mut *tx).await?;
+    }
+    // The folder belongs to one team: keep it only while that team is still on the playlist.
+    let folder_team: Option<(String,)> = sqlx::query_as("SELECT f.team_id FROM playlists p JOIN playlist_folders f ON f.id = p.folder_id WHERE p.id = ?")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if folder_team.is_some_and(|(t,)| !teams.contains(&t)) {
+        sqlx::query("UPDATE playlists SET folder_id = NULL WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE playlists SET home_team_id = ? WHERE id = ?").bind(&teams[0]).bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    for team in current.team_ids.iter().chain(teams.iter()) {
+        schedule::broadcast_changed(&s, team);
+    }
+    Ok(Json(fetch(&s, &id).await?))
+}
+
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_playlist", msg)
 }
 
 async fn validate(
     s: &AppState,
-    team_id: &str,
+    team_ids: &[String],
     existing: &HashSet<String>,
     defaults: &PlaylistDefaults,
     items: &mut [PlaylistItem],
     beds: &mut [Bed],
 ) -> ApiResult<()> {
-    let usable = super::media::usable_by_team(s, team_id).await?;
+    // Media already in the playlist always stays; adding media needs one of the playlist's teams on the media's library.
+    let mut usable = HashSet::new();
+    for team in team_ids {
+        usable.extend(super::media::usable_by_team(s, team).await?);
+    }
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, kind FROM media").fetch_all(&s.db).await?;
     let media: HashMap<String, String> =
         rows.into_iter().filter(|(id, _)| usable.contains(id) || existing.contains(id)).collect();
     let check = |id: &Uuid, kind: &str| -> ApiResult<()> {
         match media.get(&id.to_string()) {
-            None => Err(invalid(format!("media {id} is not in a folder this team reaches")).because("media_unreachable").with("media", id)),
+            None => Err(invalid(format!("media {id} is in a library none of the playlist's teams may add from")).because("media_unreachable").with("media", id)),
             Some(k) if k == kind => Ok(()),
             Some(k) => Err(invalid(format!("media {id} is {k}, expected {kind}")).because("media_kind").with("media", id).with("kind", k).with("expected", kind)),
         }
@@ -296,22 +376,29 @@ pub async fn create(
     p: Principal,
     ApiJson(mut input): ApiJson<PlaylistInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
-    s.require_team(&p, &input.team_id, Role::Editor).await?;
+    let teams = check_teams(&s, &p, &input.team_ids, false).await?;
     crate::limits::quota(&s, "SELECT COUNT(*) FROM playlists", crate::limits::MAX_PLAYLISTS, "playlists").await?;
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
+    let tags = reach::check_tags(&s, &input.tag_ids).await?;
+    let w = World::load(&s).await?;
+    if !p.server_admin {
+        if let Some(t) = tags.iter().find(|t| !teams.iter().any(|team| w.team_holds(team, t))) {
+            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by any of the playlist's teams")).because("tag_not_held").with("tag", t));
+        }
+    }
     let defaults = input.defaults.take().unwrap_or_default();
-    validate(&s, &input.team_id, &HashSet::new(), &defaults, &mut input.items, &mut input.beds).await?;
-    check_folder(&s, &input.team_id, input.folder_id.as_deref()).await?;
+    validate(&s, &teams, &HashSet::new(), &defaults, &mut input.items, &mut input.beds).await?;
+    check_folder(&s, &teams, input.folder_id.as_deref()).await?;
     let id = new_id();
     let mut tx = s.db.begin().await?;
     sqlx::query(
-        "INSERT INTO playlists (id, team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by)
+        "INSERT INTO playlists (id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by)
          VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&input.team_id)
+    .bind(&teams[0])
     .bind(&input.folder_id)
     .bind(input.name.trim())
     .bind(input.looping.unwrap_or(true))
@@ -322,6 +409,12 @@ pub async fn create(
     .bind(&p.subject)
     .execute(&mut *tx)
     .await?;
+    for team in &teams {
+        sqlx::query("INSERT INTO playlist_teams (playlist_id, team_id) VALUES (?, ?)").bind(&id).bind(team).execute(&mut *tx).await?;
+    }
+    for tag in &tags {
+        sqlx::query("INSERT INTO playlist_tags (playlist_id, tag_id) VALUES (?, ?)").bind(&id).bind(tag).execute(&mut *tx).await?;
+    }
     for m in referenced_media(&input.items, &input.beds) {
         sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
             .bind(&id)
@@ -340,7 +433,7 @@ pub async fn update(
     ApiJson(mut input): ApiJson<PlaylistUpdate>,
 ) -> ApiResult<Json<Playlist>> {
     let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
+    p.require_edit_any(&current.team_ids)?;
     let conflict = |cur: &Playlist| -> ApiError {
         let mut e = ApiError::conflict("version_conflict", "playlist was modified; base_version is stale").because("playlist");
         e.current = serde_json::to_value(cur).ok();
@@ -355,7 +448,7 @@ pub async fn update(
     let existing: Vec<(String,)> =
         sqlx::query_as("SELECT media_id FROM playlist_media WHERE playlist_id = ?").bind(&id).fetch_all(&s.db).await?;
     let existing: HashSet<String> = existing.into_iter().map(|(m,)| m).collect();
-    validate(&s, &current.team_id, &existing, &input.defaults, &mut input.items, &mut input.beds).await?;
+    validate(&s, &current.team_ids, &existing, &input.defaults, &mut input.items, &mut input.beds).await?;
 
     let mut tx = s.db.begin().await?;
     let res = sqlx::query(
@@ -394,7 +487,7 @@ pub async fn update(
 
 pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
+    p.require_edit_any(&current.team_ids)?;
     let w = World::load(&s).await?;
     let affected = w.playlist_screens(&id);
     sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {} WHERE override_playlist_id = ?", schedule::CLEAR_OVERRIDE)))
@@ -405,7 +498,9 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     crate::library::sweep_missing(&s).await?;
     schedule::refresh_clashes(&s, Some(&p)).await?;
     schedule::notify_screens(&s).await;
-    schedule::broadcast_changed(&s, &current.team_id);
+    for team in &current.team_ids {
+        schedule::broadcast_changed(&s, team);
+    }
     for screen in affected {
         super::screens::broadcast_updated(&s, &screen).await;
     }

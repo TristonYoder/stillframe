@@ -19,21 +19,10 @@ use crate::{
     util::{new_id, now},
 };
 
-fn sorted(set: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut v: Vec<String> = set.into_iter().collect();
-    v.sort();
-    v.dedup();
-    v
-}
-
 fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
     let f = &tree.folders[id];
     let mut v = json!({
         "id": f.id, "library_id": f.library_id, "name": f.name, "path": tree.path(id),
-        "tag_ids": sorted(tree.tags.get(id).cloned().unwrap_or_default()),
-        "team_ids": sorted(tree.grants.get(id).cloned().unwrap_or_default()),
-        "inherited_tag_ids": sorted(tree.inherited_tags(id)),
-        "inherited_team_ids": sorted(tree.inherited_teams(id)),
         "access": access.as_str(), "created_at": f.created_at,
     });
     if let Some(pid) = &f.parent_id {
@@ -264,83 +253,6 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     }
     library::changed(&s, None);
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-pub struct TagIds {
-    tag_ids: Vec<String>,
-}
-
-pub async fn put_tags(
-    State(s): State<AppState>,
-    p: Principal,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<TagIds>,
-) -> ApiResult<Json<Value>> {
-    super::assignments::require_user(&p)?;
-    let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
-    tree.get(&id)?;
-    tree.require(&p, &w, &id, Access::Edit)?;
-    let new: HashSet<String> = input.tag_ids.into_iter().collect();
-    for t in &new {
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM tags WHERE id = ?").bind(t).fetch_optional(&s.db).await?;
-        if found.is_none() {
-            return Err(ApiError::unprocessable("unknown_tag", format!("tag {t} does not exist")).with("tag", t));
-        }
-    }
-    let old = tree.tags.get(&id).cloned().unwrap_or_default();
-    if !p.server_admin {
-        let editor_teams: Vec<&str> =
-            p.memberships.iter().filter(|m| m.role >= Role::Editor).map(|m| m.team_id.as_str()).collect();
-        for t in old.symmetric_difference(&new) {
-            if !editor_teams.iter().any(|team| w.team_holds(team, t)) {
-                return Err(ApiError::new(StatusCode::FORBIDDEN, "tag_not_held", "only tags your team holds can be added or removed"));
-            }
-        }
-    }
-    let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM media_folder_tags WHERE folder_id = ?").bind(&id).execute(&mut *tx).await?;
-    for t in &new {
-        sqlx::query("INSERT INTO media_folder_tags (folder_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    library::changed(&s, None);
-    let tree = Tree::load(&s).await?;
-    Ok(Json(folder_json(&tree, &id, tree.access(&p, &w, &id))))
-}
-
-#[derive(Deserialize)]
-pub struct TeamIds {
-    team_ids: Vec<String>,
-}
-
-pub async fn put_grants(
-    State(s): State<AppState>,
-    p: Principal,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<TeamIds>,
-) -> ApiResult<Json<Value>> {
-    super::assignments::require_user(&p)?;
-    let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
-    tree.get(&id)?;
-    tree.require(&p, &w, &id, Access::Edit)?;
-    let new: HashSet<String> = input.team_ids.into_iter().collect();
-    for t in &new {
-        if !w.teams.contains_key(t) {
-            return Err(ApiError::unprocessable("unknown_team", format!("team {t} does not exist")).with("team", t));
-        }
-    }
-    // Anyone who can edit a folder manages who else reaches it: grants are the folder's owners, there is no single owner
-    // to protect. Limiting this to "teams you edit" blocked ordinary sharing, so it is a documented decision, not a gap.
-    let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM media_folder_grants WHERE folder_id = ?").bind(&id).execute(&mut *tx).await?;
-    for t in &new {
-        sqlx::query("INSERT INTO media_folder_grants (folder_id, team_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    library::changed(&s, None);
-    let tree = Tree::load(&s).await?;
-    Ok(Json(folder_json(&tree, &id, tree.access(&p, &w, &id))))
 }
 
 pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {

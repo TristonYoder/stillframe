@@ -23,6 +23,8 @@ async fn to_json(s: &AppState, p: &Principal, lib: &LibraryRow) -> ApiResult<Val
         "id": lib.id, "name": lib.name, "kind": lib.kind, "position": lib.position,
         "used_bytes": library::used_bytes(s, &lib.id).await?, "created_at": lib.created_at,
     });
+    let teams: Vec<(String,)> = sqlx::query_as("SELECT team_id FROM library_teams WHERE library_id = ? ORDER BY team_id").bind(&lib.id).fetch_all(&s.db).await?;
+    v["team_ids"] = json!(teams.into_iter().map(|(t,)| t).collect::<Vec<_>>());
     if let Some(free) = library::free_bytes(s, lib).await? {
         v["free_bytes"] = json!(free);
     }
@@ -51,6 +53,34 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
         out.push(to_json(&s, &p, r).await?);
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct TeamIds {
+    team_ids: Vec<String>,
+}
+
+/// Which teams may add this library's media to their playlists (and manage files in it). Server admins only.
+pub async fn put_teams(State(s): State<AppState>, p: Principal, Path(id): Path<String>, ApiJson(input): ApiJson<TeamIds>) -> ApiResult<Json<Value>> {
+    p.require_admin()?;
+    let lib = library::library(&s, &id).await?;
+    let mut ids: Vec<String> = input.team_ids;
+    ids.sort();
+    ids.dedup();
+    for t in &ids {
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM teams WHERE id = ?").bind(t).fetch_optional(&s.db).await?;
+        if found.is_none() {
+            return Err(ApiError::unprocessable("unknown_team", format!("team {t} does not exist")).with("team", t));
+        }
+    }
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM library_teams WHERE library_id = ?").bind(&id).execute(&mut *tx).await?;
+    for t in &ids {
+        sqlx::query("INSERT INTO library_teams (library_id, team_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    library::changed(&s, None);
+    Ok(Json(to_json(&s, &p, &lib).await?))
 }
 
 pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {

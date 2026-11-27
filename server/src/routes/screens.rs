@@ -132,10 +132,10 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
 /// that is available there. Returns its version.
 async fn check_playlist(s: &AppState, w: &World, p: &Principal, screen: &str, playlist: Option<&str>) -> ApiResult<i64> {
     let Some(pid) = playlist else { return Ok(0) };
-    let found: Option<(i64, String)> = sqlx::query_as("SELECT version, team_id FROM playlists WHERE id = ?").bind(pid).fetch_optional(&s.db).await?;
+    let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?").bind(pid).fetch_optional(&s.db).await?;
     let unavailable = || ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists available on this screen").because("not_on_screen");
-    let (version, team) = found.ok_or_else(unavailable)?;
-    if !(p.is_device() || p.edits_team(&team)) || !w.available(pid, screen) {
+    let (version,) = found.ok_or_else(unavailable)?;
+    if !(p.is_device() || p.edits_playlist(w, pid)) || !w.available(pid, screen) {
         return Err(unavailable());
     }
     Ok(version)
@@ -325,7 +325,10 @@ pub async fn set_override_row(
     }
     let actor = Actor::of(p, w, &row.id);
     let team = match playlist {
-        Some(pl) => w.playlist_team.get(pl).cloned(),
+        Some(pl) => {
+            let teams = w.playlist_team_ids(pl);
+            teams.iter().find(|t| p.edits_team(t)).or(teams.first()).cloned()
+        }
         None => actor.team_id.clone(),
     };
     let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
@@ -437,8 +440,7 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     }
     crate::limits::charge_rows(&s, &p, targets.len())?;
     if let (false, Some(pl)) = (input.clear, &input.playlist_id) {
-        let team: Option<(String,)> = sqlx::query_as("SELECT team_id FROM playlists WHERE id = ?").bind(pl).fetch_optional(&s.db).await?;
-        if !team.is_some_and(|(t,)| p.edits_team(&t)) {
+        if !p.edits_playlist(&w, pl) {
             return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists").because("not_team_playlist"));
         }
     }

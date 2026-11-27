@@ -545,6 +545,31 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/libraries/{libraryId}/teams:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/LibraryId' }
+    put:
+      operationId: setLibraryTeams
+      tags: [libraries]
+      description: |
+        Server admin only. Replaces the teams the library lists. A listed team may add the library's media to its
+        playlists, and its editors manage files and folders in it. Folders follow the library; there are no per-folder grants.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TeamIdsInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Library' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/libraries/{libraryId}:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -714,54 +739,6 @@ paths:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-
-  /v1/media-folders/{folderId}/tags:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/FolderId' }
-    put:
-      operationId: setMediaFolderTags
-      tags: [media]
-      description: |
-        Editor role in a team that reaches the folder. Replaces the folder's own tags. Non-admins may
-        add or remove only tags one of their editor teams holds (403 `tag_not_held`).
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/TagIdsInput' }
-      responses:
-        '200':
-          description: Updated
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/MediaFolder' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-
-  /v1/media-folders/{folderId}/grants:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/FolderId' }
-    put:
-      operationId: setMediaFolderGrants
-      tags: [media]
-      description: Editor role in a team that reaches the folder. Replaces the teams the folder is granted to directly.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/MediaFolderGrantsInput' }
-      responses:
-        '200':
-          description: Updated
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/MediaFolder' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/media-folders/{folderId}/usage:
     parameters:
@@ -1149,6 +1126,32 @@ paths:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/playlists/{playlistId}/teams:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/PlaylistId' }
+    put:
+      operationId: putPlaylistTeams
+      tags: [playlists]
+      description: |
+        Editor of any team the playlist is shared with. Replaces the teams the playlist is shared with. At least one
+        team is required (422 `playlist_needs_team`) and the caller must keep at least one team they edit (422 `playlist_needs_your_team`). Editors of
+        every team on the list can edit the playlist. The playlist's folder is cleared if its team is removed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TeamIdsInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Playlist' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/playlists/{playlistId}/tags:
     parameters:
@@ -2728,6 +2731,8 @@ components:
             - `path_not_allowed`: `path_not_absolute`, `path_outside_roots`
             - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
+            - `playlist_needs_team`
+            - `playlist_needs_your_team`
             - `playlist_unavailable`: `not_on_screen`, `not_team_playlist`
             - `schedule_conflict`
             - `screen_id_required`
@@ -3015,6 +3020,14 @@ components:
         playlist_ids: { type: array, items: { type: string, format: uuid } }
         entry_ids: { type: array, description: Schedule entries targeting the tag, items: { type: string, format: uuid } }
 
+    TeamIdsInput:
+      type: object
+      required: [team_ids]
+      properties:
+        team_ids:
+          type: array
+          items: { type: string, format: uuid }
+
     TagIdsInput:
       type: object
       required: [tag_ids]
@@ -3268,29 +3281,13 @@ components:
 
     MediaFolder:
       type: object
-      required: [id, library_id, name, path, tag_ids, team_ids, inherited_tag_ids, inherited_team_ids, access, created_at]
+      required: [id, library_id, name, path, access, created_at]
       properties:
         id: { type: string, format: uuid }
         library_id: { type: string }
         parent_id: { type: string, format: uuid, description: Absent for a top-level folder }
         name: { type: string }
         path: { type: string, description: 'e.g. "Lobby/Loops"' }
-        tag_ids:
-          type: array
-          description: Tags set on this folder
-          items: { type: string, format: uuid }
-        team_ids:
-          type: array
-          description: Teams granted this folder directly
-          items: { type: string, format: uuid }
-        inherited_tag_ids:
-          type: array
-          description: Tags from ancestors
-          items: { type: string, format: uuid }
-        inherited_team_ids:
-          type: array
-          description: Grants from ancestors
-          items: { type: string, format: uuid }
         access: { $ref: '#/components/schemas/FolderAccess' }
         created_at: { type: string, format: date-time }
 
@@ -3307,14 +3304,6 @@ components:
       properties:
         name: { type: string }
         parent_id: { type: string, format: uuid, description: New parent in the same library }
-
-    MediaFolderGrantsInput:
-      type: object
-      required: [team_ids]
-      properties:
-        team_ids:
-          type: array
-          items: { type: string, format: uuid }
 
     LibraryKind:
       type: string
@@ -3337,11 +3326,15 @@ components:
 
     Library:
       type: object
-      required: [id, name, kind, position, used_bytes, created_at]
+      required: [id, name, kind, position, team_ids, used_bytes, created_at]
       properties:
         id: { type: string }
         name: { type: string }
         kind: { $ref: '#/components/schemas/LibraryKind' }
+        team_ids:
+          type: array
+          description: Teams that may add this library's media to their playlists
+          items: { type: string, format: uuid }
         position: { type: integer }
         used_bytes: { type: integer, format: int64, description: Total size of the library's files }
         free_bytes: { type: integer, format: int64, description: 'Space left: the quota less used, or the disk''s free space, whichever is smaller; absent when unlimited' }
@@ -3510,11 +3503,19 @@ components:
 
     PlaylistInput:
       type: object
-      required: [team_id, name]
+      required: [team_ids, name]
       properties:
-        team_id: { type: string, format: uuid }
+        team_ids:
+          type: array
+          minItems: 1
+          description: Teams the playlist is shared with; at least one (422 `playlist_needs_team`). The caller must edit one of them.
+          items: { type: string, format: uuid }
+        tag_ids:
+          type: array
+          description: Tags the playlist shows on screens through; each must be held by one of its teams
+          items: { type: string, format: uuid }
         name: { type: string, minLength: 1 }
-        folder_id: { type: [string, 'null'], format: uuid, description: A folder of the same team; null = team root }
+        folder_id: { type: [string, 'null'], format: uuid, description: A folder of one of its teams; null = root }
         loop: { type: boolean, default: true, description: Restart at item 1 after the last item }
         defaults: { $ref: '#/components/schemas/PlaylistDefaults' }
         items:
@@ -3541,10 +3542,12 @@ components:
 
     PlaylistSummary:
       type: object
-      required: [id, team_id, name, version, item_count, tag_ids, updated_at]
+      required: [id, team_ids, name, version, item_count, tag_ids, updated_at]
       properties:
         id: { type: string, format: uuid }
-        team_id: { type: string, format: uuid }
+        team_ids:
+          type: array
+          items: { type: string, format: uuid }
         folder_id: { type: string, format: uuid }
         tag_ids:
           type: array
@@ -3557,10 +3560,13 @@ components:
 
     Playlist:
       type: object
-      required: [id, team_id, name, version, loop, defaults, items, beds, tag_ids, updated_at]
+      required: [id, team_ids, name, version, loop, defaults, items, beds, tag_ids, updated_at]
       properties:
         id: { type: string, format: uuid }
-        team_id: { type: string, format: uuid }
+        team_ids:
+          type: array
+          description: Teams the playlist is shared with; editors of any of them can edit it
+          items: { type: string, format: uuid }
         folder_id: { type: string, format: uuid, description: Absent = team root }
         tag_ids:
           type: array

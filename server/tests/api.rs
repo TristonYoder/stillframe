@@ -121,7 +121,10 @@ impl App {
         let r = self.call("POST", "/v1/media-folders", Some(json!({ "library_id": "managed", "name": format!("f-{team}") }))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
         let f = r.json()["id"].as_str().unwrap().to_string();
-        let r = self.call("PUT", &format!("/v1/media-folders/{f}/grants"), Some(json!({ "team_ids": [team] }))).await;
+        let r = self.call("GET", "/v1/libraries/managed", None).await;
+        let mut teams: Vec<String> = r.json()["team_ids"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+        teams.push(team.to_string());
+        let r = self.call("PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": teams }))).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
         self.folders.lock().unwrap().insert(team.to_string(), f.clone());
         f
@@ -185,7 +188,7 @@ async fn teams() {
         .await;
     assert_eq!(r.json()["oidc_bindings"][0]["role"], "editor");
     assert!(r.json().get("timezone").is_none());
-    app.call("POST", "/v1/playlists", Some(json!({ "team_id": id, "name": "P", "items": [] }))).await;
+    app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [id], "name": "P", "items": [] }))).await;
     let r = app.call("DELETE", &format!("/v1/teams/{id}"), None).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 }
@@ -451,7 +454,7 @@ async fn media_lifecycle_and_delete_conflict() {
     assert_eq!(r.json().as_array().unwrap().len(), 1);
 
     let r = app
-        .call("POST", "/v1/playlists", Some(json!({ "team_id": g, "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
+        .call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
         .await;
     assert_eq!(r.status, StatusCode::CREATED);
     let pid = r.json()["id"].as_str().unwrap().to_string();
@@ -492,7 +495,7 @@ async fn playlists() {
         .call(
             "POST",
             "/v1/playlists",
-            Some(json!({ "team_id": g, "name": "P", "items": [
+            Some(json!({ "team_ids": [g], "name": "P", "items": [
                 { "kind": "video", "media_id": v1 },
                 { "kind": "image", "media_id": img },
             ]})),
@@ -610,7 +613,7 @@ async fn pairing_and_manifest() {
         .call(
             "POST",
             "/v1/playlists",
-            Some(json!({ "team_id": g, "name": "P", "items": [
+            Some(json!({ "team_ids": [g], "name": "P", "items": [
                 { "kind": "video", "media_id": v1 },
                 { "kind": "image", "media_id": img },
                 { "kind": "sequence", "pages": [p1, p2] },
@@ -680,13 +683,13 @@ async fn device_selects_playlist() {
     let g = app.team().await;
     let other = app.team().await;
     let (img, _) = app.media(&g, "image", "image/png", b"img").await;
-    let mk = |team: &str, name: &str| json!({ "team_id": team, "name": name, "items": [{ "kind": "image", "media_id": img }] });
+    let mk = |team: &str, name: &str| json!({ "team_ids": [team], "name": name, "items": [{ "kind": "image", "media_id": img }] });
     let a = app.call("POST", "/v1/playlists", Some(mk(&g, "A"))).await.json()["id"].as_str().unwrap().to_string();
-    let b = app.call("POST", "/v1/playlists", Some(json!({ "team_id": g, "name": "B", "items": [] }))).await.json()["id"]
+    let b = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "B", "items": [] }))).await.json()["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let foreign = app.call("POST", "/v1/playlists", Some(json!({ "team_id": other, "name": "X", "items": [] }))).await.json()
+    let foreign = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [other], "name": "X", "items": [] }))).await.json()
         ["id"]
         .as_str()
         .unwrap()
@@ -734,7 +737,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
 
     let (img, _) = app.media(&g, "image", "image/png", b"one").await;
     let (img2, sha2) = app.media(&g, "image", "image/png", b"two").await;
-    let mk = |name: &str, m: &str| json!({ "team_id": g, "name": name, "items": [{ "kind": "image", "media_id": m }] });
+    let mk = |name: &str, m: &str| json!({ "team_ids": [g], "name": name, "items": [{ "kind": "image", "media_id": m }] });
     let id = |r: Resp| r.json()["id"].as_str().unwrap().to_string();
     let a = id(app.call("POST", "/v1/playlists", Some(mk("A", &img))).await);
     let b = id(app.call("POST", "/v1/playlists", Some(mk("B", &img))).await);
@@ -1452,7 +1455,7 @@ async fn remote_command_manifest_and_blob_access() {
         assert_eq!(r.json()["screen_id"], *id);
     }
     // Remote playlist choice: control target allowed, confidence-only 403, unrelated 404.
-    let pl = app.call("POST", "/v1/playlists", Some(json!({ "team_id": g, "name": "Remote", "items": [] }))).await.json()["id"].as_str().unwrap().to_string();
+    let pl = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "Remote", "items": [] }))).await.json()["id"].as_str().unwrap().to_string();
     app.tag_playlist(&g, &pl).await;
     let r = app.call_as(&ct, "GET", &format!("/v1/device/playlists?screen_id={screen}"), None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
@@ -1619,7 +1622,7 @@ async fn pair_tagged(app: &App, name: &str, tags: Value) -> (String, String) {
 }
 
 async fn playlist_as(app: &App, token: &str, team: &str, name: &str) -> String {
-    let r = app.call_as(token, "POST", "/v1/playlists", Some(json!({ "team_id": team, "name": name, "items": [] }))).await;
+    let r = app.call_as(token, "POST", "/v1/playlists", Some(json!({ "team_ids": [team], "name": name, "items": [] }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     r.json()["id"].as_str().unwrap().to_string()
 }
@@ -1905,55 +1908,50 @@ fn id(r: &Resp) -> String {
 }
 
 #[tokio::test]
-async fn folder_reach_tags_grants_and_inheritance() {
+async fn library_teams_decide_what_a_team_can_add() {
     let o = org().await;
     let app = &o.app;
     let admin = app.token.clone();
 
     let r = folder_as(app, &o.le, "managed", None, "Mine").await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a library no team is listed on is not theirs");
     let shared = id(&folder_as(app, &admin, "managed", None, "Shared").await);
-    let r = app.call("PUT", &format!("/v1/media-folders/{shared}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    // Only a server admin lists the teams of a library.
+    let r = app.call_as(&o.le, "PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": [o.lobby] }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = app.call("PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": [o.lobby] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["team_ids"], json!([o.lobby]));
 
-    // Lobby reaches it through its tag; subfolders inherit; viewers can't write.
+    // Lobby reaches every folder in the library; viewers can read but not write.
     let loops = id(&folder_as(app, &o.le, "managed", Some(&shared), "Loops").await);
     assert_eq!(folder_as(app, &o.lv, "managed", Some(&shared), "Nope").await.status, StatusCode::FORBIDDEN);
     let r = app.call_as(&o.lv, "GET", "/v1/media-folders", None).await.json();
     let access: Vec<(&str, &str)> = r.as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["access"].as_str().unwrap())).collect();
     assert_eq!(access, vec![("Shared", "view"), ("Shared/Loops", "view")]);
     assert_eq!(app.call_as(&o.ke, "GET", "/v1/media-folders", None).await.json().as_array().unwrap().len(), 0);
-    let r = app.call_as(&o.le, "GET", &format!("/v1/media-folders/{loops}"), None).await.json();
-    assert_eq!(r["inherited_tag_ids"], json!([o.front]));
 
-    // Lobby grants Loops to Kitchen, but can't tag with a tag it doesn't hold.
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/media-folders/{loops}/grants"), Some(json!({ "team_ids": [o.kitchen] }))).await;
+    // Adding Kitchen to the library lets it upload and add the files.
+    let r = app.call("PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": [o.lobby, o.kitchen] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/media-folders/{loops}/tags"), Some(json!({ "tag_ids": [o.back] }))).await;
-    assert_eq!(code(r, StatusCode::FORBIDDEN).await, "tag_not_held");
-    let r = app.call_as(&o.ke, "GET", "/v1/media-folders", None).await.json();
-    let access: Vec<(&str, &str)> = r.as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["access"].as_str().unwrap())).collect();
-    assert_eq!(access, vec![("Shared", "none"), ("Shared/Loops", "edit")]);
-
-    // Kitchen uploads; both teams can use the file.
     let media = id(&file_as(app, &o.ke, &loops, "Welcome.png", b"welcome").await);
     let r = file_as(app, &o.ke, &loops, "welcome.PNG", b"other").await;
     assert_eq!(code(r, StatusCode::CONFLICT).await, "name_taken");
     let item = json!([{ "kind": "image", "media_id": media }]);
-    let lp = id(&app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_id": o.lobby, "name": "Lobby loop", "items": item }))).await);
-    let kp = app.call_as(&o.ke, "POST", "/v1/playlists", Some(json!({ "team_id": o.kitchen, "name": "Kitchen loop", "items": item }))).await;
+    let lp = id(&app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby], "name": "Lobby loop", "items": item }))).await);
+    let kp = app.call_as(&o.ke, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.kitchen], "name": "Kitchen loop", "items": item }))).await;
     let kp_json = kp.json();
     let kp = id(&kp);
 
-    // Kitchen loses reach: its playlist keeps the file read-only, but can't add it again.
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/media-folders/{loops}/grants"), Some(json!({ "team_ids": [] }))).await;
+    // Kitchen leaves the library: the playlist keeps the file (it is in the playlist), but new playlists can't add it.
+    let r = app.call("PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": [o.lobby] }))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(app.call_as(&o.ke, "GET", &format!("/v1/media/{media}"), None).await.json()["access"], "playlist");
     let r = app
         .call_as(&o.ke, "PUT", &format!("/v1/playlists/{kp}"), Some(json!({ "base_version": 1, "name": "Kitchen loop 2", "loop": true, "defaults": kp_json["defaults"], "items": item, "beds": [] })))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app.call_as(&o.ke, "POST", "/v1/playlists", Some(json!({ "team_id": o.kitchen, "name": "New", "items": item }))).await;
+    let r = app.call_as(&o.ke, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.kitchen], "name": "New", "items": item }))).await;
     assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_playlist");
 
     // Usage shows both playlists; the other team's only by name.
@@ -1994,7 +1992,7 @@ async fn manifest_leaves_out_missing_media() {
         .call(
             "POST",
             "/v1/playlists",
-            Some(json!({ "team_id": g, "name": "P", "items": [
+            Some(json!({ "team_ids": [g], "name": "P", "items": [
                 { "id": ia, "kind": "image", "media_id": a },
                 { "id": ib, "kind": "image", "media_id": b },
             ], "beds": [{ "start_item_id": ia, "end_item_id": ib, "tracks": [track] }] })),
@@ -2031,7 +2029,7 @@ async fn local_library_paths_moves_and_quota() {
 
     let top = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
     assert!(dir.join("Lobby").is_dir());
-    app.call("PUT", &format!("/v1/media-folders/{top}/grants"), Some(json!({ "team_ids": [g] }))).await;
+    app.call("PUT", &format!("/v1/libraries/{lib}/teams"), Some(json!({ "team_ids": [g] }))).await;
     let r = file_as(&app, &app.token, &top, "Hello.png", b"hello local").await;
     let media = id(&r);
     let sha = r.json()["sha256"].as_str().unwrap().to_string();
@@ -2040,7 +2038,7 @@ async fn local_library_paths_moves_and_quota() {
     let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
     assert_eq!(&r.body[..], b"hello local");
 
-    let pl = id(&app.call("POST", "/v1/playlists", Some(json!({ "team_id": g, "name": "P", "items": [{ "kind": "image", "media_id": media }] }))).await);
+    let pl = id(&app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "P", "items": [{ "kind": "image", "media_id": media }] }))).await);
 
     // Rename and folder rename happen on disk.
     app.call("PATCH", &format!("/v1/media/{media}"), Some(json!({ "name": "Hi.png" }))).await;
@@ -2271,7 +2269,7 @@ async fn s3_library_uploads_redirects_and_moves() {
     assert!(libs.as_array().unwrap().iter().all(|l| l.get("s3").is_none()));
 
     let top = id(&folder_as(app, &app.token, &lib, None, "Lobby").await);
-    app.call("PUT", &format!("/v1/media-folders/{top}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    app.call("PUT", &format!("/v1/libraries/{lib}/teams"), Some(json!({ "team_ids": [o.lobby, o.kitchen] }))).await;
     let r = file_as(app, &o.le, &top, "Sky.png", b"sky bytes").await;
     let media = id(&r);
     let sha = r.json()["sha256"].as_str().unwrap().to_string();
@@ -2324,7 +2322,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
     let r = app.call("PATCH", &format!("/v1/libraries/{lib}"), Some(json!({ "s3": { "part_size_mib": 4 } }))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let top = id(&folder_as(app, &app.token, &lib, None, "Lobby").await);
-    app.call("PUT", &format!("/v1/media-folders/{top}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    app.call("PUT", &format!("/v1/libraries/{lib}/teams"), Some(json!({ "team_ids": [o.lobby, o.kitchen] }))).await;
 
     let mib = 1024 * 1024;
     let data: Vec<u8> = (0..11 * mib + 7).map(|i| (i % 251) as u8).collect();
@@ -2448,7 +2446,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     let (other, _) = app.media(&g, "video", "video/mp4", b"other").await;
     let other_name = app.call("GET", &format!("/v1/media/{other}"), None).await.json()["name"].as_str().unwrap().to_string();
     let r = app
-        .call("POST", "/v1/playlists", Some(json!({ "team_id": g, "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
+        .call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
         .await;
     let pid = r.json()["id"].as_str().unwrap().to_string();
 
@@ -2889,7 +2887,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 12", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 13", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2984,15 +2982,20 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     sqlx::query("DROP TABLE audit_log").execute(&db).await.unwrap();
     sqlx::query("ALTER TABLE pairings DROP COLUMN requester_ip").execute(&db).await.unwrap();
     sqlx::query("ALTER TABLE screens DROP COLUMN created_by_node").execute(&db).await.unwrap();
+    sqlx::query("DROP TABLE playlist_teams").execute(&db).await.unwrap();
+    sqlx::query("DROP TABLE library_teams").execute(&db).await.unwrap();
+    sqlx::query("ALTER TABLE playlists RENAME COLUMN home_team_id TO team_id").execute(&db).await.unwrap();
+    sqlx::query("CREATE TABLE media_folder_grants (folder_id TEXT NOT NULL, team_id TEXT NOT NULL, PRIMARY KEY (folder_id, team_id))").execute(&db).await.unwrap();
+    sqlx::query("CREATE TABLE media_folder_tags (folder_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (folder_id, tag_id))").execute(&db).await.unwrap();
     sqlx::query("PRAGMA user_version = 10").execute(&db).await.unwrap();
     db.close().await;
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v12-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v13-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 12);
+    assert_eq!(v, 13);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
@@ -3541,4 +3544,45 @@ async fn a_node_pairing_accepts_an_empty_tag_list_but_not_tags() {
     let s = app.send("POST", "/v1/pairing", None, &[("content-type", "application/json")], body(), true).await.json();
     let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "tag_ids": [o.front] }))).await;
     assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("single_screen_only")), "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn a_playlist_belongs_to_teams_and_any_of_their_editors_can_change_it() {
+    let o = org().await;
+    let app = &o.app;
+    app.call("PUT", "/v1/libraries/managed/teams", Some(json!({ "team_ids": [o.lobby, o.kitchen] }))).await;
+    // At least one team, all of them real, and one the caller edits.
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "name": "None", "items": [] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "playlist_needs_team");
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_ids": [], "name": "None", "items": [] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "playlist_needs_team");
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_ids": ["00000000-0000-4000-8000-000000000000"], "name": "X", "items": [] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "unknown_team");
+    let r = app.call_as(&o.lv, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby], "name": "X", "items": [] }))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a viewer cannot create");
+
+    // Shared by Lobby with Kitchen: both teams see it, and either team's editor can change it.
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby, o.kitchen], "name": "Both", "items": [] }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let pl = r.json();
+    let id_ = pl["id"].as_str().unwrap().to_string();
+    assert_eq!(pl["team_ids"].as_array().unwrap().len(), 2);
+    for who in [&o.lv, &o.ke] {
+        assert_eq!(app.call_as(who, "GET", &format!("/v1/playlists/{id_}"), None).await.status, StatusCode::OK);
+    }
+    let r = app
+        .call_as(&o.ke, "PUT", &format!("/v1/playlists/{id_}"), Some(json!({ "base_version": 1, "name": "Both 2", "loop": true, "defaults": pl["defaults"], "items": [], "beds": [] })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let list = app.call_as(&o.ke, "GET", &format!("/v1/playlists?team_id={}", o.kitchen), None).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 1, "listed under each of its teams");
+
+    // Teams can be changed by an editor of a current team, never to none, and not away from the caller entirely.
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{id_}/teams"), Some(json!({ "team_ids": [] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "playlist_needs_team");
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{id_}/teams"), Some(json!({ "team_ids": [o.kitchen] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "playlist_needs_your_team");
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{id_}/teams"), Some(json!({ "team_ids": [o.lobby] }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(app.call_as(&o.ke, "GET", &format!("/v1/playlists/{id_}"), None).await.status, StatusCode::NOT_FOUND, "Kitchen was removed");
 }

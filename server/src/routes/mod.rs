@@ -55,14 +55,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/libraries", get(libraries::list).post(libraries::create))
         .route("/v1/libraries/test", post(libraries::test))
+        .route("/v1/libraries/{id}/teams", put(libraries::put_teams))
         .route("/v1/libraries/{id}", get(libraries::get).patch(libraries::patch).delete(libraries::delete))
         .route("/v1/media-folders", get(media_folders::list).post(media_folders::create))
         .route(
             "/v1/media-folders/{id}",
             get(media_folders::get).patch(media_folders::patch).delete(media_folders::delete),
         )
-        .route("/v1/media-folders/{id}/tags", put(media_folders::put_tags))
-        .route("/v1/media-folders/{id}/grants", put(media_folders::put_grants))
         .route("/v1/media-folders/{id}/usage", get(media_folders::usage))
         .route("/v1/media", get(media::list).post(media::create))
         .route("/v1/media/uploads", post(media::upload))
@@ -78,6 +77,7 @@ pub fn router(state: AppState) -> Router {
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
         .route("/v1/playlists/{id}/tags", put(playlists::put_tags))
+        .route("/v1/playlists/{id}/teams", put(playlists::put_teams))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/nodes", get(nodes::list))

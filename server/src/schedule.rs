@@ -777,8 +777,8 @@ mod tests {
         w.screen_tags.insert("s_none".into(), set(&[]));
         w.playlist_tags.insert("p_front".into(), set(&["front"]));
         w.playlist_tags.insert("p_untagged".into(), set(&[]));
-        w.playlist_team.insert("p_front".into(), "lobby".into());
-        w.playlist_team.insert("p_untagged".into(), "lobby".into());
+        w.playlist_teams.insert("p_front".into(), set(&["lobby"]));
+        w.playlist_teams.insert("p_untagged".into(), set(&["lobby"]));
         w
     }
 

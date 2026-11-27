@@ -168,9 +168,8 @@ pub async fn claim(
         }
     }
     if let Some(pid) = &input.playlist_id {
-        let found: Option<(String,)> = sqlx::query_as("SELECT team_id FROM playlists WHERE id = ?").bind(pid).fetch_optional(&s.db).await?;
         let shares = w.playlist_tags.get(pid).is_some_and(|pt| tags.iter().any(|t| pt.contains(t)));
-        if !found.is_some_and(|(team,)| p.edits_team(&team)) || !shares {
+        if !p.edits_playlist(&w, pid) || !shares {
             return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists available on this screen").because("not_on_screen"));
         }
     }

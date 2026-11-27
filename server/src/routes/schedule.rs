@@ -95,7 +95,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Entry> {
 /// Normalizes the input in place: trims the title, drops fields that don't belong to `kind`.
 async fn validate(s: &AppState, w: &World, input: &mut EntryInput) -> ApiResult<()> {
     if let Some(pid) = &input.playlist_id {
-        if w.playlist_team.get(pid) != Some(&input.team_id) {
+        if !w.playlist_in_team(pid, &input.team_id) {
             return Err(ApiError::unprocessable("invalid_playlist", "playlist does not exist in the team").because("playlist_unknown"));
         }
     }

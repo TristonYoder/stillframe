@@ -253,7 +253,12 @@ pub struct Bed {
 
 #[derive(Deserialize)]
 pub struct PlaylistInput {
-    pub team_id: String,
+    /// Teams the playlist is shared with: at least one.
+    #[serde(default)]
+    pub team_ids: Vec<String>,
+    /// Content groups it is available on screens through.
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub folder_id: Option<String>,
@@ -280,7 +285,7 @@ pub struct PlaylistUpdate {
 #[derive(Serialize, Clone, Debug)]
 pub struct Playlist {
     pub id: String,
-    pub team_id: String,
+    pub team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
     pub tag_ids: Vec<String>,
@@ -299,7 +304,7 @@ pub struct Playlist {
 #[derive(FromRow)]
 pub struct PlaylistRow {
     pub id: String,
-    pub team_id: String,
+    pub home_team_id: String,
     pub folder_id: Option<String>,
     pub name: String,
     pub version: i64,
@@ -313,13 +318,13 @@ pub struct PlaylistRow {
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
+    "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(self, tag_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(self, tag_ids: Vec<String>, team_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
-            team_id: self.team_id,
+            team_ids,
             folder_id: self.folder_id,
             tag_ids,
             name: self.name,

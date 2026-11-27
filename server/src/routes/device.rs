@@ -82,7 +82,7 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         return Ok(vec![]);
     }
     let playlists: Vec<(String, String, Option<String>, String)> =
-        sqlx::query_as("SELECT id, team_id, folder_id, name FROM playlists ORDER BY name, id").fetch_all(&s.db).await?;
+        sqlx::query_as("SELECT id, home_team_id, folder_id, name FROM playlists ORDER BY name, id").fetch_all(&s.db).await?;
     let playlists: Vec<_> = playlists.into_iter().filter(|p| available.contains(&p.0)).collect();
     let folders: Vec<(String, String, Option<String>, String)> =
         sqlx::query_as("SELECT id, team_id, parent_id, name FROM playlist_folders ORDER BY position, name, id").fetch_all(&s.db).await?;
