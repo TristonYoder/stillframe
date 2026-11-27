@@ -112,7 +112,10 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
         // Check the raw bytes against the limits in `limits` (no tree is built), then parse into the target type.
-        let json = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|m| m.contains("json"));
+        let json = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|m| {
+            let essence = m.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            essence == "application/json" || essence.ends_with("+json")
+        });
         if !json {
             return Err(ApiError::bad_request("expected a JSON body (Content-Type: application/json)").because("invalid_body"));
         }

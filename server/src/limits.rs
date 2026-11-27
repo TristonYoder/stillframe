@@ -39,6 +39,8 @@ fn array_cap(key: Option<&str>) -> usize {
         Some("skip_dates") => 3660,
         Some("oidc_bindings") => 100,
         Some("assignments" | "outputs") => 64,
+        Some("parts") => 10_000,
+        Some("screen_ids") => 5_000,
         _ => 2000,
     }
 }
@@ -160,6 +162,9 @@ pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
 
 // ---- budgets ------------------------------------------------------------------------------------------------------
 
+/// The slowest bucket (key operations) takes 15 minutes to refill; nothing idle for less is forgotten.
+const IDLE_BUCKET: Duration = Duration::from_secs(900);
+
 /// A token bucket per key. `admit` takes one token or says how many seconds until one is available.
 #[derive(Default)]
 pub struct Budgets {
@@ -175,10 +180,9 @@ impl Budgets {
     pub fn admit(&self, key: &str, rate: f64, burst: f64) -> Result<(), u64> {
         let mut map = self.map.lock();
         if map.len() > 20_000 {
-            // Forget buckets that have been idle long enough to be full again.
-            // A bucket untouched for long enough to be full again carries no information.
-            let idle = Duration::from_secs_f64((burst / rate).max(1.0));
-            map.retain(|_, (_, at)| at.elapsed() < idle);
+            // Forget buckets idle long enough to be full again.
+            // The slowest bucket (key operations) takes 15 minutes to refill, so nothing younger is dropped.
+            map.retain(|_, (_, at)| at.elapsed() < IDLE_BUCKET);
         }
         let now = Instant::now();
         let e = map.entry(key.to_string()).or_insert((burst, now));
@@ -202,9 +206,10 @@ fn limited(wait: u64) -> ApiError {
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device { (5.0, 20.0) } else { (40.0, 200.0) };
     s.budgets.admit(&format!("w\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
-    // A key also spends its maker's allowance, so twenty-five keys are not twenty-five allowances.
+    // A person's keys share one allowance between them, kept apart from the person's own so a key cannot be used to
+    // starve its maker.
     if let Some(o) = &p.owner {
-        s.budgets.admit(&format!("w\u{1f}{o}"), 40.0, 200.0).map_err(limited)?;
+        s.budgets.admit(&format!("wk\u{1f}{o}"), 40.0, 200.0).map_err(limited)?;
     }
     Ok(())
 }
@@ -212,7 +217,7 @@ pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
 /// A request that writes one row per target costs one extra token per ten targets, so a bulk call is paid for by the
 /// rows it makes and not only by being one request.
 pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
-    for _ in 0..(rows / 10).min(100) {
+    for _ in 0..(rows / 10).min(600) {
         admit_write(s, p)?;
     }
     Ok(())
@@ -223,7 +228,7 @@ pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device { (0.5, 5.0) } else { (2.0, 10.0) };
     s.budgets.admit(&format!("c\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
     if let Some(o) = &p.owner {
-        s.budgets.admit(&format!("c\u{1f}{o}"), 2.0, 10.0).map_err(limited)?;
+        s.budgets.admit(&format!("ck\u{1f}{o}"), 2.0, 10.0).map_err(limited)?;
     }
     Ok(())
 }
@@ -334,7 +339,9 @@ mod tests {
         for i in 0..20_100 {
             let _ = b.admit(&format!("k{i}"), 1000.0, 1.0);
         }
-        std::thread::sleep(Duration::from_millis(1100));
+        for (_, (_, at)) in b.map.lock().iter_mut() {
+            *at = Instant::now() - IDLE_BUCKET - Duration::from_secs(1);
+        }
         let _ = b.admit("again", 1000.0, 1.0);
         assert!(b.map.lock().len() < 5, "idle buckets are dropped once they would be full again");
     }
