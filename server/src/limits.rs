@@ -266,7 +266,7 @@ pub const MAX_PLAYLISTS: i64 = 5000;
 pub const MAX_PLAYLIST_FOLDERS: i64 = 2000;
 pub const MAX_MEDIA_FOLDERS: i64 = 5000;
 pub const MAX_SCHEDULE_ENTRIES: i64 = 5000;
-pub const MAX_TAGS: i64 = 1000;
+pub const MAX_CONTENT_GROUPS: i64 = 1000;
 pub const MAX_TEAMS: i64 = 500;
 pub const MAX_MEDIA: i64 = 200_000;
 

@@ -28,7 +28,7 @@ pub struct EntryInput {
     #[serde(default)]
     screen_ids: Vec<String>,
     #[serde(default)]
-    tag_ids: Vec<String>,
+    content_group_ids: Vec<String>,
     kind: EntryKind,
     #[serde(default = "yes")]
     enabled: bool,
@@ -78,7 +78,7 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     let entries = all
         .into_iter()
         .filter(|e| {
-            mine(e) || (wide && w.screen_tags.keys().any(|sc| p.sees_screen(&w, sc) && w.applies(e, sc).is_some()))
+            mine(e) || (wide && w.screen_content_groups.keys().any(|sc| p.sees_screen(&w, sc) && w.applies(e, sc).is_some()))
         })
         .collect();
     Ok(Json(ScheduleList { timezone: s.org_tz().name().to_string(), entries }))
@@ -105,10 +105,10 @@ async fn validate(s: &AppState, w: &World, input: &mut EntryInput) -> ApiResult<
         return Err(invalid("screen_ids must be screens the team reaches").because("screens_unreachable"));
     }
     let mut seen = HashSet::new();
-    input.tag_ids.retain(|id| seen.insert(id.clone()));
-    crate::reach::check_tags(s, &input.tag_ids).await.map_err(|_| invalid("tag_ids must be existing tags").because("tags_unknown"))?;
-    if input.tag_ids.iter().any(|t| !w.team_holds(&input.team_id, t)) {
-        return Err(invalid("tag_ids must be tags the team holds").because("tags_not_held"));
+    input.content_group_ids.retain(|id| seen.insert(id.clone()));
+    crate::reach::check_content_groups(s, &input.content_group_ids).await.map_err(|_| invalid("content_group_ids must be existing content groups").because("content_groups_unknown"))?;
+    if input.content_group_ids.iter().any(|t| !w.team_holds(&input.team_id, t)) {
+        return Err(invalid("content_group_ids must be content groups the team holds").because("content_groups_not_held"));
     }
     input.title = input.title.take().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     match input.kind {
@@ -183,7 +183,7 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
         playlist_id: input.playlist_id.clone(),
         title: input.title.clone(),
         screen_ids: input.screen_ids.clone(),
-        tag_ids: input.tag_ids.clone(),
+        content_group_ids: input.content_group_ids.clone(),
         kind: input.kind,
         enabled: input.enabled,
         days: input.days.clone(),
@@ -241,7 +241,7 @@ pub async fn create(
         return Err(conflict(clashes));
     }
     sqlx::query(
-        "INSERT INTO schedule_entries (id, team_id, playlist_id, title, screen_ids, tag_ids, kind, enabled, days, start_time, end_time, \
+        "INSERT INTO schedule_entries (id, team_id, playlist_id, title, screen_ids, content_group_ids, kind, enabled, days, start_time, end_time, \
          starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -250,7 +250,7 @@ pub async fn create(
     .bind(&input.playlist_id)
     .bind(&input.title)
     .bind(serde_json::to_string(&input.screen_ids)?)
-    .bind(serde_json::to_string(&input.tag_ids)?)
+    .bind(serde_json::to_string(&input.content_group_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)
@@ -288,13 +288,13 @@ pub async fn update(
         return Err(conflict(clashes));
     }
     sqlx::query(
-        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, tag_ids = ?, kind = ?, enabled = ?, days = ?, \
+        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, content_group_ids = ?, kind = ?, enabled = ?, days = ?, \
          start_time = ?, end_time = ?, starts_on = ?, ends_on = ?, skip_dates = ?, starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&input.playlist_id)
     .bind(&input.title)
     .bind(serde_json::to_string(&input.screen_ids)?)
-    .bind(serde_json::to_string(&input.tag_ids)?)
+    .bind(serde_json::to_string(&input.content_group_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)

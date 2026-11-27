@@ -31,9 +31,9 @@ req GET /v1/teams 404 "${auth[@]}" -H "X-Organization: not-this-org" | jq -e '.c
 
 team="$(req POST /v1/teams 201 "${auth[@]}" "${json[@]}" -d '{"name":"Smoke '"$RANDOM"'"}' | jq -r .id)"
 echo "team:    $team"
-tag="$(req POST /v1/tags 201 "${auth[@]}" "${json[@]}" -d '{"name":"smoke-'"$RANDOM"'"}' | jq -r .id)"
-req PUT "/v1/teams/$team/tags" 200 "${auth[@]}" "${json[@]}" -d '{"tag_ids":["'"$tag"'"]}' >/dev/null
-echo "tag:      $tag"
+content_group="$(req POST /v1/content-groups 201 "${auth[@]}" "${json[@]}" -d '{"name":"smoke-'"$RANDOM"'"}' | jq -r .id)"
+req PUT "/v1/teams/$team/content-groups" 200 "${auth[@]}" "${json[@]}" -d '{"content_group_ids":["'"$content_group"'"]}' >/dev/null
+echo "content group: $content_group"
 
 file="$(mktemp)"; head -c 4096 /dev/urandom > "$file"
 sha="$(shasum -a 256 "$file" | cut -d' ' -f1)"
@@ -46,7 +46,7 @@ rm -f "$file"
 
 folder="$(req POST /v1/media-folders 201 "${auth[@]}" "${json[@]}" \
   -d '{"library_id":"managed","name":"Smoke '"$RANDOM"'"}' | jq -r .id)"
-req PUT "/v1/media-folders/$folder/tags" 200 "${auth[@]}" "${json[@]}" -d '{"tag_ids":["'"$tag"'"]}' >/dev/null
+req PUT "/v1/media-folders/$folder/content-groups" 200 "${auth[@]}" "${json[@]}" -d '{"content_group_ids":["'"$content_group"'"]}' >/dev/null
 echo "folder:   $folder"
 req POST /v1/media/uploads 200 "${auth[@]}" "${json[@]}" \
   -d '{"folder_id":"'"$folder"'","name":"smoke.png","sha256":"'"$sha"'","size":4096,"mime":"image/png"}' | jq -e '.already_present == true' >/dev/null
@@ -56,14 +56,14 @@ echo "media:    $media"
 
 playlist="$(req POST /v1/playlists 201 "${auth[@]}" "${json[@]}" \
   -d '{"team_id":"'"$team"'","name":"Smoke","items":[{"kind":"image","media_id":"'"$media"'"}]}' | jq -r .id)"
-req PUT "/v1/playlists/$playlist/tags" 200 "${auth[@]}" "${json[@]}" -d '{"tag_ids":["'"$tag"'"]}' >/dev/null
+req PUT "/v1/playlists/$playlist/content-groups" 200 "${auth[@]}" "${json[@]}" -d '{"content_group_ids":["'"$content_group"'"]}' >/dev/null
 echo "playlist: $playlist"
 
 pairing="$(req POST /v1/pairing 201 "${json[@]}" -d '{"model":"smoke"}')"
 code="$(jq -r .code <<<"$pairing")"; pid="$(jq -r .pairing_id <<<"$pairing")"; secret="$(jq -r .secret <<<"$pairing")"
 req GET "/v1/pairing/$pid?secret=$secret" 200 | jq -e '.status == "pending"' >/dev/null
 screen="$(req POST /v1/pairing/claim 201 "${auth[@]}" "${json[@]}" \
-  -d '{"code":"'"$code"'","name":"Smoke TV","tag_ids":["'"$tag"'"],"playlist_id":"'"$playlist"'"}' | jq -r .id)"
+  -d '{"code":"'"$code"'","name":"Smoke TV","content_group_ids":["'"$content_group"'"],"playlist_id":"'"$playlist"'"}' | jq -r .id)"
 poll="$(req GET "/v1/pairing/$pid?secret=$secret" 200)"
 device_token="$(jq -r .device_token <<<"$poll")"
 [ "$device_token" != "null" ] || { echo "FAIL no device token" >&2; exit 1; }
@@ -83,5 +83,5 @@ req DELETE "/v1/playlists/$playlist" 204 "${auth[@]}" >/dev/null
 req DELETE "/v1/media/$media" 204 "${auth[@]}" >/dev/null
 req DELETE "/v1/media-folders/$folder" 204 "${auth[@]}" >/dev/null
 req DELETE "/v1/teams/$team" 204 "${auth[@]}" >/dev/null
-req DELETE "/v1/tags/$tag" 200 "${auth[@]}" >/dev/null
+req DELETE "/v1/content-groups/$content_group" 200 "${auth[@]}" >/dev/null
 echo "smoke OK"

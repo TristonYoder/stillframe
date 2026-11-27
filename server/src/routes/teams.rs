@@ -24,7 +24,7 @@ pub struct Team {
     name: String,
     oidc_bindings: Vec<OidcBinding>,
     screen_access: String,
-    tag_ids: Vec<String>,
+    content_group_ids: Vec<String>,
     created_at: String,
 }
 
@@ -37,15 +37,15 @@ pub struct TeamInput {
 
 type Row = (String, String, String, String, String, Option<String>);
 const COLUMNS: &str = "id, name, oidc_bindings, screen_access, created_at, \
-    (SELECT json_group_array(tag_id) FROM (SELECT tag_id FROM team_tags WHERE team_id = teams.id ORDER BY tag_id))";
+    (SELECT json_group_array(content_group_id) FROM (SELECT content_group_id FROM team_content_groups WHERE team_id = teams.id ORDER BY content_group_id))";
 
-fn to_team((id, name, bindings, screen_access, created_at, tags): Row) -> Team {
+fn to_team((id, name, bindings, screen_access, created_at, content_groups): Row) -> Team {
     Team {
         id,
         name,
         oidc_bindings: serde_json::from_str(&bindings).unwrap_or_default(),
         screen_access,
-        tag_ids: tags.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        content_group_ids: content_groups.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
         created_at,
     }
 }
@@ -150,30 +150,30 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
 }
 
 #[derive(Deserialize)]
-pub struct TagsInput {
-    tag_ids: Vec<String>,
+pub struct ContentGroupsInput {
+    content_group_ids: Vec<String>,
     screen_access: Option<String>,
 }
 
-pub async fn put_tags(
+pub async fn put_content_groups(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<TagsInput>,
+    ApiJson(input): ApiJson<ContentGroupsInput>,
 ) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     let current = fetch(&s, &id).await?;
     let access = input.screen_access.unwrap_or(current.screen_access);
-    if access != "all" && access != "tags" {
-        return Err(ApiError::bad_request("screen_access must be all or tags").because("screen_access_invalid"));
+    if access != "all" && access != "content_groups" {
+        return Err(ApiError::bad_request("screen_access must be all or content_groups").because("screen_access_invalid"));
     }
-    let tags = reach::check_tags(&s, &input.tag_ids).await?;
+    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
     let before = World::load(&s).await?.team_screens(&id);
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE teams SET screen_access = ? WHERE id = ?").bind(&access).bind(&id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM team_tags WHERE team_id = ?").bind(&id).execute(&mut *tx).await?;
-    for t in &tags {
-        sqlx::query("INSERT INTO team_tags (team_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM team_content_groups WHERE team_id = ?").bind(&id).execute(&mut *tx).await?;
+    for t in &content_groups {
+        sqlx::query("INSERT INTO team_content_groups (team_id, content_group_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
@@ -186,7 +186,7 @@ pub async fn put_tags(
     for screen in &touched {
         super::screens::broadcast_updated(&s, screen).await;
     }
-    s.hub.broadcast_all(&json!({ "type": "tags_changed" }));
+    s.hub.broadcast_all(&json!({ "type": "content_groups_changed" }));
     schedule::broadcast_changed(&s, &id);
     Ok(Json(json!({ "team": fetch(&s, &id).await?, "clashes": clashes, "warnings": [] })))
 }
@@ -203,7 +203,7 @@ pub async fn reach_matrix(State(s): State<AppState>, p: Principal) -> ApiResult<
                 "team_id": t.id,
                 "team_name": t.name,
                 "screen_access": t.screen_access,
-                "tag_ids": t.tag_ids,
+                "content_group_ids": t.content_group_ids,
                 "screen_ids": w.team_screens(&t.id),
             })
         })

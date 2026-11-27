@@ -258,7 +258,7 @@ pub struct PlaylistInput {
     pub team_ids: Vec<String>,
     /// Content groups it is available on screens through.
     #[serde(default)]
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub folder_id: Option<String>,
@@ -288,7 +288,7 @@ pub struct Playlist {
     pub team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub name: String,
     pub version: i64,
     #[serde(rename = "loop")]
@@ -321,12 +321,12 @@ pub const PLAYLIST_COLUMNS: &str =
     "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(self, tag_ids: Vec<String>, team_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(self, content_group_ids: Vec<String>, team_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
             team_ids,
             folder_id: self.folder_id,
-            tag_ids,
+            content_group_ids,
             name: self.name,
             version: self.version,
             looping: self.looping,
@@ -443,7 +443,7 @@ impl ScreenStatus {
 pub struct Screen {
     pub id: String,
     pub name: String,
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_playlist_id: Option<String>,

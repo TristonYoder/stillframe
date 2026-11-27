@@ -115,8 +115,8 @@ impl AppState {
     /// Notifies every screen the playlist is available on; devices refetch with If-None-Match.
     pub async fn notify_screens_for_playlist(&self, playlist_id: &str, version: i64) {
         let ids: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT s.id, s.node_id FROM screens s JOIN screen_tags st ON st.screen_id = s.id \
-             JOIN playlist_tags pt ON pt.tag_id = st.tag_id WHERE pt.playlist_id = ?",
+            "SELECT DISTINCT s.id, s.node_id FROM screens s JOIN screen_content_groups st ON st.screen_id = s.id \
+             JOIN playlist_content_groups pt ON pt.content_group_id = st.content_group_id WHERE pt.playlist_id = ?",
         )
         .bind(playlist_id)
         .fetch_all(&self.db)
@@ -261,6 +261,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_api_keys.sql"),
     include_str!("../migrations/0012_limits_and_index.sql"),
     include_str!("../migrations/0013_access_model.sql"),
+    include_str!("../migrations/0014_content_groups.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

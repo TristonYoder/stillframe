@@ -89,20 +89,20 @@ pub async fn resolve_entry(s: &AppState, entry_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Keeps the admins' `untagged_screen` notice in step with the screen's tags.
-pub async fn sync_untagged(s: &AppState, screen_id: &str) -> ApiResult<()> {
-    let (tags,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screen_tags WHERE screen_id = ?").bind(screen_id).fetch_one(&s.db).await?;
+/// Keeps the admins' `ungrouped_screen` notice in step with the screen's content groups.
+pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
+    let (content_groups,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screen_content_groups WHERE screen_id = ?").bind(screen_id).fetch_one(&s.db).await?;
     let open: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM notices WHERE kind = 'untagged_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
+        "SELECT id FROM notices WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
     )
     .bind(screen_id)
     .fetch_optional(&s.db)
     .await?;
     let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?").bind(screen_id).fetch_optional(&s.db).await?;
-    match (exists, tags, open) {
-        (Some((name,)), 0, None) => create(s, None, "untagged_screen", Some(screen_id), None, json!({ "screen_name": name })).await?,
+    match (exists, content_groups, open) {
+        (Some((name,)), 0, None) => create(s, None, "ungrouped_screen", Some(screen_id), None, json!({ "screen_name": name })).await?,
         (None, _, Some(_)) | (Some(_), 1.., Some(_)) => {
-            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'untagged_screen' AND screen_id = ? AND resolved_at IS NULL")
+            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL")
                 .bind(now())
                 .bind(screen_id)
                 .execute(&s.db)

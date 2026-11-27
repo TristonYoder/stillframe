@@ -13,7 +13,7 @@ struct App {
     router: Router,
     token: String,
     state: AppState,
-    tags: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    content_groups: std::sync::Mutex<std::collections::HashMap<String, String>>,
     folders: std::sync::Mutex<std::collections::HashMap<String, String>>,
     files: std::sync::atomic::AtomicUsize,
     _dir: tempfile::TempDir,
@@ -43,7 +43,7 @@ impl App {
         tweak(&mut cfg);
         let state = build_state(cfg).await.unwrap();
         let token = state.bootstrap.clone().unwrap();
-        Self { router: router(state.clone()), token, state, tags: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir }
+        Self { router: router(state.clone()), token, state, content_groups: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir }
     }
 
     async fn send(&self, method: &str, uri: &str, token: Option<&str>, headers: &[(&str, &str)], body: Body, json: bool) -> Resp {
@@ -76,31 +76,31 @@ impl App {
         }
     }
 
-    /// A team holding a tag of its own (see `tag`).
+    /// A team holding a content group of its own (see `content_group`).
     async fn team(&self) -> String {
         let r = self.call("POST", "/v1/teams", Some(json!({ "name": "Lobby" }))).await;
         assert_eq!(r.status, StatusCode::CREATED);
         let team = r.json()["id"].as_str().unwrap().to_string();
-        let tag = self.new_tag(&format!("tag-{team}")).await;
-        let r = self.call("PUT", &format!("/v1/teams/{team}/tags"), Some(json!({ "tag_ids": [tag] }))).await;
+        let content_group = self.new_content_group(&format!("group-{team}")).await;
+        let r = self.call("PUT", &format!("/v1/teams/{team}/content-groups"), Some(json!({ "content_group_ids": [content_group] }))).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-        self.tags.lock().unwrap().insert(team.clone(), tag);
+        self.content_groups.lock().unwrap().insert(team.clone(), content_group);
         team
     }
 
-    fn tag(&self, team: &str) -> String {
-        self.tags.lock().unwrap()[team].clone()
+    fn content_group(&self, team: &str) -> String {
+        self.content_groups.lock().unwrap()[team].clone()
     }
 
-    async fn new_tag(&self, name: &str) -> String {
-        let r = self.call("POST", "/v1/tags", Some(json!({ "name": name }))).await;
+    async fn new_content_group(&self, name: &str) -> String {
+        let r = self.call("POST", "/v1/content-groups", Some(json!({ "name": name }))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
         r.json()["id"].as_str().unwrap().to_string()
     }
 
-    /// Makes a playlist available wherever its team's own tag is.
-    async fn tag_playlist(&self, team: &str, playlist: &str) {
-        let r = self.call("PUT", &format!("/v1/playlists/{playlist}/tags"), Some(json!({ "tag_ids": [self.tag(team)] }))).await;
+    /// Makes a playlist available wherever its team's own content group is.
+    async fn content_group_playlist(&self, team: &str, playlist: &str) {
+        let r = self.call("PUT", &format!("/v1/playlists/{playlist}/content-groups"), Some(json!({ "content_group_ids": [self.content_group(team)] }))).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     }
 
@@ -576,9 +576,9 @@ async fn pair(app: &App, team: &str, name: &str, playlist: Option<&str>) -> (Str
 
     let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": "ZZZZZZ", "name": name }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let mut claim = json!({ "code": code.to_lowercase(), "name": name, "tag_ids": [app.tag(team)] });
+    let mut claim = json!({ "code": code.to_lowercase(), "name": name, "content_group_ids": [app.content_group(team)] });
     if let Some(p) = playlist {
-        app.tag_playlist(team, p).await;
+        app.content_group_playlist(team, p).await;
         claim["playlist_id"] = json!(p);
     }
     let r = app.call("POST", "/v1/pairing/claim", Some(claim)).await;
@@ -694,8 +694,8 @@ async fn device_selects_playlist() {
         .as_str()
         .unwrap()
         .to_string();
-    app.tag_playlist(&g, &a).await;
-    app.tag_playlist(&g, &b).await;
+    app.content_group_playlist(&g, &a).await;
+    app.content_group_playlist(&g, &b).await;
     let (screen_id, token) = pair(&app, &g, "Hall", None).await;
 
     let r = app.call_as(&token, "GET", "/v1/device/playlists", None).await;
@@ -742,8 +742,8 @@ async fn schedule_resolves_events_weekly_and_overrides() {
     let a = id(app.call("POST", "/v1/playlists", Some(mk("A", &img))).await);
     let b = id(app.call("POST", "/v1/playlists", Some(mk("B", &img))).await);
     let c = id(app.call("POST", "/v1/playlists", Some(mk("C", &img2))).await);
-    app.tag_playlist(&g, &b).await;
-    app.tag_playlist(&g, &c).await;
+    app.content_group_playlist(&g, &b).await;
+    app.content_group_playlist(&g, &c).await;
     let (screen, token) = pair(&app, &g, "Hall", Some(&a)).await;
 
     let now = Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap();
@@ -987,7 +987,7 @@ async fn node_outputs_and_screen_creation() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let left = r.json();
     assert_eq!(left["name"], "Left TV");
-    assert_eq!(left["tag_ids"], json!([]));
+    assert_eq!(left["content_group_ids"], json!([]));
     assert_eq!(left["node_id"], node_id);
     assert_eq!(left["output_keys"], json!(["hdmi-1"]));
     let left_id = left["id"].as_str().unwrap().to_string();
@@ -1121,7 +1121,7 @@ async fn player(app: &App, g: &str, name: &str) -> (String, String, String) {
     let r = app.call_as(&token, "POST", "/v1/device/screens", Some(json!({ "output_key": "a", "name": name }))).await;
     assert_eq!(r.status, StatusCode::CREATED);
     let screen = r.json()["id"].as_str().unwrap().to_string();
-    let r = app.call("PUT", &format!("/v1/screens/{screen}/tags"), Some(json!({ "tag_ids": [app.tag(g)] }))).await;
+    let r = app.call("PUT", &format!("/v1/screens/{screen}/content-groups"), Some(json!({ "content_group_ids": [app.content_group(g)] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     (node, token, screen)
 }
@@ -1456,7 +1456,7 @@ async fn remote_command_manifest_and_blob_access() {
     }
     // Remote playlist choice: control target allowed, confidence-only 403, unrelated 404.
     let pl = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "Remote", "items": [] }))).await.json()["id"].as_str().unwrap().to_string();
-    app.tag_playlist(&g, &pl).await;
+    app.content_group_playlist(&g, &pl).await;
     let r = app.call_as(&ct, "GET", &format!("/v1/device/playlists?screen_id={screen}"), None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert!(r.json()[0]["children"].as_array().unwrap().iter().any(|p| p["id"] == pl));
@@ -1516,7 +1516,7 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
     assert!(crx.try_recv().is_err());
 }
 
-// MARK: Tags, reach and clashes
+// MARK: Content groups, reach and clashes
 
 const TEST_CLIENT_ID: &str = "screen-test";
 
@@ -1582,18 +1582,18 @@ async fn org() -> Org {
     cfg.oidc_client_id = Some(TEST_CLIENT_ID.into());
     cfg.oidc_admin_groups = vec!["admins".into()];
     let state = build_state(cfg).await.unwrap();
-    let app = App { router: router(state.clone()), token: idp.token("u-admin", &["admins"]), state, tags: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
+    let app = App { router: router(state.clone()), token: idp.token("u-admin", &["admins"]), state, content_groups: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
     let team = |name: &str, ed: &str, view: &str| {
         json!({ "name": name, "oidc_bindings": [{ "claim_value": ed, "role": "editor" }, { "claim_value": view, "role": "viewer" }] })
     };
     let lobby = app.call("POST", "/v1/teams", Some(team("Lobby", "lobby-ed", "lobby-view"))).await.json()["id"].as_str().unwrap().to_string();
     let kitchen = app.call("POST", "/v1/teams", Some(team("Kitchen", "kitchen-ed", "kitchen-view"))).await.json()["id"].as_str().unwrap().to_string();
-    let front = app.new_tag("front").await;
-    let back = app.new_tag("back").await;
-    let r = app.call("POST", "/v1/tags", Some(json!({ "name": "FRONT" }))).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "tag_exists");
-    for (t, tag) in [(&lobby, &front), (&kitchen, &back)] {
-        let r = app.call("PUT", &format!("/v1/teams/{t}/tags"), Some(json!({ "tag_ids": [tag] }))).await;
+    let front = app.new_content_group("front").await;
+    let back = app.new_content_group("back").await;
+    let r = app.call("POST", "/v1/content-groups", Some(json!({ "name": "FRONT" }))).await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "content_group_exists");
+    for (t, content_group) in [(&lobby, &front), (&kitchen, &back)] {
+        let r = app.call("PUT", &format!("/v1/teams/{t}/content-groups"), Some(json!({ "content_group_ids": [content_group] }))).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     }
     let r = app.call("PATCH", "/v1/settings", Some(json!({ "timezone": "UTC" }))).await;
@@ -1610,10 +1610,10 @@ async fn org() -> Org {
     }
 }
 
-/// Single pairing by the admin with these tags; returns the screen and its device token.
-async fn pair_tagged(app: &App, name: &str, tags: Value) -> (String, String) {
+/// Single pairing by the admin with these content groups; returns the screen and its device token.
+async fn pair_grouped(app: &App, name: &str, content_groups: Value) -> (String, String) {
     let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": name, "tag_ids": tags }))).await;
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": name, "content_group_ids": content_groups }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let screen = r.json()["id"].as_str().unwrap().to_string();
     let poll = format!("/v1/pairing/{}?secret={}", s["pairing_id"].as_str().unwrap(), s["secret"].as_str().unwrap());
@@ -1632,18 +1632,18 @@ fn ids(v: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn reach_availability_and_untagged_screens() {
+async fn reach_availability_and_ungrouped_screens() {
     let o = org().await;
     let app = &o.app;
-    let (s_front, front_token) = pair_tagged(app, "Front", json!([o.front])).await;
-    let (s_back, back_token) = pair_tagged(app, "Back", json!([o.back])).await;
+    let (s_front, front_token) = pair_grouped(app, "Front", json!([o.front])).await;
+    let (s_back, back_token) = pair_grouped(app, "Back", json!([o.back])).await;
     let (node, nt) = pair_node(app, "", "Mini").await;
     outputs(app, &nt).await;
     let r = app.call_as(&nt, "POST", "/v1/device/screens", Some(json!({ "output_key": "a", "name": "Bare" }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let s_none = r.json()["id"].as_str().unwrap().to_string();
 
-    // Reach: tags shared with the team; untagged screens are admin only.
+    // Reach: content groups shared with the team; ungrouped screens are admin only.
     let mine = app.call_as(&o.le, "GET", "/v1/screens", None).await.json();
     assert_eq!(ids(&mine), vec![s_front.clone()]);
     assert_eq!(mine[0]["team_ids"], json!([o.lobby]));
@@ -1654,14 +1654,14 @@ async fn reach_availability_and_untagged_screens() {
     assert_eq!(app.call_as(&o.lv, "GET", &format!("/v1/screens/{s_front}"), None).await.status, StatusCode::OK);
     let r = app.call_as(&o.lv, "PUT", &format!("/v1/screens/{s_front}/override"), Some(json!({ "playlist_id": null }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // Only admins tag screens and set reach.
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/screens/{s_front}/tags"), Some(json!({ "tag_ids": [o.back] }))).await;
+    // Only admins put screens in content groups and set reach.
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/screens/{s_front}/content-groups"), Some(json!({ "content_group_ids": [o.back] }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/teams/{}/tags", o.lobby), Some(json!({ "tag_ids": [o.back] }))).await;
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/teams/{}/content-groups", o.lobby), Some(json!({ "content_group_ids": [o.back] }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // screen_access all reaches every tagged screen, still not the untagged one.
-    let r = app.call("PUT", &format!("/v1/teams/{}/tags", o.kitchen), Some(json!({ "tag_ids": [o.back], "screen_access": "all" }))).await;
+    // screen_access all reaches every screen that has a content group, still not the ungrouped one.
+    let r = app.call("PUT", &format!("/v1/teams/{}/content-groups", o.kitchen), Some(json!({ "content_group_ids": [o.back], "screen_access": "all" }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["team"]["screen_access"], "all");
     let mut seen = ids(&app.call_as(&o.ke, "GET", "/v1/screens", None).await.json());
@@ -1673,15 +1673,15 @@ async fn reach_availability_and_untagged_screens() {
     let k = reach["teams"].as_array().unwrap().iter().find(|t| t["team_id"] == o.kitchen.as_str()).unwrap();
     assert_eq!(k["screen_ids"].as_array().unwrap().len(), 2);
 
-    // Availability: a playlist shows on a screen only through a shared tag, and only held tags go on it.
+    // Availability: a playlist shows on a screen only through a shared content group, and only held content groups go on it.
     let p = playlist_as(app, &o.le, &o.lobby, "Menu").await;
     let r = app.call_as(&o.le, "PATCH", &format!("/v1/screens/{s_front}"), Some(json!({ "fallback_playlist_id": p }))).await;
     assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "playlist_unavailable");
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/tags"), Some(json!({ "tag_ids": [o.back] }))).await;
-    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_tag");
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/content-groups"), Some(json!({ "content_group_ids": [o.back] }))).await;
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_content_group");
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/content-groups"), Some(json!({ "content_group_ids": [o.front] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["playlist"]["tag_ids"], json!([o.front]));
+    assert_eq!(r.json()["playlist"]["content_group_ids"], json!([o.front]));
     let r = app.call_as(&o.le, "PATCH", &format!("/v1/screens/{s_front}"), Some(json!({ "fallback_playlist_id": p }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let m = app.call_as(&front_token, "GET", "/v1/device/manifest", None).await.json();
@@ -1693,22 +1693,22 @@ async fn reach_availability_and_untagged_screens() {
     assert_eq!(app.call_as(&o.ke, "GET", &format!("/v1/playlists/{p}"), None).await.status, StatusCode::OK);
     assert!(app.call_as(&o.ke, "GET", "/v1/playlists", None).await.json().as_array().unwrap().is_empty());
     assert_eq!(ids(&app.call_as(&o.ke, "GET", "/v1/playlists?scope=visible", None).await.json()), vec![p.clone()]);
-    // Untagging the playlist makes the fallback unavailable: the change goes through with a warning.
-    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/tags"), Some(json!({ "tag_ids": [] }))).await;
+    // Removing the content groups from the playlist makes the fallback unavailable: the change goes through with a warning.
+    let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/content-groups"), Some(json!({ "content_group_ids": [] }))).await;
     assert_eq!(r.json()["warnings"][0]["code"], "fallback_unavailable");
     let m = app.call_as(&front_token, "GET", "/v1/device/manifest", None).await.json();
     assert!(m.get("playlist").is_none(), "{m}");
 
-    // The untagged screen raises an admin notice that resolves once it's tagged.
-    let open = |n: Value| n.as_array().unwrap().iter().filter(|x| x["kind"] == "untagged_screen" && x["screen_id"] == s_none.as_str()).count();
+    // The ungrouped screen raises an admin notice that resolves once it's in a content group.
+    let open = |n: Value| n.as_array().unwrap().iter().filter(|x| x["kind"] == "ungrouped_screen" && x["screen_id"] == s_none.as_str()).count();
     assert_eq!(open(app.call("GET", "/v1/notices", None).await.json()), 1);
     assert_eq!(open(app.call_as(&o.le, "GET", "/v1/notices", None).await.json()), 0);
-    let r = app.call("PUT", &format!("/v1/screens/{s_none}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    let r = app.call("PUT", &format!("/v1/screens/{s_none}/content-groups"), Some(json!({ "content_group_ids": [o.front] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(open(app.call("GET", "/v1/notices", None).await.json()), 0);
     assert_eq!(open(app.call("GET", "/v1/notices?all=true", None).await.json()), 1);
     let events = app.call("GET", &format!("/v1/screens/{s_none}/events"), None).await.json();
-    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "tags"), "{events}");
+    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "content_groups"), "{events}");
     let _ = node;
 }
 
@@ -1716,8 +1716,8 @@ async fn reach_availability_and_untagged_screens() {
 async fn assignment_permissions_follow_reach() {
     let o = org().await;
     let app = &o.app;
-    let (s_front, _) = pair_tagged(app, "Front", json!([o.front])).await;
-    let (s_back, _) = pair_tagged(app, "Back", json!([o.back])).await;
+    let (s_front, _) = pair_grouped(app, "Front", json!([o.front])).await;
+    let (s_back, _) = pair_grouped(app, "Back", json!([o.back])).await;
     let (c, ct) = pair_mode(app, "", "iPad", "controller").await;
     outputs(app, &ct).await;
     let put = |token: String, list: Value| {
@@ -1747,13 +1747,13 @@ async fn assignment_permissions_follow_reach() {
     let back_node = app.call("GET", &format!("/v1/screens/{s_back}"), None).await.json()["node_id"].as_str().unwrap().to_string();
     let r = app.call_as(&o.le, "POST", &format!("/v1/screens/{s_back}/move"), Some(json!({ "node_id": back_node, "output_key": "main" }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    // Pairing: an editor may only use tags their team holds, and must tag the screen.
+    // Pairing: an editor may only use content groups their team holds, and must put the screen in one.
     let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let claim = |tags: Value| json!({ "code": s["code"], "name": "New", "tag_ids": tags });
+    let claim = |content_groups: Value| json!({ "code": s["code"], "name": "New", "content_group_ids": content_groups });
     let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(claim(json!([o.back])))).await;
-    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_tag");
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_content_group");
     let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(claim(json!([])))).await;
-    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "tag_required");
+    assert_eq!(code(r, StatusCode::UNPROCESSABLE_ENTITY).await, "content_group_required");
     let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(claim(json!([o.front])))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
 }
@@ -1768,16 +1768,16 @@ async fn overlapping_one_off_save_is_refused() {
     let o = org().await;
     let app = &o.app;
     // Kitchen also holds `front`, so both teams reach the screen.
-    let r = app.call("PUT", &format!("/v1/teams/{}/tags", o.kitchen), Some(json!({ "tag_ids": [o.back, o.front] }))).await;
+    let r = app.call("PUT", &format!("/v1/teams/{}/content-groups", o.kitchen), Some(json!({ "content_group_ids": [o.back, o.front] }))).await;
     assert_eq!(r.status, StatusCode::OK);
-    let (screen, _) = pair_tagged(app, "Front", json!([o.front])).await;
+    let (screen, _) = pair_grouped(app, "Front", json!([o.front])).await;
     let p = playlist_as(app, &o.le, &o.lobby, "P").await;
-    app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/content-groups"), Some(json!({ "content_group_ids": [o.front] }))).await;
     let q = playlist_as(app, &o.ke, &o.kitchen, "Q").await;
-    app.call_as(&o.ke, "PUT", &format!("/v1/playlists/{q}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    app.call_as(&o.ke, "PUT", &format!("/v1/playlists/{q}/content-groups"), Some(json!({ "content_group_ids": [o.front] }))).await;
 
     let once = |team: &str, pl: &str, a: u32, b: u32| {
-        json!({ "team_id": team, "playlist_id": pl, "kind": "once", "tag_ids": [o.front], "starts_at": at(1, a), "ends_at": at(1, b) })
+        json!({ "team_id": team, "playlist_id": pl, "kind": "once", "content_group_ids": [o.front], "starts_at": at(1, a), "ends_at": at(1, b) })
     };
     let r = app.call_as(&o.le, "POST", "/v1/schedule", Some(once(&o.lobby, &p, 10, 12))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
@@ -1801,9 +1801,9 @@ async fn overlapping_one_off_save_is_refused() {
     assert_eq!(app.call_as(&o.ke, "POST", "/v1/schedule", Some(once(&o.kitchen, &q, 12, 13))).await.status, StatusCode::CREATED);
     let weekly = json!({ "team_id": o.kitchen, "playlist_id": q, "kind": "weekly", "days": [1,2,3,4,5,6,7], "start_time": "09:00", "end_time": "17:00" });
     assert_eq!(app.call_as(&o.ke, "POST", "/v1/schedule", Some(weekly)).await.status, StatusCode::CREATED);
-    // A team can't target screens or tags beyond its reach.
+    // A team can't target screens or content groups beyond its reach.
     let mut bad = once(&o.lobby, &p, 14, 15);
-    bad["tag_ids"] = json!([o.back]);
+    bad["content_group_ids"] = json!([o.back]);
     assert_eq!(app.call_as(&o.le, "POST", "/v1/schedule", Some(bad)).await.status, StatusCode::UNPROCESSABLE_ENTITY);
     // Read-only visibility of the other team's entries on reached screens.
     let all = app.call_as(&o.le, "GET", "/v1/schedule?scope=visible", None).await.json();
@@ -1816,13 +1816,13 @@ async fn overlapping_one_off_save_is_refused() {
 async fn retag_clash_is_allowed_and_flagged() {
     let o = org().await;
     let app = &o.app;
-    let (screen, _) = pair_tagged(app, "Front", json!([o.front])).await;
+    let (screen, _) = pair_grouped(app, "Front", json!([o.front])).await;
     let p = playlist_as(app, &o.le, &o.lobby, "P").await;
-    app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/tags"), Some(json!({ "tag_ids": [o.front] }))).await;
+    app.call_as(&o.le, "PUT", &format!("/v1/playlists/{p}/content-groups"), Some(json!({ "content_group_ids": [o.front] }))).await;
     let q = playlist_as(app, &o.ke, &o.kitchen, "Q").await;
-    app.call_as(&o.ke, "PUT", &format!("/v1/playlists/{q}/tags"), Some(json!({ "tag_ids": [o.back] }))).await;
-    let once = |team: &str, pl: &str, tag: &str, a: u32, b: u32| {
-        json!({ "team_id": team, "playlist_id": pl, "kind": "once", "tag_ids": [tag], "starts_at": at(1, a), "ends_at": at(1, b) })
+    app.call_as(&o.ke, "PUT", &format!("/v1/playlists/{q}/content-groups"), Some(json!({ "content_group_ids": [o.back] }))).await;
+    let once = |team: &str, pl: &str, content_group: &str, a: u32, b: u32| {
+        json!({ "team_id": team, "playlist_id": pl, "kind": "once", "content_group_ids": [content_group], "starts_at": at(1, a), "ends_at": at(1, b) })
     };
     let lobby_entry = app.call_as(&o.le, "POST", "/v1/schedule", Some(once(&o.lobby, &p, &o.front, 10, 12))).await.json()["id"].as_str().unwrap().to_string();
     let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(once(&o.kitchen, &q, &o.back, 11, 13))).await;
@@ -1830,7 +1830,7 @@ async fn retag_clash_is_allowed_and_flagged() {
     let kitchen_entry = r.json()["id"].as_str().unwrap().to_string();
 
     // The admin adds `back` to the screen: Kitchen now reaches it and both one-offs play there at 11-12.
-    let r = app.call("PUT", &format!("/v1/screens/{screen}/tags"), Some(json!({ "tag_ids": [o.front, o.back] }))).await;
+    let r = app.call("PUT", &format!("/v1/screens/{screen}/content-groups"), Some(json!({ "content_group_ids": [o.front, o.back] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let clash = &r.json()["clashes"][0];
     assert_eq!(clash["entry_ids"], json!([lobby_entry, kitchen_entry]));
@@ -1999,8 +1999,8 @@ async fn manifest_leaves_out_missing_media() {
         )
         .await;
     let pl = id(&r);
-    app.tag_playlist(&g, &pl).await;
-    let (_, token) = pair_tagged(&app, "Lobby", json!([app.tag(&g)])).await;
+    app.content_group_playlist(&g, &pl).await;
+    let (_, token) = pair_grouped(&app, "Lobby", json!([app.content_group(&g)])).await;
     app.call("DELETE", &format!("/v1/media/{a}"), None).await;
     let m = app.call_as(&token, "GET", "/v1/device/manifest", None).await.json();
     let p = &m["playlists"][0];
@@ -2544,7 +2544,7 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     assert_eq!(r.json()["screens"].as_array().unwrap().len(), 2);
 
     // Schedule quick toggles.
-    let r = app.call("PUT", &format!("/v1/screens/{a}/tags"), Some(json!({ "tag_ids": [app.tag(&g)] }))).await;
+    let r = app.call("PUT", &format!("/v1/screens/{a}/content-groups"), Some(json!({ "content_group_ids": [app.content_group(&g)] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
     let r = app.call("POST", "/v1/schedule", Some(json!({
         "team_id": g, "playlist_id": null, "screen_ids": [a], "kind": "weekly",
@@ -2595,8 +2595,8 @@ async fn device_poll(app: &App, device_code: &str, unthrottled: bool) -> Resp {
 async fn api_keys_and_device_code_claim() {
     let o = org().await;
     let app = &o.app;
-    let (s_front, _) = pair_tagged(app, "Front", json!([o.front])).await;
-    let (s_back, _) = pair_tagged(app, "Back", json!([o.back])).await;
+    let (s_front, _) = pair_grouped(app, "Front", json!([o.front])).await;
+    let (s_back, _) = pair_grouped(app, "Back", json!([o.back])).await;
 
     // RFC 8628: the surface asks for a code and polls with the device code.
     let start = device_start(app).await;
@@ -2673,7 +2673,7 @@ async fn api_keys_and_device_code_claim() {
     let r = app.call_as(&key, "POST", "/v1/screens/commands", Some(json!({ "all": true, "command": { "name": "next" } }))).await;
     assert_eq!(r.json()["offline"], json!([s_front]));
     assert_eq!(app.call_as(&key, "POST", "/v1/teams", Some(json!({ "name": "Nope" }))).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/tags"), Some(json!({ "tag_ids": [] }))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call_as(&key, "PUT", &format!("/v1/screens/{s_front}/content-groups"), Some(json!({ "content_group_ids": [] }))).await.status, StatusCode::FORBIDDEN);
 
     // A key can't mint, list, renew or revoke keys, read the audit log, or change the profile.
     assert_eq!(app.call_as(&key, "POST", "/v1/api-keys", Some(json!({ "name": "Child" }))).await.status, StatusCode::FORBIDDEN);
@@ -2835,7 +2835,7 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
     cfg.oidc_audience = Some("screen-api".into());
     cfg.oidc_admin_groups = vec!["admins".into()];
     let state = build_state(cfg).await.unwrap();
-    let app = App { router: router(state.clone()), token: String::new(), state, tags: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
+    let app = App { router: router(state.clone()), token: String::new(), state, content_groups: Default::default(), folders: Default::default(), files: Default::default(), _dir: dir };
     let app = &app;
     let me = |token: String| async move { app.call_as(&token, "GET", "/v1/me", None).await.status };
     assert_eq!(me(idp.token_for("screen-api", "u1", &["admins"])).await, StatusCode::OK);
@@ -2887,7 +2887,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 13", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 14", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2922,15 +2922,15 @@ async fn pairing_and_claims_are_bounded() {
     let app = &o.app;
     // Wrong pairing codes are counted per person.
     for _ in 0..8 {
-        let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.front] }))).await;
+        let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "content_group_ids": [o.front] }))).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND);
     }
-    let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.front] }))).await;
+    let r = app.call_as(&o.le, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "content_group_ids": [o.front] }))).await;
     assert_eq!((r.status, r.json()["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts")));
     // ...separately from key claims, and from other people.
     let r = app.call_as(&o.le, "POST", "/v1/api-keys/claim", Some(json!({ "user_code": "BBBB-BBBB", "name": "X" }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app.call_as(&o.ke, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "tag_ids": [o.back] }))).await;
+    let r = app.call_as(&o.ke, "POST", "/v1/pairing/claim", Some(json!({ "code": "NOPE22", "name": "X", "content_group_ids": [o.back] }))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // The unauthenticated start is capped.
     for _ in 0..200 {
@@ -2977,6 +2977,24 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     drop(first);
 
     // A database one version behind is migrated, after a snapshot of the old one.
+    for undo in [
+        "DROP INDEX team_content_groups_group",
+        "DROP INDEX playlist_content_groups_group",
+        "DROP INDEX screen_content_groups_group",
+        "ALTER TABLE team_content_groups RENAME COLUMN content_group_id TO tag_id",
+        "ALTER TABLE screen_content_groups RENAME COLUMN content_group_id TO tag_id",
+        "ALTER TABLE playlist_content_groups RENAME COLUMN content_group_id TO tag_id",
+        "ALTER TABLE schedule_entries RENAME COLUMN content_group_ids TO tag_ids",
+        "ALTER TABLE content_groups RENAME TO tags",
+        "ALTER TABLE team_content_groups RENAME TO team_tags",
+        "ALTER TABLE screen_content_groups RENAME TO screen_tags",
+        "ALTER TABLE playlist_content_groups RENAME TO playlist_tags",
+        "CREATE INDEX team_tags_tag ON team_tags(tag_id)",
+        "CREATE INDEX playlist_tags_tag ON playlist_tags(tag_id)",
+        "CREATE INDEX screen_tags_tag ON screen_tags(tag_id)",
+    ] {
+        sqlx::query(undo).execute(&db).await.unwrap();
+    }
     sqlx::query("DROP TABLE api_keys").execute(&db).await.unwrap();
     sqlx::query("DROP TABLE device_authorizations").execute(&db).await.unwrap();
     sqlx::query("DROP TABLE audit_log").execute(&db).await.unwrap();
@@ -2992,10 +3010,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v13-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v14-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 13);
+    assert_eq!(v, 14);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
@@ -3065,7 +3083,7 @@ async fn keys_cannot_claim_pairings() {
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Deck" }))).await;
     let key = r.json()["token"].as_str().unwrap().to_string();
     let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let r = app.call_as(&key, "POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "tag_ids": [o.front] }))).await;
+    let r = app.call_as(&key, "POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "content_group_ids": [o.front] }))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "a control surface's key does not add screens");
 }
 
@@ -3182,7 +3200,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
     let o = org().await;
     let app = &o.app;
     let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "tag_ids": [o.front] }))).await;
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "TV", "content_group_ids": [o.front] }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let node = r.json()["node_id"].as_str().unwrap().to_string();
     // No token exists yet: the node's hash is a placeholder and nothing usable is stored.
@@ -3392,7 +3410,7 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
     let o = org().await;
     let app = &o.app;
     let s = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "Old TV", "tag_ids": [o.front] }))).await;
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "Old TV", "content_group_ids": [o.front] }))).await;
     let node = r.json()["node_id"].as_str().unwrap().to_string();
     // Rewind to what the old code left behind: a real token hash on the node and the plaintext token in the row.
     sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ?").bind(hex::encode(Sha256::digest(b"legacy-token"))).bind(&node).execute(&app.state.db).await.unwrap();
@@ -3521,7 +3539,7 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
     app.state.budgets.clear();
     let mut ok = 0;
     for n in 0..600 {
-        let r = app.call_as(&keys[n % 3], "POST", "/v1/tags", Some(json!({ "team_id": o.lobby, "name": format!("t{n}") }))).await;
+        let r = app.call_as(&keys[n % 3], "POST", "/v1/content-groups", Some(json!({ "team_id": o.lobby, "name": format!("t{n}") }))).await;
         if r.status == StatusCode::TOO_MANY_REQUESTS {
             break;
         }
@@ -3534,15 +3552,15 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
 }
 
 #[tokio::test]
-async fn a_node_pairing_accepts_an_empty_tag_list_but_not_tags() {
+async fn a_node_pairing_accepts_an_empty_content_group_list_but_not_content_groups() {
     let o = org().await;
     let app = &o.app;
     let body = || Body::from(r#"{"kind":"node"}"#);
     let s = app.send("POST", "/v1/pairing", None, &[("content-type", "application/json")], body(), true).await.json();
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "tag_ids": [] }))).await;
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "content_group_ids": [] }))).await;
     assert_eq!(r.status, StatusCode::CREATED, "Studio sends an empty list for a node: {:?}", r.body);
     let s = app.send("POST", "/v1/pairing", None, &[("content-type", "application/json")], body(), true).await.json();
-    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "tag_ids": [o.front] }))).await;
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "content_group_ids": [o.front] }))).await;
     assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("single_screen_only")), "{:?}", r.body);
 }
 

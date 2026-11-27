@@ -14,16 +14,16 @@ info:
     - Org-scoped requests (user calls, including `GET /v1/ws`) may send `X-Organization: <id>`.
       If present it must equal this server's org id, else `404 organization_not_found`.
       Absent is accepted. Device tokens and unauthenticated endpoints ignore it.
-    - Screens, nodes, floor plans, tags and media libraries belong to the org. Teams own content
-      (playlist folders, playlists, schedule entries) and reach media folders through tags and grants. A team reaches a screen when its `screen_access` is `all`
-      or the screen carries one of the team's tags. A playlist is available on a screen when they
-      share a tag; an untagged playlist shows nowhere, and an untagged screen plays nothing and is
+    - Screens, nodes, floor plans, content groups and media libraries belong to the org. Teams own content
+      (playlist folders, playlists, schedule entries) and reach media folders through content groups and grants. A team reaches a screen when its `screen_access` is `all`
+      or the screen carries one of the team's content groups. A playlist is available on a screen when they
+      share a content group; an ungrouped playlist shows nowhere, and an ungrouped screen plays nothing and is
       reached by no team (only admins see it), whatever the team's `screen_access`.
-    - Screen permissions: admins manage tags, team reach, screen tags, floor plans, node name and
+    - Screen permissions: admins manage content groups, team reach, screen content groups, floor plans, node name and
       mode, and delete screens. Editors of a team that reaches a screen operate it (rename, place,
       fallback, timezone, override, commands, assignments that target it). Viewers of a reaching
       team see it. A screen the caller does not reach is 404.
-    - Nodes are hardware only: they have no team and no tags, and grant nothing. An assignment
+    - Nodes are hardware only: they have no team and no content groups, and grant nothing. An assignment
       (one output's job) is the node's whole grant to its target screen.
     - Schedules use wall-clock times in the screen's zone (`Screen.timezone`, else the org's
       `timezone`) (`HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]`). Seconds are optional and come back only
@@ -63,7 +63,7 @@ tags:
   - name: device
   - name: schedule
   - name: floor-plans
-  - name: tags
+  - name: content-groups
   - name: notices
 
 paths:
@@ -271,7 +271,7 @@ paths:
     put:
       operationId: updateTeam
       tags: [teams]
-      description: Server admin or team admin. Renames the team and replaces its sign-in groups; reach is set with `putTeamTags`.
+      description: Server admin or team admin. Renames the team and replaces its sign-in groups; reach is set with `putTeamContentGroups`.
       requestBody:
         required: true
         content:
@@ -295,24 +295,24 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /v1/teams/{teamId}/tags:
+  /v1/teams/{teamId}/content-groups:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
       - { $ref: '#/components/parameters/TeamId' }
     put:
-      operationId: putTeamTags
+      operationId: putTeamContentGroups
       tags: [teams]
       description: |
-        Server admin only. Sets the team's reach: the tags it holds and, optionally, `screen_access`
+        Server admin only. Sets the team's reach: the content groups it holds and, optionally, `screen_access`
         (`all` reaches every screen). A change that makes two existing one-off entries overlap on a
         screen still goes through: `clashes` lists them, both entries get `needs_resolution`, and their
         creators and the caller get a `schedule_conflict` notice. The newer entry plays until fixed.
-        422 `invalid_tag`.
+        422 `invalid_content_group`.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TeamTagsInput' }
+            schema: { $ref: '#/components/schemas/TeamContentGroupsInput' }
       responses:
         '200':
           description: The team and any clashes the change caused
@@ -329,7 +329,7 @@ paths:
     get:
       operationId: getTeamReach
       tags: [teams]
-      description: Server admin only. Which screens each team reaches, for the Teams and Tags settings.
+      description: Server admin only. Which screens each team reaches, for the Teams and Content groups settings.
       responses:
         '200':
           description: Reach matrix
@@ -338,68 +338,68 @@ paths:
               schema: { $ref: '#/components/schemas/TeamReach' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
-  /v1/tags:
+  /v1/content-groups:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
     get:
-      operationId: listTags
-      tags: [tags]
-      description: Any signed-in user. Every tag in the org, by name.
+      operationId: listContentGroups
+      tags: [content-groups]
+      description: Any signed-in user. Every content group in the org, by name.
       responses:
         '200':
-          description: Tags
+          description: Content groups
           content:
             application/json:
               schema:
                 type: array
-                items: { $ref: '#/components/schemas/Tag' }
+                items: { $ref: '#/components/schemas/ContentGroup' }
     post:
-      operationId: createTag
-      tags: [tags]
-      description: Server admin only. Names are unique ignoring case (409 `tag_exists`).
+      operationId: createContentGroup
+      tags: [content-groups]
+      description: Server admin only. Names are unique ignoring case (409 `content_group_exists`).
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TagInput' }
+            schema: { $ref: '#/components/schemas/ContentGroupInput' }
       responses:
         '201':
           description: Created
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Tag' }
+              schema: { $ref: '#/components/schemas/ContentGroup' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /v1/tags/{tagId}:
+  /v1/content-groups/{contentGroupId}:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/TagId' }
+      - { $ref: '#/components/parameters/ContentGroupId' }
     patch:
-      operationId: updateTag
-      tags: [tags]
+      operationId: updateContentGroup
+      tags: [content-groups]
       description: Server admin only. Rename or recolor.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TagPatch' }
+            schema: { $ref: '#/components/schemas/ContentGroupPatch' }
       responses:
         '200':
           description: Updated
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Tag' }
+              schema: { $ref: '#/components/schemas/ContentGroup' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
     delete:
-      operationId: deleteTag
-      tags: [tags]
+      operationId: deleteContentGroup
+      tags: [content-groups]
       description: |
-        Server admin only. Removes the tag from every screen, team, playlist and schedule entry. Like
+        Server admin only. Removes the content group from every screen, team, playlist and schedule entry. Like
         any retag, the change goes through even if it makes one-off entries clash; `clashes` lists them.
       responses:
         '200':
@@ -410,20 +410,20 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /v1/tags/{tagId}/usage:
+  /v1/content-groups/{contentGroupId}/usage:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/TagId' }
+      - { $ref: '#/components/parameters/ContentGroupId' }
     get:
-      operationId: getTagUsage
-      tags: [tags]
-      description: Server admin only. What carries the tag.
+      operationId: getContentGroupUsage
+      tags: [content-groups]
+      description: Server admin only. What carries the content group.
       responses:
         '200':
           description: Usage
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/TagUsage' }
+              schema: { $ref: '#/components/schemas/ContentGroupUsage' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -647,7 +647,7 @@ paths:
       tags: [media]
       description: |
         Folders the caller reaches (every folder for admins), plus their ancestors with `access: none` so
-        the tree can be drawn. A team reaches a folder through a tag it holds on the folder or an
+        the tree can be drawn. A team reaches a folder through a content group it holds on the folder or an
         ancestor (or `screen_access: all`), or a grant to it on the folder or an ancestor. `team_id`
         narrows it to what that team reaches (viewer role).
       parameters:
@@ -1153,24 +1153,24 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
-  /v1/playlists/{playlistId}/tags:
+  /v1/playlists/{playlistId}/content-groups:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
       - { $ref: '#/components/parameters/PlaylistId' }
     put:
-      operationId: putPlaylistTags
+      operationId: putPlaylistContentGroups
       tags: [playlists]
       description: |
-        Editor of the owning team. Replaces the playlist's tags, separately from the `base_version`
-        autosave (the version does not change). An editor may only use tags the team holds (any tag for
-        a team with `screen_access: all`, or for admins); 422 `invalid_tag` otherwise. Screens that gain or
+        Editor of the owning team. Replaces the playlist's content groups, separately from the `base_version`
+        autosave (the version does not change). An editor may only use content groups the team holds (any content group for
+        a team with `screen_access: all`, or for admins); 422 `invalid_content_group` otherwise. Screens that gain or
         lose the playlist get `manifest_changed`. Clashes the change causes between one-off entries are
-        allowed and flagged, as for `putTeamTags`.
+        allowed and flagged, as for `putTeamContentGroups`.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TagIdsInput' }
+            schema: { $ref: '#/components/schemas/ContentGroupIdsInput' }
       responses:
         '200':
           description: The playlist and any clashes
@@ -1417,7 +1417,7 @@ paths:
         Operate role. Rename, place on a floor plan, set the nothing-scheduled `fallback_playlist_id`
         (a playlist of a team the caller edits that is available on the screen, else 422
         `playlist_unavailable`; null = home menu), or set `timezone` (IANA, null = the org zone; 422
-        `invalid_timezone`). Tags are set with `putScreenTags`. Each change is written to the activity
+        `invalid_timezone`). Content groups are set with `putScreenContentGroups`. Each change is written to the activity
         log. The device gets `manifest_changed`; reaching users get `screen_updated` and `screen_activity`.
       requestBody:
         required: true
@@ -1475,9 +1475,9 @@ paths:
       operationId: sendScreenCommands
       tags: [screens]
       description: |
-        Sends one command to many screens: those in `screen_ids`, those carrying any of `tag_ids`, and with
+        Sends one command to many screens: those in `screen_ids`, those carrying any of `content_group_ids`, and with
         `all: true` every screen the caller operates. Same validation as `sendScreenCommand`. Every named screen
-        must be one the caller operates (403 otherwise); screens matched by tag or `all` that the caller doesn't
+        must be one the caller operates (403 otherwise); screens matched by content group or `all` that the caller doesn't
         operate are left out. Offline screens are listed in `offline`, not failed. Each delivery is logged to the
         screen's activity log. 422 `no_screens` when nothing matches. For control surfaces (panic blackout, identify all).
       requestBody:
@@ -1489,7 +1489,7 @@ paths:
               required: [command]
               properties:
                 screen_ids: { type: array, items: { type: string, format: uuid } }
-                tag_ids: { type: array, items: { type: string, format: uuid } }
+                content_group_ids: { type: array, items: { type: string, format: uuid } }
                 all: { type: boolean, default: false }
                 command: { $ref: '#/components/schemas/ScreenCommand' }
       responses:
@@ -1548,24 +1548,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /v1/screens/{screenId}/tags:
+  /v1/screens/{screenId}/content-groups:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
       - { $ref: '#/components/parameters/ScreenId' }
     put:
-      operationId: putScreenTags
+      operationId: putScreenContentGroups
       tags: [screens]
       description: |
-        Server admin only. Replaces the screen's tags, which decide which teams reach it and which
+        Server admin only. Replaces the screen's content groups, which decide which teams reach it and which
         playlists it caches. `warnings` flags a fallback or override that is no longer available
         (`fallback_unavailable` plays the home menu instead; `override_unavailable` is skipped).
-        Clashes between one-off entries are allowed and flagged as for `putTeamTags`. An untagged
-        screen plays nothing and gets an `untagged_screen` notice (to admins). Logged to the activity log.
+        Clashes between one-off entries are allowed and flagged as for `putTeamContentGroups`. An ungrouped
+        screen plays nothing and gets an `ungrouped_screen` notice (to admins). Logged to the activity log.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TagIdsInput' }
+            schema: { $ref: '#/components/schemas/ContentGroupIdsInput' }
       responses:
         '200':
           description: The screen, clashes and warnings
@@ -1607,8 +1607,8 @@ paths:
       tags: [screens]
       description: |
         Sets (or with `clear: true` clears) overrides on many screens: those in `screen_ids` plus those
-        carrying any of `tag_ids`. Every named screen must be one the caller operates (403 otherwise);
-        screens matched by tag that the caller doesn't operate are left out. The playlist must belong to
+        carrying any of `content_group_ids`. Every named screen must be one the caller operates (403 otherwise);
+        screens matched by content group that the caller doesn't operate are left out. The playlist must belong to
         a team the caller edits; screens it isn't available on are skipped with an
         `override_unavailable` warning. 422 `no_screens` when nothing matches.
       requestBody:
@@ -1657,7 +1657,7 @@ paths:
       tags: [schedule]
       description: |
         Editor role in `team_id`. `playlist_id` must be the team's; `screen_ids` must be screens the team
-        reaches and `tag_ids` tags the team holds (422 `invalid_schedule`). A one-off entry that would
+        reaches and `content_group_ids` content groups the team holds (422 `invalid_schedule`). A one-off entry that would
         play at the same time as another enabled one-off entry (of any team) on some screen is refused
         with 409 `schedule_conflict`, listing the clashes in `Error.conflicts`. Affected devices get
         `manifest_changed`; user sockets get `schedule_changed`.
@@ -1768,7 +1768,7 @@ paths:
       description: |
         What each screen the caller reaches (or that `team_id` reaches, viewer role) plays between
         `from` and `to` (at most 14 days), resolved across every team: override > once > weekly >
-        nothing-scheduled (the fallback playlist, else the home menu). Within a tier: screen match > tag
+        nothing-scheduled (the fallback playlist, else the home menu). Within a tier: screen match > content group
         match > team-wide, then the newest entry. Entries whose playlist isn't available on the screen
         are skipped. Segments are contiguous and cover the whole range.
       parameters:
@@ -2211,12 +2211,12 @@ paths:
       tags: [pairing]
       description: |
         Server admin or an editor of any team. Creates the node (nodes have no team). For a `single`
-        pairing it also creates the node's one Screen (program output `main`) with `tag_ids` and returns
-        that Screen. An editor must give it at least one tag a team they edit holds, and only such tags,
-        so it lands in their reach (422 `tag_required` / `invalid_tag`); an admin may leave it untagged.
+        pairing it also creates the node's one Screen (program output `main`) with `content_group_ids` and returns
+        that Screen. An editor must give it at least one content group a team they edit holds, and only such content groups,
+        so it lands in their reach (422 `content_group_required` / `invalid_content_group`); an admin may leave it ungrouped.
         `playlist_id` sets the fallback and follows `updateScreen`'s rule. For a `node` pairing it returns
-        the Node (no screens yet; the node creates untagged screens with `createDeviceScreen`);
-        `tag_ids` and `playlist_id` are 400 there.
+        the Node (no screens yet; the node creates ungrouped screens with `createDeviceScreen`);
+        `content_group_ids` and `playlist_id` are 400 there.
       requestBody:
         required: true
         content:
@@ -2376,9 +2376,9 @@ paths:
       operationId: createDeviceScreen
       tags: [device]
       description: |
-        Device token only, player mode. Creates a new untagged screen on one of the node's reported
+        Device token only, player mode. Creates a new ungrouped screen on one of the node's reported
         outputs (as its program output), with no Studio approval. It grants nothing and plays nothing
-        until an admin tags it; admins get an `untagged_screen` notice. 422 `unknown_output` if
+        until an admin puts it in a content group; admins get an `ungrouped_screen` notice. 422 `unknown_output` if
         `output_key` is not in the node's outputs; 409 `output_has_screen` if that output already plays
         a screen; 422 `too_many_screens` once the device owns 64; the name may be at most 256 characters. The
         matching output's `screen_id` is filled in. Admins get `screen_updated` and
@@ -2499,7 +2499,7 @@ paths:
       description: |
         The caller's notices (admins also get notices addressed to every admin), newest first. By
         default only open ones (not resolved, not dismissed); `all=true` includes the rest. A notice
-        resolves itself when its cause goes away (a clash is fixed, a screen gets a tag).
+        resolves itself when its cause goes away (a clash is fixed, a screen gets a content group).
       parameters:
         - name: all
           in: query
@@ -2607,8 +2607,8 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    TagId:
-      name: tagId
+    ContentGroupId:
+      name: contentGroupId
       in: path
       required: true
       schema: { type: string, format: uuid }
@@ -2713,8 +2713,8 @@ components:
             - `invalid_outputs`: `output_empty`, `output_repeated`
             - `invalid_override`
             - `invalid_playlist`: `bed_end_unknown`, `bed_needs_track`, `bed_reversed`, `bed_start_unknown`, `bed_volume`, `beds_overlap`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `transition_too_long`
-            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `entry_unknown`, `range_reversed`, `screens_unreachable`, `tags_not_held`, `tags_unknown`, `team_locked`, `time_invalid`
-            - `invalid_tag`: `tag_not_editable`, `tag_not_held`, `tag_unknown`
+            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `entry_unknown`, `range_reversed`, `screens_unreachable`, `content_groups_not_held`, `content_groups_unknown`, `team_locked`, `time_invalid`
+            - `invalid_content_group`: `content_group_not_editable`, `content_group_not_held`, `content_group_unknown`
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
             - `kind_mismatch`
@@ -2741,16 +2741,16 @@ components:
             - `screen_required`
             - `setting_locked`: `org_name`, `timezone`
             - `storage_unreachable`: `probe_failed`, `s3`
-            - `tag_exists`
-            - `tag_not_held`
-            - `tag_required`
+            - `content_group_exists`
+            - `content_group_not_held`
+            - `content_group_required`
             - `target_not_assigned`
             - `team_not_empty`
             - `unauthorized`
             - `unknown_node`
             - `unknown_output`
             - `unknown_screen`
-            - `unknown_tag`
+            - `unknown_content_group`
             - `unknown_team`
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`
             - `version_conflict`: `assignments`, `playlist`
@@ -2762,7 +2762,7 @@ components:
           additionalProperties: true
           description: |
             Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
-            `kind`/`expected` (media kinds), `tag`, `team`, `output`, `mode`, `claim_value`, `part`,
+            `kind`/`expected` (media kinds), `content_group`, `team`, `output`, `mode`, `claim_value`, `part`,
             `part_count`, `free_bytes` (on `insufficient_storage`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
@@ -2928,12 +2928,12 @@ components:
 
     ScreenAccess:
       type: string
-      enum: [all, tags]
-      description: '`all` reaches every screen; `tags` (default) reaches screens carrying one of the team''s tags.'
+      enum: [all, content_groups]
+      description: '`all` reaches every screen; `content_groups` (default) reaches screens carrying one of the team''s content groups.'
 
     Team:
       type: object
-      required: [id, name, oidc_bindings, screen_access, tag_ids, created_at]
+      required: [id, name, oidc_bindings, screen_access, content_group_ids, created_at]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
@@ -2941,17 +2941,17 @@ components:
           type: array
           items: { $ref: '#/components/schemas/OidcBinding' }
         screen_access: { $ref: '#/components/schemas/ScreenAccess' }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: Tags the team holds
+          description: Content groups the team holds
           items: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
 
-    TeamTagsInput:
+    TeamContentGroupsInput:
       type: object
-      required: [tag_ids]
+      required: [content_group_ids]
       properties:
-        tag_ids:
+        content_group_ids:
           type: array
           items: { type: string, format: uuid }
         screen_access: { $ref: '#/components/schemas/ScreenAccess' }
@@ -2976,12 +2976,12 @@ components:
           type: array
           items:
             type: object
-            required: [team_id, team_name, screen_access, tag_ids, screen_ids]
+            required: [team_id, team_name, screen_access, content_group_ids, screen_ids]
             properties:
               team_id: { type: string, format: uuid }
               team_name: { type: string }
               screen_access: { $ref: '#/components/schemas/ScreenAccess' }
-              tag_ids:
+              content_group_ids:
                 type: array
                 items: { type: string, format: uuid }
               screen_ids:
@@ -2989,7 +2989,7 @@ components:
                 description: Screens the team reaches
                 items: { type: string, format: uuid }
 
-    Tag:
+    ContentGroup:
       type: object
       required: [id, name, created_at]
       properties:
@@ -2998,27 +2998,27 @@ components:
         color: { type: string, description: 'Display color, e.g. #FF9500' }
         created_at: { type: string, format: date-time }
 
-    TagInput:
+    ContentGroupInput:
       type: object
       required: [name]
       properties:
         name: { type: string, minLength: 1 }
         color: { type: [string, 'null'] }
 
-    TagPatch:
+    ContentGroupPatch:
       type: object
       properties:
         name: { type: string, minLength: 1 }
         color: { type: [string, 'null'] }
 
-    TagUsage:
+    ContentGroupUsage:
       type: object
       required: [screen_ids, team_ids, playlist_ids, entry_ids]
       properties:
         screen_ids: { type: array, items: { type: string, format: uuid } }
         team_ids: { type: array, items: { type: string, format: uuid } }
         playlist_ids: { type: array, items: { type: string, format: uuid } }
-        entry_ids: { type: array, description: Schedule entries targeting the tag, items: { type: string, format: uuid } }
+        entry_ids: { type: array, description: Schedule entries targeting the content group, items: { type: string, format: uuid } }
 
     TeamIdsInput:
       type: object
@@ -3028,11 +3028,11 @@ components:
           type: array
           items: { type: string, format: uuid }
 
-    TagIdsInput:
+    ContentGroupIdsInput:
       type: object
-      required: [tag_ids]
+      required: [content_group_ids]
       properties:
-        tag_ids:
+        content_group_ids:
           type: array
           items: { type: string, format: uuid }
 
@@ -3510,9 +3510,9 @@ components:
           minItems: 1
           description: Teams the playlist is shared with; at least one (422 `playlist_needs_team`). The caller must edit one of them.
           items: { type: string, format: uuid }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: Tags the playlist shows on screens through; each must be held by one of its teams
+          description: Content groups the playlist shows on screens through; each must be held by one of its teams
           items: { type: string, format: uuid }
         name: { type: string, minLength: 1 }
         folder_id: { type: [string, 'null'], format: uuid, description: A folder of one of its teams; null = root }
@@ -3542,14 +3542,14 @@ components:
 
     PlaylistSummary:
       type: object
-      required: [id, team_ids, name, version, item_count, tag_ids, updated_at]
+      required: [id, team_ids, name, version, item_count, content_group_ids, updated_at]
       properties:
         id: { type: string, format: uuid }
         team_ids:
           type: array
           items: { type: string, format: uuid }
         folder_id: { type: string, format: uuid }
-        tag_ids:
+        content_group_ids:
           type: array
           items: { type: string, format: uuid }
         name: { type: string }
@@ -3560,7 +3560,7 @@ components:
 
     Playlist:
       type: object
-      required: [id, team_ids, name, version, loop, defaults, items, beds, tag_ids, updated_at]
+      required: [id, team_ids, name, version, loop, defaults, items, beds, content_group_ids, updated_at]
       properties:
         id: { type: string, format: uuid }
         team_ids:
@@ -3568,9 +3568,9 @@ components:
           description: Teams the playlist is shared with; editors of any of them can edit it
           items: { type: string, format: uuid }
         folder_id: { type: string, format: uuid, description: Absent = team root }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: The playlist shows on screens sharing one of these tags; empty = nowhere
+          description: The playlist shows on screens sharing one of these content groups; empty = nowhere
           items: { type: string, format: uuid }
         name: { type: string }
         version: { type: integer, format: int64 }
@@ -3667,13 +3667,13 @@ components:
 
     Screen:
       type: object
-      required: [id, name, tag_ids, team_ids, output_keys, online, status, created_at]
+      required: [id, name, content_group_ids, team_ids, output_keys, online, status, created_at]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: Empty = untagged (plays nothing, flagged in notices)
+          description: Empty = ungrouped (plays nothing, flagged in notices)
           items: { type: string, format: uuid }
         team_ids:
           type: array
@@ -3724,7 +3724,7 @@ components:
 
     ScreenEventKind:
       type: string
-      enum: [created, renamed, placed, fallback, timezone, tags, override, override_cleared, command]
+      enum: [created, renamed, placed, fallback, timezone, content_groups, override, override_cleared, command]
 
     ScreenEvent:
       type: object
@@ -3745,7 +3745,7 @@ components:
         screen_ids:
           type: array
           items: { type: string, format: uuid }
-        tag_ids:
+        content_group_ids:
           type: array
           items: { type: string, format: uuid }
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
@@ -3914,7 +3914,7 @@ components:
 
     Node:
       type: object
-      description: Hardware only. A node has no team and no tags; permissions follow the screens it serves.
+      description: Hardware only. A node has no team and no content groups; permissions follow the screens it serves.
       required: [id, name, outputs, screen_ids, mode, assignments_version, applied_assignments_version, online, created_at]
       properties:
         id: { type: string, format: uuid }
@@ -4001,9 +4001,9 @@ components:
         (equal = 24 h). Optional `starts_on`/`ends_on` (inclusive) bound the recurrence, and
         `skip_dates` lists occurrence start dates that don't run (one-off edits pair a skip with a `once` entry).
         `once`: `starts_at`/`ends_at`, end after start. Times are wall clock in each screen's zone.
-        Targets: `screen_ids` and `tag_ids` both empty = team-wide (every screen the team reaches);
-        otherwise the named screens plus the screens carrying any of the tags (only those the team reaches).
-        Precedence: override > once > weekly > nothing-scheduled. Within a tier: screen match > tag match
+        Targets: `screen_ids` and `content_group_ids` both empty = team-wide (every screen the team reaches);
+        otherwise the named screens plus the screens carrying any of the content groups (only those the team reaches).
+        Precedence: override > once > weekly > nothing-scheduled. Within a tier: screen match > content group match
         > team-wide, then the newest entry wins. An entry is skipped on a screen its playlist isn't
         available on. A null playlist plays black (`display: blank`).
       properties:
@@ -4014,9 +4014,9 @@ components:
           type: array
           description: Screens the team reaches
           items: { type: string, format: uuid }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: Tags the team holds
+          description: Content groups the team holds
           items: { type: string, format: uuid }
         kind: { $ref: '#/components/schemas/ScheduleEntryKind' }
         enabled: { type: boolean, default: true }
@@ -4039,7 +4039,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/ScheduleEntryInput'
         - type: object
-          required: [id, screen_ids, tag_ids, enabled, needs_resolution, created_at, updated_at]
+          required: [id, screen_ids, content_group_ids, enabled, needs_resolution, created_at, updated_at]
           properties:
             id: { type: string, format: uuid }
             created_by: { type: string, description: Subject of the creator }
@@ -4224,9 +4224,9 @@ components:
       properties:
         code: { type: string }
         name: { type: string }
-        tag_ids:
+        content_group_ids:
           type: array
-          description: Single pairings only. The new screen's tags.
+          description: Single pairings only. The new screen's content groups.
           items: { type: string, format: uuid }
         playlist_id: { type: string, format: uuid, description: Single pairings only. The screen's fallback. }
 
@@ -4269,18 +4269,18 @@ components:
 
     Manifest:
       type: object
-      required: [screen_id, screen_name, organization_id, organization_name, timezone, tags, available_playlist_ids, picker, assets, media]
+      required: [screen_id, screen_name, organization_id, organization_name, timezone, content_groups, available_playlist_ids, picker, assets, media]
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
         timezone: { type: string, description: The screen's zone (its own, else the org's) }
-        tags:
+        content_groups:
           type: array
-          description: The screen's tags; empty = untagged, which plays nothing
-          items: { $ref: '#/components/schemas/Tag' }
+          description: The screen's content groups; empty = ungrouped, which plays nothing
+          items: { $ref: '#/components/schemas/ContentGroup' }
         available_playlist_ids:
           type: array
-          description: Every playlist (of any team) sharing a tag with the screen; all of them are cached
+          description: Every playlist (of any team) sharing a content group with the screen; all of them are cached
           items: { type: string, format: uuid }
         picker:
           type: array
@@ -4309,7 +4309,7 @@ components:
 
     WsServerMessageType:
       type: string
-      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, tags_changed, media_changed, notice, assignments_changed, unpaired]
+      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, content_groups_changed, media_changed, notice, assignments_changed, unpaired]
 
     WsServerMessage:
       type: object
@@ -4335,14 +4335,14 @@ components:
 
     NoticeKind:
       type: string
-      enum: [schedule_conflict, untagged_screen, media_missing]
+      enum: [schedule_conflict, ungrouped_screen, media_missing]
 
     Notice:
       type: object
       required: [id, kind, created_at]
       description: |
         `schedule_conflict`: `entry_id` needs resolution (it clashes with another one-off; `detail.clashes`).
-        `untagged_screen`: `screen_id` has no tags and plays nothing (addressed to every admin).
+        `ungrouped_screen`: `screen_id` has no content groups and plays nothing (addressed to every admin).
         `media_missing`: a file a playlist uses was deleted (`detail.media_id`, `detail.name`,
         `detail.path`, `detail.playlist_ids`); addressed to each playlist's last editor. It resolves when
         no playlist uses the file any more.

@@ -107,7 +107,7 @@ fn check_changes(p: &Principal, w: &World, old: &[Assignment], new: &[Assignment
             p.require_admin()?;
         }
         for screen in &screens {
-            if w.screen_tags.contains_key(screen) && !p.operates_screen(w, screen) {
+            if w.screen_content_groups.contains_key(screen) && !p.operates_screen(w, screen) {
                 return Err(ApiError::forbidden());
             }
         }

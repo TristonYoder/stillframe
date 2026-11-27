@@ -219,13 +219,13 @@ pub async fn manifest(
     playlists.sort_by_key(|pl| order.iter().position(|id| *id == pl.id).unwrap_or(usize::MAX));
     let active = timeline.first().and_then(|g| g.playlist_id.as_ref()).and_then(|id| playlists.iter().find(|pl| &pl.id == id));
 
-    let mut tag_ids: Vec<String> = w.screen_tags.get(&screen.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
-    tag_ids.sort();
-    let tags: Vec<serde_json::Value> = {
+    let mut content_group_ids: Vec<String> = w.screen_content_groups.get(&screen.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
+    content_group_ids.sort();
+    let content_groups: Vec<serde_json::Value> = {
         let rows: Vec<(String, String, Option<String>, String)> =
-            sqlx::query_as("SELECT id, name, color, created_at FROM tags ORDER BY name").fetch_all(&s.db).await?;
+            sqlx::query_as("SELECT id, name, color, created_at FROM content_groups ORDER BY name").fetch_all(&s.db).await?;
         rows.into_iter()
-            .filter(|t| tag_ids.contains(&t.0))
+            .filter(|t| content_group_ids.contains(&t.0))
             .map(|(id, name, color, created_at)| {
                 let mut v = json!({ "id": id, "name": name, "created_at": created_at });
                 if let Some(c) = color {
@@ -246,7 +246,7 @@ pub async fn manifest(
         "playlists": playlists.iter().map(|pl| json!([pl.id, pl.version])).collect::<Vec<_>>(),
         "name": screen.name,
         "org": org_name,
-        "tags": tags,
+        "content_groups": content_groups,
         "picker": picker,
         "tz": tz.name(),
     });
@@ -317,7 +317,7 @@ pub async fn manifest(
         "organization_id": s.org_id(),
         "organization_name": org_name,
         "timezone": tz.name(),
-        "tags": tags,
+        "content_groups": content_groups,
         "available_playlist_ids": available,
         "picker": picker,
         "timeline": timeline,
@@ -428,8 +428,8 @@ pub struct NewScreen {
     name: String,
 }
 
-/// A node creates a new untagged screen on one of its outputs (as its program output). It grants
-/// nothing until an admin tags it.
+/// A node creates a new ungrouped screen on one of its outputs (as its program output). It grants
+/// nothing until an admin puts it in a content group.
 pub async fn create_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -507,7 +507,7 @@ pub async fn create_screen(
     let row = super::screens::fetch_row(&s, &id).await?;
     let actor = crate::notices::Actor { sub: node_id.clone(), name: Some(node.name.clone()), team_id: None };
     crate::notices::log(&s, &id, "created", &actor, json!({ "name": name, "node_id": node_id })).await;
-    crate::notices::sync_untagged(&s, &id).await?;
+    crate::notices::sync_ungrouped(&s, &id).await?;
     super::screens::broadcast_updated(&s, &id).await;
     s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
     if s.hub.is_online(&node_id) {

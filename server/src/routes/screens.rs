@@ -52,14 +52,14 @@ fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<S
         (Some(floor_plan_id), Some(x), Some(y)) => Some(ScreenPlacement { floor_plan_id, x, y }),
         _ => None,
     };
-    let mut tag_ids: Vec<String> = w.screen_tags.get(&row.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
-    tag_ids.sort();
+    let mut content_group_ids: Vec<String> = w.screen_content_groups.get(&row.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
+    content_group_ids.sort();
     Screen {
         team_ids: w.screen_teams(&row.id),
         output_keys: outputs.get(&row.id).cloned().unwrap_or_default(),
         id: row.id,
         name: row.name,
-        tag_ids,
+        content_group_ids,
         fallback_playlist_id: row.fallback_playlist_id,
         timezone: row.timezone,
         override_,
@@ -210,8 +210,8 @@ pub async fn patch(
 }
 
 #[derive(Deserialize)]
-pub struct TagIds {
-    pub tag_ids: Vec<String>,
+pub struct ContentGroupIds {
+    pub content_group_ids: Vec<String>,
 }
 
 /// Warnings for a screen whose fallback or override is no longer available.
@@ -236,27 +236,27 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
     out
 }
 
-pub async fn put_tags(
+pub async fn put_content_groups(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<TagIds>,
+    ApiJson(input): ApiJson<ContentGroupIds>,
 ) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
-    let tags = reach::check_tags(&s, &input.tag_ids).await?;
+    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
     let before = reach::screen_team_ids(&s, &id).await?;
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM screen_tags WHERE screen_id = ?").bind(&id).execute(&mut *tx).await?;
-    for t in &tags {
-        sqlx::query("INSERT INTO screen_tags (screen_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM screen_content_groups WHERE screen_id = ?").bind(&id).execute(&mut *tx).await?;
+    for t in &content_groups {
+        sqlx::query("INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     let w = World::load(&s).await?;
     let warnings = availability_warnings(&w, &row);
     let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
-    notices::sync_untagged(&s, &id).await?;
-    notices::log(&s, &id, "tags", &Actor::of(&p, &w, &id), json!({ "tag_ids": tags })).await;
+    notices::sync_ungrouped(&s, &id).await?;
+    notices::log(&s, &id, "content_groups", &Actor::of(&p, &w, &id), json!({ "content_group_ids": content_groups })).await;
     s.hub.broadcast_teams(&before, &json!({ "type": "screen_updated", "screen_id": id }));
     changed(&s, &row, 0).await;
     let screen = views(&s, &w, vec![fetch_row(&s, &id).await?]).await?.remove(0);
@@ -394,7 +394,7 @@ pub struct BulkOverride {
     #[serde(default)]
     screen_ids: Vec<String>,
     #[serde(default)]
-    tag_ids: Vec<String>,
+    content_group_ids: Vec<String>,
     playlist_id: Option<String>,
     until: Option<chrono::DateTime<chrono::Utc>>,
     /// Each screen's override ends at its own next schedule change (ignored when `until` is set).
@@ -412,7 +412,7 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     let w = World::load(&s).await?;
     let mut targets: Vec<String> = vec![];
     for id in &input.screen_ids {
-        if !w.screen_tags.contains_key(id) || !p.sees_screen(&w, id) {
+        if !w.screen_content_groups.contains_key(id) || !p.sees_screen(&w, id) {
             return Err(ApiError::not_found());
         }
         if !p.operates_screen(&w, id) {
@@ -422,15 +422,15 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
             targets.push(id.clone());
         }
     }
-    let tags: HashSet<&String> = input.tag_ids.iter().collect();
-    let mut by_tag: Vec<&String> = w
-        .screen_tags
+    let content_groups: HashSet<&String> = input.content_group_ids.iter().collect();
+    let mut by_content_group: Vec<&String> = w
+        .screen_content_groups
         .iter()
-        .filter(|(id, t)| (input.all || t.iter().any(|x| tags.contains(x))) && p.operates_screen(&w, id))
+        .filter(|(id, t)| (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id))
         .map(|(id, _)| id)
         .collect();
-    by_tag.sort();
-    for id in by_tag {
+    by_content_group.sort();
+    for id in by_content_group {
         if !targets.contains(id) {
             targets.push(id.clone());
         }
@@ -537,7 +537,7 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
         s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
         crate::assignments::refresh_subscriptions(&s, node_id).await;
     }
-    notices::sync_untagged(&s, &id).await?;
+    notices::sync_ungrouped(&s, &id).await?;
     let _: Vec<Clash> = schedule::refresh_clashes(&s, Some(&p)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -593,21 +593,21 @@ pub struct BulkCommand {
     #[serde(default)]
     screen_ids: Vec<String>,
     #[serde(default)]
-    tag_ids: Vec<String>,
+    content_group_ids: Vec<String>,
     /// Every screen the caller operates.
     #[serde(default)]
     all: bool,
     command: ScreenCommand,
 }
 
-/// Sends one command to many screens: those in `screen_ids`, those carrying any of `tag_ids`, or (`all`) every
+/// Sends one command to many screens: those in `screen_ids`, those carrying any of `content_group_ids`, or (`all`) every
 /// screen the caller operates. Offline screens are reported, not failed.
 pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<BulkCommand>) -> ApiResult<Json<Value>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let mut targets: Vec<String> = vec![];
     for id in &input.screen_ids {
-        if !w.screen_tags.contains_key(id) || !p.sees_screen(&w, id) {
+        if !w.screen_content_groups.contains_key(id) || !p.sees_screen(&w, id) {
             return Err(ApiError::not_found());
         }
         if !p.operates_screen(&w, id) {
@@ -617,11 +617,11 @@ pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input
             targets.push(id.clone());
         }
     }
-    let tags: HashSet<&String> = input.tag_ids.iter().collect();
+    let content_groups: HashSet<&String> = input.content_group_ids.iter().collect();
     let mut matched: Vec<&String> = w
-        .screen_tags
+        .screen_content_groups
         .iter()
-        .filter(|(id, t)| (input.all || t.iter().any(|x| tags.contains(x))) && p.operates_screen(&w, id))
+        .filter(|(id, t)| (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id))
         .map(|(id, _)| id)
         .collect();
     matched.sort();

@@ -18,7 +18,7 @@ pub struct ApiError {
     pub extra: Option<Value>,
     /// Finer-grained machine reason within `code`, for clients that word their own messages.
     pub reason: Option<&'static str>,
-    /// Values the message mentions (item index, tag id, output key...).
+    /// Values the message mentions (item index, content group id, output key...).
     pub params: serde_json::Map<String, Value>,
 }
 

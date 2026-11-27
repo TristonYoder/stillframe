@@ -5,7 +5,7 @@ mod device;
 mod floor_plans;
 mod folders;
 mod notices;
-mod tags;
+mod content_groups;
 mod teams;
 mod libraries;
 mod media;
@@ -45,10 +45,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/teams", get(teams::list).post(teams::create))
         .route("/v1/teams/reach", get(teams::reach_matrix))
         .route("/v1/teams/{id}", get(teams::get).put(teams::update).delete(teams::delete))
-        .route("/v1/teams/{id}/tags", put(teams::put_tags))
-        .route("/v1/tags", get(tags::list).post(tags::create))
-        .route("/v1/tags/{id}", patch(tags::patch).delete(tags::delete))
-        .route("/v1/tags/{id}/usage", get(tags::usage))
+        .route("/v1/teams/{id}/content-groups", put(teams::put_content_groups))
+        .route("/v1/content-groups", get(content_groups::list).post(content_groups::create))
+        .route("/v1/content-groups/{id}", patch(content_groups::patch).delete(content_groups::delete))
+        .route("/v1/content-groups/{id}/usage", get(content_groups::usage))
         .route(
             "/v1/blobs/{sha}",
             get(blobs::get).head(blobs::get).put(blobs::put).layer(DefaultBodyLimit::disable()),
@@ -76,7 +76,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/playlists/{id}",
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
-        .route("/v1/playlists/{id}/tags", put(playlists::put_tags))
+        .route("/v1/playlists/{id}/content-groups", put(playlists::put_content_groups))
         .route("/v1/playlists/{id}/teams", put(playlists::put_teams))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
@@ -87,7 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/screens", get(screens::list))
         .route("/v1/screens/overrides", post(screens::bulk_override))
         .route("/v1/screens/commands", post(screens::bulk_command))
-        .route("/v1/screens/{id}/tags", put(screens::put_tags))
+        .route("/v1/screens/{id}/content-groups", put(screens::put_content_groups))
         .route("/v1/screens/{id}/events", get(screens::events))
         .route("/v1/screens/{id}", get(screens::get).patch(screens::patch).delete(screens::delete))
         .route("/v1/screens/{id}/command", post(screens::command))

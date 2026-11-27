@@ -39,7 +39,7 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub screen_ids: Vec<String>,
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub kind: EntryKind,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -72,7 +72,7 @@ pub struct EntryRow {
     playlist_id: Option<String>,
     title: Option<String>,
     screen_ids: String,
-    tag_ids: String,
+    content_group_ids: String,
     kind: String,
     enabled: bool,
     days: String,
@@ -89,7 +89,7 @@ pub struct EntryRow {
     updated_at: String,
 }
 
-pub const ENTRY_COLUMNS: &str = "id, team_id, playlist_id, title, screen_ids, tag_ids, kind, enabled, days, start_time, end_time, \
+pub const ENTRY_COLUMNS: &str = "id, team_id, playlist_id, title, screen_ids, content_group_ids, kind, enabled, days, start_time, end_time, \
      starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, needs_resolution, created_at, updated_at";
 
 impl EntryRow {
@@ -100,7 +100,7 @@ impl EntryRow {
             playlist_id: self.playlist_id,
             title: self.title,
             screen_ids: serde_json::from_str(&self.screen_ids).unwrap_or_default(),
-            tag_ids: serde_json::from_str(&self.tag_ids).unwrap_or_default(),
+            content_group_ids: serde_json::from_str(&self.content_group_ids).unwrap_or_default(),
             kind: if self.kind == "once" { EntryKind::Once } else { EntryKind::Weekly },
             enabled: self.enabled,
             days: serde_json::from_str(&self.days).unwrap_or_default(),
@@ -596,7 +596,7 @@ mod tests {
             playlist_id: Some(playlist.into()),
             title: None,
             screen_ids: vec![],
-            tag_ids: vec![],
+            content_group_ids: vec![],
             kind,
             enabled: true,
             days: vec![],
@@ -744,11 +744,11 @@ mod tests {
     }
 
     #[test]
-    fn tag_match_beats_team_wide_and_home_shows_without_fallback() {
+    fn content_group_match_beats_team_wide_and_home_shows_without_fallback() {
         let team_wide = weekly("2", "team", &[3], "09:00", "11:00");
-        let tagged = weekly("1", "tagged", &[3], "10:00", "12:00");
+        let grouped = weekly("1", "grouped", &[3], "10:00", "12:00");
         let segs = resolve(
-            &[(&team_wide, Match::TeamWide), (&tagged, Match::Tag)],
+            &[(&team_wide, Match::TeamWide), (&grouped, Match::ContentGroup)],
             None,
             None,
             &Tz::UTC,
@@ -761,7 +761,7 @@ mod tests {
             vec![
                 (Display::Home, None),
                 (Display::Playlist, Some("team".into())),
-                (Display::Playlist, Some("tagged".into())),
+                (Display::Playlist, Some("grouped".into())),
                 (Display::Home, None),
             ]
         );
@@ -770,20 +770,20 @@ mod tests {
     fn world() -> World {
         let mut w = World::default();
         let set = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<HashSet<String>>();
-        w.teams.insert("lobby".into(), crate::reach::TeamInfo { name: "Lobby".into(), all: false, tags: set(&["front"]) });
-        w.teams.insert("ops".into(), crate::reach::TeamInfo { name: "Ops".into(), all: true, tags: set(&[]) });
-        w.screen_tags.insert("s_front".into(), set(&["front"]));
-        w.screen_tags.insert("s_back".into(), set(&["back"]));
-        w.screen_tags.insert("s_none".into(), set(&[]));
-        w.playlist_tags.insert("p_front".into(), set(&["front"]));
-        w.playlist_tags.insert("p_untagged".into(), set(&[]));
+        w.teams.insert("lobby".into(), crate::reach::TeamInfo { name: "Lobby".into(), all: false, content_groups: set(&["front"]) });
+        w.teams.insert("ops".into(), crate::reach::TeamInfo { name: "Ops".into(), all: true, content_groups: set(&[]) });
+        w.screen_content_groups.insert("s_front".into(), set(&["front"]));
+        w.screen_content_groups.insert("s_back".into(), set(&["back"]));
+        w.screen_content_groups.insert("s_none".into(), set(&[]));
+        w.playlist_content_groups.insert("p_front".into(), set(&["front"]));
+        w.playlist_content_groups.insert("p_ungrouped".into(), set(&[]));
         w.playlist_teams.insert("p_front".into(), set(&["lobby"]));
-        w.playlist_teams.insert("p_untagged".into(), set(&["lobby"]));
+        w.playlist_teams.insert("p_ungrouped".into(), set(&["lobby"]));
         w
     }
 
     #[test]
-    fn reach_follows_tags_and_untagged_screens_are_reached_by_none() {
+    fn reach_follows_content_groups_and_ungrouped_screens_are_reached_by_none() {
         let w = world();
         assert!(w.reaches("lobby", "s_front"));
         assert!(!w.reaches("lobby", "s_back"));
@@ -796,11 +796,11 @@ mod tests {
     }
 
     #[test]
-    fn availability_needs_a_shared_tag() {
+    fn availability_needs_a_shared_content_group() {
         let w = world();
         assert!(w.available("p_front", "s_front"));
         assert!(!w.available("p_front", "s_back"));
-        assert!(!w.available("p_untagged", "s_front"));
+        assert!(!w.available("p_ungrouped", "s_front"));
         assert_eq!(w.available_on("s_front"), vec!["p_front".to_string()]);
     }
 
@@ -815,12 +815,12 @@ mod tests {
         let mut ops = wide_lobby.clone();
         ops.team_id = "ops".into();
         assert_eq!(w.applies(&ops, "s_back"), None, "playlist not available");
-        assert_eq!(w.applies(&ops, "s_none"), None, "untagged screens play nothing");
+        assert_eq!(w.applies(&ops, "s_none"), None, "ungrouped screens play nothing");
         let mut blank = ops.clone();
         blank.playlist_id = None;
-        blank.tag_ids = vec!["back".into()];
-        assert_eq!(w.applies(&blank, "s_back"), Some(Match::Tag));
-        assert_eq!(w.applies(&blank, "s_front"), None, "tag doesn't match");
+        blank.content_group_ids = vec!["back".into()];
+        assert_eq!(w.applies(&blank, "s_back"), Some(Match::ContentGroup));
+        assert_eq!(w.applies(&blank, "s_front"), None, "content group doesn't match");
         blank.screen_ids = vec!["s_front".into()];
         assert_eq!(w.applies(&blank, "s_front"), Some(Match::Screen));
     }

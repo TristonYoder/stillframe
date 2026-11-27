@@ -115,7 +115,7 @@ pub struct Claim {
     code: String,
     name: String,
     #[serde(default)]
-    tag_ids: Option<Vec<String>>,
+    content_group_ids: Option<Vec<String>>,
     playlist_id: Option<String>,
 }
 
@@ -148,27 +148,27 @@ pub async fn claim(
     };
     super::api_keys::release_attempt(&s, "pairing", &p.subject);
     let single = kind == "single";
-    // An empty tag list says nothing, and Studio sends one for every pairing that is not a single screen.
-    if !single && (input.playlist_id.is_some() || input.tag_ids.as_ref().is_some_and(|t| !t.is_empty())) {
-        return Err(ApiError::bad_request("tag_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));
+    // An empty content group list says nothing, and Studio sends one for every pairing that is not a single screen.
+    if !single && (input.playlist_id.is_some() || input.content_group_ids.as_ref().is_some_and(|t| !t.is_empty())) {
+        return Err(ApiError::bad_request("content_group_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));
     }
-    let tags = reach::check_tags(&s, input.tag_ids.as_deref().unwrap_or_default()).await?;
+    let content_groups = reach::check_content_groups(&s, input.content_group_ids.as_deref().unwrap_or_default()).await?;
     let w = World::load(&s).await?;
     if single && !p.server_admin {
-        // An editor's new screen must land in their reach, with only tags their teams hold.
+        // An editor's new screen must land in their reach, with only content groups their teams hold.
         let held = |t: &String| p.memberships.iter().any(|m| m.role >= Role::Editor && w.team_holds(&m.team_id, t));
-        if let Some(t) = tags.iter().find(|t| !held(t)) {
-            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by a team you edit")).because("tag_not_editable").with("tag", t));
+        if let Some(t) = content_groups.iter().find(|t| !held(t)) {
+            return Err(ApiError::unprocessable("invalid_content_group", format!("content group {t} is not held by a team you edit")).because("content_group_not_editable").with("content_group", t));
         }
         let reached = p.memberships.iter().any(|m| {
-            m.role >= Role::Editor && w.teams.get(&m.team_id).is_some_and(|team| tags.iter().any(|t| team.tags.contains(t)) || (team.all && !tags.is_empty()))
+            m.role >= Role::Editor && w.teams.get(&m.team_id).is_some_and(|team| content_groups.iter().any(|t| team.content_groups.contains(t)) || (team.all && !content_groups.is_empty()))
         });
         if !reached {
-            return Err(ApiError::unprocessable("tag_required", "give the screen at least one tag a team you edit holds"));
+            return Err(ApiError::unprocessable("content_group_required", "give the screen at least one content group a team you edit holds"));
         }
     }
     if let Some(pid) = &input.playlist_id {
-        let shares = w.playlist_tags.get(pid).is_some_and(|pt| tags.iter().any(|t| pt.contains(t)));
+        let shares = w.playlist_content_groups.get(pid).is_some_and(|pt| content_groups.iter().any(|t| pt.contains(t)));
         if !p.edits_playlist(&w, pid) || !shares {
             return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists available on this screen").because("not_on_screen"));
         }
@@ -210,8 +210,8 @@ pub async fn claim(
             .bind(&created)
             .execute(&mut *tx)
             .await?;
-        for t in &tags {
-            sqlx::query("INSERT INTO screen_tags (screen_id, tag_id) VALUES (?, ?)").bind(sid).bind(t).execute(&mut *tx).await?;
+        for t in &content_groups {
+            sqlx::query("INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)").bind(sid).bind(t).execute(&mut *tx).await?;
         }
         sqlx::query(
             "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?, 'main', 'program', ?, 'pairing', ?)",
@@ -238,7 +238,7 @@ pub async fn claim(
         Some(sid) => {
             let w = World::load(&s).await?;
             notices::log(&s, &sid, "created", &Actor::of(&p, &w, &sid), serde_json::json!({ "name": input.name.trim(), "node_id": node_id })).await;
-            notices::sync_untagged(&s, &sid).await?;
+            notices::sync_ungrouped(&s, &sid).await?;
             let row = super::screens::fetch_row(&s, &sid).await?;
             serde_json::to_value(super::screens::to_screen(&s, row).await?)?
         }

@@ -35,7 +35,7 @@ pub struct Summary {
     team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folder_id: Option<String>,
-    tag_ids: Vec<String>,
+    content_group_ids: Vec<String>,
     name: String,
     version: i64,
     item_count: i64,
@@ -67,9 +67,9 @@ pub async fn list(
     ))
 }
 
-async fn tag_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
+async fn content_group_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT tag_id FROM playlist_tags WHERE playlist_id = ? ORDER BY tag_id").bind(playlist).fetch_all(&s.db).await?;
+        sqlx::query_as("SELECT content_group_id FROM playlist_content_groups WHERE playlist_id = ? ORDER BY content_group_id").bind(playlist).fetch_all(&s.db).await?;
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
 
@@ -86,7 +86,7 @@ pub async fn summaries(s: &AppState, team_id: Option<&str>) -> ApiResult<Vec<Sum
                 COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
                           WHERE pm.playlist_id = p.id), 0),
                 p.updated_at,
-                (SELECT json_group_array(tag_id) FROM (SELECT tag_id FROM playlist_tags WHERE playlist_id = p.id ORDER BY tag_id))
+                (SELECT json_group_array(content_group_id) FROM (SELECT content_group_id FROM playlist_content_groups WHERE playlist_id = p.id ORDER BY content_group_id))
          FROM playlists p WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM playlist_teams pt WHERE pt.playlist_id = p.id AND pt.team_id = ?1))
          ORDER BY p.name",
     )
@@ -95,11 +95,11 @@ pub async fn summaries(s: &AppState, team_id: Option<&str>) -> ApiResult<Vec<Sum
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, teams, folder_id, name, version, item_count, total_bytes, updated_at, tags)| Summary {
+        .map(|(id, teams, folder_id, name, version, item_count, total_bytes, updated_at, content_groups)| Summary {
             id,
             team_ids: serde_json::from_str(&teams).unwrap_or_default(),
             folder_id,
-            tag_ids: tags.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+            content_group_ids: content_groups.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
             name,
             version,
             item_count,
@@ -116,9 +116,9 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
             .fetch_optional(&s.db)
             .await?;
     let row = row.ok_or_else(ApiError::not_found)?;
-    let tags = tag_ids(s, id).await?;
+    let content_groups = content_group_ids(s, id).await?;
     let teams = team_ids(s, id).await?;
-    Ok(row.into_playlist(tags, teams)?)
+    Ok(row.into_playlist(content_groups, teams)?)
 }
 
 pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Playlist>> {
@@ -162,30 +162,30 @@ pub async fn patch(
 }
 
 #[derive(Deserialize)]
-pub struct TagIds {
-    tag_ids: Vec<String>,
+pub struct ContentGroupIds {
+    content_group_ids: Vec<String>,
 }
 
-pub async fn put_tags(
+pub async fn put_content_groups(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<TagIds>,
+    ApiJson(input): ApiJson<ContentGroupIds>,
 ) -> ApiResult<Json<Value>> {
     let current = fetch(&s, &id).await?;
     p.require_edit_any(&current.team_ids)?;
-    let tags = reach::check_tags(&s, &input.tag_ids).await?;
+    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
     let w = World::load(&s).await?;
     if !p.server_admin {
-        if let Some(t) = tags.iter().find(|t| !current.team_ids.iter().any(|team| w.team_holds(team, t))) {
-            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by any of the playlist's teams")).because("tag_not_held").with("tag", t));
+        if let Some(t) = content_groups.iter().find(|t| !current.team_ids.iter().any(|team| w.team_holds(team, t))) {
+            return Err(ApiError::unprocessable("invalid_content_group", format!("content group {t} is not held by any of the playlist's teams")).because("content_group_not_held").with("content_group", t));
         }
     }
     let before = w.playlist_screens(&id);
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM playlist_tags WHERE playlist_id = ?").bind(&id).execute(&mut *tx).await?;
-    for t in &tags {
-        sqlx::query("INSERT INTO playlist_tags (playlist_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM playlist_content_groups WHERE playlist_id = ?").bind(&id).execute(&mut *tx).await?;
+    for t in &content_groups {
+        sqlx::query("INSERT INTO playlist_content_groups (playlist_id, content_group_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
@@ -381,11 +381,11 @@ pub async fn create(
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
-    let tags = reach::check_tags(&s, &input.tag_ids).await?;
+    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
     let w = World::load(&s).await?;
     if !p.server_admin {
-        if let Some(t) = tags.iter().find(|t| !teams.iter().any(|team| w.team_holds(team, t))) {
-            return Err(ApiError::unprocessable("invalid_tag", format!("tag {t} is not held by any of the playlist's teams")).because("tag_not_held").with("tag", t));
+        if let Some(t) = content_groups.iter().find(|t| !teams.iter().any(|team| w.team_holds(team, t))) {
+            return Err(ApiError::unprocessable("invalid_content_group", format!("content group {t} is not held by any of the playlist's teams")).because("content_group_not_held").with("content_group", t));
         }
     }
     let defaults = input.defaults.take().unwrap_or_default();
@@ -412,8 +412,8 @@ pub async fn create(
     for team in &teams {
         sqlx::query("INSERT INTO playlist_teams (playlist_id, team_id) VALUES (?, ?)").bind(&id).bind(team).execute(&mut *tx).await?;
     }
-    for tag in &tags {
-        sqlx::query("INSERT INTO playlist_tags (playlist_id, tag_id) VALUES (?, ?)").bind(&id).bind(tag).execute(&mut *tx).await?;
+    for content_group in &content_groups {
+        sqlx::query("INSERT INTO playlist_content_groups (playlist_id, content_group_id) VALUES (?, ?)").bind(&id).bind(content_group).execute(&mut *tx).await?;
     }
     for m in referenced_media(&input.items, &input.beds) {
         sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
