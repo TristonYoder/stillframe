@@ -3529,3 +3529,16 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
     let r = app.send("POST", "/v1/api-keys", Some(&o.le), &[("content-type", "application/json")], Body::from(r#"{"name":"d","role":"viewer","role":"editor"}"#), true).await;
     assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("duplicate_field")), "{:?}", r.body);
 }
+
+#[tokio::test]
+async fn a_node_pairing_accepts_an_empty_tag_list_but_not_tags() {
+    let o = org().await;
+    let app = &o.app;
+    let body = || Body::from(r#"{"kind":"node"}"#);
+    let s = app.send("POST", "/v1/pairing", None, &[("content-type", "application/json")], body(), true).await.json();
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "tag_ids": [] }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "Studio sends an empty list for a node: {:?}", r.body);
+    let s = app.send("POST", "/v1/pairing", None, &[("content-type", "application/json")], body(), true).await.json();
+    let r = app.call("POST", "/v1/pairing/claim", Some(json!({ "code": s["code"], "name": "iPad", "tag_ids": [o.front] }))).await;
+    assert_eq!((r.status, r.json()["reason"].as_str()), (StatusCode::BAD_REQUEST, Some("single_screen_only")), "{:?}", r.body);
+}

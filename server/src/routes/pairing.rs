@@ -148,7 +148,8 @@ pub async fn claim(
     };
     super::api_keys::release_attempt(&s, "pairing", &p.subject);
     let single = kind == "single";
-    if !single && (input.playlist_id.is_some() || input.tag_ids.is_some()) {
+    // An empty tag list says nothing, and Studio sends one for every pairing that is not a single screen.
+    if !single && (input.playlist_id.is_some() || input.tag_ids.as_ref().is_some_and(|t| !t.is_empty())) {
         return Err(ApiError::bad_request("tag_ids and playlist_id only apply to single-screen pairings").because("single_screen_only"));
     }
     let tags = reach::check_tags(&s, input.tag_ids.as_deref().unwrap_or_default()).await?;
