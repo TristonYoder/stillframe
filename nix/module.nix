@@ -232,6 +232,8 @@ in
         RestartSec = 5;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
+        # ProtectSystem makes the rest of the filesystem read-only: a replica on a local path needs it listed.
+        ReadWritePaths = map (r: r.path) (lib.filter (r: (r.type or "") == "file" && r ? path) ls.replicas);
         ProtectHome = true;
         PrivateTmp = true;
         PrivateDevices = true;
