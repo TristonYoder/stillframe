@@ -75,8 +75,8 @@ of 20, people and keys 40 per second with a burst of 200) and new sockets answer
 `retry_after_secs`; the heavy reads (library usage, schedule preview and timeline) share four slots and answer
 `503 busy` when none frees up in three seconds. Request bodies are scanned before they are used: long strings are
 `400 field_too_long`, long lists `400 too_many_items`, deep or huge JSON `400 too_complex`. Each kind of object has a
-ceiling (for example 5,000 screens, 1,000 nodes, 200,000 media) and creating past it is `422 quota_exceeded`. An hourly
-sweep trims old screen events, resolved notices, long-expired keys and the audit log. Granting a media folder to
+ceiling (for example 5,000 screens, 1,000 nodes, 200,000 media) and creating past it is `422 quota_exceeded`. A sweep
+every ten minutes trims old screen events, resolved notices, long-expired keys and the audit log in bounded batches. Granting a media folder to
 another team is open to anyone who can edit the folder, by design.
 
 ## Health, metrics and backups

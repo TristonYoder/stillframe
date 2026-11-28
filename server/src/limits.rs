@@ -321,34 +321,77 @@ const NOTICE_DAYS: i64 = 30;
 const NOTICES_PER_PERSON: i64 = 200;
 const EXPIRED_KEY_DAYS: i64 = 30;
 
+/// Rows removed per statement: small enough that a sweep never holds SQLite's write lock for a long time.
+const SWEEP_BATCH: i64 = 2000;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
 fn days_ago(d: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::days(d)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Runs one bounded delete until fewer than a batch's worth of rows are left, yielding between batches so writers
+/// can get the lock. The query is rebuilt each time because `execute` consumes its arguments.
+pub(crate) async fn delete_batches<'q>(
+    db: &sqlx::SqlitePool,
+    mut query: impl FnMut(i64) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+) -> Result<u64, sqlx::Error> {
+    let mut deleted = 0;
+    loop {
+        let n = query(SWEEP_BATCH).execute(db).await?.rows_affected();
+        deleted += n;
+        if n < SWEEP_BATCH as u64 {
+            return Ok(deleted);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Retention for every table that only grows: activity events, notices, expired keys, the audit log.
 pub async fn sweep(s: &AppState) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM screen_events WHERE created_at < ?").bind(days_ago(EVENT_DAYS)).execute(&s.db).await?;
-    sqlx::query(
-        "DELETE FROM screen_events WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY screen_id ORDER BY created_at DESC, rowid DESC) AS rn FROM screen_events) WHERE rn > ?)",
-    )
-    .bind(EVENTS_PER_SCREEN)
-    .execute(&s.db)
+    let cutoff = days_ago(EVENT_DAYS);
+    delete_batches(&s.db, |limit| {
+        sqlx::query("DELETE FROM screen_events WHERE rowid IN (SELECT rowid FROM screen_events WHERE created_at < ? LIMIT ?)")
+            .bind(cutoff.clone())
+            .bind(limit)
+    })
     .await?;
-    sqlx::query("DELETE FROM notices WHERE (resolved_at IS NOT NULL OR dismissed_at IS NOT NULL) AND created_at < ?").bind(days_ago(NOTICE_DAYS)).execute(&s.db).await?;
-    sqlx::query(
-        "DELETE FROM notices WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY COALESCE(user_sub, '*') ORDER BY created_at DESC, rowid DESC) AS rn FROM notices) WHERE rn > ?)",
-    )
-    .bind(NOTICES_PER_PERSON)
-    .execute(&s.db)
+    delete_batches(&s.db, |limit| {
+        sqlx::query(
+            "DELETE FROM screen_events WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY screen_id ORDER BY created_at DESC, rowid DESC) AS rn FROM screen_events) WHERE rn > ? LIMIT ?)",
+        )
+        .bind(EVENTS_PER_SCREEN)
+        .bind(limit)
+    })
     .await?;
-    sqlx::query("DELETE FROM api_keys WHERE expires_at IS NOT NULL AND expires_at < ?").bind(days_ago(EXPIRED_KEY_DAYS)).execute(&s.db).await?;
+    let cutoff = days_ago(NOTICE_DAYS);
+    delete_batches(&s.db, |limit| {
+        sqlx::query("DELETE FROM notices WHERE rowid IN (SELECT rowid FROM notices WHERE (resolved_at IS NOT NULL OR dismissed_at IS NOT NULL) AND created_at < ? LIMIT ?)")
+            .bind(cutoff.clone())
+            .bind(limit)
+    })
+    .await?;
+    delete_batches(&s.db, |limit| {
+        sqlx::query(
+            "DELETE FROM notices WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY COALESCE(user_sub, '*') ORDER BY created_at DESC, rowid DESC) AS rn FROM notices) WHERE rn > ? LIMIT ?)",
+        )
+        .bind(NOTICES_PER_PERSON)
+        .bind(limit)
+    })
+    .await?;
+    let cutoff = days_ago(EXPIRED_KEY_DAYS);
+    delete_batches(&s.db, |limit| {
+        sqlx::query("DELETE FROM api_keys WHERE rowid IN (SELECT rowid FROM api_keys WHERE expires_at IS NOT NULL AND expires_at < ? LIMIT ?)")
+            .bind(cutoff.clone())
+            .bind(limit)
+    })
+    .await?;
     crate::audit::prune(s).await
 }
 
-/// Runs `sweep` an hour after start and hourly after that.
+/// Runs `sweep` ten minutes after start and every ten minutes after that.
 pub async fn run(s: AppState) {
     loop {
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        tokio::time::sleep(SWEEP_INTERVAL).await;
         if let Err(e) = sweep(&s).await {
             tracing::warn!("retention sweep failed: {e}");
         }
@@ -363,6 +406,32 @@ pub fn _now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn deletion_is_batched_and_stops_on_a_short_batch() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)").execute(&db).await.unwrap();
+        for _ in 0..4500 {
+            sqlx::query("INSERT INTO t DEFAULT VALUES").execute(&db).await.unwrap();
+        }
+        let calls = AtomicUsize::new(0);
+        let deleted = delete_batches(&db, |limit| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            sqlx::query("DELETE FROM t WHERE rowid IN (SELECT rowid FROM t LIMIT ?)").bind(limit)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "2000 + 2000 + 500, then stop");
+        assert_eq!(deleted, 4500);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&db).await.unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn sweep_interval_is_ten_minutes() {
+        assert_eq!(SWEEP_INTERVAL, Duration::from_secs(600));
+    }
 
     #[test]
     fn bodies_are_checked_without_a_tree_and_repeated_keys_are_refused() {

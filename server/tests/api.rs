@@ -2900,7 +2900,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 15", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 16", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2991,6 +2991,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
 
     // A database one version behind is migrated, after a snapshot of the old one.
     for undo in [
+        "DROP INDEX screen_events_screen_created",
         "ALTER TABLE nodes DROP COLUMN created_by",
         "DROP INDEX team_content_groups_group",
         "DROP INDEX playlist_content_groups_group",
@@ -3024,10 +3025,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v15-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v16-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 15);
+    assert_eq!(v, 16);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
@@ -3709,4 +3710,137 @@ async fn pairing_claims_are_capped_per_person() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM nodes WHERE created_by IS NOT NULL").fetch_one(&app.state.db).await.unwrap();
     assert_eq!(n, 3, "the refused claim made no node");
+}
+
+#[tokio::test]
+async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
+    let app = App::new().await;
+    let db = &app.state.db;
+    let base = chrono::Utc::now();
+    let stamp = |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = stamp(base);
+    let long_ago = stamp(base - chrono::Duration::days(91));
+    for (id, name) in [("s", "S"), ("t", "T")] {
+        sqlx::query("INSERT INTO screens (id, name, created_at) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(name)
+            .bind(&now)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    // 3000 recent events on one screen: 2500 must go, in more than one batch. Ten are past the 90-day cutoff and
+    // three on another screen show the cap is per screen.
+    for i in 0..3000 {
+        sqlx::query("INSERT INTO screen_events (id, screen_id, kind, created_at) VALUES (?, 's', 'test', ?)")
+            .bind(format!("ev-{i:04}"))
+            .bind(stamp(base + chrono::Duration::milliseconds(i)))
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    for i in 0..10 {
+        sqlx::query("INSERT INTO screen_events (id, screen_id, kind, created_at) VALUES (?, 's', 'test', ?)")
+            .bind(format!("old-{i}"))
+            .bind(&long_ago)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    for i in 0..3 {
+        sqlx::query("INSERT INTO screen_events (id, screen_id, kind, created_at) VALUES (?, 't', 'test', ?)")
+            .bind(format!("other-{i}"))
+            .bind(&now)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    // Resolved notices older than 30 days go; open ones and recent resolutions stay.
+    for (id, at, resolved, dismissed) in [
+        ("note-old-resolved", long_ago.clone(), Some(now.clone()), None),
+        ("note-old-dismissed", long_ago.clone(), None, Some(now.clone())),
+        ("note-old-open", long_ago, None, None),
+        ("note-new-resolved", now.clone(), Some(now.clone()), None),
+    ] {
+        sqlx::query("INSERT INTO notices (id, kind, created_at, resolved_at, dismissed_at) VALUES (?, 'test', ?, ?, ?)")
+            .bind(id)
+            .bind(at)
+            .bind(resolved)
+            .bind(dismissed)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    for (id, at) in [("key-old", stamp(base - chrono::Duration::days(31))), ("key-new", stamp(base + chrono::Duration::days(1)))] {
+        sqlx::query("INSERT INTO api_keys (id, name, token_hash, role, created_by, created_at, expires_at) VALUES (?, 'k', ?, 'viewer', 'admin', ?, ?)")
+            .bind(id)
+            .bind(format!("hash-{id}"))
+            .bind(&now)
+            .bind(at)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO api_keys (id, name, token_hash, role, created_by, created_at) VALUES ('key-never', 'k', 'hash-key-never', 'viewer', 'admin', ?)")
+        .bind(&now)
+        .execute(db)
+        .await
+        .unwrap();
+    for i in 0..5 {
+        let at = if i < 3 { stamp(base - chrono::Duration::days(401)) } else { now.clone() };
+        sqlx::query("INSERT INTO audit_log (id, at, action, detail) VALUES (?, ?, 'test', '{}')")
+            .bind(format!("audit-{i}"))
+            .bind(at)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    // A writer racing the sweep gets through while the batches are split by yields.
+    let writer_db = db.clone();
+    let writer_at = stamp(base + chrono::Duration::hours(1));
+    let writer = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        sqlx::query("INSERT INTO screen_events (id, screen_id, kind, created_at) VALUES ('writer', 't', 'test', ?)")
+            .bind(writer_at)
+            .execute(&writer_db)
+            .await
+            .unwrap();
+    });
+    screen_server::limits::sweep(&app.state).await.unwrap();
+    writer.await.unwrap();
+
+    let kept: Vec<String> = sqlx::query_as::<_, (String,)>("SELECT id FROM screen_events WHERE screen_id = 's' ORDER BY id")
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+    let expected: Vec<String> = (2500..3000).map(|i| format!("ev-{i:04}")).collect();
+    assert_eq!(kept, expected, "the newest 500 per screen survive, and nothing older");
+    let (other,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screen_events WHERE screen_id = 't'").fetch_one(db).await.unwrap();
+    assert_eq!(other, 4, "the other screen keeps its rows plus the concurrent write");
+    let (writer,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screen_events WHERE id = 'writer'").fetch_one(db).await.unwrap();
+    assert_eq!(writer, 1);
+    let notices: Vec<String> = sqlx::query_as::<_, (String,)>("SELECT id FROM notices ORDER BY id")
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+    assert_eq!(notices, ["note-new-resolved", "note-old-open"]);
+    let keys: Vec<String> = sqlx::query_as::<_, (String,)>("SELECT id FROM api_keys ORDER BY id")
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+    assert_eq!(keys, ["key-never", "key-new"]);
+    let (audit,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE id LIKE 'audit-%'").fetch_one(db).await.unwrap();
+    assert_eq!(audit, 2);
+    let indexes: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_index_list('screen_events')").fetch_all(db).await.unwrap();
+    assert!(indexes.iter().any(|name| name == "screen_events_screen_created"), "{indexes:?}");
 }
