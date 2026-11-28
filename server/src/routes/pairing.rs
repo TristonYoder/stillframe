@@ -134,6 +134,7 @@ pub async fn claim(
     }
     crate::limits::quota(&s, "SELECT COUNT(*) FROM nodes", crate::limits::MAX_NODES, "devices").await?;
     crate::limits::quota(&s, "SELECT COUNT(*) FROM screens", crate::limits::MAX_SCREENS, "screens").await?;
+    crate::limits::quota_for_person(&s, &p, "SELECT COUNT(*) FROM nodes WHERE created_by = ?", s.cfg.max_nodes_per_person, "devices").await?;
     // Wrong codes are counted per person, like key claims (but kept apart from them).
     super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
     let code = input.code.trim().to_uppercase();
@@ -199,7 +200,7 @@ pub async fn claim(
         }])?,
         None => "[]".into(),
     };
-    sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&node_id)
         .bind(input.name.trim())
         // No token exists yet: it is made when the device collects it, so none is ever stored. This value is not a hash of anything.
@@ -208,6 +209,7 @@ pub async fn claim(
         .bind(single)
         .bind(&mode)
         .bind(&created)
+        .bind(&p.subject)
         .execute(&mut *tx)
         .await?;
     if let Some(sid) = &screen_id {

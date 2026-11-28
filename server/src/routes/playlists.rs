@@ -366,6 +366,9 @@ pub async fn create(
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
     let teams = check_teams(&s, &p, &input.team_ids, false, None).await?;
     crate::limits::quota(&s, "SELECT COUNT(*) FROM playlists", crate::limits::MAX_PLAYLISTS, "playlists").await?;
+    for team in &teams {
+        crate::limits::quota_for_team(&s, &p, "SELECT COUNT(*) FROM playlist_teams WHERE team_id = ?", team, s.cfg.max_playlists_per_team, "playlists").await?;
+    }
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }

@@ -232,6 +232,7 @@ pub async fn create(
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
     s.require_team(&p, &input.team_id, Role::Editor).await?;
     crate::limits::quota(&s, "SELECT COUNT(*) FROM schedule_entries", crate::limits::MAX_SCHEDULE_ENTRIES, "schedule entries").await?;
+    crate::limits::quota_for_team(&s, &p, "SELECT COUNT(*) FROM schedule_entries WHERE team_id = ?", &input.team_id, s.cfg.max_schedule_entries_per_team, "schedule entries").await?;
     let w = World::load(&s).await?;
     validate(&s, &w, &mut input).await?;
     let id = new_id();

@@ -800,7 +800,8 @@ paths:
         Editor role in a team that reaches the folder. Finishes an upload started with
         `createMediaUpload`: the server checks the bytes are in place (422 `blob_missing`, or
         `hash_mismatch` for S3) and records the file at `<folder path>/<name>`. 409 `name_taken` if the
-        folder already has a file with that name (ignoring case).
+        folder already has a file with that name (ignoring case). 422 `quota_exceeded` when the person
+        has reached their own media cap, or the server-wide one is full.
       requestBody:
         required: true
         content:
@@ -1044,7 +1045,10 @@ paths:
     post:
       operationId: createPlaylist
       tags: [playlists]
-      description: Editor of the team. Every file must be in a folder the team reaches (422 `invalid_playlist`).
+      description: |
+        Editor of the team. Every file must be in a folder the team reaches (422 `invalid_playlist`).
+        422 `quota_exceeded` when the team or the server has reached its playlist cap; server admins
+        are subject only to the server-wide cap.
       requestBody:
         required: true
         content:
@@ -1204,7 +1208,10 @@ paths:
     post:
       operationId: createPlaylistFolder
       tags: [playlists]
-      description: Editor of the team. `parent_id` must be a folder of the same team (422 `invalid_folder`).
+      description: |
+        Editor of the team. `parent_id` must be a folder of the same team (422 `invalid_folder`).
+        422 `quota_exceeded` when the team or the server has reached its playlist folder cap; server
+        admins are subject only to the server-wide cap.
       requestBody:
         required: true
         content:
@@ -1660,7 +1667,8 @@ paths:
         reaches and `content_group_ids` content groups the team holds (422 `invalid_schedule`). A one-off entry that would
         play at the same time as another enabled one-off entry (of any team) on some screen is refused
         with 409 `schedule_conflict`, listing the clashes in `Error.conflicts`. Affected devices get
-        `manifest_changed`; user sockets get `schedule_changed`.
+        `manifest_changed`; user sockets get `schedule_changed`. 422 `quota_exceeded` when the team or
+        the server has reached its schedule entry cap; server admins are subject only to the server-wide cap.
       requestBody:
         required: true
         content:
@@ -2216,7 +2224,8 @@ paths:
         so it lands in their reach (422 `content_group_required` / `invalid_content_group`); an admin may leave it ungrouped.
         `playlist_id` sets the fallback and follows `updateScreen`'s rule. For a `node` pairing it returns
         the Node (no screens yet; the node creates ungrouped screens with `createDeviceScreen`);
-        `content_group_ids` and `playlist_id` are 400 there.
+        `content_group_ids` and `playlist_id` are 400 there. 422 `quota_exceeded` when this person has
+        reached their own device cap, or a server-wide node or screen cap is full.
       requestBody:
         required: true
         content:
@@ -2233,6 +2242,7 @@ paths:
                   - $ref: '#/components/schemas/Node'
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/pairing/{pairingId}:
     parameters:
@@ -2729,7 +2739,7 @@ components:
             - `output_has_screen`
             - `pairing_not_found`
             - `path_not_allowed`: `path_not_absolute`, `path_outside_roots`
-            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`)
+            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per team (server admins are exempt), or per person (media files and pairing claims)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
             - `playlist_needs_team`: `team_required`
             - `playlist_needs_your_team`: `your_team_required`

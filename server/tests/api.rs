@@ -1145,6 +1145,14 @@ async fn code(r: Resp, status: StatusCode) -> String {
     r.json()["code"].as_str().unwrap_or_default().to_string()
 }
 
+fn assert_quota(r: &Resp, what: &str, max: i64) {
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    let v = r.json();
+    assert_eq!(v["code"].as_str(), Some("quota_exceeded"), "{:?}", r.body);
+    assert_eq!(v["params"]["what"].as_str(), Some(what), "{:?}", r.body);
+    assert_eq!(v["params"]["max"].as_i64(), Some(max), "{:?}", r.body);
+}
+
 async fn version(app: &App, token: &str) -> i64 {
     app.call_as(token, "GET", "/v1/device/assignments", None).await.json()["version"].as_i64().unwrap()
 }
@@ -1574,10 +1582,15 @@ struct Org {
 }
 
 async fn org() -> Org {
+    org_with(|_| {}).await
+}
+
+async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
     let idp = Idp::start().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::defaults(dir.path().to_path_buf());
     cfg.bonjour = false;
+    tweak(&mut cfg);
     cfg.oidc_issuer = Some(idp.issuer.clone());
     cfg.oidc_client_id = Some(TEST_CLIENT_ID.into());
     cfg.oidc_admin_groups = vec!["admins".into()];
@@ -2887,7 +2900,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 14", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 15", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2978,6 +2991,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
 
     // A database one version behind is migrated, after a snapshot of the old one.
     for undo in [
+        "ALTER TABLE nodes DROP COLUMN created_by",
         "DROP INDEX team_content_groups_group",
         "DROP INDEX playlist_content_groups_group",
         "DROP INDEX screen_content_groups_group",
@@ -3010,10 +3024,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v14-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v15-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 14);
+    assert_eq!(v, 15);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();
@@ -3603,4 +3617,96 @@ async fn a_playlist_belongs_to_teams_and_any_of_their_editors_can_change_it() {
     let r = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{id_}/teams"), Some(json!({ "team_ids": [o.lobby] }))).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(app.call_as(&o.ke, "GET", &format!("/v1/playlists/{id_}"), None).await.status, StatusCode::NOT_FOUND, "Kitchen was removed");
+}
+
+#[tokio::test]
+async fn team_quotas_are_per_team_and_admins_keep_the_global_backstop() {
+    let o = org_with(|c| {
+        c.max_playlists_per_team = 1;
+        c.max_playlist_folders_per_team = 1;
+        c.max_schedule_entries_per_team = 1;
+    })
+    .await;
+    let app = &o.app;
+
+    let _lobby = playlist_as(app, &o.le, &o.lobby, "Lobby one").await;
+    assert_quota(
+        &app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby], "name": "Lobby two", "items": [] }))).await,
+        "playlists",
+        1,
+    );
+    let _kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen one").await;
+    // A server admin is not held to the team cap, only the global one.
+    let r = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby], "name": "Admin one", "items": [] }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    // A playlist counts for every team it is on, not only its home team.
+    let r = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [o.lobby, o.kitchen], "name": "Shared", "items": [] }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_quota(
+        &app.call_as(&o.ke, "POST", "/v1/playlists", Some(json!({ "team_ids": [o.kitchen], "name": "Kitchen two", "items": [] }))).await,
+        "playlists",
+        1,
+    );
+
+    let folder = |team: &str, name: &str| json!({ "team_id": team, "name": name });
+    let r = app.call_as(&o.le, "POST", "/v1/playlist-folders", Some(folder(&o.lobby, "Lobby folder"))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_quota(
+        &app.call_as(&o.le, "POST", "/v1/playlist-folders", Some(folder(&o.lobby, "Lobby folder two"))).await,
+        "playlist folders",
+        1,
+    );
+    let r = app.call_as(&o.ke, "POST", "/v1/playlist-folders", Some(folder(&o.kitchen, "Kitchen folder"))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app.call("POST", "/v1/playlist-folders", Some(folder(&o.lobby, "Admin folder"))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+
+    let weekly = |team: &str| json!({ "team_id": team, "kind": "weekly", "days": [1], "start_time": "10:00", "end_time": "11:00" });
+    let r = app.call_as(&o.le, "POST", "/v1/schedule", Some(weekly(&o.lobby))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_quota(&app.call_as(&o.le, "POST", "/v1/schedule", Some(weekly(&o.lobby))).await, "schedule entries", 1);
+    let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(weekly(&o.kitchen))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app.call("POST", "/v1/schedule", Some(weekly(&o.lobby))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn media_quota_is_per_person() {
+    let o = org_with(|c| c.max_media_per_person = 1).await;
+    let app = &o.app;
+    let lobby_folder = app.folder(&o.lobby).await;
+    let kitchen_folder = app.folder(&o.kitchen).await;
+    let r = file_as(app, &o.le, &lobby_folder, "lobby.png", b"lobby").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_quota(&file_as(app, &o.le, &lobby_folder, "lobby2.png", b"lobby2").await, "media files", 1);
+    let r = file_as(app, &o.ke, &kitchen_folder, "kitchen.png", b"kitchen").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+}
+
+async fn claim_single_as(app: &App, token: &str, name: &str, content_group: &str) -> Resp {
+    let start = app.send("POST", "/v1/pairing", None, &[], Body::empty(), false).await.json();
+    app.call_as(
+        token,
+        "POST",
+        "/v1/pairing/claim",
+        Some(json!({ "code": start["code"], "name": name, "content_group_ids": [content_group] })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pairing_claims_are_capped_per_person() {
+    let o = org_with(|c| c.max_nodes_per_person = 1).await;
+    let app = &o.app;
+    let r = claim_single_as(app, &app.token, "Admin screen", &o.front).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_quota(&claim_single_as(app, &app.token, "Admin screen two", &o.front).await, "devices", 1);
+    // Other people can still pair, and each claimed node records its claimer.
+    let r = claim_single_as(app, &o.le, "Lobby screen", &o.front).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = claim_single_as(app, &o.ke, "Kitchen screen", &o.back).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM nodes WHERE created_by IS NOT NULL").fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(n, 3, "the refused claim made no node");
 }

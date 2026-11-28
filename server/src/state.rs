@@ -262,6 +262,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_limits_and_index.sql"),
     include_str!("../migrations/0013_access_model.sql"),
     include_str!("../migrations/0014_content_groups.sql"),
+    include_str!("../migrations/0015_node_creator.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

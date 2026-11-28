@@ -29,6 +29,13 @@ pub struct Config {
     pub library_roots: Vec<PathBuf>,
     /// Largest single upload (`<SLUG>_MAX_UPLOAD_BYTES`). Stops a chunked body without Content-Length filling the disk.
     pub max_upload_bytes: u64,
+    /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-team and
+    /// per-person caps without filling thousands of rows.
+    pub max_playlists_per_team: i64,
+    pub max_playlist_folders_per_team: i64,
+    pub max_schedule_entries_per_team: i64,
+    pub max_media_per_person: i64,
+    pub max_nodes_per_person: i64,
     /// Free space an upload must leave on the data volume (`<SLUG>_MIN_FREE_BYTES`).
     pub min_free_bytes: i64,
     /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
@@ -59,6 +66,11 @@ impl Config {
             library_roots: vec![],
             public_url: None,
             max_upload_bytes: 64 * 1024 * 1024 * 1024,
+            max_playlists_per_team: crate::limits::MAX_PLAYLISTS_PER_TEAM,
+            max_playlist_folders_per_team: crate::limits::MAX_PLAYLIST_FOLDERS_PER_TEAM,
+            max_schedule_entries_per_team: crate::limits::MAX_SCHEDULE_ENTRIES_PER_TEAM,
+            max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
+            max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
             min_free_bytes: 512 * 1024 * 1024,
             listen_mode: 0o666,
             trust_forwarded_for: false,

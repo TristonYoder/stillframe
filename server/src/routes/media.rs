@@ -382,6 +382,7 @@ pub async fn create(
 ) -> ApiResult<(StatusCode, Json<Media>)> {
     check_sha(&input.sha256)?;
     crate::limits::quota(&s, "SELECT COUNT(*) FROM media", crate::limits::MAX_MEDIA, "media files").await?;
+    crate::limits::quota_for_person(&s, &p, "SELECT COUNT(*) FROM media WHERE created_by = ?", s.cfg.max_media_per_person, "media files").await?;
     if input.mime.trim().is_empty() {
         return Err(ApiError::bad_request("mime is required").because("mime_required"));
     }
@@ -439,7 +440,8 @@ pub async fn create(
     .bind(input.source_sha256.as_ref().unwrap_or(&input.sha256))
     .bind(&input.thumbnail_sha256)
     .bind(size)
-    .bind(&p.subject)
+    // An API key's media belongs to its person, so all of their keys share one cap.
+    .bind(p.owner.as_deref().unwrap_or(&p.subject))
     .bind(now())
     .execute(&s.db)
     .await;
