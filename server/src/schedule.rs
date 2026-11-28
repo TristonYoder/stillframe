@@ -386,9 +386,9 @@ pub fn screen_segments(
     to: DateTime<Utc>,
 ) -> Vec<Segment> {
     let applying: Vec<(&Entry, Match)> = entries.iter().filter_map(|e| w.applies(e, &row.id).map(|m| (e, m))).collect();
-    let fallback = row.fallback_playlist_id.as_deref().filter(|p| w.available(p, &row.id));
+    let fallback = row.fallback_playlist_id.as_deref().filter(|p| crate::access::playlist_available(w, p, &row.id));
     let ovr = if with_override { screen_override(row) } else { None }
-        .filter(|o| o.playlist_id.as_deref().is_none_or(|p| w.available(p, &row.id)));
+        .filter(|o| o.playlist_id.as_deref().is_none_or(|p| crate::access::playlist_available(w, p, &row.id)));
     resolve(&applying, fallback, ovr.as_ref(), &screen_tz(row, org), from, to)
 }
 
@@ -798,9 +798,9 @@ mod tests {
     #[test]
     fn availability_needs_a_shared_content_group() {
         let w = world();
-        assert!(w.available("p_front", "s_front"));
-        assert!(!w.available("p_front", "s_back"));
-        assert!(!w.available("p_ungrouped", "s_front"));
+        assert!(crate::access::playlist_available(&w, "p_front", "s_front"));
+        assert!(!crate::access::playlist_available(&w, "p_front", "s_back"));
+        assert!(!crate::access::playlist_available(&w, "p_ungrouped", "s_front"));
         assert_eq!(w.available_on("s_front"), vec!["p_front".to_string()]);
     }
 

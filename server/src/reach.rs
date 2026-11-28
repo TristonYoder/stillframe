@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    auth::{Principal, Role},
+    auth::Principal,
     error::{ApiError, ApiResult},
     schedule::Entry,
     state::AppState,
@@ -97,22 +97,24 @@ impl World {
         ids
     }
 
-    pub fn available(&self, playlist: &str, screen: &str) -> bool {
-        match (self.playlist_content_groups.get(playlist), self.content_groups_of(screen)) {
-            (Some(p), Some(s)) => !p.is_disjoint(s),
-            _ => false,
-        }
-    }
-
     pub fn available_on(&self, screen: &str) -> Vec<String> {
-        let mut ids: Vec<String> = self.playlist_content_groups.keys().filter(|p| self.available(p, screen)).cloned().collect();
+        let mut ids: Vec<String> = self
+            .playlist_content_groups
+            .keys()
+            .filter(|p| crate::access::playlist_available(self, p, screen))
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
 
     /// Screens a playlist is available on.
     pub fn playlist_screens(&self, playlist: &str) -> Vec<String> {
-        self.screen_content_groups.keys().filter(|s| self.available(playlist, s)).cloned().collect()
+        self.screen_content_groups
+            .keys()
+            .filter(|s| crate::access::playlist_available(self, playlist, s))
+            .cloned()
+            .collect()
     }
 
     pub fn playlist_in_team(&self, playlist: &str, team: &str) -> bool {
@@ -148,7 +150,7 @@ impl World {
         if self.ungrouped(screen) || !self.reaches(&e.team_id, screen) {
             return None;
         }
-        if e.playlist_id.as_deref().is_some_and(|p| !self.available(p, screen)) {
+        if e.playlist_id.as_deref().is_some_and(|p| !crate::access::playlist_available(self, p, screen)) {
             return None;
         }
         self.target(e, screen)
@@ -157,33 +159,23 @@ impl World {
 
 impl Principal {
     pub fn sees_screen(&self, w: &World, screen: &str) -> bool {
-        self.server_admin || self.memberships.iter().any(|m| w.reaches(&m.team_id, screen))
+        crate::access::can_see_screen(self, w, screen)
     }
 
     pub fn operates_screen(&self, w: &World, screen: &str) -> bool {
-        self.server_admin || self.memberships.iter().any(|m| m.role >= Role::Editor && w.reaches(&m.team_id, screen))
+        crate::access::can_operate_screen(self, w, screen)
     }
 
     /// The team an operator acts for on a screen (for the activity log).
     pub fn acting_team(&self, w: &World, screen: &str) -> Option<String> {
         self.memberships
             .iter()
-            .find(|m| m.role >= Role::Editor && w.reaches(&m.team_id, screen))
+            .find(|m| m.role >= crate::auth::Role::Editor && w.reaches(&m.team_id, screen))
             .map(|m| m.team_id.clone())
     }
 
     pub fn edits_team(&self, team: &str) -> bool {
-        self.role_in(team).is_some_and(|r| r >= Role::Editor)
-    }
-
-    /// Editor of any team the playlist is assigned to, or server admin.
-    pub fn edits_playlist(&self, w: &World, playlist: &str) -> bool {
-        self.server_admin || w.playlist_teams.get(playlist).is_some_and(|t| t.iter().any(|team| self.edits_team(team)))
-    }
-
-    /// Member of any team the playlist is assigned to.
-    pub fn views_playlist(&self, w: &World, playlist: &str) -> bool {
-        w.playlist_teams.get(playlist).is_some_and(|t| t.iter().any(|team| self.can_view(team)))
+        self.role_in(team).is_some_and(|r| r >= crate::auth::Role::Editor)
     }
 
     /// 404 if the caller can't see the screen, 403 if they see it but can't operate it.

@@ -6,7 +6,7 @@ use serde_json::json;
 use sqlx::FromRow;
 
 use crate::{
-    auth::{Principal, Role},
+    auth::Principal,
     error::{ApiError, ApiResult},
     models::{Media, MEDIA_COLUMNS},
     notices,
@@ -189,37 +189,6 @@ impl Tree {
         self.library_teams.get(library).cloned().unwrap_or_default()
     }
 
-    /// Whether the folder's library lists `team`: the one rule for adding a library's media to a playlist.
-    pub fn team_reaches(&self, w: &World, team: &str, folder: &str) -> bool {
-        if !w.teams.contains_key(team) {
-            return false;
-        }
-        self.folders.get(folder).is_some_and(|f| self.library_teams.get(&f.library_id).is_some_and(|t| t.contains(team)))
-    }
-
-    pub fn access(&self, p: &Principal, w: &World, folder: &str) -> Access {
-        if !self.folders.contains_key(folder) {
-            return Access::None;
-        }
-        if p.server_admin {
-            return Access::Edit;
-        }
-        let mut best = Access::None;
-        for m in &p.memberships {
-            if self.team_reaches(w, &m.team_id, folder) {
-                best = best.max(if m.role >= Role::Editor { Access::Edit } else { Access::View });
-            }
-        }
-        best
-    }
-
-    pub fn require(&self, p: &Principal, w: &World, folder: &str, min: Access) -> ApiResult<()> {
-        match self.access(p, w, folder) {
-            Access::None => Err(ApiError::not_found()),
-            a if a >= min => Ok(()),
-            _ => Err(ApiError::forbidden()),
-        }
-    }
 }
 
 pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
@@ -245,7 +214,7 @@ pub async fn used_by_teams(s: &AppState, teams: &[String]) -> ApiResult<HashSet<
 /// What `p` may do with `m`, or None if it's not visible to them.
 pub async fn media_access(s: &AppState, p: &Principal, w: &World, tree: &Tree, m: &Media) -> ApiResult<Option<&'static str>> {
     if let Some(f) = &m.folder_id {
-        match tree.access(p, w, f) {
+        match crate::access::folder_access(p, w, tree, f) {
             Access::Edit => return Ok(Some("edit")),
             Access::View => return Ok(Some("view")),
             Access::None => {}

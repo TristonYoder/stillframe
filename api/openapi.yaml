@@ -2703,7 +2703,7 @@ components:
             - `busy`: the server is working on other large reads; retry shortly (503)
             - `control_needs_input`
             - `file_too_large`
-            - `forbidden`
+            - `forbidden`: `admin_required`, `folder_edit_required`, `playlist_edit_required`, `screen_operator_required`
             - `hash_mismatch`: `joined`, `object`, `upload`
             - `insufficient_storage`
             - `internal`
@@ -2723,7 +2723,7 @@ components:
             - `media_missing`
             - `name_taken`: `file`, `folder`
             - `no_screens`
-            - `not_found`
+            - `not_found`: `folder_unknown`, `playlist_not_visible`
             - `not_supported`: `single_organization`
             - `organization_not_found`
             - `output_has_screen`
@@ -2731,9 +2731,9 @@ components:
             - `path_not_allowed`: `path_not_absolute`, `path_outside_roots`
             - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
-            - `playlist_needs_team`
-            - `playlist_needs_your_team`
-            - `playlist_unavailable`: `not_on_screen`, `not_team_playlist`
+            - `playlist_needs_team`: `team_required`
+            - `playlist_needs_your_team`: `your_team_required`
+            - `playlist_unavailable`: `not_on_screen`, `not_team_playlist`, `playlist_unknown`
             - `schedule_conflict`
             - `screen_id_required`
             - `screen_must_be_local`
@@ -2751,7 +2751,7 @@ components:
             - `unknown_output`
             - `unknown_screen`
             - `unknown_content_group`
-            - `unknown_team`
+            - `unknown_team`: `team_unknown`
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`
             - `version_conflict`: `assignments`, `playlist`
         reason:
@@ -2762,7 +2762,9 @@ components:
           additionalProperties: true
           description: |
             Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
-            `kind`/`expected` (media kinds), `content_group`, `team`, `output`, `mode`, `claim_value`, `part`,
+            `kind`/`expected` (media kinds), `content_group`/`content_groups`, `team`/`team_ids`,
+            `folder`, `library`, `library_name`, `playlist`, `screen`, `playlist_content_groups`,
+            `screen_content_groups`, `role`, `output`, `mode`, `claim_value`, `part`,
             `part_count`, `free_bytes` (on `insufficient_storage`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }

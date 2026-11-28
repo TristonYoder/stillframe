@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::{
+    access,
     auth::{Principal, Role},
     notices::{self, Actor},
     reach::{self, World},
@@ -169,8 +170,16 @@ pub async fn claim(
     }
     if let Some(pid) = &input.playlist_id {
         let shares = w.playlist_content_groups.get(pid).is_some_and(|pt| content_groups.iter().any(|t| pt.contains(t)));
-        if !p.edits_playlist(&w, pid) || !shares {
-            return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists available on this screen").because("not_on_screen"));
+        if !access::can_edit_playlist(&p, &w, pid) {
+            return Err(access::playlist_not_team(&w, pid));
+        }
+        if !shares {
+            return Err(
+                ApiError::unprocessable("playlist_unavailable", "playlist is not available on this screen")
+                    .because("not_on_screen")
+                    .with("playlist", pid)
+                    .with("content_groups", &content_groups),
+            );
         }
     }
 

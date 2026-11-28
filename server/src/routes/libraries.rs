@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     library::{self, LibraryRow, LIBRARY_COLUMNS},
@@ -62,7 +63,7 @@ pub struct TeamIds {
 
 /// Which teams may add this library's media to their playlists (and manage files in it). Server admins only.
 pub async fn put_teams(State(s): State<AppState>, p: Principal, Path(id): Path<String>, ApiJson(input): ApiJson<TeamIds>) -> ApiResult<Json<Value>> {
-    p.require_admin()?;
+    access::require_change_library_teams(&p, &id)?;
     let lib = library::library(&s, &id).await?;
     let mut ids: Vec<String> = input.team_ids;
     ids.sort();
@@ -70,7 +71,12 @@ pub async fn put_teams(State(s): State<AppState>, p: Principal, Path(id): Path<S
     for t in &ids {
         let found: Option<(String,)> = sqlx::query_as("SELECT id FROM teams WHERE id = ?").bind(t).fetch_optional(&s.db).await?;
         if found.is_none() {
-            return Err(ApiError::unprocessable("unknown_team", format!("team {t} does not exist")).with("team", t));
+            return Err(
+                ApiError::unprocessable("unknown_team", format!("team {t} does not exist"))
+                    .because("team_unknown")
+                    .with("team", t)
+                    .with("library", &id),
+            );
         }
     }
     let mut tx = s.db.begin().await?;

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    access,
     auth::{Principal, Role},
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Access, Tree},
@@ -56,11 +57,11 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
             continue;
         }
         let a = match &q.team_id {
-            Some(t) if tree.team_reaches(&w, t, id) => {
+            Some(t) if access::team_reaches_folder(&w, &tree, t, id) => {
                 if p.role_in(t).is_some_and(|r| r >= Role::Editor) { Access::Edit } else { Access::View }
             }
             Some(_) => Access::None,
-            None => tree.access(&p, &w, id),
+            None => access::folder_access(&p, &w, &tree, id),
         };
         if a != Access::None {
             access.push((id.clone(), a));
@@ -88,8 +89,8 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;
-    tree.require(&p, &w, &id, Access::View)?;
-    Ok(Json(folder_json(&tree, &id, tree.access(&p, &w, &id))))
+    access::require_folder(&p, &w, &tree, &id, Access::View)?;
+    Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))))
 }
 
 #[derive(Deserialize)]
@@ -119,7 +120,7 @@ pub async fn create(
             if parent.library_id != lib.id {
                 return Err(ApiError::unprocessable("invalid_folder", "the parent folder is in another library").because("parent_other_library"));
             }
-            tree.require(&p, &w, pid, Access::Edit)?;
+            access::require_folder(&p, &w, &tree, pid, Access::Edit)?;
             format!("{}/{name}", tree.path(pid))
         }
     };
@@ -139,7 +140,7 @@ pub async fn create(
     }
     library::changed(&s, input.parent_id.as_deref());
     let tree = Tree::load(&s).await?;
-    Ok((StatusCode::CREATED, Json(folder_json(&tree, &id, tree.access(&p, &w, &id)))))
+    Ok((StatusCode::CREATED, Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id)))))
 }
 
 #[derive(Deserialize)]
@@ -158,7 +159,7 @@ pub async fn patch(
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     let folder = tree.get(&id)?.clone();
-    tree.require(&p, &w, &id, Access::Edit)?;
+    access::require_folder(&p, &w, &tree, &id, Access::Edit)?;
     if folder.parent_id.is_none() {
         p.require_admin()?;
     }
@@ -177,12 +178,12 @@ pub async fn patch(
             if target.library_id != folder.library_id || tree.subtree(&id).contains(pid) {
                 return Err(ApiError::unprocessable("invalid_folder", "a folder can't move into itself, a subfolder, or another library").because("move_invalid"));
             }
-            tree.require(&p, &w, pid, Access::Edit)?;
+            access::require_folder(&p, &w, &tree, pid, Access::Edit)?;
             Some(pid.clone())
         }
     };
     if name == folder.name && parent == folder.parent_id {
-        return Ok(Json(folder_json(&tree, &id, tree.access(&p, &w, &id))));
+        return Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))));
     }
     let old_path = tree.path(&id);
     let new_path = match &parent {
@@ -225,14 +226,14 @@ pub async fn patch(
     tx.commit().await?;
     library::changed(&s, None);
     let tree = Tree::load(&s).await?;
-    Ok(Json(folder_json(&tree, &id, tree.access(&p, &w, &id))))
+    Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))))
 }
 
 pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     let folder = tree.get(&id)?.clone();
-    tree.require(&p, &w, &id, Access::Edit)?;
+    access::require_folder(&p, &w, &tree, &id, Access::Edit)?;
     if folder.parent_id.is_none() {
         p.require_admin()?;
     }
@@ -260,7 +261,7 @@ pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;
-    tree.require(&p, &w, &id, Access::View)?;
+    access::require_folder(&p, &w, &tree, &id, Access::View)?;
     let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
         .bind(serde_json::to_string(&tree.subtree(&id))?)
         .fetch_all(&s.db)

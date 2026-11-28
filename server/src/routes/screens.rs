@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
+    access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{
@@ -133,10 +134,12 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
 async fn check_playlist(s: &AppState, w: &World, p: &Principal, screen: &str, playlist: Option<&str>) -> ApiResult<i64> {
     let Some(pid) = playlist else { return Ok(0) };
     let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?").bind(pid).fetch_optional(&s.db).await?;
-    let unavailable = || ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists available on this screen").because("not_on_screen");
-    let (version,) = found.ok_or_else(unavailable)?;
-    if !(p.is_device() || p.edits_playlist(w, pid)) || !w.available(pid, screen) {
-        return Err(unavailable());
+    let (version,) = found.ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
+    if !(p.is_device() || access::can_edit_playlist(p, w, pid)) {
+        return Err(access::playlist_not_team(w, pid));
+    }
+    if !access::playlist_available(w, pid, screen) {
+        return Err(access::playlist_unavailable(w, pid, screen, "not_on_screen"));
     }
     Ok(version)
 }
@@ -217,7 +220,7 @@ pub struct ContentGroupIds {
 /// Warnings for a screen whose fallback or override is no longer available.
 pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
     let mut out = vec![];
-    if let Some(pl) = row.fallback_playlist_id.as_deref().filter(|p| !w.available(p, &row.id)) {
+    if let Some(pl) = row.fallback_playlist_id.as_deref().filter(|p| !access::playlist_available(w, p, &row.id)) {
         out.push(Warning {
             code: "fallback_unavailable",
             message: format!("{}: the fallback playlist is no longer available; the home menu shows instead", row.name),
@@ -225,7 +228,7 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
             playlist_id: Some(pl.to_string()),
         });
     }
-    if let Some(pl) = row.override_playlist_id.as_deref().filter(|p| row.override_set && !w.available(p, &row.id)) {
+    if let Some(pl) = row.override_playlist_id.as_deref().filter(|p| row.override_set && !access::playlist_available(w, p, &row.id)) {
         out.push(Warning {
             code: "override_unavailable",
             message: format!("{}: the override playlist is no longer available and is skipped", row.name),
@@ -440,8 +443,8 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     }
     crate::limits::charge_rows(&s, &p, targets.len())?;
     if let (false, Some(pl)) = (input.clear, &input.playlist_id) {
-        if !p.edits_playlist(&w, pl) {
-            return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not one of your team's playlists").because("not_team_playlist"));
+        if !access::can_edit_playlist(&p, &w, pl) {
+            return Err(access::playlist_not_team(&w, pl));
         }
     }
     let mut warnings = vec![];
@@ -450,7 +453,7 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
         let row = fetch_row(&s, &id).await?;
         if input.clear {
             clear_override_row(&s, &w, &p, &row).await?;
-        } else if input.playlist_id.as_deref().is_some_and(|pl| !w.available(pl, &id)) {
+        } else if input.playlist_id.as_deref().is_some_and(|pl| !access::playlist_available(&w, pl, &id)) {
             warnings.push(Warning {
                 code: "override_unavailable",
                 message: format!("{}: the playlist is not available on this screen", row.name),

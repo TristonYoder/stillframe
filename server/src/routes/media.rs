@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    access,
     auth::{Principal, Role},
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Access, Tree},
@@ -39,7 +40,7 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     }
     if let Some(f) = &q.folder_id {
         tree.get(f)?;
-        tree.require(&p, &w, f, Access::View)?;
+        access::require_folder(&p, &w, &tree, f, Access::View)?;
     }
     let teams: Vec<String> = match &q.team_id {
         Some(t) => vec![t.clone()],
@@ -59,11 +60,11 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     let mut out = vec![];
     for m in rows {
         let folder_access = match (&m.folder_id, &q.team_id) {
-            (Some(f), Some(t)) if tree.team_reaches(&w, t, f) => {
+            (Some(f), Some(t)) if access::team_reaches_folder(&w, &tree, t, f) => {
                 if p.role_in(t).is_some_and(|r| r >= Role::Editor) { Access::Edit } else { Access::View }
             }
             (Some(_), Some(_)) | (None, _) => Access::None,
-            (Some(f), None) => tree.access(&p, &w, f),
+            (Some(f), None) => access::folder_access(&p, &w, &tree, f),
         };
         let access = match folder_access {
             Access::Edit => "edit",
@@ -124,7 +125,7 @@ async fn target(s: &AppState, p: &Principal, folder_id: &str, name: &str) -> Api
     let name = library::check_name(name)?;
     let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
     let folder = tree.get(folder_id)?;
-    tree.require(p, &w, folder_id, Access::Edit)?;
+    access::require_folder(p, &w, &tree, folder_id, Access::Edit)?;
     let lib = library::library(s, &folder.library_id).await?;
     let path = format!("{}/{name}", tree.path(folder_id));
     Ok((lib, name, path))
@@ -460,7 +461,7 @@ async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tr
     let m = library::fetch_media(s, id).await?;
     let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
     match &m.folder_id {
-        Some(f) => tree.require(p, &w, f, Access::Edit)?,
+        Some(f) => access::require_folder(p, &w, &tree, f, Access::Edit)?,
         None => {
             library::media_access(s, p, &w, &tree, &m).await?.ok_or_else(ApiError::not_found)?;
             return Err(ApiError::unprocessable("media_missing", "the file was deleted"));
@@ -486,7 +487,7 @@ pub async fn patch(
         return Ok(Json(m.with_access("edit")));
     }
     let dest = tree.get(&folder)?;
-    tree.require(&p, &w, &folder, Access::Edit)?;
+    access::require_folder(&p, &w, &tree, &folder, Access::Edit)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     let path = format!("{}/{name}", tree.path(&folder));
     let src_lib = library::library(&s, &m.library_id).await?;
@@ -655,7 +656,7 @@ pub async fn replace(
 /// Media ids a team may add to its playlists: files in folders it reaches.
 pub async fn usable_by_team(s: &AppState, team: &str) -> ApiResult<HashSet<String>> {
     let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
-    let rows: Vec<(String, String)> =
+    let rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT id, folder_id FROM media WHERE folder_id IS NOT NULL").fetch_all(&s.db).await?;
-    Ok(rows.into_iter().filter(|(_, f)| tree.team_reaches(&w, team, f)).map(|(id, _)| id).collect())
+    Ok(access::usable_media_ids(&w, &tree, team, &rows))
 }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{ItemKind, Media, Output, Playlist, Screen, ScreenRow, MEDIA_COLUMNS, SCREEN_COLUMNS},
@@ -154,8 +155,8 @@ pub async fn select_playlist(
 ) -> ApiResult<StatusCode> {
     let screen = controlled_screen(&s, &p, selection.screen_id.as_deref()).await?;
     let w = World::load(&s).await?;
-    if selection.playlist_id.as_deref().is_some_and(|pl| !w.available(pl, &screen.id)) {
-        return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not available on this screen").because("not_on_screen"));
+    if let Some(pl) = selection.playlist_id.as_deref().filter(|pl| !access::playlist_available(&w, pl, &screen.id)) {
+        return Err(access::playlist_unavailable(&w, pl, &screen.id, "not_on_screen"));
     }
     let base = schedule::base_timeline(&s, &screen, Utc::now()).await?;
     let scheduled = base.len() > 1 || base.first().is_some_and(|g| g.source != schedule::Source::Default);
