@@ -345,7 +345,7 @@ pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResu
     .bind(serde_json::to_string(media_ids)?)
     .fetch_all(&s.db)
     .await?;
-    let ids: HashSet<&String> = media_ids.iter().collect();
+    let ids: HashSet<String> = media_ids.iter().cloned().collect();
     let mut by_playlist: HashMap<String, (String, String, String, i64)> = HashMap::new();
     let mut items_json: HashMap<String, String> = HashMap::new();
     for (id, name, team, team_name, _) in &rows {
@@ -356,20 +356,27 @@ pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResu
             items_json.insert(id.clone(), format!("{items}\n{beds}"));
         }
     }
-    for (id, entry) in by_playlist.iter_mut() {
-        let text = &items_json[id];
-        // One pass over the text: every UUID-shaped token that is one of the media ids counts once. (Counting each id's
-        // occurrences separately is O(media x text), and one request could burn many seconds of CPU.)
-        entry.3 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).filter(|t| t.len() == 36 && ids.contains(&t.to_string())).count() as i64;
-    }
-    let mut list: Vec<serde_json::Value> = by_playlist
-        .into_iter()
-        .map(|(id, (name, team, team_name, items))| {
-            json!({ "id": id, "name": name, "team_id": team, "team_name": team_name, "items": items, "member": p.can_view(&team) })
-        })
-        .collect();
-    list.sort_by(|a, b| {
-        (a["team_name"].as_str(), a["name"].as_str()).cmp(&(b["team_name"].as_str(), b["name"].as_str()))
-    });
-    Ok(json!({ "media_count": media_ids.len(), "playlists": list }))
+    let members: HashMap<String, bool> = by_playlist.iter().map(|(id, (_, team, _, _))| (id.clone(), p.can_view(team))).collect();
+    let count = media_ids.len();
+    // Counting tokens in every playlist body is CPU-bound; the rows are owned, so run it on a blocking thread.
+    Ok(tokio::task::spawn_blocking(move || {
+        for (id, entry) in by_playlist.iter_mut() {
+            let text = &items_json[id];
+            // One pass over the text: every UUID-shaped token that is one of the media ids counts once. (Counting each id's
+            // occurrences separately is O(media x text), and one request could burn many seconds of CPU.)
+            entry.3 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).filter(|t| t.len() == 36 && ids.contains(*t)).count() as i64;
+        }
+        let mut list: Vec<serde_json::Value> = by_playlist
+            .into_iter()
+            .map(|(id, (name, team, team_name, items))| {
+                json!({ "id": id, "name": name, "team_id": team, "team_name": team_name, "items": items, "member": members[&id] })
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            (a["team_name"].as_str(), a["name"].as_str()).cmp(&(b["team_name"].as_str(), b["name"].as_str()))
+        });
+        json!({ "media_count": count, "playlists": list })
+    })
+    .await
+    .map_err(ApiError::internal)?)
 }

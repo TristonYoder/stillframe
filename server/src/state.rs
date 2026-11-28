@@ -35,6 +35,8 @@ pub struct Inner {
     pub budgets: crate::limits::Budgets,
     /// Permits for requests that are expensive by nature (see `limits::heavy`).
     pub heavy: tokio::sync::Semaphore,
+    /// Heavy requests in flight per principal slot (see `limits::heavy`).
+    pub heavy_active: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
     /// The same for API keys: the per-person cap is checked and the row inserted under this lock.
     pub key_gate: tokio::sync::Mutex<()>,
     pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
@@ -222,6 +224,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         code_gate: tokio::sync::Mutex::new(()),
         budgets: Default::default(),
         heavy: tokio::sync::Semaphore::new(crate::limits::heavy_permits()),
+        heavy_active: Mutex::default(),
         key_gate: tokio::sync::Mutex::new(()),
         statuses: Mutex::default(),
         node_statuses: Mutex::default(),

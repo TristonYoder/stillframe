@@ -242,11 +242,75 @@ pub fn heavy_permits() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 4)
 }
 
-pub async fn heavy(s: &AppState) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
-    match tokio::time::timeout(Duration::from_secs(3), s.heavy.acquire()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy with other large requests, try again shortly")),
+/// One principal may hold only this many heavy permits at once, so a requester with a loop cannot take every permit
+/// from everyone else.
+pub const HEAVY_PER_PRINCIPAL: usize = 1;
+
+fn busy() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy with other large requests, try again shortly")
+}
+
+/// A principal's slots: its own subject, plus (for an API key) its owner, so all keys of one person share that cap.
+fn heavy_slots(p: &Principal) -> Vec<String> {
+    let mut slots = vec![format!("h\u{1f}{}", p.subject)];
+    if let Some(owner) = &p.owner {
+        slots.push(format!("k\u{1f}{owner}"));
     }
+    slots
+}
+
+type HeavySlots = parking_lot::Mutex<std::collections::HashMap<String, usize>>;
+
+fn release_slots(slots: &HeavySlots, keys: &[String]) {
+    let mut map = slots.lock();
+    for key in keys {
+        match map.get_mut(key) {
+            Some(n) if *n > 1 => *n -= 1,
+            Some(_) => {
+                map.remove(key);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Holds a global permit and the caller's slot(s). Dropping it releases them, including on early returns and panics.
+pub struct HeavyGuard<'a> {
+    _permit: tokio::sync::SemaphorePermit<'a>,
+    slots: &'a HeavySlots,
+    keys: Vec<String>,
+}
+
+impl Drop for HeavyGuard<'_> {
+    fn drop(&mut self) {
+        release_slots(self.slots, &self.keys);
+    }
+}
+
+async fn heavy_with<'a>(semaphore: &'a tokio::sync::Semaphore, slots: &'a HeavySlots, p: &Principal) -> ApiResult<HeavyGuard<'a>> {
+    let keys = heavy_slots(p);
+    {
+        let mut map = slots.lock();
+        if keys.iter().any(|k| map.get(k).copied().unwrap_or(0) >= HEAVY_PER_PRINCIPAL) {
+            return Err(busy().because("per_principal_limit"));
+        }
+        for key in &keys {
+            *map.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    let permit = match tokio::time::timeout(Duration::from_secs(3), semaphore.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            release_slots(slots, &keys);
+            return Err(busy());
+        }
+    };
+    Ok(HeavyGuard { _permit: permit, slots, keys })
+}
+
+/// Takes a heavy permit for `p`, refusing a principal that already has one before waiting on the global semaphore.
+pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'a>> {
+    heavy_with(&s.heavy, &s.heavy_active, p).await
 }
 
 // ---- caps on how many rows exist ---------------------------------------------------------------------------------
@@ -456,5 +520,55 @@ mod tests {
         }
         let _ = b.admit("again", 1000.0, 1.0);
         assert!(b.map.lock().len() < 5, "idle buckets are dropped once they would be full again");
+    }
+
+    fn principal(subject: &str, owner: Option<&str>) -> Principal {
+        Principal {
+            kind: if owner.is_some() { Kind::ApiKey } else { Kind::User },
+            subject: subject.into(),
+            display_name: None,
+            email: None,
+            server_admin: false,
+            memberships: vec![],
+            node_id: None,
+            monitor: false,
+            token_exp: None,
+            owner: owner.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_principal_holds_one_heavy_permit_and_the_slot_is_released_on_drop() {
+        let semaphore = tokio::sync::Semaphore::new(4);
+        let slots = HeavySlots::default();
+        let alice = principal("alice", None);
+        let held = heavy_with(&semaphore, &slots, &alice).await.unwrap();
+        let busy = heavy_with(&semaphore, &slots, &alice).await.err().unwrap();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "busy");
+        assert_eq!(busy.reason, Some("per_principal_limit"));
+        // Another principal still gets a permit out of the same global pool.
+        let other = heavy_with(&semaphore, &slots, &principal("bob", None)).await.unwrap();
+        drop(held);
+        assert!(!slots.lock().contains_key(&heavy_slots(&alice)[0]), "alice's slot is gone while bob still holds his");
+        let again = heavy_with(&semaphore, &slots, &alice).await.unwrap();
+        drop(other);
+        drop(again);
+        assert!(slots.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_keys_of_one_owner_share_the_heavy_slot() {
+        let semaphore = tokio::sync::Semaphore::new(4);
+        let slots = HeavySlots::default();
+        let held = heavy_with(&semaphore, &slots, &principal("apikey:one", Some("alice"))).await.unwrap();
+        let busy = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice"))).await.err().unwrap();
+        assert_eq!(busy.reason, Some("per_principal_limit"));
+        let other = heavy_with(&semaphore, &slots, &principal("apikey:three", Some("bob"))).await.unwrap();
+        drop(held);
+        let again = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice"))).await.unwrap();
+        drop(other);
+        drop(again);
+        assert!(slots.lock().is_empty());
     }
 }

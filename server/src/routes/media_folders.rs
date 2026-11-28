@@ -257,7 +257,7 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
 }
 
 pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let _heavy = crate::limits::heavy(&s).await?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;

@@ -418,7 +418,7 @@ fn grouped(map: BTreeMap<(String, String), Vec<Range>>) -> Vec<EntryRanges> {
 }
 
 pub async fn preview(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<PreviewInput>) -> ApiResult<Json<Preview>> {
-    let _heavy = crate::limits::heavy(&s).await?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     let PreviewInput { entry: mut input, entry_id } = input;
     s.require_team(&p, &input.team_id, Role::Editor).await?;
     let w = World::load(&s).await?;
@@ -439,65 +439,71 @@ pub async fn preview(State(s): State<AppState>, p: Principal, ApiJson(input): Ap
     let others: Vec<Entry> = schedule::all_entries(&s).await?.into_iter().filter(|e| e.id != id).collect();
     let mut with = others.clone();
     with.push(cand.clone());
-    let screens = schedule::all_screens(&s).await?;
+    let rows = schedule::all_screens(&s).await?;
     let org = s.org_tz();
     let start = Utc::now();
-    let clashes = if cand.kind == EntryKind::Once && cand.enabled {
-        schedule::find_clashes(&w, &screens, &with, &org, start, Some(&id))
-    } else {
-        vec![]
-    };
-    let mut out = vec![];
-    for row in &screens {
-        if w.applies(&cand, &row.id).is_none() {
-            continue;
-        }
-        let tz = schedule::screen_tz(row, &org);
-        let (from, to) = match cand.kind {
-            EntryKind::Weekly => (start, start + schedule::MAX_RANGE),
-            EntryKind::Once => {
-                let occ = schedule::occurrences(&cand, &tz, chrono::DateTime::<Utc>::MIN_UTC, chrono::DateTime::<Utc>::MAX_UTC);
-                match occ.first() {
-                    Some((a, b)) => (*a, (*b).min(*a + schedule::MAX_RANGE)),
-                    None => continue,
-                }
-            }
+    // Resolution is CPU-bound and the inputs are owned: keep it off the async workers while the permit is held.
+    let out = tokio::task::spawn_blocking(move || {
+        let clashes = if cand.kind == EntryKind::Once && cand.enabled {
+            schedule::find_clashes(&w, &rows, &with, &org, start, Some(&id))
+        } else {
+            vec![]
         };
-        let after = schedule::screen_segments(&w, row, &with, &org, false, from, to);
-        let before = schedule::screen_segments(&w, row, &others, &org, false, from, to);
-        let occ = schedule::occurrences(&cand, &tz, from, to);
-        let mut wins = vec![];
-        let mut covered: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
-        let mut covers: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
-        for (a, b) in &occ {
-            for seg in after.iter().filter(|g| g.starts_at < *b && g.ends_at > *a) {
-                let r = Range { starts_at: seg.starts_at.max(*a), ends_at: seg.ends_at.min(*b) };
-                match &seg.entry_id {
-                    Some(e) if *e == id => {
-                        for old in before.iter().filter(|o| o.entry_id.is_some() && o.starts_at < r.ends_at && o.ends_at > r.starts_at) {
-                            let key = (old.entry_id.clone().unwrap_or_default(), old.team_id.clone().unwrap_or_default());
-                            covers.entry(key).or_default().push(Range {
-                                starts_at: old.starts_at.max(r.starts_at),
-                                ends_at: old.ends_at.min(r.ends_at),
-                            });
+        let mut out = vec![];
+        for row in &rows {
+            if w.applies(&cand, &row.id).is_none() {
+                continue;
+            }
+            let tz = schedule::screen_tz(row, &org);
+            let (from, to) = match cand.kind {
+                EntryKind::Weekly => (start, start + schedule::MAX_RANGE),
+                EntryKind::Once => {
+                    let occ = schedule::occurrences(&cand, &tz, chrono::DateTime::<Utc>::MIN_UTC, chrono::DateTime::<Utc>::MAX_UTC);
+                    match occ.first() {
+                        Some((a, b)) => (*a, (*b).min(*a + schedule::MAX_RANGE)),
+                        None => continue,
+                    }
+                }
+            };
+            let after = schedule::screen_segments(&w, row, &with, &org, false, from, to);
+            let before = schedule::screen_segments(&w, row, &others, &org, false, from, to);
+            let occ = schedule::occurrences(&cand, &tz, from, to);
+            let mut wins = vec![];
+            let mut covered: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
+            let mut covers: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
+            for (a, b) in &occ {
+                for seg in after.iter().filter(|g| g.starts_at < *b && g.ends_at > *a) {
+                    let r = Range { starts_at: seg.starts_at.max(*a), ends_at: seg.ends_at.min(*b) };
+                    match &seg.entry_id {
+                        Some(e) if *e == id => {
+                            for old in before.iter().filter(|o| o.entry_id.is_some() && o.starts_at < r.ends_at && o.ends_at > r.starts_at) {
+                                let key = (old.entry_id.clone().unwrap_or_default(), old.team_id.clone().unwrap_or_default());
+                                covers.entry(key).or_default().push(Range {
+                                    starts_at: old.starts_at.max(r.starts_at),
+                                    ends_at: old.ends_at.min(r.ends_at),
+                                });
+                            }
+                            wins.push(r);
                         }
-                        wins.push(r);
+                        Some(e) => {
+                            covered.entry((e.clone(), seg.team_id.clone().unwrap_or_default())).or_default().push(r);
+                        }
+                        None => {}
                     }
-                    Some(e) => {
-                        covered.entry((e.clone(), seg.team_id.clone().unwrap_or_default())).or_default().push(r);
-                    }
-                    None => {}
                 }
             }
+            out.push(ScreenPreview {
+                screen_id: row.id.clone(),
+                wins,
+                covered_by: grouped(covered),
+                covers: grouped(covers),
+                clashes: clashes.iter().filter(|c| c.screen_id == row.id).cloned().collect(),
+            });
         }
-        out.push(ScreenPreview {
-            screen_id: row.id.clone(),
-            wins,
-            covered_by: grouped(covered),
-            covers: grouped(covers),
-            clashes: clashes.iter().filter(|c| c.screen_id == row.id).cloned().collect(),
-        });
-    }
+        out
+    })
+    .await
+    .map_err(ApiError::internal)?;
     Ok(Json(Preview { screens: out }))
 }
 
@@ -523,7 +529,7 @@ pub struct Timeline {
 }
 
 pub async fn timeline(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<TimelineQuery>) -> ApiResult<Json<Timeline>> {
-    let _heavy = crate::limits::heavy(&s).await?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(t) = &q.team_id {
         s.require_team(&p, t, Role::Viewer).await?;
     }
@@ -534,16 +540,21 @@ pub async fn timeline(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQ
     let w = World::load(&s).await?;
     let entries = schedule::all_entries(&s).await?;
     let rows = schedule::all_screens(&s).await?;
-    let screens = rows
-        .iter()
-        .filter(|row| match &q.team_id {
-            Some(t) => w.reaches(t, &row.id),
-            None => p.sees_screen(&w, &row.id),
-        })
-        .map(|row| ScreenTimeline {
-            screen_id: row.id.clone(),
-            segments: schedule::screen_segments(&w, row, &entries, &tz, true, q.from, q.to),
-        })
-        .collect();
-    Ok(Json(Timeline { timezone: tz.name().to_string(), screens }))
+    let timezone = tz.name().to_string();
+    // Segment resolution is CPU-bound; move the owned snapshot onto a blocking thread.
+    let screens = tokio::task::spawn_blocking(move || {
+        rows.iter()
+            .filter(|row| match &q.team_id {
+                Some(t) => w.reaches(t, &row.id),
+                None => p.sees_screen(&w, &row.id),
+            })
+            .map(|row| ScreenTimeline {
+                screen_id: row.id.clone(),
+                segments: schedule::screen_segments(&w, row, &entries, &tz, true, q.from, q.to),
+            })
+            .collect()
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(Json(Timeline { timezone, screens }))
 }

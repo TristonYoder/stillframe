@@ -92,7 +92,7 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
 }
 
 pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let _heavy = crate::limits::heavy(&s).await?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     let (m, _) = visible(&s, &p, &id).await?;
     Ok(Json(library::usage(&s, &p, &[m.id]).await?))
 }

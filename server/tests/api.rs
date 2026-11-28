@@ -3567,6 +3567,35 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
 }
 
 #[tokio::test]
+async fn heavy_requests_are_capped_per_principal() {
+    let app = App::new().await;
+    app.state.heavy.add_permits(3); // this test does not depend on how many cores the machine has
+    let principal = |subject: &str, owner: Option<&str>| screen_server::auth::Principal {
+        kind: if owner.is_some() { screen_server::auth::Kind::ApiKey } else { screen_server::auth::Kind::User },
+        subject: subject.into(),
+        display_name: None,
+        email: None,
+        server_admin: false,
+        memberships: vec![],
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        owner: owner.map(str::to_string),
+    };
+    let alice = principal("alice", None);
+    let held = screen_server::limits::heavy(&app.state, &alice).await.unwrap();
+    let busy = screen_server::limits::heavy(&app.state, &alice).await.err().unwrap();
+    assert_eq!((busy.status, busy.code, busy.reason), (StatusCode::SERVICE_UNAVAILABLE, "busy", Some("per_principal_limit")));
+    // Someone else is still admitted while alice holds her permit.
+    let other = screen_server::limits::heavy(&app.state, &principal("bob", None)).await.unwrap();
+    drop(held);
+    let again = screen_server::limits::heavy(&app.state, &alice).await.unwrap();
+    drop(again);
+    drop(other);
+    assert!(app.state.heavy_active.lock().is_empty());
+}
+
+#[tokio::test]
 async fn a_node_pairing_accepts_an_empty_content_group_list_but_not_content_groups() {
     let o = org().await;
     let app = &o.app;
