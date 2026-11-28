@@ -14,14 +14,13 @@ use tokio::time::{interval_at, Instant};
 
 use crate::{
     auth::Principal,
+    error::ApiError,
     hub::Out,
     models::{NodeStatus, OutputStatus, ScreenStatus},
     state::AppState,
     util::now,
 };
 
-/// Sockets one person or key may hold open at once.
-const MAX_USER_SOCKETS: usize = 20;
 /// Largest message or frame a socket may send. Status reports are a few hundred bytes; the default (16 MiB frames)
 /// would let any paired device push megabytes at the database and every viewer.
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -78,13 +77,18 @@ impl RateLimiter {
 /// Outputs a node may report.
 const MAX_OUTPUTS: usize = 64;
 
+fn too_many_sockets() -> ApiError {
+    ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_sockets", "too many open connections for this account")
+}
+
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
     // Connecting costs a broadcast to every viewer, so it has a budget too.
     if let Err(e) = crate::limits::admit_connect(&s, &p) {
         return e.into_response();
     }
-    if !p.is_device() && s.hub.user_sockets(&p.subject) >= MAX_USER_SOCKETS {
-        return crate::error::ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_sockets", "too many open connections for this account").into_response();
+    // A key's sockets count towards the person who made it, as do that person's own sessions.
+    if !p.is_device() && s.hub.user_sockets(p.person()) >= s.cfg.max_user_sockets {
+        return too_many_sockets().into_response();
     }
     up.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |sock| async move {
         if p.is_device() {
@@ -272,7 +276,7 @@ async fn touch_last_seen(s: &AppState, node_id: &str) {
 }
 
 async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
-    let Some((conn, mut rx)) = s.hub.try_register_user(p.clone(), MAX_USER_SOCKETS) else {
+    let Some((conn, mut rx)) = s.hub.try_register_user(p.clone(), s.cfg.max_user_sockets) else {
         let _ = send(&mut sock, Message::Close(None)).await;
         return;
     };
@@ -333,6 +337,13 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_cap_denial_is_a_429_too_many_sockets() {
+        let e = too_many_sockets();
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_sockets"));
+        assert!(e.reason.is_none(), "the cap needs no finer reason");
+    }
 
     #[test]
     fn a_flooding_device_is_dropped_then_closed() {

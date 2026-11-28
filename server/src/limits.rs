@@ -246,6 +246,10 @@ pub fn heavy_permits() -> usize {
 /// from everyone else.
 pub const HEAVY_PER_PRINCIPAL: usize = 1;
 
+/// Open user sockets one person may hold, across their own sessions and every API key they made. Lowered in tests
+/// through `Config::max_user_sockets`.
+pub const MAX_USER_SOCKETS: usize = 20;
+
 fn busy() -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy with other large requests, try again shortly")
 }

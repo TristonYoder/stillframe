@@ -140,10 +140,12 @@ impl Hub {
         (conn, rx)
     }
 
-    /// Registers a user socket unless the subject already holds `max` (count and insert under one lock).
+    /// Registers a user socket unless the person already holds `max` (count and insert under one lock). An API key
+    /// counts towards its maker, so a person's own sessions and all their keys share this cap.
     pub fn try_register_user(&self, principal: Principal, max: usize) -> Option<(u64, mpsc::Receiver<Out>)> {
         let mut users = self.users.lock();
-        if users.values().filter(|u| u.principal.subject == principal.subject).count() >= max {
+        let person = principal.person();
+        if users.values().filter(|u| u.principal.person() == person).count() >= max {
             return None;
         }
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
@@ -169,9 +171,10 @@ impl Hub {
         });
     }
 
-    /// Open user sockets of one subject.
+    /// Open user sockets counted against one cap key: a person's subject includes the sockets of every API key they
+    /// made, since a key is counted under its owner.
     pub fn user_sockets(&self, subject: &str) -> usize {
-        self.users.lock().values().filter(|u| u.principal.subject == subject).count()
+        self.users.lock().values().filter(|u| u.principal.person() == subject).count()
     }
 
     fn broadcast_where(&self, msg: &Value, to: impl Fn(&Principal) -> bool) {

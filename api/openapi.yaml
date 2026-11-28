@@ -2544,8 +2544,8 @@ paths:
       tags: [device]
       description: |
         WebSocket upgrade. Devices and users. Messages and frames larger than 64 KiB close the socket; device-reported
-        text is cut to 256 characters; a person or key may hold 20 sockets (429 `too_many_sockets`), and opening sockets
-        is itself budgeted (429 `rate_limited`); a user's socket
+        text is cut to 256 characters; one person may hold 20 sockets across their own sessions and every API key they
+        made (429 `too_many_sockets`), and opening sockets is itself budgeted (429 `rate_limited`); a user's socket
         ends when the token it was opened with expires. Text frames carry `WsServerMessage` (server→client) and
         `WsClientMessage` (client→server). Server pings every 20 s; clients reconnect with backoff
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
@@ -2556,6 +2556,7 @@ paths:
       responses:
         '101': { description: Switching protocols }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManySockets' }
 
 components:
   securitySchemes:
@@ -2696,6 +2697,11 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    TooManySockets:
+      description: 'Open socket cap reached for this person, counting their own sessions and all their API keys (code `too_many_sockets`)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
 
   schemas:
     Error:
@@ -2756,6 +2762,7 @@ components:
             - `content_group_required`
             - `target_not_assigned`
             - `team_not_empty`
+            - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
             - `unauthorized`
             - `unknown_node`
             - `unknown_output`

@@ -36,6 +36,9 @@ pub struct Config {
     pub max_schedule_entries_per_team: i64,
     pub max_media_per_person: i64,
     pub max_nodes_per_person: i64,
+    /// Open user sockets for one person, shared by their sessions and all their API keys. Tests lower it to exercise
+    /// the cap without opening twenty sockets.
+    pub max_user_sockets: usize,
     /// Free space an upload must leave on the data volume (`<SLUG>_MIN_FREE_BYTES`).
     pub min_free_bytes: i64,
     /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
@@ -71,6 +74,7 @@ impl Config {
             max_schedule_entries_per_team: crate::limits::MAX_SCHEDULE_ENTRIES_PER_TEAM,
             max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
             max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
+            max_user_sockets: crate::limits::MAX_USER_SOCKETS,
             min_free_bytes: 512 * 1024 * 1024,
             listen_mode: 0o666,
             trust_forwarded_for: false,

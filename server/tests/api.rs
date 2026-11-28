@@ -3447,6 +3447,49 @@ async fn user_socket_cap_is_atomic() {
 }
 
 #[tokio::test]
+async fn a_persons_keys_and_sessions_share_one_socket_cap() {
+    let o = org_with(|c| c.max_user_sockets = 4).await;
+    let app = &o.app;
+    let mut keys = vec![];
+    for i in 0..3 {
+        let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": format!("k{i}"), "role": "viewer" }))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        keys.push(r.json()["token"].as_str().unwrap().to_string());
+    }
+    let person = screen_server::auth::authenticate(&app.state, &o.le).await.unwrap();
+    let mut key_principals = vec![];
+    for token in &keys {
+        key_principals.push(screen_server::auth::authenticate(&app.state, token).await.unwrap());
+    }
+    // The OIDC `sub` is stored verbatim as `api_keys.created_by`, so a key's owner is its maker's own subject.
+    assert!(person.owner.is_none());
+    assert!(key_principals.iter().all(|k| k.owner.as_deref() == Some(person.subject.as_str())));
+    assert!(key_principals.iter().all(|k| k.subject.starts_with("apikey:")));
+
+    let cap = app.state.cfg.max_user_sockets;
+    let mut held = vec![];
+    for p in std::iter::once(person.clone()).chain(key_principals.iter().cloned()) {
+        let socket = app.state.hub.try_register_user(p, cap);
+        assert!(socket.is_some(), "each credential opens one socket up to the shared cap");
+        held.push(socket.unwrap());
+    }
+    assert_eq!(app.state.hub.user_sockets(&person.subject), cap, "the keys' sockets count towards the person");
+
+    // At the cap, every one of them is refused (the route turns this into 429 `too_many_sockets`).
+    for p in std::iter::once(&person).chain(key_principals.iter()) {
+        assert!(app.state.hub.try_register_user(p.clone(), cap).is_none());
+    }
+
+    // Another person has their own cap; releasing one of mine lets one of my keys back in.
+    let other = screen_server::auth::authenticate(&app.state, &o.ke).await.unwrap();
+    let other_socket = app.state.hub.try_register_user(other.clone(), cap).expect("another person is unaffected");
+    assert_eq!(app.state.hub.user_sockets(&other.subject), 1);
+    app.state.hub.unregister_user(other_socket.0);
+    app.state.hub.unregister_user(held.pop().unwrap().0);
+    assert!(app.state.hub.try_register_user(key_principals[2].clone(), cap).is_some());
+}
+
+#[tokio::test]
 async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
     let app = App::new().await;
     let g = app.team().await;

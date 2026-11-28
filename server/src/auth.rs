@@ -130,6 +130,13 @@ impl Principal {
     pub fn is_key(&self) -> bool {
         self.kind == Kind::ApiKey
     }
+
+    /// The identity a per-person limit counts. A key's `owner` is the subject of the person who made it
+    /// (`api_keys.created_by`, verbatim from their OIDC `sub`), so the key and that person's own sessions share one
+    /// allowance. Everyone else is counted by their own subject.
+    pub fn person(&self) -> &str {
+        self.owner.as_deref().unwrap_or(&self.subject)
+    }
 }
 
 #[derive(Clone)]
