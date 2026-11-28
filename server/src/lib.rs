@@ -1,3 +1,4 @@
+pub mod access;
 pub mod assignments;
 pub mod audit;
 pub mod auth;

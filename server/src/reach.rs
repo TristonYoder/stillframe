@@ -188,30 +188,16 @@ impl Principal {
 
     /// 404 if the caller can't see the screen, 403 if they see it but can't operate it.
     pub fn require_operate(&self, w: &World, screen: &str) -> ApiResult<()> {
-        if !self.sees_screen(w, screen) {
-            return Err(ApiError::not_found());
-        }
-        if !self.operates_screen(w, screen) {
-            return Err(ApiError::forbidden());
-        }
-        Ok(())
+        crate::access::require_operate_screen(self, w, screen)
     }
 
     /// Server admin, or a `monitor` key (which may read metrics and nothing else).
     pub fn require_monitor(&self) -> ApiResult<()> {
-        if self.server_admin || self.monitor {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden())
-        }
+        crate::access::require_monitor(self)
     }
 
     pub fn require_admin(&self) -> ApiResult<()> {
-        if self.server_admin {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden())
-        }
+        crate::access::require_admin(self)
     }
 }
 
