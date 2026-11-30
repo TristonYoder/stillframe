@@ -9,7 +9,7 @@ mod libraries;
 mod media;
 mod notices;
 mod teams;
-pub use media::sweep_uploads;
+pub use media::{sweep_uploads, sweep_uploads_once};
 mod assignments;
 mod media_folders;
 pub mod nodes;

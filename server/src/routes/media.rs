@@ -184,6 +184,57 @@ fn staging_path(folder_path: &str, media_id: &str, sha: &str) -> String {
     format!("{folder_path}/.replacing-{media_id}-{}", &sha[..16])
 }
 
+/// The size recorded when this single PUT was issued, if it is still for `sha`.
+async fn target_size(
+    s: &AppState,
+    library_id: &str,
+    path: &str,
+    sha: &str,
+) -> ApiResult<Option<i64>> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT sha256, size FROM media_upload_targets WHERE library_id = ? AND path = ?",
+    )
+    .bind(library_id)
+    .bind(path)
+    .fetch_optional(&s.db)
+    .await?;
+    Ok(row.filter(|(h, _)| h == sha).map(|(_, size)| size))
+}
+
+async fn remember_target(
+    s: &AppState,
+    library_id: &str,
+    path: &str,
+    sha: &str,
+    size: i64,
+    by: &str,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO media_upload_targets (library_id, path, sha256, size, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (library_id, path) DO UPDATE SET
+            sha256 = excluded.sha256, size = excluded.size, created_by = excluded.created_by, created_at = excluded.created_at",
+    )
+    .bind(library_id)
+    .bind(path)
+    .bind(sha)
+    .bind(size)
+    .bind(by)
+    .bind(now())
+    .execute(&s.db)
+    .await?;
+    Ok(())
+}
+
+async fn forget_target(s: &AppState, library_id: &str, path: &str) -> ApiResult<()> {
+    sqlx::query("DELETE FROM media_upload_targets WHERE library_id = ? AND path = ?")
+        .bind(library_id)
+        .bind(path)
+        .execute(&s.db)
+        .await?;
+    Ok(())
+}
+
 pub async fn upload(
     State(s): State<AppState>,
     p: Principal,
@@ -212,7 +263,7 @@ pub async fn upload(
     let in_store = tokio::fs::metadata(s.blob_path(&input.sha256))
         .await
         .is_ok();
-    if !(in_store && matches!(backend, Backend::Managed)) {
+    if !matches!(backend, Backend::S3(_)) && !(in_store && matches!(backend, Backend::Managed)) {
         library::ensure_space(&s, &lib, input.size).await?;
     }
     Ok(Json(match &backend {
@@ -236,6 +287,7 @@ pub async fn upload(
                 if present {
                     return Ok(Json(json!({ "already_present": true })));
                 }
+                library::ensure_space_for_upload(&s, &lib, input.size, None).await?;
                 let s3_upload_id = b.create_multipart(&path, &input.sha256, true).await?;
                 let id = new_id();
                 sqlx::query(
@@ -259,7 +311,9 @@ pub async fn upload(
                     "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
                 })));
             }
-            let (url, headers) = b.put_url(&path, &input.sha256)?;
+            library::ensure_space_for_upload(&s, &lib, input.size, Some(&path)).await?;
+            let (url, headers) = b.put_url(&path, &input.sha256, input.size)?;
+            remember_target(&s, &lib.id, &path, &input.sha256, input.size, &p.subject).await?;
             let headers: serde_json::Map<String, Value> =
                 headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
             let expires = chrono::Utc::now() + chrono::Duration::hours(1);
@@ -278,6 +332,7 @@ struct UploadRow {
     library_id: String,
     path: String,
     size: i64,
+    part_size: i64,
     part_count: i64,
     created_by: String,
 }
@@ -290,7 +345,7 @@ async fn own_upload(
 ) -> ApiResult<(UploadRow, Box<crate::storage::S3>)> {
     super::assignments::require_user(p)?;
     let row: UploadRow = sqlx::query_as(
-        "SELECT id, s3_upload_id, library_id, path, size, part_count, created_by FROM media_uploads WHERE id = ?",
+        "SELECT id, s3_upload_id, library_id, path, size, part_size, part_count, created_by FROM media_uploads WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&s.db)
@@ -343,11 +398,17 @@ pub async fn upload_parts(
             .because("part_number_invalid")
             .with("part_count", row.part_count));
         }
+        let length = if part.number == row.part_count {
+            row.size - row.part_size * (row.part_count - 1)
+        } else {
+            row.part_size
+        };
         let (url, headers) = b.part_url(
             &row.path,
             &row.s3_upload_id,
             part.number as u16,
             &part.sha256,
+            length,
         )?;
         sqlx::query("INSERT INTO media_upload_parts (upload_id, number, sha256) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET sha256 = excluded.sha256")
             .bind(&row.id)
@@ -450,41 +511,108 @@ pub async fn abort_upload(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Aborts multipart uploads older than a day, hourly.
+/// Aborts stale multipart uploads and removes abandoned single-PUT targets, hourly.
 pub async fn sweep_uploads(s: AppState) {
     loop {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let stale: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM media_uploads WHERE created_at < ?")
-                .bind(&cutoff)
-                .fetch_all(&s.db)
-                .await
-                .unwrap_or_default();
-        for (id,) in stale {
-            let row: Option<UploadRow> = sqlx::query_as(
-                "SELECT id, s3_upload_id, library_id, path, size, part_count, created_by FROM media_uploads WHERE id = ?",
-            )
+        sweep_uploads_once(&s).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct TargetRow {
+    library_id: String,
+    path: String,
+    sha256: String,
+    size: i64,
+}
+
+/// One cleanup pass, also used by tests.
+pub async fn sweep_uploads_once(s: &AppState) {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let stale: Vec<(String,)> = sqlx::query_as("SELECT id FROM media_uploads WHERE created_at < ?")
+        .bind(&cutoff)
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default();
+    for (id,) in stale {
+        let row: Option<UploadRow> = sqlx::query_as(
+            "SELECT id, s3_upload_id, library_id, path, size, part_size, part_count, created_by FROM media_uploads WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(&s.db)
+        .await
+        .ok()
+        .flatten();
+        let Some(row) = row else { continue };
+        if let Ok(lib) = library::library(&s, &row.library_id).await {
+            if let Ok(Backend::S3(b)) = lib.backend() {
+                if let Err(e) = b.abort_multipart(&row.path, &row.s3_upload_id).await {
+                    tracing::warn!("aborting stale upload {id}: {}", e.message);
+                    continue;
+                }
+            }
+        }
+        let _ = sqlx::query("DELETE FROM media_uploads WHERE id = ?")
             .bind(&id)
-            .fetch_optional(&s.db)
-            .await
-            .ok()
-            .flatten();
-            let Some(row) = row else { continue };
-            if let Ok(lib) = library::library(&s, &row.library_id).await {
-                if let Ok(Backend::S3(b)) = lib.backend() {
-                    if let Err(e) = b.abort_multipart(&row.path, &row.s3_upload_id).await {
-                        tracing::warn!("aborting stale upload {id}: {}", e.message);
+            .execute(&s.db)
+            .await;
+    }
+
+    let stale: Vec<TargetRow> = match sqlx::query_as(
+        "SELECT library_id, path, sha256, size FROM media_upload_targets WHERE created_at < ?",
+    )
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+    for row in stale {
+        // A media row (even a missing one) still owns the path, so never touch its object.
+        let used: Option<(String,)> =
+            match sqlx::query_as("SELECT id FROM media WHERE library_id = ? AND path = ? LIMIT 1")
+                .bind(&row.library_id)
+                .bind(&row.path)
+                .fetch_optional(&s.db)
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+        if used.is_none() {
+            let backend = match library::library(s, &row.library_id).await {
+                Ok(lib) => match lib.backend() {
+                    Ok(Backend::S3(b)) => Some(b),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let Some(b) = backend else { continue };
+            let info = match b.head_info(&row.path).await {
+                Ok(info) => info,
+                Err(e) => {
+                    tracing::warn!("checking stale target {}: {}", row.path, e.message);
+                    continue;
+                }
+            };
+            if let Some(info) = info {
+                if info.size == row.size && info.sha().as_deref() == Some(row.sha256.as_str()) {
+                    if let Err(e) = b.delete(&row.path).await {
+                        tracing::warn!("deleting stale target {}: {}", row.path, e.message);
                         continue;
                     }
                 }
             }
-            let _ = sqlx::query("DELETE FROM media_uploads WHERE id = ?")
-                .bind(&id)
-                .execute(&s.db)
-                .await;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let _ = sqlx::query("DELETE FROM media_upload_targets WHERE library_id = ? AND path = ?")
+            .bind(&row.library_id)
+            .bind(&row.path)
+            .execute(&s.db)
+            .await;
     }
 }
 
@@ -541,23 +669,21 @@ pub async fn create(
             }
             meta.len() as i64
         }
-        Backend::S3(b) => match b.head(&path).await? {
-            None => {
-                return Err(ApiError::unprocessable(
-                    "blob_missing",
-                    "the file has not been uploaded to S3",
-                )
-                .because("file"))
-            }
-            Some((size, sha)) if sha.as_deref() == Some(input.sha256.as_str()) => size,
-            Some(_) => {
+        Backend::S3(b) => {
+            let info = b.head_info(&path).await?.ok_or_else(|| {
+                ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+                    .because("file")
+            })?;
+            let expected = target_size(&s, &lib.id, &path, &input.sha256).await?;
+            if !info.matches_single(&input.sha256, expected) {
                 return Err(ApiError::unprocessable(
                     "hash_mismatch",
                     "the object in S3 does not match sha256",
                 )
-                .because("object"))
+                .because("object"));
             }
-        },
+            info.size
+        }
     };
     let id = new_id();
     let res = sqlx::query(
@@ -597,6 +723,7 @@ pub async fn create(
             _ => e.into(),
         });
     }
+    forget_target(&s, &lib.id, &path).await?;
     if !matches!(backend, Backend::Managed) {
         library::gc_blob(&s, &input.sha256).await?;
     }
@@ -751,6 +878,8 @@ pub async fn replace(
     let lib = library::library(&s, &m.library_id).await?;
     let backend = lib.backend()?;
     let same_bytes = input.sha256 == m.sha256;
+    let staging =
+        matches!(backend, Backend::S3(_)).then(|| staging_path(&folder_path, &m.id, &input.sha256));
     let size = if same_bytes {
         if path != m.path {
             backend.rename_file(&m.path, &path).await?;
@@ -774,31 +903,28 @@ pub async fn replace(
                 meta.len() as i64
             }
             Backend::S3(b) => {
-                let staging = staging_path(&folder_path, &m.id, &input.sha256);
-                let size = match b.head(&staging).await? {
-                    None => {
-                        return Err(ApiError::unprocessable(
-                            "blob_missing",
-                            "the file has not been uploaded to S3",
-                        )
-                        .because("file"))
-                    }
-                    Some((size, sha)) if sha.as_deref() == Some(input.sha256.as_str()) => size,
-                    Some(_) => {
-                        b.delete(&staging).await?;
-                        return Err(ApiError::unprocessable(
-                            "hash_mismatch",
-                            "the object in S3 does not match sha256",
-                        )
-                        .because("object"));
-                    }
-                };
-                b.copy(&staging, &path).await?;
-                b.delete(&staging).await?;
+                let staging = staging
+                    .as_deref()
+                    .ok_or_else(|| ApiError::internal("no staging path"))?;
+                let info = b.head_info(staging).await?.ok_or_else(|| {
+                    ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+                        .because("file")
+                })?;
+                let expected = target_size(&s, &lib.id, staging, &input.sha256).await?;
+                if !info.matches_single(&input.sha256, expected) {
+                    b.delete(staging).await?;
+                    return Err(ApiError::unprocessable(
+                        "hash_mismatch",
+                        "the object in S3 does not match sha256",
+                    )
+                    .because("object"));
+                }
+                b.copy(staging, &path).await?;
+                b.delete(staging).await?;
                 if path != m.path {
                     b.delete(&m.path).await?;
                 }
-                size
+                info.size
             }
         }
     };
@@ -824,6 +950,10 @@ pub async fn replace(
     .bind(&m.id)
     .execute(&s.db)
     .await?;
+    if let Some(staging) = &staging {
+        forget_target(&s, &lib.id, staging).await?;
+    }
+    forget_target(&s, &lib.id, &path).await?;
     if m.library_id == "managed" {
         library::gc_blob(&s, &m.sha256).await?;
     } else {

@@ -111,6 +111,56 @@ pub async fn ensure_space(s: &AppState, lib: &LibraryRow, size: i64) -> ApiResul
     }
 }
 
+/// Bytes signed for but not registered yet, other than a single-PUT target at `exclude_path` that is being reissued.
+pub async fn pending_bytes(
+    s: &AppState,
+    library_id: &str,
+    exclude_path: Option<&str>,
+) -> ApiResult<i64> {
+    let (n,): (Option<i64>,) = match exclude_path {
+        Some(path) => sqlx::query_as(
+            "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE library_id = ? AND path != ?), 0)
+                  + COALESCE((SELECT SUM(size) FROM media_uploads WHERE library_id = ?), 0)",
+        )
+        .bind(library_id)
+        .bind(path)
+        .bind(library_id)
+        .fetch_one(&s.db)
+        .await?,
+        None => sqlx::query_as(
+            "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE library_id = ?), 0)
+                  + COALESCE((SELECT SUM(size) FROM media_uploads WHERE library_id = ?), 0)",
+        )
+        .bind(library_id)
+        .bind(library_id)
+        .fetch_one(&s.db)
+        .await?,
+    };
+    Ok(n.unwrap_or(0))
+}
+
+/// Space left for a new upload, after used bytes and outstanding signed uploads.
+pub async fn ensure_space_for_upload(
+    s: &AppState,
+    lib: &LibraryRow,
+    size: i64,
+    exclude_path: Option<&str>,
+) -> ApiResult<()> {
+    match lib.quota_bytes {
+        Some(q) => {
+            let used = used_bytes(s, &lib.id).await?;
+            let pending = pending_bytes(s, &lib.id, exclude_path).await?;
+            let free = (q - used - pending).max(0);
+            if free < size {
+                Err(insufficient(free))
+            } else {
+                Ok(())
+            }
+        }
+        None => Ok(()),
+    }
+}
+
 /// File and folder names: one path component, not hidden, no separators.
 pub fn check_name(name: &str) -> ApiResult<String> {
     let n = name.trim();

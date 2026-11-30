@@ -4652,6 +4652,32 @@ async fn fake_s3() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
 ) {
+    fake_s3_with(false, false).await
+}
+
+/// Like R2's local simulator: it neither checks nor returns `x-amz-checksum-sha256`.
+async fn fake_s3_r2() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+) {
+    fake_s3_with(true, false).await
+}
+
+/// Returns a checksum of the bytes it stored even when it differs from the metadata hash.
+async fn fake_s3_bad_checksum() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+) {
+    fake_s3_with(false, true).await
+}
+
+async fn fake_s3_with(
+    r2: bool,
+    bad_checksum: bool,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+) {
     use axum::{extract::Request as AxReq, response::IntoResponse};
     use base64::Engine;
     type Store = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
@@ -4669,6 +4695,8 @@ async fn fake_s3() -> (
     let s2 = store.clone();
     let meta: Meta = Default::default();
     let uploads: Uploads = Default::default();
+    let checks_checksum = !r2 && !bad_checksum;
+    let return_checksum = !r2;
     let handler = move |req: AxReq| {
         let store = s2.clone();
         let meta = meta.clone();
@@ -4813,12 +4841,21 @@ async fn fake_s3() -> (
                         None => body,
                     };
                     match copied_meta {
-                        Some(m) => meta.lock().unwrap().insert(key.clone(), m),
-                        None => meta.lock().unwrap().remove(&key),
+                        Some(m) => {
+                            meta.lock().unwrap().insert(key.clone(), m);
+                        }
+                        None => {
+                            let checksum = return_checksum.then(|| b64(&data));
+                            meta.lock()
+                                .unwrap()
+                                .insert(key.clone(), (checksum, header("x-amz-meta-sha256")));
+                        }
                     };
-                    if let Some(c) = headers.get("x-amz-checksum-sha256") {
-                        if c.to_str().unwrap() != b64(&data) {
-                            return StatusCode::BAD_REQUEST.into_response();
+                    if checks_checksum {
+                        if let Some(c) = headers.get("x-amz-checksum-sha256") {
+                            if c.to_str().unwrap() != b64(&data) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
                         }
                     }
                     store.lock().unwrap().insert(key, data);
@@ -4881,6 +4918,40 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap()
+}
+
+async fn s3_library(app: &App, endpoint: &str, s3_extra: Value, quota: Option<i64>) -> String {
+    let mut s3 = json!({ "endpoint": endpoint, "region": "us-east-1", "bucket": "media", "prefix": "signage",
+                         "path_style": true, "access_key_id": "AKID", "secret_access_key": "SECRET" });
+    if let Some(extra) = s3_extra.as_object() {
+        for (k, v) in extra {
+            s3[k] = v.clone();
+        }
+    }
+    let mut body = json!({ "name": "Cloud", "kind": "s3", "s3": s3 });
+    if let Some(q) = quota {
+        body["quota_bytes"] = json!(q);
+    }
+    id(&app.call("POST", "/v1/libraries", Some(body)).await)
+}
+
+async fn s3_target(app: &App, folder: &str, name: &str, sha: &str, size: i64) -> Resp {
+    app.call(
+        "POST",
+        "/v1/media/uploads",
+        Some(json!({ "folder_id": folder, "name": name, "sha256": sha, "size": size, "mime": "image/png" })),
+    )
+    .await
+}
+
+async fn s3_put(up: &Value, data: &[u8]) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .put(up["url"].as_str().unwrap())
+        .body(data.to_vec());
+    for (k, v) in up["headers"].as_object().unwrap() {
+        req = req.header(k.as_str(), v.as_str().unwrap());
+    }
+    req.send().await.unwrap()
 }
 
 #[tokio::test]
@@ -5219,6 +5290,380 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(store.lock().unwrap().get("Lobby/Moved.mov").unwrap(), &big);
+}
+
+#[tokio::test]
+async fn s3_single_put_signs_size_and_metadata_hash() {
+    use base64::Engine;
+    let (endpoint, store) = fake_s3().await;
+    let app = App::new().await;
+    let lib = s3_library(&app, &endpoint, json!({}), None).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+
+    let data = b"single put bytes";
+    let sha = hex::encode(Sha256::digest(data));
+    let up = s3_target(&app, &folder, "One.png", &sha, data.len() as i64).await;
+    assert_eq!(up.status, StatusCode::OK, "{:?}", up.body);
+    let up = up.json();
+    let headers = up["headers"].as_object().unwrap();
+    assert_eq!(
+        headers["x-amz-checksum-sha256"],
+        json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(data)))
+    );
+    assert_eq!(headers["x-amz-meta-sha256"], json!(&sha));
+    assert!(
+        !headers.contains_key("content-length"),
+        "the client's HTTP stack sends it"
+    );
+    let url = up["url"].as_str().unwrap();
+    assert!(
+        url.contains("X-Amz-SignedHeaders=content-length%3B"),
+        "{url}"
+    );
+    assert!(url.contains("x-amz-meta-sha256"), "{url}");
+
+    let (row_sha, row_size): (String, i64) = sqlx::query_as(
+        "SELECT sha256, size FROM media_upload_targets WHERE library_id = ? AND path = ?",
+    )
+    .bind(&lib)
+    .bind("Lobby/One.png")
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (row_sha.as_str(), row_size),
+        (sha.as_str(), data.len() as i64)
+    );
+
+    assert!(s3_put(&up, data).await.status().is_success());
+    assert_eq!(
+        store.lock().unwrap().get("signage/Lobby/One.png").unwrap(),
+        data
+    );
+
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "One.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM media_upload_targets WHERE library_id = ? AND path = ?",
+    )
+    .bind(&lib)
+    .bind("Lobby/One.png")
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "registering removes the target");
+
+    // A body of a different size is refused at registration, even when the store accepted the PUT.
+    let other = b"other bytes";
+    let other_sha = hex::encode(Sha256::digest(other));
+    let up = s3_target(
+        &app,
+        &folder,
+        "Wrong.png",
+        &other_sha,
+        other.len() as i64 + 5,
+    )
+    .await
+    .json();
+    let resp = reqwest::Client::new()
+        .put(up["url"].as_str().unwrap())
+        .body(other.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Wrong.png", "kind": "image", "sha256": &other_sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "hash_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum() {
+    let (r2_endpoint, r2_store) = fake_s3_r2().await;
+    let app = App::new().await;
+    let lib = s3_library(&app, &r2_endpoint, json!({}), None).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "R2").await);
+
+    let data = b"r2 metadata bytes";
+    let sha = hex::encode(Sha256::digest(data));
+    let up = s3_target(&app, &folder, "R2.png", &sha, data.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, data).await.status().is_success());
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "R2.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["sha256"], sha.as_str());
+    assert_eq!(
+        r2_store.lock().unwrap().get("signage/R2/R2.png").unwrap(),
+        data
+    );
+
+    // The store reports a whole-object checksum that disagrees with the metadata.
+    let (bad_endpoint, bad_store) = fake_s3_bad_checksum().await;
+    let lib = s3_library(&app, &bad_endpoint, json!({}), None).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Bad").await);
+    let declared = b"declared bytes";
+    let wrong = b"different byte";
+    assert_eq!(declared.len(), wrong.len());
+    let sha = hex::encode(Sha256::digest(declared));
+    let up = s3_target(&app, &folder, "Bad.png", &sha, declared.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, wrong).await.status().is_success());
+    assert_eq!(
+        bad_store
+            .lock()
+            .unwrap()
+            .get("signage/Bad/Bad.png")
+            .unwrap(),
+        wrong
+    );
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Bad.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "hash_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn s3_upload_quota_counts_outstanding_targets() {
+    let (endpoint, _store) = fake_s3().await;
+    let app = App::new().await;
+    let lib = s3_library(&app, &endpoint, json!({}), Some(100)).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+    let sha_a = hex::encode(Sha256::digest(b"a"));
+    let sha_b = hex::encode(Sha256::digest(b"b"));
+    let sha_c = hex::encode(Sha256::digest(b"c"));
+    let sha_d = hex::encode(Sha256::digest(b"d"));
+
+    let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = s3_target(&app, &folder, "B.png", &sha_b, 60).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    assert_eq!(r.json()["free_bytes"], 40);
+
+    // Reissuing the same library and path replaces the target instead of counting it twice.
+    let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM media_upload_targets WHERE library_id = ?")
+            .bind(&lib)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+
+    let r = s3_target(&app, &folder, "C.png", &sha_c, 40).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = s3_target(&app, &folder, "D.png", &sha_d, 1).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    assert_eq!(r.json()["free_bytes"], 0);
+
+    // Multipart rows that are signed but not completed count too.
+    let quota = 6 * 1024 * 1024;
+    let lib = s3_library(&app, &endpoint, json!({ "part_size_mib": 5 }), Some(quota)).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Big").await);
+    let big_sha = hex::encode(Sha256::digest(b"big"));
+    let r = s3_target(&app, &folder, "Big.mov", &big_sha, 5_500_000).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.json().get("multipart").is_some(), "{}", r.json());
+    let r = s3_target(
+        &app,
+        &folder,
+        "Later.png",
+        &hex::encode(Sha256::digest(b"later")),
+        1_000_000,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    assert_eq!(r.json()["free_bytes"], quota - 5_500_000);
+}
+
+#[tokio::test]
+async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
+    let (endpoint, store) = fake_s3().await;
+    let app = App::new().await;
+    let lib = s3_library(&app, &endpoint, json!({}), None).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+
+    // An uploaded target that was never registered.
+    let keep = b"keep bytes";
+    let keep_sha = hex::encode(Sha256::digest(keep));
+    let up = s3_target(&app, &folder, "Keep.png", &keep_sha, keep.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, keep).await.status().is_success());
+
+    // A target that was never uploaded.
+    let missing = b"missing bytes";
+    let missing_sha = hex::encode(Sha256::digest(missing));
+    assert_eq!(
+        s3_target(
+            &app,
+            &folder,
+            "Missing.png",
+            &missing_sha,
+            missing.len() as i64
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    // An object at an issued path that is not the one the target was for.
+    let declared = b"declared bytes";
+    let declared_sha = hex::encode(Sha256::digest(declared));
+    let up = s3_target(
+        &app,
+        &folder,
+        "Mismatch.png",
+        &declared_sha,
+        declared.len() as i64,
+    )
+    .await
+    .json();
+    let wrong = b"different byte";
+    assert_eq!(declared.len(), wrong.len());
+    let resp = reqwest::Client::new()
+        .put(up["url"].as_str().unwrap())
+        .body(wrong.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // A registered file still owns its object.
+    let registered = b"registered bytes";
+    let registered_sha = hex::encode(Sha256::digest(registered));
+    let up = s3_target(
+        &app,
+        &folder,
+        "Registered.png",
+        &registered_sha,
+        registered.len() as i64,
+    )
+    .await
+    .json();
+    assert!(s3_put(&up, registered).await.status().is_success());
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Registered.png", "kind": "image", "sha256": &registered_sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    // Put back a stale row for that path, as an older server might have left.
+    sqlx::query(
+        "INSERT INTO media_upload_targets (library_id, path, sha256, size, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&lib)
+    .bind("Lobby/Registered.png")
+    .bind(&registered_sha)
+    .bind(registered.len() as i64)
+    .bind("u-admin")
+    .bind("2020-01-01T00:00:00.000Z")
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+
+    // An object the server never signed a target for.
+    store
+        .lock()
+        .unwrap()
+        .insert("signage/Lobby/Stranger.png".into(), b"stranger".to_vec());
+
+    sqlx::query("UPDATE media_upload_targets SET created_at = '2000-01-01T00:00:00.000Z' WHERE library_id = ?")
+        .bind(&lib)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+
+    {
+        let store = store.lock().unwrap();
+        assert!(!store.contains_key("signage/Lobby/Keep.png"));
+        assert!(!store.contains_key("signage/Lobby/Missing.png"));
+        assert_eq!(store.get("signage/Lobby/Mismatch.png").unwrap(), wrong);
+        assert_eq!(
+            store.get("signage/Lobby/Registered.png").unwrap(),
+            registered
+        );
+        assert_eq!(
+            store.get("signage/Lobby/Stranger.png").unwrap(),
+            b"stranger"
+        );
+    }
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM media_upload_targets WHERE library_id = ?")
+            .bind(&lib)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(n, 0);
+
+    // If the bucket cannot be reached the row stays for the next pass.
+    let late = b"late bytes";
+    let late_sha = hex::encode(Sha256::digest(late));
+    let up = s3_target(&app, &folder, "Late.png", &late_sha, late.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, late).await.status().is_success());
+    let (s3_json,): (String,) = sqlx::query_as("SELECT s3 FROM libraries WHERE id = ?")
+        .bind(&lib)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let mut cfg: Value = serde_json::from_str(&s3_json).unwrap();
+    cfg["endpoint"] = json!("http://127.0.0.1:1");
+    sqlx::query("UPDATE libraries SET s3 = ? WHERE id = ?")
+        .bind(cfg.to_string())
+        .bind(&lib)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_upload_targets SET created_at = '2000-01-01T00:00:00.000Z' WHERE library_id = ?")
+        .bind(&lib)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM media_upload_targets WHERE library_id = ? AND path = ?",
+    )
+    .bind(&lib)
+    .bind("Lobby/Late.png")
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "an unreachable bucket keeps the row");
+    assert!(store.lock().unwrap().contains_key("signage/Lobby/Late.png"));
 }
 
 #[tokio::test]
@@ -6470,7 +6915,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 17",
+        "stillframe_db_schema_version 18",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -6651,6 +7096,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     drop(first);
 
     // A database one version behind is migrated, after a snapshot of the old one.
+    sqlx::query("DROP TABLE media_upload_targets")
+        .execute(&db)
+        .await
+        .unwrap();
     for undo in [
         "ALTER TABLE nodes DROP COLUMN capabilities",
         "DROP INDEX screen_events_screen_created",
@@ -6720,7 +7169,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v17-"));
+        .starts_with("pre-migrate-v10-to-v18-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -6729,7 +7178,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 17);
+    assert_eq!(v, 18);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")

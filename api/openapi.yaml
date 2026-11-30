@@ -799,9 +799,11 @@ paths:
       description: |
         Editor role in a team that reaches the folder. Finishes an upload started with
         `createMediaUpload`: the server checks the bytes are in place (422 `blob_missing`, or
-        `hash_mismatch` for S3) and records the file at `<folder path>/<name>`. 409 `name_taken` if the
-        folder already has a file with that name (ignoring case). 422 `quota_exceeded` when the person
-        has reached their own media cap, or the server-wide one is full.
+        `hash_mismatch` for S3 when the size or hash differs) and records the file at
+        `<folder path>/<name>`. S3 registration uses the hash stored in `x-amz-meta-sha256`, and a
+        different whole-object `x-amz-checksum-sha256` is also a `hash_mismatch`. 409 `name_taken` if
+        the folder already has a file with that name (ignoring case). 422 `quota_exceeded` when the
+        person has reached their own media cap, or the server-wide one is full.
       requestBody:
         required: true
         content:
@@ -826,13 +828,17 @@ paths:
       tags: [media]
       description: |
         Editor role in a team that reaches the folder. Says where to send the bytes of a new file:
-        `putBlob` on this server for the managed and local libraries, or a presigned S3 `PUT` (which
-        must carry the returned headers, including `x-amz-checksum-sha256`, so S3 checks the hash).
-        S3 files larger than the library's part size come back with `multipart` instead of `url`:
-        sign each part with `signMediaUploadParts`, `PUT` it, then call `completeMediaUpload`.
-        `already_present` means the bytes are already stored and no upload is needed. Then call
-        `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are limited to 5 TiB);
-        507 `insufficient_storage` when the file won't fit the library's free space or quota.
+        `putBlob` on this server for the managed and local libraries, or a presigned S3 `PUT`.
+        The S3 URL signs the declared `size` and SHA-256, so it accepts only exactly those bytes;
+        `Content-Length` is not in the returned headers because the client's HTTP stack sends it.
+        Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
+        `x-amz-meta-sha256`, so S3 checks the hash (stores that do not check the checksum still
+        record the metadata hash). S3 files larger than the library's part size come back with
+        `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
+        `completeMediaUpload`. `already_present` means the bytes are already stored and no upload is
+        needed. Then call `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are
+        limited to 5 TiB); 507 `insufficient_storage` when the file won't fit the library's free
+        space or quota, counting uploads that were signed but not registered yet.
       requestBody:
         required: true
         content:
@@ -871,10 +877,11 @@ paths:
       tags: [media]
       description: |
         The user who started the multipart upload. Presigns `PUT`s for up to 100 parts, numbered from 1.
-        Every part is `part_size` bytes except the last. Each `PUT` must carry the returned headers,
+        Every part is `part_size` bytes except the last. Each `PUT` also signs that part's length, so
+        it accepts only bytes of exactly that size. Each `PUT` must carry the returned headers,
         including the part's `x-amz-checksum-sha256`, and its response's `ETag` goes to
-        `completeMediaUpload`. Signing a part again (to retry it) replaces its hash.
-        Unfinished uploads are aborted after 24 hours.
+        `completeMediaUpload`. Signing a part again (to retry it) replaces its hash. Unfinished
+        uploads and signed single PUTs that are not registered are cleaned up after 24 hours.
       requestBody:
         required: true
         content:
@@ -3273,7 +3280,7 @@ components:
         headers:
           type: object
           additionalProperties: { type: string }
-          description: Headers to send with the upload (S3 signs them)
+          description: Headers to send with the upload (S3 signs them); `Content-Length` is not included and must match the declared size
         expires_at: { type: string, format: date-time, description: S3 only }
         multipart: { $ref: '#/components/schemas/MultipartUpload' }
 

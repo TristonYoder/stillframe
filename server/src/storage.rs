@@ -86,6 +86,25 @@ impl ObjectInfo {
             }
         }
     }
+
+    /// Whether this is the whole object a single PUT was signed for: the size must match when known,
+    /// the metadata hash is authoritative, and a different whole-object checksum means a mismatch.
+    pub fn matches_single(&self, sha: &str, size: Option<i64>) -> bool {
+        if size.is_some_and(|s| s != self.size) {
+            return false;
+        }
+        let whole = self
+            .checksum
+            .as_deref()
+            .filter(|c| !c.contains('-'))
+            .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
+            .filter(|b| b.len() == 32)
+            .map(hex::encode);
+        if whole.is_some_and(|h| h != sha) {
+            return false;
+        }
+        self.sha().as_deref() == Some(sha)
+    }
 }
 
 /// The checksum S3 reports for an object joined from parts with these SHA-256s (hex).
@@ -284,17 +303,32 @@ impl S3 {
         }
     }
 
-    /// A presigned PUT that S3 only accepts with these bytes (it checks the SHA-256).
-    pub fn put_url(&self, path: &str, sha: &str) -> ApiResult<(String, Vec<(String, String)>)> {
+    /// A presigned PUT that S3 only accepts with exactly this size and SHA-256. The signed length is not
+    /// returned: the client's HTTP stack sends `Content-Length` itself.
+    pub fn put_url(
+        &self,
+        path: &str,
+        sha: &str,
+        size: i64,
+    ) -> ApiResult<(String, Vec<(String, String)>)> {
         let key = self.key(path);
         let checksum = sha_b64(sha)?;
         let mut action = PutObject::new(&self.bucket, Some(&self.creds), &key);
         action
             .headers_mut()
             .insert("x-amz-checksum-sha256", checksum.clone());
+        action
+            .headers_mut()
+            .insert("x-amz-meta-sha256", sha.to_string());
+        action
+            .headers_mut()
+            .insert("content-length", size.to_string());
         Ok((
             action.sign(PRESIGN_TTL).to_string(),
-            vec![("x-amz-checksum-sha256".into(), checksum)],
+            vec![
+                ("x-amz-checksum-sha256".into(), checksum),
+                ("x-amz-meta-sha256".into(), sha.to_string()),
+            ],
         ))
     }
 
@@ -346,13 +380,14 @@ impl S3 {
         Ok(parsed.upload_id().to_string())
     }
 
-    /// A presigned PUT for one part, which S3 only accepts with these bytes.
+    /// A presigned PUT for one part, which S3 only accepts with these bytes and this length.
     pub fn part_url(
         &self,
         path: &str,
         upload_id: &str,
         number: u16,
         sha: &str,
+        size: i64,
     ) -> ApiResult<(String, Vec<(String, String)>)> {
         let key = self.key(path);
         let checksum = sha_b64(sha)?;
@@ -360,6 +395,9 @@ impl S3 {
         action
             .headers_mut()
             .insert("x-amz-checksum-sha256", checksum.clone());
+        action
+            .headers_mut()
+            .insert("content-length", size.to_string());
         Ok((
             action.sign(PRESIGN_TTL).to_string(),
             vec![("x-amz-checksum-sha256".into(), checksum)],
@@ -464,7 +502,7 @@ impl S3 {
         if let Some((part, count)) = self.plan(len as i64) {
             return self.put_file_multipart(path, file, sha, part, count).await;
         }
-        let (url, headers) = self.put_url(path, sha)?;
+        let (url, headers) = self.put_url(path, sha, len as i64)?;
         let mut req = self
             .http
             .put(url)
@@ -500,7 +538,8 @@ impl S3 {
                 let mut buf = Vec::with_capacity(part as usize);
                 f.take(part as u64).read_to_end(&mut buf).await?;
                 let part_sha = hex::encode(sha2::Sha256::digest(&buf));
-                let (url, headers) = self.part_url(path, upload_id, n as u16, &part_sha)?;
+                let (url, headers) =
+                    self.part_url(path, upload_id, n as u16, &part_sha, buf.len() as i64)?;
                 let mut req = self.http.put(url);
                 for (k, v) in &headers {
                     req = req.header(k, v);
