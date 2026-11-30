@@ -73,16 +73,6 @@ impl ObjectInfo {
         })
     }
 
-    /// Whether the reported checksum (if any) is this composite, with or without its `-<parts>` suffix.
-    pub fn matches_composite(&self, composite: &str) -> bool {
-        match self.checksum.as_deref() {
-            None => true,
-            Some(c) => {
-                c == composite || composite.split_once('-').is_some_and(|(hash, _)| hash == c)
-            }
-        }
-    }
-
     /// Whether this is the whole object a single PUT was signed for: the size must match when known,
     /// the metadata hash is authoritative, and a different whole-object checksum means a mismatch.
     pub fn matches_single(&self, sha: &str, size: Option<i64>) -> bool {
@@ -101,20 +91,6 @@ impl ObjectInfo {
         }
         self.sha().as_deref() == Some(sha)
     }
-}
-
-/// The checksum S3 reports for an object joined from parts with these SHA-256s (hex).
-pub fn composite_checksum(part_shas: &[String]) -> ApiResult<String> {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    for sha in part_shas {
-        h.update(hex::decode(sha).map_err(|_| ApiError::internal("bad part hash"))?);
-    }
-    Ok(format!(
-        "{}-{}",
-        base64::engine::general_purpose::STANDARD.encode(h.finalize()),
-        part_shas.len()
-    ))
 }
 
 /// Text of the first `<tag>` element in an S3 XML response (entities decoded), or None. Parsed, not searched, so
@@ -171,7 +147,7 @@ fn xml_root_is(body: &str, name: &str) -> bool {
 }
 
 /// The `CompleteMultipartUpload` request body.
-fn complete_body(parts: &[(u16, String, Option<String>)]) -> ApiResult<String> {
+fn complete_body(parts: &[(u16, String)]) -> ApiResult<String> {
     use quick_xml::{escape::partial_escape, events::BytesText, Writer};
     // ETags keep their literal double quotes (only `&`, `<` and `>` are escaped): that is what S3 itself and the
     // AWS SDKs send, and not every S3-compatible store decodes `&quot;`.
@@ -180,15 +156,11 @@ fn complete_body(parts: &[(u16, String, Option<String>)]) -> ApiResult<String> {
     w.create_element("CompleteMultipartUpload")
         .with_attribute(("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/"))
         .write_inner_content(|w| {
-            for (n, etag, checksum) in parts {
+            for (n, etag) in parts {
                 w.create_element("Part").write_inner_content(|w| {
                     w.create_element("PartNumber")
                         .write_text_content(text(&n.to_string()))?;
                     w.create_element("ETag").write_text_content(text(etag))?;
-                    if let Some(c) = checksum {
-                        w.create_element("ChecksumSHA256")
-                            .write_text_content(text(c))?;
-                    }
                     Ok(())
                 })?;
             }
@@ -332,32 +304,19 @@ impl S3 {
         Some((part, (size + part - 1) / part))
     }
 
-    /// Starts a multipart upload of an object whose SHA-256 is `sha`. With `checksums`, every
-    /// part must carry its own SHA-256.
-    pub async fn create_multipart(
-        &self,
-        path: &str,
-        sha: &str,
-        checksums: bool,
-    ) -> ApiResult<String> {
+    /// Starts a multipart upload of an object whose SHA-256 is `sha`, kept as metadata. No checksum
+    /// algorithm: R2 does not accept SHA-256 on parts.
+    pub async fn create_multipart(&self, path: &str, sha: &str) -> ApiResult<String> {
         let key = self.key(path);
         let mut action = CreateMultipartUpload::new(&self.bucket, Some(&self.creds), &key);
         action
             .headers_mut()
             .insert("x-amz-meta-sha256", sha.to_string());
-        if checksums {
-            action
-                .headers_mut()
-                .insert("x-amz-checksum-algorithm", "SHA256");
-        }
-        let mut req = self
+        let req = self
             .http
             .post(action.sign(PRESIGN_TTL))
             .header("x-amz-meta-sha256", sha)
             .header(reqwest::header::CONTENT_LENGTH, 0);
-        if checksums {
-            req = req.header("x-amz-checksum-algorithm", "SHA256");
-        }
         let resp = req.send().await.map_err(s3_err)?;
         if !resp.status().is_success() {
             return Err(s3_err(format!(
@@ -370,36 +329,22 @@ impl S3 {
         Ok(parsed.upload_id().to_string())
     }
 
-    /// A presigned PUT for one part, which S3 only accepts with these bytes and this length.
-    pub fn part_url(
-        &self,
-        path: &str,
-        upload_id: &str,
-        number: u16,
-        sha: &str,
-        size: i64,
-    ) -> ApiResult<(String, Vec<(String, String)>)> {
+    /// A presigned PUT for one part, which S3 only accepts with this length.
+    pub fn part_url(&self, path: &str, upload_id: &str, number: u16, size: i64) -> String {
         let key = self.key(path);
-        let checksum = sha_b64(sha)?;
         let mut action = UploadPart::new(&self.bucket, Some(&self.creds), &key, number, upload_id);
         action
             .headers_mut()
-            .insert("x-amz-checksum-sha256", checksum.clone());
-        action
-            .headers_mut()
             .insert("content-length", size.to_string());
-        Ok((
-            action.sign(PRESIGN_TTL).to_string(),
-            vec![("x-amz-checksum-sha256".into(), checksum)],
-        ))
+        action.sign(PRESIGN_TTL).to_string()
     }
 
-    /// Joins the parts, given as (number, ETag, base64 SHA-256 if the upload has checksums).
+    /// Joins the parts, given as (number, ETag).
     pub async fn complete_multipart(
         &self,
         path: &str,
         upload_id: &str,
-        parts: &[(u16, String, Option<String>)],
+        parts: &[(u16, String)],
     ) -> ApiResult<()> {
         let key = self.key(path);
         let action = rusty_s3::actions::CompleteMultipartUpload::new(
@@ -516,9 +461,8 @@ impl S3 {
         part: i64,
         count: i64,
     ) -> ApiResult<()> {
-        use sha2::Digest;
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let upload_id = self.create_multipart(path, sha, true).await?;
+        let upload_id = self.create_multipart(path, sha).await?;
         let put_part = |n: i64| {
             let upload_id = &upload_id;
             async move {
@@ -527,23 +471,15 @@ impl S3 {
                     .await?;
                 let mut buf = Vec::with_capacity(part as usize);
                 f.take(part as u64).read_to_end(&mut buf).await?;
-                let part_sha = hex::encode(sha2::Sha256::digest(&buf));
-                let (url, headers) =
-                    self.part_url(path, upload_id, n as u16, &part_sha, buf.len() as i64)?;
-                let mut req = self.http.put(url);
-                for (k, v) in &headers {
-                    req = req.header(k, v);
-                }
-                let resp = req.body(buf).send().await.map_err(s3_err)?;
+                let url = self.part_url(path, upload_id, n as u16, buf.len() as i64);
+                let resp = self.http.put(url).body(buf).send().await.map_err(s3_err)?;
                 let etag = resp
                     .headers()
                     .get(reqwest::header::ETAG)
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 match etag {
-                    Some(etag) if resp.status().is_success() => {
-                        Ok((n as u16, etag, Some(headers[0].1.clone())))
-                    }
+                    Some(etag) if resp.status().is_success() => Ok((n as u16, etag)),
                     _ => Err(s3_err(format!("PUT part {n} of {path}: {}", resp.status()))),
                 }
             }
@@ -678,7 +614,7 @@ impl S3 {
         part: i64,
         count: i64,
     ) -> ApiResult<()> {
-        let upload_id = self.create_multipart(to, sha, false).await?;
+        let upload_id = self.create_multipart(to, sha).await?;
         let (dst, source) = (self.key(to), self.copy_source(from_key));
         let copy_part = |n: i64| {
             let (dst, source, upload_id) = (&dst, &source, &upload_id);
@@ -704,7 +640,7 @@ impl S3 {
                 let status = resp.status();
                 let text = resp.text().await.map_err(s3_err)?;
                 match xml_field(&text, "ETag") {
-                    Some(etag) if status.is_success() => Ok((n as u16, etag, None)),
+                    Some(etag) if status.is_success() => Ok((n as u16, etag)),
                     _ => Err(s3_err(format!("copy part {n} of {from_key}: {status}"))),
                 }
             }
@@ -844,30 +780,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composite_checksums_with_or_without_part_count() {
-        let parts = vec!["ab".repeat(32), "cd".repeat(32)];
-        let composite = composite_checksum(&parts).unwrap();
-        let (hash, count) = composite.split_once('-').unwrap();
-        assert_eq!(count, "2");
-        let info = |checksum: Option<&str>| ObjectInfo {
-            size: 1,
-            checksum: checksum.map(String::from),
-            meta_sha: Some("ef".repeat(32)),
-        };
-        assert!(info(Some(&composite)).matches_composite(&composite));
-        assert!(info(Some(hash)).matches_composite(&composite));
-        assert!(info(None).matches_composite(&composite));
-        assert!(!info(Some("AAAA")).matches_composite(&composite));
-        assert_eq!(
-            info(Some(hash)).sha(),
-            Some("ef".repeat(32)),
-            "metadata wins over a bare composite"
-        );
-    }
-
-    use super::{complete_body, scrub_urls, xml_field, xml_root_is};
-
-    #[test]
     fn urls_are_removed_from_s3_errors() {
         let e = "error sending request for url (https://b.s3.example/key?X-Amz-Credential=AKIAXXX%2F20261126&X-Amz-Signature=abc): connection refused";
         let t = scrub_urls(e);
@@ -906,17 +818,16 @@ mod tests {
             "only the root counts"
         );
         // Text is escaped on the way out, so an ETag can never break the document.
-        let out = complete_body(&[
-            (1, "\"a<b>&c\"".into(), Some("sum".into())),
-            (2, "e2".into(), None),
-        ])
-        .unwrap();
+        let out = complete_body(&[(1, "\"a<b>&c\"".into()), (2, "e2".into())]).unwrap();
         assert!(out.starts_with("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber>"), "{out}");
         assert!(
             out.contains("<ETag>\"a&lt;b&gt;&amp;c\"</ETag>"),
             "quotes stay literal, the rest is escaped: {out}"
         );
-        assert!(out.contains("<ChecksumSHA256>sum</ChecksumSHA256></Part><Part><PartNumber>2</PartNumber><ETag>e2</ETag></Part>"), "{out}");
+        assert!(
+            out.contains("</ETag></Part><Part><PartNumber>2</PartNumber><ETag>e2</ETag></Part>"),
+            "{out}"
+        );
         assert_eq!(
             xml_field(&out, "ETag").as_deref(),
             Some("\"a<b>&c\""),

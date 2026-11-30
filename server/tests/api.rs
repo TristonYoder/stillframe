@@ -5111,7 +5111,7 @@ async fn fake_s3() -> (
     fake_s3_with(false, false).await
 }
 
-/// Like R2's local simulator: it neither checks nor returns `x-amz-checksum-sha256`.
+/// Like R2: it returns no `x-amz-checksum-sha256` (as its local simulator) and refuses one on a multipart part.
 async fn fake_s3_r2() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -5227,6 +5227,13 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                             let etag = format!("\"{}\"", hex::encode(&Sha256::digest(&part)[..16]));
                             up.parts.insert(n, (part, etag.clone()));
                             return format!("<?xml version=\"1.0\"?><CopyPartResult {xml_ns}><ETag>{}</ETag></CopyPartResult>", etag.replace('"', "&quot;")).into_response();
+                        }
+                        // R2 has no SHA-256 on parts; other stores want one when the upload named the algorithm.
+                        if r2 && header("x-amz-checksum-sha256").is_some() {
+                            return StatusCode::NOT_IMPLEMENTED.into_response();
+                        }
+                        if up.checksums && header("x-amz-checksum-sha256").is_none() {
+                            return StatusCode::BAD_REQUEST.into_response();
                         }
                         if header("x-amz-checksum-sha256").is_some_and(|c| c != b64(&body)) {
                             return StatusCode::BAD_REQUEST.into_response();
@@ -5562,7 +5569,8 @@ async fn s3_library_uploads_redirects_and_moves() {
 
 #[tokio::test]
 async fn s3_multipart_uploads_copies_and_moves() {
-    let (endpoint, store) = fake_s3().await;
+    // Behaves like R2, which refuses a SHA-256 on parts.
+    let (endpoint, store) = fake_s3_r2().await;
     let o = org().await;
     let app = &o.app;
     let s3 = json!({ "endpoint": endpoint, "region": "us-east-1", "bucket": "media", "path_style": true,
@@ -5656,16 +5664,13 @@ async fn s3_multipart_uploads_copies_and_moves() {
             json!({ "number": part["number"], "etag": resp.headers()["etag"].to_str().unwrap() }),
         );
     }
-    // A part S3 refuses (wrong bytes for its hash).
-    let mut req = reqwest::Client::new()
-        .put(signed[0]["url"].as_str().unwrap())
-        .body(b"wrong".to_vec());
-    for (k, v) in signed[0]["headers"].as_object().unwrap() {
-        req = req.header(k.as_str(), v.as_str().unwrap());
-    }
-    assert_eq!(
-        req.send().await.unwrap().status(),
-        reqwest::StatusCode::BAD_REQUEST
+    assert!(
+        signed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["headers"] == json!({})),
+        "parts carry no checksum header: R2 refuses it"
     );
 
     let r = app

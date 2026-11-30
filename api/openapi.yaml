@@ -874,9 +874,9 @@ paths:
       description: |
         The user who started the multipart upload. Presigns `PUT`s for up to 100 parts, numbered from 1.
         Every part is `part_size` bytes except the last. Each `PUT` also signs that part's length, so
-        it accepts only bytes of exactly that size. Each `PUT` must carry the returned headers,
-        including the part's `x-amz-checksum-sha256`, and its response's `ETag` goes to
-        `completeMediaUpload`. Signing a part again (to retry it) replaces its hash. Unfinished
+        it accepts only bytes of exactly that size. Each `PUT` carries the returned headers (currently
+        none: R2 has no SHA-256 on parts, so storage does not check part contents), and its response's
+        `ETag` goes to `completeMediaUpload`. A part can be signed again to retry it. Unfinished
         uploads and signed single PUTs that are not registered are cleaned up after 24 hours.
       requestBody:
         required: true
@@ -904,7 +904,7 @@ paths:
       tags: [media]
       description: |
         The user who started the multipart upload. Joins the parts into the file, then checks it has
-        the declared size and the signed part hashes. 422 `upload_incomplete` if a part was never
+        the declared size. 422 `upload_incomplete` if a part was never
         signed, has no ETag here, or S3 refused it; 422 `hash_mismatch` if the joined file doesn't
         match. Then call `createMedia`.
       requestBody:

@@ -17,7 +17,7 @@ use crate::{
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
     reach::World,
     state::AppState,
-    storage::{composite_checksum, sha_b64, S3, S3_MAX_OBJECT},
+    storage::{S3, S3_MAX_OBJECT},
     util::{is_sha256, new_id, now},
 };
 
@@ -276,7 +276,7 @@ pub async fn upload(
             return Ok(Json(json!({ "already_present": true })));
         }
         library::ensure_space_for_upload(&s, &lib, input.size, None).await?;
-        let s3_upload_id = b.create_multipart(&path, &input.sha256, true).await?;
+        let s3_upload_id = b.create_multipart(&path, &input.sha256).await?;
         let id = new_id();
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, library_id, path, sha256, size, part_size, part_count, created_by, created_at)
@@ -383,22 +383,14 @@ pub async fn upload_parts(
         } else {
             row.part_size
         };
-        let (url, headers) = b.part_url(
-            &row.path,
-            &row.s3_upload_id,
-            part.number as u16,
-            &part.sha256,
-            length,
-        )?;
+        let url = b.part_url(&row.path, &row.s3_upload_id, part.number as u16, length);
         sqlx::query("INSERT INTO media_upload_parts (upload_id, number, sha256) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET sha256 = excluded.sha256")
             .bind(&row.id)
             .bind(part.number)
             .bind(&part.sha256)
             .execute(&s.db)
             .await?;
-        let headers: serde_json::Map<String, Value> =
-            headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
-        out.push(json!({ "number": part.number, "method": "PUT", "url": url, "headers": headers, "expires_at": expires }));
+        out.push(json!({ "number": part.number, "method": "PUT", "url": url, "headers": {}, "expires_at": expires }));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -421,25 +413,19 @@ pub async fn complete_upload(
     ApiJson(input): ApiJson<CompleteInput>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = own_upload(&s, &p, &id).await?;
-    let signed: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT number, sha256 FROM media_upload_parts WHERE upload_id = ? ORDER BY number",
-    )
-    .bind(&row.id)
-    .fetch_all(&s.db)
-    .await?;
+    let signed: Vec<(i64,)> =
+        sqlx::query_as("SELECT number FROM media_upload_parts WHERE upload_id = ?")
+            .bind(&row.id)
+            .fetch_all(&s.db)
+            .await?;
     let etags: std::collections::HashMap<i64, &str> = input
         .parts
         .iter()
         .map(|p| (p.number, p.etag.as_str()))
         .collect();
     let mut parts = vec![];
-    let mut shas = vec![];
     for n in 1..=row.part_count {
-        let sha = signed
-            .iter()
-            .find(|(m, _)| *m == n)
-            .map(|(_, sha)| sha.clone());
-        let (Some(sha), Some(etag)) = (sha, etags.get(&n)) else {
+        let (true, Some(etag)) = (signed.contains(&(n,)), etags.get(&n)) else {
             return Err(ApiError::unprocessable(
                 "upload_incomplete",
                 format!("part {n} was not signed or has no ETag"),
@@ -447,8 +433,7 @@ pub async fn complete_upload(
             .because("part_unsigned")
             .with("part", n));
         };
-        parts.push((n as u16, etag.to_string(), Some(sha_b64(&sha)?)));
-        shas.push(sha);
+        parts.push((n as u16, etag.to_string()));
     }
     b.complete_multipart(&row.path, &row.s3_upload_id, &parts)
         .await?;
@@ -456,9 +441,7 @@ pub async fn complete_upload(
         ApiError::unprocessable("upload_incomplete", "the joined file is not in S3")
             .because("not_joined")
     })?;
-    let composite = composite_checksum(&shas)?;
-    let checksum_ok = info.matches_composite(&composite);
-    if info.size != row.size || !checksum_ok {
+    if info.size != row.size {
         b.delete(&row.path).await?;
         sqlx::query("DELETE FROM media_uploads WHERE id = ?")
             .bind(&row.id)
@@ -466,7 +449,7 @@ pub async fn complete_upload(
             .await?;
         return Err(ApiError::unprocessable(
             "hash_mismatch",
-            "the joined file does not match the declared size and part hashes",
+            "the joined file does not match the declared size",
         )
         .because("joined"));
     }
