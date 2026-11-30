@@ -33,14 +33,42 @@ pub const LIBRARY_COLUMNS: &str =
     "id, name, kind, path, s3, s3_secret, quota_bytes, position, created_at";
 
 impl LibraryRow {
-    pub fn s3_settings(&self) -> Option<S3Settings> {
-        self.s3
-            .as_deref()
-            .and_then(|t| serde_json::from_str(t).ok())
+    /// Whether this is the built-in library whose storage comes from configuration.
+    pub fn uses_default_storage(&self, s: &AppState) -> bool {
+        self.id == "managed" && s.cfg.default_storage.is_some()
     }
 
-    pub fn backend(&self) -> ApiResult<Backend> {
-        Ok(match self.kind.as_str() {
+    pub fn effective_kind(&self, s: &AppState) -> &str {
+        if self.uses_default_storage(s) {
+            "s3"
+        } else {
+            &self.kind
+        }
+    }
+
+    pub fn s3_settings(&self, s: &AppState) -> Option<S3Settings> {
+        if self.uses_default_storage(s) {
+            s.cfg
+                .default_storage
+                .as_ref()
+                .map(|d| d.for_library(&self.id).0)
+        } else {
+            self.s3
+                .as_deref()
+                .and_then(|t| serde_json::from_str(t).ok())
+        }
+    }
+
+    pub fn s3_secret(&self, s: &AppState) -> Option<String> {
+        if self.uses_default_storage(s) {
+            s.cfg.default_storage.as_ref().map(|d| d.secret.clone())
+        } else {
+            self.s3_secret.clone()
+        }
+    }
+
+    pub fn backend(&self, s: &AppState) -> ApiResult<Backend> {
+        Ok(match self.effective_kind(s) {
             "local" => Backend::Local(
                 self.path
                     .clone()
@@ -49,11 +77,11 @@ impl LibraryRow {
             ),
             "s3" => {
                 let cfg = self
-                    .s3_settings()
+                    .s3_settings(s)
                     .ok_or_else(|| ApiError::internal("s3 library without settings"))?;
                 Backend::S3(Box::new(S3::new(
                     &cfg,
-                    self.s3_secret.as_deref().unwrap_or_default(),
+                    self.s3_secret(s).as_deref().unwrap_or_default(),
                 )?))
             }
             _ => Backend::Managed,
@@ -82,7 +110,7 @@ pub async fn used_bytes(s: &AppState, library_id: &str) -> ApiResult<i64> {
 
 /// Space left: the quota less what's used, capped by the storage's free space.
 pub async fn free_bytes(s: &AppState, lib: &LibraryRow) -> ApiResult<Option<i64>> {
-    let disk = lib.backend()?.free(s);
+    let disk = lib.backend(s)?.free(s);
     let quota = match lib.quota_bytes {
         Some(q) => Some((q - used_bytes(s, &lib.id).await?).max(0)),
         None => None,
@@ -349,7 +377,7 @@ pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
 pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<()> {
     if m.missing_at.is_none() {
         let lib = library(s, &m.library_id).await?;
-        lib.backend()?.delete_file(&m.path).await?;
+        lib.backend(s)?.delete_file(&m.path).await?;
     }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT pl.id, pl.home_team_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",

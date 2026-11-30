@@ -4,10 +4,35 @@ use axum::{
     Router,
 };
 use http_body_util::BodyExt;
-use screen_server::{build_state, config::Config, hub::Out, router, AppState};
+use screen_server::{
+    build_state,
+    config::{Config, DefaultStorage},
+    hub::Out,
+    router,
+    storage::S3Settings,
+    AppState,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
+
+type S3Store = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+fn default_storage(endpoint: &str) -> DefaultStorage {
+    DefaultStorage {
+        s3: S3Settings {
+            endpoint: Some(endpoint.to_string()),
+            region: "auto".into(),
+            bucket: "media".into(),
+            prefix: "signage".into(),
+            path_style: true,
+            access_key_id: "AKID".into(),
+            cdn_base_url: None,
+            part_size_mib: None,
+        },
+        secret: "SECRET".into(),
+    }
+}
 
 struct App {
     router: Router,
@@ -52,6 +77,13 @@ impl App {
             files: Default::default(),
             _dir: dir,
         }
+    }
+
+    /// A server whose default storage is a fresh fake S3.
+    async fn with_default_s3() -> (Self, String, S3Store) {
+        let (endpoint, store) = fake_s3().await;
+        let app = Self::with(|c| c.default_storage = Some(default_storage(&endpoint))).await;
+        (app, endpoint, store)
     }
 
     async fn send(
@@ -4644,6 +4676,135 @@ async fn local_library_paths_moves_and_quota() {
     assert_eq!(code(r, StatusCode::CONFLICT).await, "library_not_empty");
     let r = app.call("DELETE", "/v1/libraries/managed", None).await;
     assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+}
+
+#[tokio::test]
+async fn managed_library_uses_configured_default_storage() {
+    let (app, _endpoint, store) = App::with_default_s3().await;
+
+    let r = app.call("GET", "/v1/libraries/managed", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["kind"], "s3");
+    assert_eq!(v["storage_locked"], true);
+    assert_eq!(v["s3"]["bucket"], "media");
+    assert_eq!(v["s3"]["prefix"], "signage/libraries/managed");
+    assert!(v["s3"].get("secret_access_key").is_none());
+
+    // Name and quota stay editable; storage settings do not.
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/libraries/managed",
+            Some(json!({ "name": "Main", "quota_bytes": 1000 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["name"], "Main");
+    assert_eq!(r.json()["quota_bytes"], 1000);
+
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/libraries/managed",
+            Some(json!({ "s3": { "bucket": "other" } })),
+        )
+        .await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/libraries/managed",
+            Some(json!({ "path": "/tmp" })),
+        )
+        .await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+    let r = app.call("DELETE", "/v1/libraries/managed", None).await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+
+    // Files really go to S3, under the managed library's configured prefix.
+    let folder = id(&folder_as(&app, &app.token, "managed", None, "Lobby").await);
+    let r = file_as(
+        &app,
+        &app.token,
+        &folder,
+        "One.png",
+        b"managed default storage",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get("signage/libraries/managed/Lobby/One.png")
+            .unwrap(),
+        b"managed default storage"
+    );
+    assert!(
+        !app.state
+            .blob_path(r.json()["sha256"].as_str().unwrap())
+            .exists(),
+        "the managed library no longer writes to the local blob store"
+    );
+}
+
+#[tokio::test]
+async fn default_storage_creates_libraries_with_their_own_prefix() {
+    let (app, endpoint, store) = App::with_default_s3().await;
+
+    // No kind or storage settings: the default storage, under this library's id.
+    let r = app
+        .call("POST", "/v1/libraries", Some(json!({ "name": "Cloud" })))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let v = r.json();
+    let lib = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["kind"], "s3");
+    assert_eq!(v["s3"]["prefix"], format!("signage/libraries/{lib}"));
+    assert!(v["s3"].get("secret_access_key").is_none());
+    assert!(v.get("storage_locked").is_none());
+
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+    let r = file_as(&app, &app.token, &folder, "One.png", b"default storage").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get(&format!("signage/libraries/{lib}/Lobby/One.png"))
+            .unwrap(),
+        b"default storage"
+    );
+
+    // A library with its own S3 settings keeps using them.
+    let own = id(&app
+        .call(
+            "POST",
+            "/v1/libraries",
+            Some(json!({
+                "name": "Own", "kind": "s3",
+                "s3": { "endpoint": endpoint, "region": "us-east-1", "bucket": "media", "prefix": "own",
+                        "path_style": true, "access_key_id": "AKID", "secret_access_key": "SECRET" }
+            })),
+        )
+        .await);
+    let r = app.call("GET", &format!("/v1/libraries/{own}"), None).await;
+    assert_eq!(r.json()["s3"]["prefix"], "own");
+    assert!(r.json()["s3"].get("secret_access_key").is_none());
+}
+
+#[tokio::test]
+async fn creating_a_library_without_default_storage_requires_s3_settings() {
+    let app = App::new().await;
+    for body in [
+        json!({ "name": "Cloud", "kind": "s3" }),
+        json!({ "name": "Cloud" }),
+    ] {
+        let r = app.call("POST", "/v1/libraries", Some(body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
+        assert_eq!(r.json()["reason"], "s3_settings_incomplete", "{:?}", r.body);
+    }
 }
 
 /// A tiny path-style S3: PUT (with checksum check and copy), GET, HEAD, DELETE, ListObjectsV2 and

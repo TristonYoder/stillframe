@@ -513,7 +513,8 @@ paths:
       tags: [libraries]
       description: |
         Any signed-in user. Every library, by position then name. Storage settings (`local`, `s3`) are
-        included for server admins only. The managed library always exists.
+        included for server admins only. The managed library always exists; when the server has default
+        S3 storage it is an `s3` library whose storage comes from the server configuration.
       responses:
         '200':
           description: Libraries
@@ -528,8 +529,10 @@ paths:
       description: |
         Server admin only. A `local` path must be absolute and inside a root allowed by the server's
         `LIBRARY_ROOTS` setting (422 `path_not_allowed`); the directory is created if missing. An `s3`
-        library needs `bucket`, `region`, `access_key_id` and `secret_access_key`. The server checks it
-        can write to the storage first (422 `storage_unreachable`, with the cause in `params.detail`).
+        library without its own settings uses the server's default S3 storage, under
+        `<S3_PREFIX>libraries/<library id>/`; when the server has none, `s3` settings are required
+        (`bucket`, `region`, `access_key_id` and `secret_access_key`). The server checks it can write to
+        the storage first (422 `storage_unreachable`, with the cause in `params.detail`).
       requestBody:
         required: true
         content:
@@ -591,7 +594,9 @@ paths:
       description: |
         Server admin only. Rename, reorder, set the quota, or change S3 settings (credentials, endpoint,
         CDN URL). The bucket, prefix and local path can't change once the library has files (409
-        `library_not_empty`). Omitting `secret_access_key` keeps the stored one.
+        `library_not_empty`). Omitting `secret_access_key` keeps the stored one. When the managed
+        library uses the server's default S3 storage, its storage is locked (409 `library_managed`);
+        its name and quota can still change.
       requestBody:
         required: true
         content:
@@ -2795,7 +2800,7 @@ components:
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
             - `kind_mismatch`
-            - `library_managed`
+            - `library_managed`: `storage_locked`
             - `library_not_empty`: `bucket_locked`, `has_folders`, `path_locked`
             - `media_missing`
             - `name_taken`: `file`, `folder`
@@ -3387,7 +3392,7 @@ components:
 
     LibraryKind:
       type: string
-      description: '`managed`: the server''s own store under its data directory. `local`: a server directory. `s3`: an S3 bucket.'
+      description: '`managed`: the server''s own store under its data directory, or with default S3 storage configured, the server''s S3 bucket. `local`: a server directory. `s3`: an S3 bucket.'
       enum: [managed, local, s3]
 
     S3Settings:
@@ -3423,16 +3428,24 @@ components:
         s3:
           $ref: '#/components/schemas/S3Settings'
           description: s3 only, admins only (without the secret)
+        storage_locked:
+          type: boolean
+          description: 'True when the managed library''s storage comes from the server configuration; its name and quota can still change'
         created_at: { type: string, format: date-time }
 
     LibraryInput:
       type: object
-      required: [name, kind]
+      required: [name]
       properties:
         name: { type: string }
-        kind: { type: string, enum: [local, s3] }
+        kind:
+          type: string
+          enum: [local, s3]
+          description: 'Omit to use S3 with the server''s default storage'
         path: { type: string, description: local only }
-        s3: { $ref: '#/components/schemas/S3Settings' }
+        s3:
+          $ref: '#/components/schemas/S3Settings'
+          description: 'Omit to use the server''s default S3 storage; requires bucket, region, access_key_id and secret_access_key when there is no default'
         quota_bytes: { type: integer, format: int64 }
 
     LibraryPatch:

@@ -171,7 +171,7 @@ pub async fn create(
         .execute(&s.db)
         .await
         .map_err(name_taken)?;
-    if let Err(e) = lib.backend()?.mkdir(&path).await {
+    if let Err(e) = lib.backend(&s)?.mkdir(&path).await {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(&id)
             .execute(&s.db)
@@ -261,7 +261,7 @@ pub async fn patch(
     }
     let lib = library::library(&s, &folder.library_id).await?;
     if !old_path.eq(&new_path) {
-        lib.backend()?.rename_dir(&old_path, &new_path).await?;
+        lib.backend(&s)?.rename_dir(&old_path, &new_path).await?;
     }
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE media_folders SET name = ?, parent_id = ? WHERE id = ?")
@@ -313,7 +313,7 @@ pub async fn delete(
         library::delete_media(&s, &p, m).await?;
     }
     let lib = library::library(&s, &folder.library_id).await?;
-    lib.backend()?.remove_dir(&tree.path(&id)).await?;
+    lib.backend(&s)?.remove_dir(&tree.path(&id)).await?;
     for f in sub.iter().rev() {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(f)

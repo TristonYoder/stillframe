@@ -259,7 +259,7 @@ pub async fn upload(
     if input.size < 0 {
         return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
     }
-    let backend = lib.backend()?;
+    let backend = lib.backend(&s)?;
     let in_store = tokio::fs::metadata(s.blob_path(&input.sha256))
         .await
         .is_ok();
@@ -354,7 +354,7 @@ async fn own_upload(
     if row.created_by != p.subject {
         return Err(ApiError::forbidden());
     }
-    match library::library(s, &row.library_id).await?.backend()? {
+    match library::library(s, &row.library_id).await?.backend(s)? {
         Backend::S3(b) => Ok((row, b)),
         _ => Err(ApiError::internal("multipart upload outside an S3 library")),
     }
@@ -548,7 +548,7 @@ pub async fn sweep_uploads_once(s: &AppState) {
         .flatten();
         let Some(row) = row else { continue };
         if let Ok(lib) = library::library(&s, &row.library_id).await {
-            if let Ok(Backend::S3(b)) = lib.backend() {
+            if let Ok(Backend::S3(b)) = lib.backend(&s) {
                 if let Err(e) = b.abort_multipart(&row.path, &row.s3_upload_id).await {
                     tracing::warn!("aborting stale upload {id}: {}", e.message);
                     continue;
@@ -585,7 +585,7 @@ pub async fn sweep_uploads_once(s: &AppState) {
             };
         if used.is_none() {
             let backend = match library::library(s, &row.library_id).await {
-                Ok(lib) => match lib.backend() {
+                Ok(lib) => match lib.backend(&s) {
                     Ok(Backend::S3(b)) => Some(b),
                     _ => None,
                 },
@@ -656,7 +656,7 @@ pub async fn create(
         }
     }
     let staged = s.blob_path(&input.sha256);
-    let backend = lib.backend()?;
+    let backend = lib.backend(&s)?;
     let size = match &backend {
         Backend::Managed | Backend::Local(_) => {
             let meta = tokio::fs::metadata(&staged).await.map_err(|_| {
@@ -778,11 +778,11 @@ pub async fn patch(
     let path = format!("{}/{name}", tree.path(&folder));
     let src_lib = library::library(&s, &m.library_id).await?;
     if dest.library_id == m.library_id {
-        src_lib.backend()?.rename_file(&m.path, &path).await?;
+        src_lib.backend(&s)?.rename_file(&m.path, &path).await?;
     } else {
         let dst_lib = library::library(&s, &dest.library_id).await?;
         library::ensure_space(&s, &dst_lib, m.size).await?;
-        let (src, dst) = (src_lib.backend()?, dst_lib.backend()?);
+        let (src, dst) = (src_lib.backend(&s)?, dst_lib.backend(&s)?);
         let (file, temp) = src.fetch_local(&s, &m.path, &m.sha256).await?;
         let put = dst.put_from(&s, &file, &path, &m.sha256).await;
         if temp {
@@ -876,7 +876,7 @@ pub async fn replace(
     let folder_path = tree.path(&folder);
     let path = format!("{folder_path}/{name}");
     let lib = library::library(&s, &m.library_id).await?;
-    let backend = lib.backend()?;
+    let backend = lib.backend(&s)?;
     let same_bytes = input.sha256 == m.sha256;
     let staging =
         matches!(backend, Backend::S3(_)).then(|| staging_path(&folder_path, &m.id, &input.sha256));

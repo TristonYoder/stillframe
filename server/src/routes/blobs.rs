@@ -152,7 +152,7 @@ async fn locate(s: &AppState, sha: &str) -> ApiResult<Located> {
     .await?;
     for (lib_id, path) in rows {
         let lib = library::library(s, &lib_id).await?;
-        match lib.backend()? {
+        match lib.backend(s)? {
             Backend::Local(root) => {
                 if let Ok(p) = crate::storage::within(&root, &path) {
                     if let Ok(f) = tokio::fs::File::open(p).await {
