@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use crate::{storage::S3Settings, BRAND_DEFAULT_PORT, BRAND_SLUG};
 
-/// S3 storage from settings, used by the built-in library and by new libraries without their own storage.
+/// S3 storage from settings, used by every library without its own storage.
 #[derive(Clone)]
 pub struct DefaultStorage {
     pub s3: S3Settings,
@@ -55,12 +55,8 @@ pub struct Config {
     pub listen: Option<String>,
     /// Externally reachable base URL (behind a reverse proxy or gateway).
     pub public_url: Option<String>,
-    /// Directories local libraries may live under (`<SLUG>_LIBRARY_ROOTS`, comma-separated).
-    pub library_roots: Vec<PathBuf>,
-    /// S3 storage for the built-in library and for new libraries without their own (`<SLUG>_S3_*`).
+    /// S3 storage for libraries without their own (`<SLUG>_S3_*`).
     pub default_storage: Option<DefaultStorage>,
-    /// Largest single upload (`<SLUG>_MAX_UPLOAD_BYTES`). Stops a chunked body without Content-Length filling the disk.
-    pub max_upload_bytes: u64,
     /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-team and
     /// per-person caps without filling thousands of rows.
     pub max_playlists_per_team: i64,
@@ -71,8 +67,6 @@ pub struct Config {
     /// Open user sockets for one person, shared by their sessions and all their API keys. Tests lower it to exercise
     /// the cap without opening twenty sockets.
     pub max_user_sockets: usize,
-    /// Free space an upload must leave on the data volume (`<SLUG>_MIN_FREE_BYTES`).
-    pub min_free_bytes: i64,
     /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
     /// able to connect, and every request still needs a token. Use 660 with a shared group to restrict it.
     pub listen_mode: u32,
@@ -98,17 +92,14 @@ impl Config {
             org_name: None,
             org_timezone: None,
             listen: None,
-            library_roots: vec![],
             default_storage: None,
             public_url: None,
-            max_upload_bytes: 64 * 1024 * 1024 * 1024,
             max_playlists_per_team: crate::limits::MAX_PLAYLISTS_PER_TEAM,
             max_playlist_folders_per_team: crate::limits::MAX_PLAYLIST_FOLDERS_PER_TEAM,
             max_schedule_entries_per_team: crate::limits::MAX_SCHEDULE_ENTRIES_PER_TEAM,
             max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
             max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
             max_user_sockets: crate::limits::MAX_USER_SOCKETS,
-            min_free_bytes: 512 * 1024 * 1024,
             listen_mode: 0o666,
             trust_forwarded_for: false,
             default_timezone: iana_time_zone::get_timezone()
@@ -272,22 +263,6 @@ impl Config {
                 },
                 secret,
             });
-        }
-        if let Some(r) = get("library_roots") {
-            for root in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let p = PathBuf::from(root);
-                anyhow::ensure!(
-                    p.is_absolute(),
-                    "library_roots entries must be absolute paths: {root}"
-                );
-                cfg.library_roots.push(p);
-            }
-        }
-        if let Some(v) = get("max_upload_bytes") {
-            cfg.max_upload_bytes = v.parse()?;
-        }
-        if let Some(v) = get("min_free_bytes") {
-            cfg.min_free_bytes = v.parse()?;
         }
         if let Some(b) = get("trust_forwarded_for") {
             cfg.trust_forwarded_for =

@@ -12,16 +12,18 @@ use crate::{
     notices,
     reach::World,
     state::AppState,
-    storage::{Backend, S3Settings, S3},
+    storage::{S3Settings, S3},
     util::now,
 };
+
+/// The library that always exists.
+pub const DEFAULT_LIBRARY: &str = "managed";
 
 #[derive(FromRow, Clone)]
 pub struct LibraryRow {
     pub id: String,
     pub name: String,
-    pub kind: String,
-    pub path: Option<String>,
+    /// The library's own S3 settings and secret; both absent when it uses default storage.
     pub s3: Option<String>,
     pub s3_secret: Option<String>,
     pub quota_bytes: Option<i64>,
@@ -29,64 +31,48 @@ pub struct LibraryRow {
     pub created_at: String,
 }
 
-pub const LIBRARY_COLUMNS: &str =
-    "id, name, kind, path, s3, s3_secret, quota_bytes, position, created_at";
+pub const LIBRARY_COLUMNS: &str = "id, name, s3, s3_secret, quota_bytes, position, created_at";
 
 impl LibraryRow {
-    /// Whether this is the built-in library whose storage comes from configuration.
-    pub fn uses_default_storage(&self, s: &AppState) -> bool {
-        self.id == "managed" && s.cfg.default_storage.is_some()
+    /// Whether this library's storage comes from configuration.
+    pub fn uses_default_storage(&self) -> bool {
+        self.s3.is_none()
     }
 
-    pub fn effective_kind(&self, s: &AppState) -> &str {
-        if self.uses_default_storage(s) {
-            "s3"
-        } else {
-            &self.kind
-        }
+    /// The library's own S3 settings, as stored.
+    pub fn own_s3(&self) -> Option<S3Settings> {
+        self.s3
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok())
     }
 
-    pub fn s3_settings(&self, s: &AppState) -> Option<S3Settings> {
-        if self.uses_default_storage(s) {
+    /// Settings and secret in effect now; None when the library uses default storage and none is configured.
+    pub fn s3_config(&self, s: &AppState) -> Option<(S3Settings, String)> {
+        if self.uses_default_storage() {
             s.cfg
                 .default_storage
                 .as_ref()
-                .map(|d| d.for_library(&self.id).0)
+                .map(|d| d.for_library(&self.id))
         } else {
-            self.s3
-                .as_deref()
-                .and_then(|t| serde_json::from_str(t).ok())
+            Some((self.own_s3()?, self.s3_secret.clone().unwrap_or_default()))
         }
     }
 
-    pub fn s3_secret(&self, s: &AppState) -> Option<String> {
-        if self.uses_default_storage(s) {
-            s.cfg.default_storage.as_ref().map(|d| d.secret.clone())
-        } else {
-            self.s3_secret.clone()
-        }
+    /// The library's bucket, if it has one.
+    pub fn bucket(&self, s: &AppState) -> ApiResult<Option<S3>> {
+        self.s3_config(s)
+            .map(|(cfg, secret)| S3::new(&cfg, &secret))
+            .transpose()
     }
 
-    pub fn backend(&self, s: &AppState) -> ApiResult<Backend> {
-        Ok(match self.effective_kind(s) {
-            "local" => Backend::Local(
-                self.path
-                    .clone()
-                    .ok_or_else(|| ApiError::internal("local library without path"))?
-                    .into(),
-            ),
-            "s3" => {
-                let cfg = self
-                    .s3_settings(s)
-                    .ok_or_else(|| ApiError::internal("s3 library without settings"))?;
-                Backend::S3(Box::new(S3::new(
-                    &cfg,
-                    self.s3_secret(s).as_deref().unwrap_or_default(),
-                )?))
-            }
-            _ => Backend::Managed,
-        })
+    /// The library's bucket, or `storage_not_configured`.
+    pub fn storage(&self, s: &AppState) -> ApiResult<S3> {
+        self.bucket(s)?.ok_or_else(storage_not_configured)
     }
+}
+
+pub fn storage_not_configured() -> ApiError {
+    ApiError::unprocessable("storage_not_configured", "no storage is configured")
 }
 
 pub async fn library(s: &AppState, id: &str) -> ApiResult<LibraryRow> {
@@ -108,16 +94,11 @@ pub async fn used_bytes(s: &AppState, library_id: &str) -> ApiResult<i64> {
     Ok(n.unwrap_or(0))
 }
 
-/// Space left: the quota less what's used, capped by the storage's free space.
+/// Space left under the quota; None = unlimited.
 pub async fn free_bytes(s: &AppState, lib: &LibraryRow) -> ApiResult<Option<i64>> {
-    let disk = lib.backend(s)?.free(s);
-    let quota = match lib.quota_bytes {
+    Ok(match lib.quota_bytes {
         Some(q) => Some((q - used_bytes(s, &lib.id).await?).max(0)),
         None => None,
-    };
-    Ok(match (disk, quota) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
     })
 }
 
@@ -378,7 +359,7 @@ pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
         let Ok(lib) = library(s, &lib_id).await else {
             continue;
         };
-        let Backend::S3(b) = lib.backend(s)? else {
+        let Some(b) = lib.bucket(s)? else {
             continue;
         };
         if b.head(&bucket_blob_key(sha))
@@ -404,14 +385,7 @@ async fn forget_bucket_blob(s: &AppState, sha: &str, library_id: &str) -> ApiRes
 async fn delete_bucket_blobs(s: &AppState, sha: &str) -> ApiResult<()> {
     for (lib_id, _) in bucket_blob_rows(s, sha).await? {
         let key = bucket_blob_key(sha);
-        let result = async {
-            let lib = library(s, &lib_id).await?;
-            match lib.backend(s)? {
-                Backend::S3(b) => b.delete(&key).await,
-                _ => Ok(()),
-            }
-        }
-        .await;
+        let result = async { library(s, &lib_id).await?.storage(s)?.delete(&key).await }.await;
         if let Err(e) = result {
             tracing::warn!("deleting bucket blob {sha} from {lib_id}: {}", e.message);
             continue;
@@ -421,18 +395,16 @@ async fn delete_bucket_blobs(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Deletes a managed blob once nothing refers to its sha any more.
+/// Deletes a thumbnail or floor plan image once nothing refers to its sha any more.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM media WHERE sha256 = ?1 AND library_id = 'managed' AND missing_at IS NULL)
-              + (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
+        "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
               + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)",
     )
     .bind(sha)
     .fetch_one(&s.db)
     .await?;
     if n == 0 {
-        let _ = tokio::fs::remove_file(s.blob_path(sha)).await;
         delete_bucket_blobs(s, sha).await?;
     }
     Ok(())
@@ -457,14 +429,7 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
     };
     for (sha, lib_id) in stale {
         let key = bucket_blob_key(&sha);
-        let result = async {
-            let lib = library(s, &lib_id).await?;
-            match lib.backend(s)? {
-                Backend::S3(b) => b.delete(&key).await,
-                _ => Ok(()),
-            }
-        }
-        .await;
+        let result = async { library(s, &lib_id).await?.storage(s)?.delete(&key).await }.await;
         if let Err(e) = result {
             tracing::warn!(
                 "deleting stale bucket blob {sha} from {lib_id}: {}",
@@ -480,7 +445,7 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
 pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<()> {
     if m.missing_at.is_none() {
         let lib = library(s, &m.library_id).await?;
-        lib.backend(s)?.delete_file(&m.path).await?;
+        lib.storage(s)?.delete(&m.path).await?;
     }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT pl.id, pl.home_team_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
@@ -535,9 +500,6 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
                 &json!({ "type": "schedule_changed", "team_id": team }),
             );
         }
-    }
-    if m.library_id == "managed" && m.missing_at.is_none() {
-        gc_blob(s, &m.sha256).await?;
     }
     Ok(())
 }

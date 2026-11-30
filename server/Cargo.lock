@@ -1842,7 +1842,6 @@ dependencies = [
  "http-body-util",
  "iana-time-zone",
  "jsonwebtoken",
- "libc",
  "mdns-sd",
  "parking_lot",
  "quick-xml",

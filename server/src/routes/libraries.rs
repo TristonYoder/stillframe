@@ -1,5 +1,3 @@
-use std::path::{Component, Path as FsPath, PathBuf};
-
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -12,19 +10,19 @@ use crate::{
     access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
-    library::{self, LibraryRow, LIBRARY_COLUMNS},
+    library::{self, LibraryRow, DEFAULT_LIBRARY, LIBRARY_COLUMNS},
     models::double_option,
     state::AppState,
-    storage::{Backend, S3Settings, S3},
+    storage::{S3Settings, S3},
     util::{new_id, now},
 };
 
 async fn to_json(s: &AppState, p: &Principal, lib: &LibraryRow) -> ApiResult<Value> {
     let mut v = json!({
-        "id": lib.id, "name": lib.name, "kind": lib.effective_kind(s), "position": lib.position,
+        "id": lib.id, "name": lib.name, "position": lib.position,
         "used_bytes": library::used_bytes(s, &lib.id).await?, "created_at": lib.created_at,
     });
-    if lib.uses_default_storage(s) {
+    if lib.uses_default_storage() {
         v["storage_locked"] = json!(true);
     }
     let teams: Vec<(String,)> =
@@ -40,10 +38,7 @@ async fn to_json(s: &AppState, p: &Principal, lib: &LibraryRow) -> ApiResult<Val
         v["quota_bytes"] = json!(q);
     }
     if p.server_admin {
-        if let Some(path) = &lib.path {
-            v["path"] = json!(path);
-        }
-        if let Some(cfg) = lib.s3_settings(s) {
+        if let Some((cfg, _)) = lib.s3_config(s) {
             v["s3"] = serde_json::to_value(cfg)?;
         }
     }
@@ -210,53 +205,9 @@ impl S3Input {
     }
 }
 
-/// An absolute, normalized path inside one of the configured roots.
-fn allowed_path(s: &AppState, path: &str) -> ApiResult<PathBuf> {
-    let p = FsPath::new(path.trim());
-    if !p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(ApiError::unprocessable(
-            "path_not_allowed",
-            "the path must be absolute, without . or ..",
-        )
-        .because("path_not_absolute"));
-    }
-    let p = p.to_path_buf();
-    let roots: Vec<PathBuf> = s
-        .cfg
-        .library_roots
-        .iter()
-        .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
-        .collect();
-    let resolved = match p.canonicalize() {
-        Ok(c) => c,
-        Err(_) => {
-            let parent = p
-                .ancestors()
-                .find_map(|a| a.canonicalize().ok().map(|c| (a.to_path_buf(), c)));
-            match parent {
-                Some((a, c)) => c.join(p.strip_prefix(&a).unwrap_or(&p)),
-                None => p.clone(),
-            }
-        }
-    };
-    if !roots.iter().any(|r| resolved.starts_with(r)) {
-        return Err(ApiError::unprocessable(
-            "path_not_allowed",
-            "the path is not inside a directory allowed by the server's LIBRARY_ROOTS setting",
-        )
-        .because("path_outside_roots"));
-    }
-    Ok(resolved)
-}
-
 #[derive(Deserialize)]
 pub struct LibraryInput {
     name: String,
-    kind: Option<String>,
-    path: Option<String>,
     s3: Option<S3Input>,
     quota_bytes: Option<i64>,
 }
@@ -269,8 +220,8 @@ fn clean_name(name: &str) -> ApiResult<String> {
     Ok(n.to_string())
 }
 
-async fn probe(s: &AppState, b: &Backend) -> ApiResult<()> {
-    b.probe(s).await.map_err(|m| {
+async fn probe(s: &AppState, b: &S3) -> ApiResult<()> {
+    b.probe(&s.tmp_dir()).await.map_err(|m| {
         ApiError::unprocessable("storage_unreachable", m.clone())
             .because("probe_failed")
             .with("detail", m)
@@ -289,46 +240,31 @@ pub async fn create(
             ApiError::bad_request("quota_bytes must not be negative").because("quota_negative")
         );
     }
-    let own_s3 = input.s3.clone().filter(|s3| !s3.is_empty());
-    let kind = match input.kind.as_deref() {
-        Some("local") => "local",
-        Some("s3") => "s3",
-        Some(_) => {
-            return Err(ApiError::bad_request("kind must be local or s3").because("kind_invalid"))
-        }
-        None if own_s3.is_none() && input.path.is_some() => "local",
-        None => "s3",
-    };
     let id = new_id();
-    let (path, s3, secret) = match kind {
-        "local" => {
-            let path = allowed_path(&s, input.path.as_deref().unwrap_or_default())?;
-            let b = Backend::Local(path.clone());
-            probe(&s, &b).await?;
-            (Some(path.to_string_lossy().to_string()), None, None)
+    // A library on default storage stores no settings: they come from configuration each time.
+    let (s3, secret) = match input.s3.filter(|s3| !s3.is_empty()) {
+        Some(own) => {
+            let (cfg, secret) = own.merge(None, None)?;
+            probe(&s, &S3::new(&cfg, &secret)?).await?;
+            (Some(serde_json::to_string(&cfg)?), Some(secret))
         }
-        _ => {
-            let (cfg, secret) = match own_s3 {
-                Some(s3) => s3.merge(None, None)?,
-                None => s.cfg.default_storage.as_ref().map(|d| d.for_library(&id)).ok_or_else(|| {
-                    ApiError::bad_request(
-                        "no default storage is configured; an s3 library needs bucket, region, access_key_id and secret_access_key",
-                    )
-                    .because("s3_settings_incomplete")
-                })?,
-            };
-            probe(&s, &Backend::S3(Box::new(S3::new(&cfg, &secret)?))).await?;
-            (None, Some(serde_json::to_string(&cfg)?), Some(secret))
+        None => {
+            let (cfg, secret) = s.cfg.default_storage.as_ref().map(|d| d.for_library(&id)).ok_or_else(|| {
+                ApiError::bad_request(
+                    "no default storage is configured; a library needs bucket, region, access_key_id and secret_access_key",
+                )
+                .because("s3_settings_incomplete")
+            })?;
+            probe(&s, &S3::new(&cfg, &secret)?).await?;
+            (None, None)
         }
     };
     let (pos,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(position), 0) + 1 FROM libraries")
         .fetch_one(&s.db)
         .await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind, path, s3, s3_secret, quota_bytes, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO libraries (id, name, s3, s3_secret, quota_bytes, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&name)
-        .bind(kind)
-        .bind(&path)
         .bind(&s3)
         .bind(&secret)
         .bind(input.quota_bytes)
@@ -347,7 +283,6 @@ pub struct LibraryPatch {
     position: Option<i64>,
     #[serde(default, deserialize_with = "double_option")]
     quota_bytes: Option<Option<i64>>,
-    path: Option<String>,
     s3: Option<S3Input>,
 }
 
@@ -367,14 +302,11 @@ pub async fn patch(
 ) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     let lib = library::library(&s, &id).await?;
-    if lib.uses_default_storage(&s)
-        && (input.path.is_some() || input.s3.as_ref().is_some_and(|s3| !s3.is_empty()))
-    {
+    if lib.uses_default_storage() && input.s3.as_ref().is_some_and(|s3| !s3.is_empty()) {
         return Err(ApiError::conflict(
-            "library_managed",
-            "the managed library's storage is set by the server configuration",
-        )
-        .because("storage_locked"));
+            "storage_locked",
+            "this library's storage is set by the server configuration",
+        ));
     }
     if let Some(n) = &input.name {
         sqlx::query("UPDATE libraries SET name = ? WHERE id = ?")
@@ -402,37 +334,9 @@ pub async fn patch(
             .execute(&s.db)
             .await?;
     }
-    if let Some(path) = &input.path {
-        if lib.kind != "local" {
-            return Err(ApiError::bad_request("only local libraries have a path")
-                .because("path_only_local"));
-        }
-        let path = allowed_path(&s, path)?;
-        let path_str = path.to_string_lossy().to_string();
-        if lib.path.as_deref() != Some(path_str.as_str()) {
-            if has_folders(&s, &id).await? {
-                return Err(ApiError::conflict(
-                    "library_not_empty",
-                    "the path can't change once the library has folders",
-                )
-                .because("path_locked"));
-            }
-            probe(&s, &Backend::Local(path)).await?;
-            sqlx::query("UPDATE libraries SET path = ? WHERE id = ?")
-                .bind(path_str)
-                .bind(&id)
-                .execute(&s.db)
-                .await?;
-        }
-    }
     if let Some(s3) = input.s3.as_ref().filter(|s3| !s3.is_empty()) {
-        if lib.kind != "s3" {
-            return Err(
-                ApiError::bad_request("only s3 libraries have s3 settings").because("s3_only_s3")
-            );
-        }
-        let old = lib.s3_settings(&s);
-        let (cfg, secret) = s3.merge(old.clone(), lib.s3_secret(&s))?;
+        let old = lib.own_s3();
+        let (cfg, secret) = s3.merge(old.clone(), lib.s3_secret.clone())?;
         let moved = old
             .as_ref()
             .is_some_and(|o| o.bucket != cfg.bucket || o.prefix != cfg.prefix);
@@ -443,7 +347,7 @@ pub async fn patch(
             )
             .because("bucket_locked"));
         }
-        probe(&s, &Backend::S3(Box::new(S3::new(&cfg, &secret)?))).await?;
+        probe(&s, &S3::new(&cfg, &secret)?).await?;
         sqlx::query("UPDATE libraries SET s3 = ?, s3_secret = ? WHERE id = ?")
             .bind(serde_json::to_string(&cfg)?)
             .bind(secret)
@@ -464,10 +368,10 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
     let lib = library::library(&s, &id).await?;
-    if lib.kind == "managed" {
+    if lib.id == DEFAULT_LIBRARY {
         return Err(ApiError::conflict(
-            "library_managed",
-            "the managed library can't be removed",
+            "library_default",
+            "the default library can't be removed",
         ));
     }
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media WHERE library_id = ?")
@@ -491,8 +395,6 @@ pub async fn delete(
 #[derive(Deserialize)]
 pub struct TestInput {
     library_id: Option<String>,
-    kind: String,
-    path: Option<String>,
     s3: Option<S3Input>,
 }
 
@@ -506,22 +408,20 @@ pub async fn test(
         Some(id) => Some(library::library(&s, id).await?),
         None => None,
     };
-    let backend = match input.kind.as_str() {
-        "local" => allowed_path(&s, input.path.as_deref().unwrap_or_default()).map(Backend::Local),
-        "s3" => input
-            .s3
-            .clone()
+    // With no settings given, a library is tested as it is. Given settings fill gaps from the library's own stored
+    // ones only, so configured credentials are never sent to an endpoint from the request.
+    let bucket = match (input.s3.filter(|s3| !s3.is_empty()), &stored) {
+        (None, Some(lib)) => lib.storage(&s),
+        (given, _) => given
             .unwrap_or_default()
             .merge(
-                stored.as_ref().and_then(|l| l.s3_settings(&s)),
-                stored.as_ref().and_then(|l| l.s3_secret(&s)),
+                stored.as_ref().and_then(|l| l.own_s3()),
+                stored.as_ref().and_then(|l| l.s3_secret.clone()),
             )
-            .and_then(|(cfg, secret)| S3::new(&cfg, &secret))
-            .map(|b| Backend::S3(Box::new(b))),
-        _ => Err(ApiError::bad_request("kind must be local or s3").because("kind_invalid")),
+            .and_then(|(cfg, secret)| S3::new(&cfg, &secret)),
     };
-    let result = match backend {
-        Ok(b) => b.probe(&s).await,
+    let result = match bucket {
+        Ok(b) => b.probe(&s.tmp_dir()).await,
         Err(e) => Err(e.message),
     };
     Ok(Json(match result {

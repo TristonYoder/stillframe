@@ -17,7 +17,7 @@ use crate::{
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
     reach::World,
     state::AppState,
-    storage::{composite_checksum, sha_b64, Backend, S3_MAX_OBJECT},
+    storage::{composite_checksum, sha_b64, S3, S3_MAX_OBJECT},
     util::{is_sha256, new_id, now},
 };
 
@@ -179,7 +179,7 @@ pub struct UploadInput {
     replaces: Option<String>,
 }
 
-/// Where S3 bytes for a replace wait until `replace` swaps them in.
+/// Where the bytes for a replace wait until `replace` swaps them in.
 fn staging_path(folder_path: &str, media_id: &str, sha: &str) -> String {
     format!("{folder_path}/.replacing-{media_id}-{}", &sha[..16])
 }
@@ -259,70 +259,56 @@ pub async fn upload(
     if input.size < 0 {
         return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
     }
-    let backend = lib.backend(&s)?;
-    let in_store = tokio::fs::metadata(s.blob_path(&input.sha256))
-        .await
-        .is_ok();
-    if !matches!(backend, Backend::S3(_)) && !(in_store && matches!(backend, Backend::Managed)) {
-        library::ensure_space(&s, &lib, input.size).await?;
+    let b = lib.storage(&s)?;
+    if input.size > S3_MAX_OBJECT {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "S3 objects are limited to 5 TiB",
+        ));
     }
-    Ok(Json(match &backend {
-        Backend::Managed | Backend::Local(_) => json!({
-            "already_present": in_store, "method": "PUT",
-            "url": format!("/v1/blobs/{}", input.sha256), "headers": {},
-        }),
-        Backend::S3(b) => {
-            if input.size > S3_MAX_OBJECT {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "file_too_large",
-                    "S3 objects are limited to 5 TiB",
-                ));
-            }
-            let present = b
-                .head(&path)
-                .await?
-                .is_some_and(|(_, sha)| sha.as_deref() == Some(input.sha256.as_str()));
-            if let Some((part_size, part_count)) = b.plan(input.size) {
-                if present {
-                    return Ok(Json(json!({ "already_present": true })));
-                }
-                library::ensure_space_for_upload(&s, &lib, input.size, None).await?;
-                let s3_upload_id = b.create_multipart(&path, &input.sha256, true).await?;
-                let id = new_id();
-                sqlx::query(
-                    "INSERT INTO media_uploads (id, s3_upload_id, library_id, path, sha256, size, part_size, part_count, created_by, created_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&id)
-                .bind(&s3_upload_id)
-                .bind(&lib.id)
-                .bind(&path)
-                .bind(&input.sha256)
-                .bind(input.size)
-                .bind(part_size)
-                .bind(part_count)
-                .bind(&p.subject)
-                .bind(now())
-                .execute(&s.db)
-                .await?;
-                return Ok(Json(json!({
-                    "already_present": false,
-                    "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
-                })));
-            }
-            library::ensure_space_for_upload(&s, &lib, input.size, Some(&path)).await?;
-            let (url, headers) = b.put_url(&path, &input.sha256, input.size)?;
-            remember_target(&s, &lib.id, &path, &input.sha256, input.size, &p.subject).await?;
-            let headers: serde_json::Map<String, Value> =
-                headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
-            let expires = chrono::Utc::now() + chrono::Duration::hours(1);
-            json!({
-                "already_present": present, "method": "PUT", "url": url, "headers": headers,
-                "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            })
+    let present = b
+        .head(&path)
+        .await?
+        .is_some_and(|(_, sha)| sha.as_deref() == Some(input.sha256.as_str()));
+    if let Some((part_size, part_count)) = b.plan(input.size) {
+        if present {
+            return Ok(Json(json!({ "already_present": true })));
         }
-    }))
+        library::ensure_space_for_upload(&s, &lib, input.size, None).await?;
+        let s3_upload_id = b.create_multipart(&path, &input.sha256, true).await?;
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO media_uploads (id, s3_upload_id, library_id, path, sha256, size, part_size, part_count, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&s3_upload_id)
+        .bind(&lib.id)
+        .bind(&path)
+        .bind(&input.sha256)
+        .bind(input.size)
+        .bind(part_size)
+        .bind(part_count)
+        .bind(&p.subject)
+        .bind(now())
+        .execute(&s.db)
+        .await?;
+        return Ok(Json(json!({
+            "already_present": false,
+            "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
+        })));
+    }
+    library::ensure_space_for_upload(&s, &lib, input.size, Some(&path)).await?;
+    let (url, headers) = b.put_url(&path, &input.sha256, input.size)?;
+    remember_target(&s, &lib.id, &path, &input.sha256, input.size, &p.subject).await?;
+    let headers: serde_json::Map<String, Value> =
+        headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    Ok(Json(json!({
+        "already_present": present, "method": "PUT", "url": url, "headers": headers,
+        "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })))
 }
 
 #[derive(sqlx::FromRow)]
@@ -337,12 +323,8 @@ struct UploadRow {
     created_by: String,
 }
 
-/// The caller's multipart upload and its S3 library.
-async fn own_upload(
-    s: &AppState,
-    p: &Principal,
-    id: &str,
-) -> ApiResult<(UploadRow, Box<crate::storage::S3>)> {
+/// The caller's multipart upload and its library's bucket.
+async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
     super::assignments::require_user(p)?;
     let row: UploadRow = sqlx::query_as(
         "SELECT id, s3_upload_id, library_id, path, size, part_size, part_count, created_by FROM media_uploads WHERE id = ?",
@@ -354,10 +336,8 @@ async fn own_upload(
     if row.created_by != p.subject {
         return Err(ApiError::forbidden());
     }
-    match library::library(s, &row.library_id).await?.backend(s)? {
-        Backend::S3(b) => Ok((row, b)),
-        _ => Err(ApiError::internal("multipart upload outside an S3 library")),
-    }
+    let b = library::library(s, &row.library_id).await?.storage(s)?;
+    Ok((row, b))
 }
 
 #[derive(Deserialize)]
@@ -548,7 +528,7 @@ pub async fn sweep_uploads_once(s: &AppState) {
         .flatten();
         let Some(row) = row else { continue };
         if let Ok(lib) = library::library(&s, &row.library_id).await {
-            if let Ok(Backend::S3(b)) = lib.backend(&s) {
+            if let Ok(b) = lib.storage(s) {
                 if let Err(e) = b.abort_multipart(&row.path, &row.s3_upload_id).await {
                     tracing::warn!("aborting stale upload {id}: {}", e.message);
                     continue;
@@ -584,14 +564,11 @@ pub async fn sweep_uploads_once(s: &AppState) {
                 Err(_) => continue,
             };
         if used.is_none() {
-            let backend = match library::library(s, &row.library_id).await {
-                Ok(lib) => match lib.backend(&s) {
-                    Ok(Backend::S3(b)) => Some(b),
-                    _ => None,
-                },
+            let bucket = match library::library(s, &row.library_id).await {
+                Ok(lib) => lib.storage(s).ok(),
                 Err(_) => None,
             };
-            let Some(b) = backend else { continue };
+            let Some(b) = bucket else { continue };
             let info = match b.head_info(&row.path).await {
                 Ok(info) => info,
                 Err(e) => {
@@ -657,36 +634,19 @@ pub async fn create(
             .because("thumbnail"));
         }
     }
-    let staged = s.blob_path(&input.sha256);
-    let backend = lib.backend(&s)?;
-    let size = match &backend {
-        Backend::Managed | Backend::Local(_) => {
-            let meta = tokio::fs::metadata(&staged).await.map_err(|_| {
-                ApiError::unprocessable("blob_missing", "the file has not been uploaded")
-                    .because("file")
-            })?;
-            if matches!(backend, Backend::Local(_)) {
-                library::ensure_space(&s, &lib, meta.len() as i64).await?;
-                backend.put_from(&s, &staged, &path, &input.sha256).await?;
-            }
-            meta.len() as i64
-        }
-        Backend::S3(b) => {
-            let info = b.head_info(&path).await?.ok_or_else(|| {
-                ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-                    .because("file")
-            })?;
-            let expected = target_size(&s, &lib.id, &path, &input.sha256).await?;
-            if !info.matches_single(&input.sha256, expected) {
-                return Err(ApiError::unprocessable(
-                    "hash_mismatch",
-                    "the object in S3 does not match sha256",
-                )
-                .because("object"));
-            }
-            info.size
-        }
-    };
+    let info = lib.storage(&s)?.head_info(&path).await?.ok_or_else(|| {
+        ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+            .because("file")
+    })?;
+    let expected = target_size(&s, &lib.id, &path, &input.sha256).await?;
+    if !info.matches_single(&input.sha256, expected) {
+        return Err(ApiError::unprocessable(
+            "hash_mismatch",
+            "the object in S3 does not match sha256",
+        )
+        .because("object"));
+    }
+    let size = info.size;
     let id = new_id();
     let res = sqlx::query(
         "INSERT INTO media (id, library_id, folder_id, name, path, kind, sha256, mime, width, height, duration_ms, codec, hdr,
@@ -726,9 +686,6 @@ pub async fn create(
         });
     }
     forget_target(&s, &lib.id, &path).await?;
-    if !matches!(backend, Backend::Managed) {
-        library::gc_blob(&s, &input.sha256).await?;
-    }
     library::changed(&s, Some(&input.folder_id));
     Ok((
         StatusCode::CREATED,
@@ -780,18 +737,13 @@ pub async fn patch(
     let path = format!("{}/{name}", tree.path(&folder));
     let src_lib = library::library(&s, &m.library_id).await?;
     if dest.library_id == m.library_id {
-        src_lib.backend(&s)?.rename_file(&m.path, &path).await?;
+        src_lib.storage(&s)?.rename(&m.path, &path).await?;
     } else {
         let dst_lib = library::library(&s, &dest.library_id).await?;
+        let (src, dst) = (src_lib.storage(&s)?, dst_lib.storage(&s)?);
         library::ensure_space(&s, &dst_lib, m.size).await?;
-        let (src, dst) = (src_lib.backend(&s)?, dst_lib.backend(&s)?);
-        let (file, temp) = src.fetch_local(&s, &m.path, &m.sha256).await?;
-        let put = dst.put_from(&s, &file, &path, &m.sha256).await;
-        if temp {
-            let _ = tokio::fs::remove_file(&file).await;
-        }
-        put?;
-        src.delete_file(&m.path).await?;
+        dst.move_from(&src, &m.path, &path, &m.sha256, &s.tmp_dir())
+            .await?;
     }
     sqlx::query("UPDATE media SET library_id = ?, folder_id = ?, name = ?, path = ? WHERE id = ?")
         .bind(&dest.library_id)
@@ -801,9 +753,6 @@ pub async fn patch(
         .bind(&m.id)
         .execute(&s.db)
         .await?;
-    if m.library_id == "managed" && dest.library_id != "managed" {
-        library::gc_blob(&s, &m.sha256).await?;
-    }
     library::changed(&s, Some(&old_folder));
     if folder != old_folder {
         library::changed(&s, Some(&folder));
@@ -878,57 +827,34 @@ pub async fn replace(
     let folder_path = tree.path(&folder);
     let path = format!("{folder_path}/{name}");
     let lib = library::library(&s, &m.library_id).await?;
-    let backend = lib.backend(&s)?;
+    let b = lib.storage(&s)?;
     let same_bytes = input.sha256 == m.sha256;
-    let staging =
-        matches!(backend, Backend::S3(_)).then(|| staging_path(&folder_path, &m.id, &input.sha256));
+    let staging = staging_path(&folder_path, &m.id, &input.sha256);
     let size = if same_bytes {
         if path != m.path {
-            backend.rename_file(&m.path, &path).await?;
+            b.rename(&m.path, &path).await?;
         }
         m.size
     } else {
-        match &backend {
-            Backend::Managed | Backend::Local(_) => {
-                let staged = s.blob_path(&input.sha256);
-                let meta = tokio::fs::metadata(&staged).await.map_err(|_| {
-                    ApiError::unprocessable("blob_missing", "the file has not been uploaded")
-                        .because("file")
-                })?;
-                if matches!(backend, Backend::Local(_)) {
-                    library::ensure_space(&s, &lib, meta.len() as i64).await?;
-                    if path != m.path {
-                        backend.delete_file(&m.path).await?;
-                    }
-                    backend.put_from(&s, &staged, &path, &input.sha256).await?;
-                }
-                meta.len() as i64
-            }
-            Backend::S3(b) => {
-                let staging = staging
-                    .as_deref()
-                    .ok_or_else(|| ApiError::internal("no staging path"))?;
-                let info = b.head_info(staging).await?.ok_or_else(|| {
-                    ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-                        .because("file")
-                })?;
-                let expected = target_size(&s, &lib.id, staging, &input.sha256).await?;
-                if !info.matches_single(&input.sha256, expected) {
-                    b.delete(staging).await?;
-                    return Err(ApiError::unprocessable(
-                        "hash_mismatch",
-                        "the object in S3 does not match sha256",
-                    )
-                    .because("object"));
-                }
-                b.copy(staging, &path).await?;
-                b.delete(staging).await?;
-                if path != m.path {
-                    b.delete(&m.path).await?;
-                }
-                info.size
-            }
+        let info = b.head_info(&staging).await?.ok_or_else(|| {
+            ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+                .because("file")
+        })?;
+        let expected = target_size(&s, &lib.id, &staging, &input.sha256).await?;
+        if !info.matches_single(&input.sha256, expected) {
+            b.delete(&staging).await?;
+            return Err(ApiError::unprocessable(
+                "hash_mismatch",
+                "the object in S3 does not match sha256",
+            )
+            .because("object"));
         }
+        b.copy(&staging, &path).await?;
+        b.delete(&staging).await?;
+        if path != m.path {
+            b.delete(&m.path).await?;
+        }
+        info.size
     };
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?, duration_ms = ?, codec = ?,
@@ -952,15 +878,8 @@ pub async fn replace(
     .bind(&m.id)
     .execute(&s.db)
     .await?;
-    if let Some(staging) = &staging {
-        forget_target(&s, &lib.id, staging).await?;
-    }
+    forget_target(&s, &lib.id, &staging).await?;
     forget_target(&s, &lib.id, &path).await?;
-    if m.library_id == "managed" {
-        library::gc_blob(&s, &m.sha256).await?;
-    } else {
-        library::gc_blob(&s, &input.sha256).await?;
-    }
     if let Some(t) = m
         .thumbnail_sha256
         .as_deref()

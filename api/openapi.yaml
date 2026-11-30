@@ -437,8 +437,8 @@ paths:
         Editor role in at least one team; with `folder_id`, editor role in a team that reaches that folder.
         Says where to upload a thumbnail or floor plan image: a presigned S3 `PUT` to
         `.stillframe/blobs/<sha256>` under the selected library's prefix. Without `folder_id` the
-        configured default storage library is used, else the oldest S3 library; 422
-        `storage_not_configured` when neither exists. The URL signs the declared `size` (at most
+        default library is used when the server has default storage, else the oldest library with its own
+        storage; 422 `storage_not_configured` when neither exists, or the folder's library has no storage. The URL signs the declared `size` (at most
         25 MiB) and SHA-256, so it accepts only exactly those bytes; `Content-Length` is not in the
         returned headers because the client's HTTP stack sends it. Every `PUT` must carry the returned
         headers, including `x-amz-checksum-sha256` and `x-amz-meta-sha256`. `already_present` means
@@ -467,76 +467,26 @@ paths:
     head:
       operationId: headBlob
       tags: [blobs]
-      description: 200 if the blob exists (dedupe check before upload), else 404.
+      description: 302 as `getBlob` if the server knows the blob, else 404.
       responses:
-        '200':
+        '302':
           description: Exists
           headers:
-            Content-Length: { schema: { type: integer } }
+            Location: { schema: { type: string, format: uri } }
         '404': { description: Missing }
     get:
       operationId: getBlob
       tags: [blobs]
       description: |
-        Immutable bytes. Supports `Range` (206), `If-None-Match` (304).
-        Response headers: `ETag: "<sha256>"`, `Cache-Control: public, max-age=31536000, immutable`,
-        `Accept-Ranges: bytes`, `Content-Type` from the media record (or application/octet-stream).
-        Files in the managed library and in local libraries are served directly. Files only in an S3
-        library answer `302` to a presigned URL (or the library's CDN URL), with `Cache-Control: no-store`;
-        clients must not forward their `Authorization` header to it. Media is looked up first, then
-        thumbnails and floor plan images uploaded with `createBlobUpload`.
-      parameters:
-        - name: Range
-          in: header
-          required: false
-          schema: { type: string }
+        `302` to a presigned URL in the library's bucket (or its CDN URL), with `Cache-Control: no-store`;
+        clients must not forward their `Authorization` header to it. The bytes never pass through the server.
+        Media is looked up first, then thumbnails and floor plan images uploaded with `createBlobUpload`.
       responses:
-        '200':
-          description: Full content
-          content:
-            application/octet-stream:
-              schema: { type: string, format: binary }
-        '206':
-          description: Partial content
-          content:
-            application/octet-stream:
-              schema: { type: string, format: binary }
         '302':
-          description: The file is in an S3 library; fetch it from `Location`
+          description: Fetch the bytes from `Location`
           headers:
             Location: { schema: { type: string, format: uri } }
-        '304': { description: Not modified }
         '404': { $ref: '#/components/responses/NotFound' }
-        '416': { description: Range not satisfiable }
-    put:
-      operationId: putBlob
-      tags: [blobs]
-      description: |
-        Upload raw bytes. Requires editor role in at least one team.
-        Server streams to disk while hashing; rejects with 422 if the hash doesn't match the path.
-        Idempotent: returns 200 if the blob already exists, 201 if newly stored. Used for media going
-        to the managed or a local library (`createMediaUpload` says which). Thumbnails and floor plan
-        images use `createBlobUpload` instead. 507 `insufficient_storage` when the server's disk is full.
-      requestBody:
-        required: true
-        content:
-          application/octet-stream:
-            schema: { type: string, format: binary }
-      responses:
-        '200':
-          description: Already present
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/BlobInfo' }
-        '201':
-          description: Stored
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/BlobInfo' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-        '507': { $ref: '#/components/responses/InsufficientStorage' }
 
   /v1/libraries:
     parameters:
@@ -545,9 +495,9 @@ paths:
       operationId: listLibraries
       tags: [libraries]
       description: |
-        Any signed-in user. Every library, by position then name. Storage settings (`local`, `s3`) are
-        included for server admins only. The managed library always exists; when the server has default
-        S3 storage it is an `s3` library whose storage comes from the server configuration.
+        Any signed-in user. Every library, by position then name. Storage settings (`s3`) are
+        included for server admins only. The default library (id `managed`) always exists and uses the
+        server's default storage.
       responses:
         '200':
           description: Libraries
@@ -560,12 +510,12 @@ paths:
       operationId: createLibrary
       tags: [libraries]
       description: |
-        Server admin only. A `local` path must be absolute and inside a root allowed by the server's
-        `LIBRARY_ROOTS` setting (422 `path_not_allowed`); the directory is created if missing. An `s3`
-        library without its own settings uses the server's default S3 storage, under
-        `<S3_PREFIX>libraries/<library id>/`; when the server has none, `s3` settings are required
-        (`bucket`, `region`, `access_key_id` and `secret_access_key`). The server checks it can write to
-        the storage first (422 `storage_unreachable`, with the cause in `params.detail`).
+        Server admin only. A library without its own `s3` settings uses the server's default storage, under
+        `<S3_PREFIX>libraries/<library id>/`; the endpoint, bucket, credentials and prefix are read from the
+        server configuration each time and not stored with the library. When the server has no default
+        storage, `s3` settings are required (`bucket`, `region`, `access_key_id` and `secret_access_key`).
+        The server checks it can write to the storage first (422 `storage_unreachable`, with the cause in
+        `params.detail`).
       requestBody:
         required: true
         content:
@@ -626,10 +576,9 @@ paths:
       tags: [libraries]
       description: |
         Server admin only. Rename, reorder, set the quota, or change S3 settings (credentials, endpoint,
-        CDN URL). The bucket, prefix and local path can't change once the library has files (409
-        `library_not_empty`). Omitting `secret_access_key` keeps the stored one. When the managed
-        library uses the server's default S3 storage, its storage is locked (409 `library_managed`);
-        its name and quota can still change.
+        CDN URL). The bucket and prefix can't change once the library has folders (409
+        `library_not_empty`). Omitting `secret_access_key` keeps the stored one. A library on the server's
+        default storage has its storage locked (409 `storage_locked`); its name and quota can still change.
       requestBody:
         required: true
         content:
@@ -648,7 +597,7 @@ paths:
     delete:
       operationId: deleteLibrary
       tags: [libraries]
-      description: Server admin only. Only an empty library (no folders) can be removed (409 `library_not_empty`); the managed library can't (409 `library_managed`). Files in storage are left alone.
+      description: Server admin only. Only an empty library (no folders) can be removed (409 `library_not_empty`); the default library (`managed`) can't (409 `library_default`). Files in storage are left alone.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -663,7 +612,9 @@ paths:
       tags: [libraries]
       description: |
         Server admin only. Checks that the server can write, read and delete a small file with these
-        settings, without saving anything. Pass `library_id` to fill in the stored secret.
+        settings, without saving anything. With `library_id` and no `s3`, tests that library's storage as it is.
+        With both, fields left out come from the library's own stored settings; a library on default storage
+        has none, so give complete settings.
       requestBody:
         required: true
         content:
@@ -865,18 +816,18 @@ paths:
       operationId: createMediaUpload
       tags: [media]
       description: |
-        Editor role in a team that reaches the folder. Says where to send the bytes of a new file:
-        `putBlob` on this server for the managed and local libraries, or a presigned S3 `PUT`.
-        The S3 URL signs the declared `size` and SHA-256, so it accepts only exactly those bytes;
+        Editor role in a team that reaches the folder. Says where to send the bytes of a new file: a
+        presigned S3 `PUT` to the library's bucket. The URL signs the declared `size` and SHA-256, so it accepts only exactly those bytes;
         `Content-Length` is not in the returned headers because the client's HTTP stack sends it.
         Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
         `x-amz-meta-sha256`, so S3 checks the hash (stores that do not check the checksum still
-        record the metadata hash). S3 files larger than the library's part size come back with
+        record the metadata hash). Files larger than the library's part size come back with
         `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
         `completeMediaUpload`. `already_present` means the bytes are already stored and no upload is
         needed. Then call `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are
-        limited to 5 TiB); 507 `insufficient_storage` when the file won't fit the library's free
-        space or quota, counting uploads that were signed but not registered yet.
+        limited to 5 TiB); 422 `storage_not_configured` when the library has no storage; 507
+        `insufficient_storage` when the file won't fit the library's quota, counting uploads that were
+        signed but not registered yet.
       requestBody:
         required: true
         content:
@@ -981,7 +932,9 @@ paths:
       tags: [media]
       description: |
         Editor role in a team that reaches its folder (and the target folder when moving). Renames and
-        moves happen in storage; a move to another library copies the bytes, then deletes the old copy.
+        moves happen in storage; a move to another library copies the object, then deletes the old copy. Between
+        libraries on the same endpoint, bucket and credentials the store copies it itself; otherwise the
+        server downloads and uploads it.
         The sha256 stays the same, so playlists keep working. 409 `name_taken`; 422 `media_missing` for a
         missing file; 507 `insufficient_storage`.
       requestBody:
@@ -2812,13 +2765,13 @@ components:
             Stable machine code. Clients word their own messages from `code`, `reason` and `params`;
             `message` is English for logs and API users. Codes and the reasons each can carry:
             - `audio_conflict`: `one_output`, `other_device`
-            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `kind_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `part_size_invalid`, `path_only_local`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `s3_only_s3`, `s3_settings_incomplete`, `scope_invalid`, `screen_access_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`, `upload_interrupted`
+            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `part_size_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `s3_settings_incomplete`, `scope_invalid`, `screen_access_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`
             - `blob_missing`: `file`, `image`, `thumbnail`
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503)
             - `control_needs_input`
             - `file_too_large`
             - `forbidden`: `admin_required`, `folder_edit_required`, `playlist_edit_required`, `screen_operator_required`
-            - `hash_mismatch`: `joined`, `object`, `upload`
+            - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
             - `invalid_assignments`: `clock_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`
@@ -2833,8 +2786,8 @@ components:
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
             - `kind_mismatch`
-            - `library_managed`: `storage_locked`
-            - `library_not_empty`: `bucket_locked`, `has_folders`, `path_locked`
+            - `library_default`
+            - `library_not_empty`: `bucket_locked`, `has_folders`
             - `media_missing`
             - `name_taken`: `file`, `folder`
             - `no_screens`
@@ -2843,7 +2796,6 @@ components:
             - `organization_not_found`
             - `output_has_screen`
             - `pairing_not_found`
-            - `path_not_allowed`: `path_not_absolute`, `path_outside_roots`
             - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per team (server admins are exempt), or per person (media files and pairing claims)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
             - `playlist_needs_team`: `team_required`
@@ -2855,7 +2807,8 @@ components:
             - `screen_offline`
             - `screen_required`
             - `setting_locked`: `org_name`, `timezone`
-            - `storage_not_configured`: no default or S3 library is available for bucket blobs
+            - `storage_locked`
+            - `storage_not_configured`: the library, or for a blob every library, has no storage
             - `storage_unreachable`: `probe_failed`, `s3`
             - `content_group_exists`
             - `content_group_not_held`
@@ -3195,13 +3148,6 @@ components:
           type: array
           items: { $ref: '#/components/schemas/ChangeWarning' }
 
-    BlobInfo:
-      type: object
-      required: [sha256, size]
-      properties:
-        sha256: { type: string }
-        size: { type: integer, format: int64 }
-
     BlobUploadInput:
       type: object
       required: [sha256, size]
@@ -3211,7 +3157,7 @@ components:
         folder_id:
           type: string
           format: uuid
-          description: 'Use this folder''s library; otherwise the default storage library, or the oldest S3 library when there is no default'
+          description: 'Use this folder''s library; otherwise the default library, or the oldest library with its own storage when there is no default storage'
 
     MediaKind:
       type: string
@@ -3326,7 +3272,7 @@ components:
       properties:
         already_present: { type: boolean, description: The bytes are already stored; skip the upload }
         method: { type: string, enum: [PUT] }
-        url: { type: string, description: 'Absolute (S3) or relative to the server (`/v1/blobs/<sha256>`, send the usual Authorization)' }
+        url: { type: string, format: uri, description: 'Presigned URL; send no `Authorization` header' }
         headers:
           type: object
           additionalProperties: { type: string }
@@ -3435,11 +3381,6 @@ components:
         name: { type: string }
         parent_id: { type: string, format: uuid, description: New parent in the same library }
 
-    LibraryKind:
-      type: string
-      description: '`managed`: the server''s own store under its data directory, or with default S3 storage configured, the server''s S3 bucket. `local`: a server directory. `s3`: an S3 bucket.'
-      enum: [managed, local, s3]
-
     S3Settings:
       type: object
       required: [bucket, region, access_key_id]
@@ -3456,26 +3397,24 @@ components:
 
     Library:
       type: object
-      required: [id, name, kind, position, team_ids, used_bytes, created_at]
+      required: [id, name, position, team_ids, used_bytes, created_at]
       properties:
         id: { type: string }
         name: { type: string }
-        kind: { $ref: '#/components/schemas/LibraryKind' }
         team_ids:
           type: array
           description: Teams that may add this library's media to their playlists
           items: { type: string, format: uuid }
         position: { type: integer }
         used_bytes: { type: integer, format: int64, description: Total size of the library's files }
-        free_bytes: { type: integer, format: int64, description: 'Space left: the quota less used, or the disk''s free space, whichever is smaller; absent when unlimited' }
+        free_bytes: { type: integer, format: int64, description: 'Space left: the quota less used; absent when there is no quota' }
         quota_bytes: { type: integer, format: int64 }
-        path: { type: string, description: 'local only, admins only' }
         s3:
           $ref: '#/components/schemas/S3Settings'
-          description: s3 only, admins only (without the secret)
+          description: 'Admins only, without the secret; absent for a library on default storage when the server has none'
         storage_locked:
           type: boolean
-          description: 'True when the managed library''s storage comes from the server configuration; its name and quota can still change'
+          description: 'True when the storage comes from the server configuration; the name and quota can still change'
         created_at: { type: string, format: date-time }
 
     LibraryInput:
@@ -3483,14 +3422,9 @@ components:
       required: [name]
       properties:
         name: { type: string }
-        kind:
-          type: string
-          enum: [local, s3]
-          description: 'Omit to use S3 with the server''s default storage'
-        path: { type: string, description: local only }
         s3:
           $ref: '#/components/schemas/S3Settings'
-          description: 'Omit to use the server''s default S3 storage; requires bucket, region, access_key_id and secret_access_key when there is no default'
+          description: 'Omit to use the server''s default storage; requires bucket, region, access_key_id and secret_access_key when there is no default'
         quota_bytes: { type: integer, format: int64 }
 
     LibraryPatch:
@@ -3499,7 +3433,6 @@ components:
         name: { type: string }
         position: { type: integer }
         quota_bytes: { type: [integer, 'null'], format: int64, description: null removes the quota }
-        path: { type: string }
         s3:
           type: object
           description: Fields to change; omitted ones keep their value
@@ -3516,11 +3449,8 @@ components:
 
     LibraryTestInput:
       type: object
-      required: [kind]
       properties:
-        library_id: { type: string, description: Fill in the stored secret from this library }
-        kind: { type: string, enum: [local, s3] }
-        path: { type: string }
+        library_id: { type: string, description: 'Test this library, or fill gaps in `s3` from its own settings' }
         s3:
           type: object
           properties:

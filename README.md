@@ -20,7 +20,7 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 |---|---|---|
 | `STILLFRAME_PORT` | 8420 | |
 | `STILLFRAME_BIND` | 0.0.0.0 | |
-| `STILLFRAME_DATA_DIR` | ./data | `db.sqlite`, `blobs/`, `tmp/` |
+| `STILLFRAME_DATA_DIR` | ./data | `db.sqlite`, `backups/`, `tmp/` |
 | `STILLFRAME_BOOTSTRAP_TOKEN_FILE` | | static server-admin bearer token |
 | `STILLFRAME_OIDC_ISSUER` | | enables OIDC sign-in |
 | `STILLFRAME_OIDC_CLIENT_ID` | | set this or the audience: with OIDC on, the server refuses to start without one |
@@ -33,9 +33,13 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_ORG_TIMEZONE` | host zone, else UTC | IANA zone for every schedule; if unset, Studio can set it. `STILLFRAME_TIMEZONE` is refused at startup |
 | `STILLFRAME_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
 | `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info` |
-| `STILLFRAME_LIBRARY_ROOTS` | | comma-separated absolute directories that local media libraries may live under |
-| `STILLFRAME_MAX_UPLOAD_BYTES` | 64 GiB | largest single upload; a body without a Content-Length is held to it as it streams |
-| `STILLFRAME_MIN_FREE_BYTES` | 512 MiB | free space an upload must leave on the data volume |
+| `STILLFRAME_S3_ENDPOINT` | | default storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
+| `STILLFRAME_S3_BUCKET` | | |
+| `STILLFRAME_S3_ACCESS_KEY_ID` | | |
+| `STILLFRAME_S3_SECRET_ACCESS_KEY_FILE` | | or `STILLFRAME_S3_SECRET_ACCESS_KEY` |
+| `STILLFRAME_S3_REGION` | auto | |
+| `STILLFRAME_S3_PREFIX` | | key prefix; each library lives under `<prefix>/libraries/<id>/` |
+| `STILLFRAME_S3_PATH_STYLE` | true | |
 | `STILLFRAME_TRUST_FORWARDED_FOR` | false | believe the last `X-Forwarded-For` hop as the client address: shown to whoever approves a sign-in code, and used for per-address limits on unauthenticated codes. Turn on only behind a proxy you control that sets it |
 | `STILLFRAME_LISTEN_MODE` | 666 | octal permission bits of the unix socket; use 660 with a shared group to restrict who can connect |
 
@@ -45,13 +49,20 @@ Upgrading to this release drops existing screens, devices and schedules: re-pair
 
 ### Media libraries
 
-Media lives in folders of **libraries**, which server admins add in Studio:
+Media lives in folders of **libraries**, which server admins manage in Studio. Every library is a place in an S3 bucket (AWS or any S3-compatible store); media bytes go directly between the apps and the bucket, not through the server.
 
-- **Library** (managed): the server's own store in `<data dir>/blobs`. It always exists.
-- **Local:** a directory on the server, inside one of `STILLFRAME_LIBRARY_ROOTS`. Folders and files are real, but change them only through the apps: the server doesn't watch the directory.
-- **S3:** a bucket (AWS or any S3-compatible store) with an optional key prefix and CDN URL. Players download from S3 or the CDN directly, so they need internet access to it. Studio uploads straight to the bucket, in parts for files over the part size (64 MiB by default, up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and `s3:ListBucket` on the prefix.
+- **Default storage:** set by the `STILLFRAME_S3_*` variables. The built-in library and every library added without its own settings use it. The database records only that they do, so the endpoint, bucket, credentials and prefix can be changed in configuration.
+- **Own storage:** a library can have its own bucket, with an optional key prefix and CDN URL.
 
-Upgrading to this release also drops existing media and empties playlists: upload the files again into library folders.
+Without default storage the built-in library refuses uploads (`storage_not_configured`).
+
+Players download from S3 or the CDN directly, so they need internet access to it. Studio uploads straight to the bucket, in parts for files over the part size (64 MiB by default, up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and `s3:ListBucket` on the prefix.
+
+Between two libraries on the same endpoint, bucket and credentials, moving a file copies it inside the bucket; otherwise the server downloads and uploads it.
+
+To move a server to another installation, copy the database and the bucket objects, then point the configuration at the new bucket. Libraries with their own storage keep the settings in the database.
+
+Upgrading to this release removes libraries that were server directories, with their media, and empties the playlists that used them.
 
 ## API keys
 
@@ -84,7 +95,7 @@ another team is open to anyone who can edit the folder, by design.
 - `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.
 - `GET /v1/metrics` (server admin or a `monitor` API key, which can read nothing else) is Prometheus text: screens, devices, sockets, API keys, pending codes, schema version, uptime and responses by method and status.
 - Before applying a migration to an existing database the server saves a snapshot to `<data dir>/backups` (the last three are kept), and it refuses to start on a database written by a newer server. `db.sqlite` is owner-only.
-- Continuous replication: on NixOS set `services.stillframe.backup.litestream.enable = true;` with `replicas` (Litestream replica definitions; put credentials in `environmentFile`, not in the config). Elsewhere run [Litestream](https://litestream.io) against `db.sqlite`. Media blobs and local library directories are not in the database: back them up separately.
+- Continuous replication: on NixOS set `services.stillframe.backup.litestream.enable = true;` with `replicas` (Litestream replica definitions; put credentials in `environmentFile`, not in the config). Elsewhere run [Litestream](https://litestream.io) against `db.sqlite`. Media is not in the database: back up the bucket separately.
 
 ## NixOS
 
@@ -107,9 +118,7 @@ another team is open to anyone who can edit the folder, by design.
 }
 ```
 
-Data lives in `/var/lib/stillframe`. Back up `db.sqlite` and `blobs/` together, along with any local library directories.
-
-For local libraries, list their parent directories in `libraryRoots = [ "/srv/signage" ];`. The service runs with `DynamicUser`, so give the directory a group the service can write to (or put it under `dataDir`). `ProtectHome` blocks directories under `/home`.
+The database lives in `/var/lib/stillframe`. Back up `db.sqlite` and the bucket together.
 
 ## Docker
 
@@ -137,11 +146,10 @@ To build it yourself on a Linux builder: `nix build .#docker && docker load < re
 - **Signed in but no teams visible:** the IdP groups claim must contain a value listed in a team's `oidc_bindings`; check `STILLFRAME_OIDC_GROUPS_CLAIM`.
 - **404 `organization_not_found`:** the client sent an `X-Organization` header for a different server; sign in again.
 - **Lost bootstrap token:** read `<data dir>/bootstrap-token`, or set `STILLFRAME_BOOTSTRAP_TOKEN_FILE`.
-- **Uploads fail with 422 `hash_mismatch`:** the bytes differ from the SHA-256 in the URL; re-upload.
-- **Adding a local library fails with `path_not_allowed`:** the path must be inside `STILLFRAME_LIBRARY_ROOTS` (or `libraryRoots`).
-- **Adding a library fails with `storage_unreachable`:** the server couldn't write, read back and delete a test file. Studio shows the cause (`params.detail` in the error): check directory permissions, or the S3 endpoint, region, bucket, path-style setting and key permissions.
-- **Uploads fail with 507 `insufficient_storage`:** the library's quota or disk is full (`free_bytes` in the error).
-- **Players don't download from an S3 library:** they're redirected to S3 or the CDN URL; that host must be reachable from the TVs' network.
+- **Uploads fail with 422 `hash_mismatch`:** the object in the bucket differs from the declared SHA-256; re-upload.
+- **Adding a library fails with `storage_unreachable`:** the server couldn't write, read back and delete a test file. Studio shows the cause (`params.detail` in the error): check the S3 endpoint, region, bucket, path-style setting and key permissions.
+- **Uploads fail with 507 `insufficient_storage`:** the library's quota is full (`free_bytes` in the error).
+- **Players don't download media:** they're redirected to S3 or the CDN URL; that host must be reachable from the TVs' network.
 - **Scheduled content starts at the wrong hour:** schedule times are wall-clock in the organization's timezone. Check it in Studio's settings, then `STILLFRAME_ORG_TIMEZONE` / `services.stillframe.orgTimezone`. The server refuses to start with an unknown zone name.
 - **Schedule doesn't switch while the server is down:** players switch offline only within the 48 h timeline they last fetched, and only to playlists they've finished caching. Let the screen reconnect once after editing the schedule.
 - **Screen shows offline:** the device WebSocket (`/v1/ws`) must pass through any reverse proxy with upgrade headers enabled.

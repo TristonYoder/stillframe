@@ -22,7 +22,6 @@ mod system;
 mod ws;
 
 use axum::{
-    extract::DefaultBodyLimit,
     http::Request,
     routing::{get, patch, post, put},
     Router,
@@ -52,7 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/blobs/uploads", post(blobs::upload))
         .route(
             "/v1/blobs/{sha}",
-            get(blobs::get).head(blobs::get).put(blobs::put).layer(DefaultBodyLimit::disable()),
+            get(blobs::get).head(blobs::get),
         )
         .route("/v1/libraries", get(libraries::list).post(libraries::create))
         .route("/v1/libraries/test", post(libraries::test))

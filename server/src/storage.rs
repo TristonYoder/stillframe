@@ -1,9 +1,6 @@
-//! Where a library's bytes live: the managed blob store, a local directory, or an S3 bucket.
+//! A library's bytes live in an S3 bucket, under the library's key prefix.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use base64::Engine;
 use futures_util::StreamExt;
@@ -19,7 +16,6 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     error::{ApiError, ApiResult},
-    state::AppState,
     util::new_id,
 };
 
@@ -200,12 +196,6 @@ fn complete_body(parts: &[(u16, String, Option<String>)]) -> ApiResult<String> {
         })
         .map_err(|e| ApiError::internal(e))?;
     String::from_utf8(w.into_inner()).map_err(|e| ApiError::internal(e))
-}
-
-pub enum Backend {
-    Managed,
-    Local(PathBuf),
-    S3(Box<S3>),
 }
 
 /// Removes `http(s)://...` from error text. A failed request's error names its URL, and a presigned URL carries the
@@ -603,20 +593,61 @@ impl S3 {
     }
 
     pub async fn copy(&self, from: &str, to: &str) -> ApiResult<()> {
-        let info = self
+        self.copy_from(self, from, to).await
+    }
+
+    /// Whether `other` is the same bucket at the same endpoint with the same credentials, so this one can copy
+    /// its objects inside the store.
+    pub fn same_bucket(&self, other: &S3) -> bool {
+        self.bucket.base_url() == other.bucket.base_url()
+            && self.creds.key() == other.creds.key()
+            && self.creds.secret() == other.creds.secret()
+    }
+
+    /// Moves `from` in `src` to `to` here. Within one bucket the store copies the object; otherwise it comes
+    /// through a temp file in `tmp_dir`.
+    pub async fn move_from(
+        &self,
+        src: &S3,
+        from: &str,
+        to: &str,
+        sha: &str,
+        tmp_dir: &Path,
+    ) -> ApiResult<()> {
+        if self.same_bucket(src) {
+            // Two libraries may share a prefix: then it is one object, and there is nothing to move.
+            if self.key(to) == src.key(from) {
+                return Ok(());
+            }
+            self.copy_from(src, from, to).await?;
+        } else {
+            let tmp = tmp_dir.join(new_id());
+            let result = match src.download(from, &tmp).await {
+                Ok(()) => self.put_file(to, &tmp, sha).await,
+                Err(e) => Err(e),
+            };
+            let _ = tokio::fs::remove_file(&tmp).await;
+            result?;
+        }
+        src.delete(from).await
+    }
+
+    /// Server-side copy of `from` in `src`, which must be the same bucket and credentials.
+    async fn copy_from(&self, src: &S3, from: &str, to: &str) -> ApiResult<()> {
+        let info = src
             .head_info(from)
             .await?
             .ok_or_else(|| s3_err(format!("copy {from}: not found")))?;
+        let (from_key, dst) = (src.key(from), self.key(to));
         if let Some((part, count)) = self.plan(info.size) {
             let sha = info
                 .sha()
                 .ok_or_else(|| s3_err(format!("copy {from}: its SHA-256 is unknown")))?;
             return self
-                .copy_multipart(from, to, &sha, info.size, part, count)
+                .copy_multipart(&from_key, to, &sha, info.size, part, count)
                 .await;
         }
-        let (src, dst) = (self.key(from), self.key(to));
-        let source = self.copy_source(&src);
+        let source = self.copy_source(&from_key);
         let mut action = PutObject::new(&self.bucket, Some(&self.creds), &dst);
         action
             .headers_mut()
@@ -630,14 +661,17 @@ impl S3 {
             .await
             .map_err(s3_err)?;
         if !resp.status().is_success() {
-            return Err(s3_err(format!("copy {src} to {dst}: {}", resp.status())));
+            return Err(s3_err(format!(
+                "copy {from_key} to {dst}: {}",
+                resp.status()
+            )));
         }
         Ok(())
     }
 
     async fn copy_multipart(
         &self,
-        from: &str,
+        from_key: &str,
         to: &str,
         sha: &str,
         size: i64,
@@ -645,7 +679,7 @@ impl S3 {
         count: i64,
     ) -> ApiResult<()> {
         let upload_id = self.create_multipart(to, sha, false).await?;
-        let (dst, source) = (self.key(to), self.copy_source(&self.key(from)));
+        let (dst, source) = (self.key(to), self.copy_source(from_key));
         let copy_part = |n: i64| {
             let (dst, source, upload_id) = (&dst, &source, &upload_id);
             async move {
@@ -671,7 +705,7 @@ impl S3 {
                 let text = resp.text().await.map_err(s3_err)?;
                 match xml_field(&text, "ETag") {
                     Some(etag) if status.is_success() => Ok((n as u16, etag, None)),
-                    _ => Err(s3_err(format!("copy part {n} of {from}: {status}"))),
+                    _ => Err(s3_err(format!("copy part {n} of {from_key}: {status}"))),
                 }
             }
         };
@@ -737,6 +771,51 @@ impl S3 {
         }
         Ok(out)
     }
+
+    pub async fn rename(&self, from: &str, to: &str) -> ApiResult<()> {
+        self.copy(from, to).await?;
+        self.delete(from).await
+    }
+
+    pub async fn rename_dir(&self, from: &str, to: &str) -> ApiResult<()> {
+        for key in self.list(from).await? {
+            let rest = &key[from.len()..];
+            self.rename(&key, &format!("{to}{rest}")).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_dir(&self, dir: &str) -> ApiResult<()> {
+        for key in self.list(dir).await? {
+            self.delete(&key).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes, reads back and deletes a small probe object.
+    pub async fn probe(&self, tmp_dir: &Path) -> Result<(), String> {
+        let name = format!(".probe-{}", new_id());
+        let body = b"probe";
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body));
+        let tmp = tmp_dir.join(new_id());
+        tokio::fs::write(&tmp, body)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = async {
+            self.put_file(&name, &tmp, &sha)
+                .await
+                .map_err(|e| e.message)?;
+            let head = self.head(&name).await.map_err(|e| e.message)?;
+            self.delete(&name).await.map_err(|e| e.message)?;
+            match head {
+                Some(_) => Ok(()),
+                None => Err("the probe file was not found after writing it".into()),
+            }
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result
+    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -758,256 +837,6 @@ pub fn sha_b64(sha: &str) -> ApiResult<String> {
             .because("sha256_invalid")
     })?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-/// Free bytes on the filesystem holding `path`.
-pub fn disk_free(path: &Path) -> Option<i64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64) as i64)
-}
-
-/// Copies `from` to `to` through a temp file in the same directory, so `to` appears whole.
-pub async fn copy_into(from: &Path, to: &Path) -> ApiResult<()> {
-    let dir = to
-        .parent()
-        .ok_or_else(|| ApiError::internal("destination has no parent"))?;
-    tokio::fs::create_dir_all(dir).await?;
-    let tmp = dir.join(format!(".{}.part", new_id()));
-    if let Err(e) = tokio::fs::copy(from, &tmp).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e.into());
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, to).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-/// `root` joined with a library-relative path, refusing anything that resolves outside `root`: `..`, absolute
-/// paths, and symlinks planted inside the library. Checked on every access, not only when the library is created.
-/// A swap between this check and the open is still possible for someone who can write to the directory; only a
-/// handle-based API (openat2, cap-std) closes that, which is a larger change (see Tooling Review 2.6).
-pub fn within(root: &Path, rel: &str) -> ApiResult<PathBuf> {
-    use std::path::Component;
-    let escapes =
-        || ApiError::bad_request("path leaves the library").because("path_escapes_library");
-    let rel_path = Path::new(rel);
-    if rel_path
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(escapes());
-    }
-    let full = root.join(rel_path);
-    let root_c = std::fs::canonicalize(root)?;
-    // The deepest ancestor that exists decides: a symlink anywhere on the way shows up in its canonical form.
-    let mut probe = full.as_path();
-    loop {
-        match std::fs::canonicalize(probe) {
-            Ok(c) if c.starts_with(&root_c) => return Ok(full),
-            Ok(_) => return Err(escapes()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match probe.parent() {
-                Some(parent) => probe = parent,
-                None => return Err(escapes()),
-            },
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-impl Backend {
-    pub fn local_path(&self, path: &str) -> ApiResult<Option<PathBuf>> {
-        match self {
-            Backend::Local(root) => within(root, path).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    pub async fn mkdir(&self, path: &str) -> ApiResult<()> {
-        if let Some(p) = self.local_path(path)? {
-            tokio::fs::create_dir_all(p).await?;
-        }
-        Ok(())
-    }
-
-    /// Puts a file whose bytes are at `src` (a local file) at `path`.
-    pub async fn put_from(&self, s: &AppState, src: &Path, path: &str, sha: &str) -> ApiResult<()> {
-        match self {
-            Backend::Managed => {
-                let dest = s.blob_path(sha);
-                if tokio::fs::metadata(&dest).await.is_err() {
-                    copy_into(src, &dest).await?;
-                }
-                Ok(())
-            }
-            Backend::Local(root) => copy_into(src, &within(root, path)?).await,
-            Backend::S3(b) => b.put_file(path, src, sha).await,
-        }
-    }
-
-    /// A local file with the bytes of `path`: the file itself, or a download into the temp dir
-    /// (the bool says whether the caller must delete it).
-    pub async fn fetch_local(
-        &self,
-        s: &AppState,
-        path: &str,
-        sha: &str,
-    ) -> ApiResult<(PathBuf, bool)> {
-        match self {
-            Backend::Managed => Ok((s.blob_path(sha), false)),
-            Backend::Local(root) => Ok((within(root, path)?, false)),
-            Backend::S3(b) => {
-                let tmp = s.tmp_dir().join(new_id());
-                if let Err(e) = b.download(path, &tmp).await {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(e);
-                }
-                Ok((tmp, true))
-            }
-        }
-    }
-
-    /// Deletes the file at `path`. Managed blobs are left to `library::gc_blob`.
-    pub async fn delete_file(&self, path: &str) -> ApiResult<()> {
-        match self {
-            Backend::Managed => Ok(()),
-            Backend::Local(root) => match tokio::fs::remove_file(within(root, path)?).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            },
-            Backend::S3(b) => b.delete(path).await,
-        }
-    }
-
-    pub async fn rename_file(&self, from: &str, to: &str) -> ApiResult<()> {
-        match self {
-            Backend::Managed => Ok(()),
-            Backend::Local(root) => {
-                let (src, dest) = (within(root, from)?, within(root, to)?);
-                if let Some(dir) = dest.parent() {
-                    tokio::fs::create_dir_all(dir).await?;
-                }
-                tokio::fs::rename(src, dest).await?;
-                Ok(())
-            }
-            Backend::S3(b) => {
-                b.copy(from, to).await?;
-                b.delete(from).await
-            }
-        }
-    }
-
-    pub async fn rename_dir(&self, from: &str, to: &str) -> ApiResult<()> {
-        match self {
-            Backend::Managed => Ok(()),
-            Backend::Local(root) => {
-                let (src, dest) = (within(root, from)?, within(root, to)?);
-                if let Some(dir) = dest.parent() {
-                    tokio::fs::create_dir_all(dir).await?;
-                }
-                match tokio::fs::rename(&src, &dest).await {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        tokio::fs::create_dir_all(&dest).await?
-                    }
-                    r => r?,
-                }
-                Ok(())
-            }
-            Backend::S3(b) => {
-                for key in b.list(from).await? {
-                    let rest = &key[from.len()..];
-                    b.copy(&key, &format!("{to}{rest}")).await?;
-                    b.delete(&key).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub async fn remove_dir(&self, path: &str) -> ApiResult<()> {
-        match self {
-            Backend::Managed => Ok(()),
-            Backend::Local(root) => match tokio::fs::remove_dir_all(
-                within(root, path.trim_matches('/')).and_then(|p| {
-                    if path.trim_matches('/').is_empty() {
-                        Err(ApiError::bad_request("refusing to remove the library root")
-                            .because("path_escapes_library"))
-                    } else {
-                        Ok(p)
-                    }
-                })?,
-            )
-            .await
-            {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            },
-            Backend::S3(b) => {
-                for key in b.list(path).await? {
-                    b.delete(&key).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Free bytes in the underlying storage; None = unknown or unlimited.
-    pub fn free(&self, s: &AppState) -> Option<i64> {
-        match self {
-            Backend::Managed => disk_free(&s.cfg.data_dir),
-            Backend::Local(root) => disk_free(root),
-            Backend::S3(_) => None,
-        }
-    }
-
-    /// Writes, reads back and deletes a small probe file.
-    pub async fn probe(&self, s: &AppState) -> Result<(), String> {
-        let name = format!(".probe-{}", new_id());
-        let body = b"probe".to_vec();
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
-        let tmp = s.tmp_dir().join(new_id());
-        tokio::fs::write(&tmp, &body)
-            .await
-            .map_err(|e| e.to_string())?;
-        let result = async {
-            match self {
-                Backend::Managed => Ok(()),
-                Backend::Local(root) => {
-                    tokio::fs::create_dir_all(root)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let p = root.join(&name);
-                    tokio::fs::copy(&tmp, &p).await.map_err(|e| e.to_string())?;
-                    let back = tokio::fs::read(&p).await.map_err(|e| e.to_string())?;
-                    tokio::fs::remove_file(&p)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if back != body {
-                        return Err("read back different bytes".into());
-                    }
-                    Ok(())
-                }
-                Backend::S3(b) => {
-                    b.put_file(&name, &tmp, &sha).await.map_err(|e| e.message)?;
-                    let head = b.head(&name).await.map_err(|e| e.message)?;
-                    b.delete(&name).await.map_err(|e| e.message)?;
-                    match head {
-                        Some(_) => Ok(()),
-                        None => Err("the probe file was not found after writing it".into()),
-                    }
-                }
-            }
-        }
-        .await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        result
-    }
 }
 
 #[cfg(test)]
@@ -1036,7 +865,7 @@ mod tests {
         );
     }
 
-    use super::{complete_body, scrub_urls, within, xml_field, xml_root_is};
+    use super::{complete_body, scrub_urls, xml_field, xml_root_is};
 
     #[test]
     fn urls_are_removed_from_s3_errors() {
@@ -1093,48 +922,5 @@ mod tests {
             Some("\"a<b>&c\""),
             "round trip"
         );
-    }
-
-    #[test]
-    fn local_library_paths_cannot_leave_the_library() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("library");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("secret"), b"x").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
-        std::os::unix::fs::symlink(outside.join("secret"), root.join("sub").join("link.mp4"))
-            .unwrap();
-        std::fs::write(root.join("sub").join("ok.mp4"), b"x").unwrap();
-
-        // Ordinary paths, including ones that do not exist yet, resolve inside the library.
-        assert_eq!(
-            within(&root, "sub/ok.mp4").unwrap(),
-            root.join("sub/ok.mp4")
-        );
-        assert_eq!(
-            within(&root, "sub/new/deeper.mp4").unwrap(),
-            root.join("sub/new/deeper.mp4")
-        );
-        assert!(within(&root, "").is_ok());
-        // `..`, absolute paths, and anything through or onto a symlink that leaves the library are refused.
-        for bad in [
-            "../outside/secret",
-            "/etc/passwd",
-            "sub/../../outside",
-            "escape",
-            "escape/secret",
-            "escape/new.mp4",
-            "sub/link.mp4",
-        ] {
-            let e = within(&root, bad)
-                .err()
-                .unwrap_or_else(|| panic!("{bad} must be refused"));
-            assert_eq!(e.reason, Some("path_escapes_library"), "{bad}");
-        }
-        // A symlink that stays inside the library is fine.
-        std::os::unix::fs::symlink(root.join("sub"), root.join("alias")).unwrap();
-        assert!(within(&root, "alias/ok.mp4").is_ok());
     }
 }

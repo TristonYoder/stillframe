@@ -143,11 +143,8 @@ pub async fn create(
     let name = library::check_name(&input.name)?;
     let lib = library::library(&s, &input.library_id).await?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
-    let path = match &input.parent_id {
-        None => {
-            p.require_admin()?;
-            name.clone()
-        }
+    match &input.parent_id {
+        None => p.require_admin()?,
         Some(pid) => {
             let parent = tree.get(pid)?;
             if parent.library_id != lib.id {
@@ -158,9 +155,8 @@ pub async fn create(
                 .because("parent_other_library"));
             }
             access::require_folder(&p, &w, &tree, pid, Access::Edit)?;
-            format!("{}/{name}", tree.path(pid))
         }
-    };
+    }
     let id = new_id();
     sqlx::query("INSERT INTO media_folders (id, library_id, parent_id, name, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
@@ -171,13 +167,6 @@ pub async fn create(
         .execute(&s.db)
         .await
         .map_err(name_taken)?;
-    if let Err(e) = lib.backend(&s)?.mkdir(&path).await {
-        sqlx::query("DELETE FROM media_folders WHERE id = ?")
-            .bind(&id)
-            .execute(&s.db)
-            .await?;
-        return Err(e);
-    }
     library::changed(&s, input.parent_id.as_deref());
     let tree = Tree::load(&s).await?;
     Ok((
@@ -195,6 +184,16 @@ pub struct FolderPatch {
     name: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     parent_id: Option<Option<String>>,
+}
+
+async fn has_files(s: &AppState, folder_ids: &[String]) -> ApiResult<bool> {
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM media WHERE folder_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(folder_ids)?)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(n > 0)
 }
 
 pub async fn patch(
@@ -260,8 +259,14 @@ pub async fn patch(
         );
     }
     let lib = library::library(&s, &folder.library_id).await?;
-    if !old_path.eq(&new_path) {
-        lib.backend(&s)?.rename_dir(&old_path, &new_path).await?;
+    let sub = tree.subtree(&id);
+    if old_path != new_path {
+        match lib.bucket(&s)? {
+            Some(b) => b.rename_dir(&old_path, &new_path).await?,
+            // Without storage only an empty folder can be renamed: its files' objects couldn't follow.
+            None if has_files(&s, &sub).await? => return Err(library::storage_not_configured()),
+            None => {}
+        }
     }
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE media_folders SET name = ?, parent_id = ? WHERE id = ?")
@@ -271,7 +276,6 @@ pub async fn patch(
         .execute(&mut *tx)
         .await
         .map_err(name_taken)?;
-    let sub = tree.subtree(&id);
     sqlx::query(
         "UPDATE media SET path = ? || substr(path, ?) WHERE folder_id IN (SELECT value FROM json_each(?))",
     )
@@ -313,7 +317,9 @@ pub async fn delete(
         library::delete_media(&s, &p, m).await?;
     }
     let lib = library::library(&s, &folder.library_id).await?;
-    lib.backend(&s)?.remove_dir(&tree.path(&id)).await?;
+    if let Some(b) = lib.bucket(&s)? {
+        b.remove_dir(&tree.path(&id)).await?;
+    }
     for f in sub.iter().rev() {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(f)

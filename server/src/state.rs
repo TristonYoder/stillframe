@@ -67,10 +67,6 @@ impl Deref for AppState {
 }
 
 impl AppState {
-    pub fn blob_path(&self, sha: &str) -> PathBuf {
-        self.cfg.data_dir.join("blobs").join(&sha[..2]).join(sha)
-    }
-
     pub fn tmp_dir(&self) -> PathBuf {
         self.cfg.data_dir.join("tmp")
     }
@@ -155,9 +151,7 @@ impl AppState {
 }
 
 pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
-    for sub in ["blobs", "tmp"] {
-        tokio::fs::create_dir_all(cfg.data_dir.join(sub)).await?;
-    }
+    tokio::fs::create_dir_all(cfg.data_dir.join("tmp")).await?;
     if let Ok(mut rd) = tokio::fs::read_dir(cfg.data_dir.join("tmp")).await {
         while let Ok(Some(e)) = rd.next_entry().await {
             let _ = tokio::fs::remove_file(e.path()).await;
@@ -302,6 +296,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_node_capabilities.sql"),
     include_str!("../migrations/0018_upload_targets.sql"),
     include_str!("../migrations/0019_bucket_blobs.sql"),
+    include_str!("../migrations/0020_s3_only.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

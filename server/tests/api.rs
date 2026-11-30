@@ -41,6 +41,9 @@ struct App {
     content_groups: std::sync::Mutex<std::collections::HashMap<String, String>>,
     folders: std::sync::Mutex<std::collections::HashMap<String, String>>,
     files: std::sync::atomic::AtomicUsize,
+    /// The fake S3 behind default storage.
+    endpoint: String,
+    store: S3Store,
     _dir: tempfile::TempDir,
 }
 
@@ -61,10 +64,13 @@ impl App {
         Self::with(|_| {}).await
     }
 
+    /// A server whose default storage is a fresh fake S3, unless `tweak` changes it.
     async fn with(tweak: impl FnOnce(&mut Config)) -> Self {
+        let (endpoint, store) = fake_s3().await;
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::defaults(dir.path().to_path_buf());
         cfg.bonjour = false;
+        cfg.default_storage = Some(default_storage(&endpoint));
         tweak(&mut cfg);
         let state = build_state(cfg).await.unwrap();
         let token = state.bootstrap.clone().unwrap();
@@ -75,15 +81,61 @@ impl App {
             content_groups: Default::default(),
             folders: Default::default(),
             files: Default::default(),
+            endpoint,
+            store,
             _dir: dir,
         }
     }
 
-    /// A server whose default storage is a fresh fake S3.
-    async fn with_default_s3() -> (Self, String, S3Store) {
-        let (endpoint, store) = fake_s3().await;
-        let app = Self::with(|c| c.default_storage = Some(default_storage(&endpoint))).await;
-        (app, endpoint, store)
+    /// A server with no default storage.
+    async fn bare() -> Self {
+        Self::with(|c| c.default_storage = None).await
+    }
+
+    /// Stops the server and starts it again on the same data directory with this default storage.
+    async fn restart(self, storage: DefaultStorage) -> Self {
+        let Self {
+            router: old,
+            token,
+            state,
+            content_groups,
+            folders,
+            files,
+            endpoint,
+            store,
+            _dir,
+        } = self;
+        drop(old);
+        state.db.close().await;
+        drop(state);
+        let mut cfg = Config::defaults(_dir.path().to_path_buf());
+        cfg.bonjour = false;
+        cfg.default_storage = Some(storage);
+        let state = build_state(cfg).await.unwrap();
+        Self {
+            router: router(state.clone()),
+            token,
+            state,
+            content_groups,
+            folders,
+            files,
+            endpoint,
+            store,
+            _dir,
+        }
+    }
+
+    /// The bytes behind `GET /v1/blobs/{sha}`, following the redirect; None when the server doesn't know the blob.
+    async fn blob(&self, sha: &str) -> Option<Vec<u8>> {
+        let r = self.call("GET", &format!("/v1/blobs/{sha}"), None).await;
+        if r.status == StatusCode::NOT_FOUND {
+            return None;
+        }
+        assert_eq!(r.status, StatusCode::FOUND, "{:?}", r.body);
+        let url = r.headers[header::LOCATION].to_str().unwrap();
+        let resp = reqwest::get(url).await.unwrap();
+        assert!(resp.status().is_success(), "{url}: {}", resp.status());
+        Some(resp.bytes().await.unwrap().to_vec())
     }
 
     async fn send(
@@ -193,22 +245,6 @@ impl App {
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     }
 
-    async fn upload(&self, data: &[u8]) -> String {
-        let sha = hex::encode(Sha256::digest(data));
-        let r = self
-            .send(
-                "PUT",
-                &format!("/v1/blobs/{sha}"),
-                Some(&self.token),
-                &[],
-                Body::from(data.to_vec()),
-                false,
-            )
-            .await;
-        assert!(r.status == StatusCode::CREATED || r.status == StatusCode::OK);
-        sha
-    }
-
     /// Signs a bucket blob, uploads it, and returns its sha.
     async fn upload_bucket_in(&self, token: &str, folder: Option<&str>, data: &[u8]) -> String {
         let sha = hex::encode(Sha256::digest(data));
@@ -238,7 +274,7 @@ impl App {
         self.upload_bucket_in(&token, None, data).await
     }
 
-    /// A top-level managed-library folder granted to `team`.
+    /// A top-level default-library folder granted to `team`.
     async fn folder(&self, team: &str) -> String {
         if let Some(f) = self.folders.lock().unwrap().get(team) {
             return f.clone();
@@ -275,6 +311,15 @@ impl App {
         f
     }
 
+    /// Puts a file's bytes in the bucket, ready to register under `name`. Returns their sha.
+    async fn put_file(&self, folder: &str, name: &str, data: &[u8]) -> String {
+        let sha = hex::encode(Sha256::digest(data));
+        let r = s3_target(self, folder, name, &sha, data.len() as i64).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        assert!(s3_put(&r.json(), data).await.status().is_success());
+        sha
+    }
+
     async fn media(&self, team: &str, kind: &str, mime: &str, data: &[u8]) -> (String, String) {
         let folder = self.folder(team).await;
         self.media_in(&folder, kind, mime, data).await
@@ -287,15 +332,16 @@ impl App {
         mime: &str,
         data: &[u8],
     ) -> (String, String) {
-        let sha = self.upload(data).await;
         let n = self
             .files
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("file {n}");
+        let sha = self.put_file(folder, &name, data).await;
         let r = self
             .call(
                 "POST",
                 "/v1/media",
-                Some(json!({ "folder_id": folder, "name": format!("file {n}"), "kind": kind, "sha256": sha, "mime": mime })),
+                Some(json!({ "folder_id": folder, "name": name, "kind": kind, "sha256": sha, "mime": mime })),
             )
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
@@ -677,125 +723,20 @@ async fn contract_operations_are_routed() {
 #[tokio::test]
 async fn blobs() {
     let app = App::new().await;
+    let g = app.team().await;
     let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
-    let sha = hex::encode(Sha256::digest(&data));
-
-    let wrong = "0".repeat(64);
-    let r = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{wrong}"),
-            Some(&app.token),
-            &[],
-            Body::from(data.clone()),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(r.json()["code"], "hash_mismatch");
-    let r = app.call("HEAD", &format!("/v1/blobs/{wrong}"), None).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-
-    let r = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}"),
-            Some(&app.token),
-            &[],
-            Body::from(data.clone()),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    assert_eq!(r.json()["size"], 1000);
-    let r2 = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}"),
-            Some(&app.token),
-            &[],
-            Body::from(data.clone()),
-            false,
-        )
-        .await;
-    assert_eq!(r2.status, StatusCode::OK);
-
-    let r = app.call("HEAD", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.headers[header::CONTENT_LENGTH], "1000");
-
-    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body.as_ref(), data.as_slice());
-    assert_eq!(r.headers[header::ETAG], format!("\"{sha}\"").as_str());
-    assert_eq!(
-        r.headers[header::CACHE_CONTROL],
-        "private, max-age=31536000, immutable"
-    );
-    assert_eq!(r.headers[header::ACCEPT_RANGES], "bytes");
-    assert_eq!(r.headers[header::CONTENT_TYPE], "application/octet-stream");
-
+    let (_, sha) = app.media(&g, "image", "image/png", &data).await;
     let uri = format!("/v1/blobs/{sha}");
-    let r = app
-        .send(
-            "GET",
-            &uri,
-            Some(&app.token),
-            &[("range", "bytes=10-19")],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(r.body.as_ref(), &data[10..20]);
-    assert_eq!(r.headers[header::CONTENT_RANGE], "bytes 10-19/1000");
-    let r = app
-        .send(
-            "GET",
-            &uri,
-            Some(&app.token),
-            &[("range", "bytes=990-")],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.body.as_ref(), &data[990..]);
-    let r = app
-        .send(
-            "GET",
-            &uri,
-            Some(&app.token),
-            &[("range", "bytes=-5")],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.body.as_ref(), &data[995..]);
-    let r = app
-        .send(
-            "GET",
-            &uri,
-            Some(&app.token),
-            &[("range", "bytes=2000-")],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::RANGE_NOT_SATISFIABLE);
-    assert_eq!(r.headers[header::CONTENT_RANGE], "bytes */1000");
 
-    let etag = format!("\"{sha}\"");
-    let r = app
-        .send(
-            "GET",
-            &uri,
-            Some(&app.token),
-            &[("if-none-match", &etag)],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    for method in ["GET", "HEAD"] {
+        let r = app.call(method, &uri, None).await;
+        assert_eq!(r.status, StatusCode::FOUND);
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+        let url = r.headers[header::LOCATION].to_str().unwrap();
+        assert!(url.starts_with(&app.endpoint) && url.contains("X-Amz-Signature"));
+    }
+    assert_eq!(app.blob(&sha).await.unwrap(), data);
+    assert_eq!(app.blob(&"0".repeat(64)).await, None);
 
     let r = app
         .send(
@@ -807,9 +748,22 @@ async fn blobs() {
             false,
         )
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::FOUND);
     let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // The server takes no bytes.
+    let r = app
+        .send(
+            "PUT",
+            &uri,
+            Some(&app.token),
+            &[],
+            Body::from(data.clone()),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]
@@ -826,8 +780,7 @@ async fn media_lifecycle_and_delete_conflict() {
     assert_eq!(r.json()["code"], "blob_missing");
 
     let (media_id, sha) = app.media(&g, "video", "video/mp4", b"video-bytes").await;
-    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(app.blob(&sha).await.unwrap(), b"video-bytes");
     let r = app
         .call(
             "PATCH",
@@ -865,8 +818,8 @@ async fn media_lifecycle_and_delete_conflict() {
         .await;
     assert_eq!(r.json()["missing"], true);
     assert!(r.json().get("folder_id").is_none());
-    let r = app.call("HEAD", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.blob(&sha).await, None);
+    assert!(app.store.lock().unwrap().is_empty());
     let r = app.call("GET", &format!("/v1/playlists/{pid}"), None).await;
     assert_eq!(r.json()["version"], 2);
     let r = app
@@ -1153,7 +1106,7 @@ async fn pairing_and_manifest() {
     let r = app
         .call_as(&token, "GET", &format!("/v1/blobs/{sha_v1}"), None)
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::FOUND);
     let r = app.call_as(&token, "GET", "/v1/media", None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     let r = app.call("GET", "/v1/device/manifest", None).await;
@@ -1503,7 +1456,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
 
 #[tokio::test]
 async fn floor_plans_and_placement() {
-    let (app, _endpoint, _store) = App::with_default_s3().await;
+    let app = App::new().await;
     let g = app.team().await;
     let (screen, _) = pair(&app, &g, "Hall", None).await;
 
@@ -3354,11 +3307,11 @@ async fn remote_command_manifest_and_blob_access() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let sha = app.upload(b"thumbnail bytes").await;
+    let sha = app.upload_bucket(b"thumbnail bytes").await;
     let r = app
         .call_as(&ct, "GET", &format!("/v1/blobs/{sha}"), None)
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::FOUND);
 }
 
 #[tokio::test]
@@ -3523,6 +3476,8 @@ async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::defaults(dir.path().to_path_buf());
     cfg.bonjour = false;
+    let (endpoint, store) = fake_s3().await;
+    cfg.default_storage = Some(default_storage(&endpoint));
     tweak(&mut cfg);
     cfg.oidc_issuer = Some(idp.issuer.clone());
     cfg.oidc_client_id = Some(TEST_CLIENT_ID.into());
@@ -3535,6 +3490,8 @@ async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
         content_groups: Default::default(),
         folders: Default::default(),
         files: Default::default(),
+        endpoint,
+        store,
         _dir: dir,
     };
     let team = |name: &str, ed: &str, view: &str| json!({ "name": name, "oidc_bindings": [{ "claim_value": ed, "role": "editor" }, { "claim_value": view, "role": "viewer" }] });
@@ -4313,26 +4270,7 @@ async fn file_as(app: &App, token: &str, folder: &str, name: &str, data: &[u8]) 
     }
     let up = up.json();
     if !up["already_present"].as_bool().unwrap() {
-        let url = up["url"].as_str().unwrap();
-        if url.starts_with('/') {
-            let r = app
-                .send(
-                    "PUT",
-                    url,
-                    Some(token),
-                    &[],
-                    Body::from(data.to_vec()),
-                    false,
-                )
-                .await;
-            assert!(r.status.is_success(), "{:?}", r.body);
-        } else {
-            let mut req = reqwest::Client::new().put(url).body(data.to_vec());
-            for (k, v) in up["headers"].as_object().unwrap() {
-                req = req.header(k.as_str(), v.as_str().unwrap());
-            }
-            assert!(req.send().await.unwrap().status().is_success());
-        }
+        assert!(s3_put(&up, data).await.status().is_success());
     }
     app.call_as(token, "POST", "/v1/media", Some(json!({ "folder_id": folder, "name": name, "kind": "image", "sha256": sha, "mime": "image/png" })))
         .await
@@ -4586,135 +4524,14 @@ async fn manifest_leaves_out_missing_media() {
 }
 
 #[tokio::test]
-async fn local_library_paths_moves_and_quota() {
-    let roots = tempfile::tempdir().unwrap();
-    let root = roots.path().canonicalize().unwrap();
-    let r2 = root.clone();
-    let app = App::with(move |c| c.library_roots = vec![r2]).await;
-    let g = app.team().await;
-
-    let r = app
-        .call(
-            "POST",
-            "/v1/libraries",
-            Some(json!({ "name": "Elsewhere", "kind": "local", "path": "/tmp/../etc" })),
-        )
-        .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "path_not_allowed"
-    );
-    let r = app
-        .call(
-            "POST",
-            "/v1/libraries",
-            Some(json!({ "name": "Elsewhere", "kind": "local", "path": "/var/empty/x" })),
-        )
-        .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "path_not_allowed"
-    );
-    let dir = root.join("signage");
-    let lib = id(&app
-        .call(
-            "POST",
-            "/v1/libraries",
-            Some(json!({ "name": "Drive", "kind": "local", "path": dir.to_str().unwrap() })),
-        )
-        .await);
-
-    let top = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
-    assert!(dir.join("Lobby").is_dir());
-    app.call(
-        "PUT",
-        &format!("/v1/libraries/{lib}/teams"),
-        Some(json!({ "team_ids": [g] })),
-    )
-    .await;
-    let r = file_as(&app, &app.token, &top, "Hello.png", b"hello local").await;
-    let media = id(&r);
-    let sha = r.json()["sha256"].as_str().unwrap().to_string();
-    assert_eq!(
-        std::fs::read(dir.join("Lobby/Hello.png")).unwrap(),
-        b"hello local"
-    );
-    assert!(
-        !app.state.blob_path(&sha).exists(),
-        "the staged blob is cleaned up"
-    );
-    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(&r.body[..], b"hello local");
-
-    let pl = id(&app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "P", "items": [{ "kind": "image", "media_id": media }] }))).await);
-
-    // Rename and folder rename happen on disk.
-    app.call(
-        "PATCH",
-        &format!("/v1/media/{media}"),
-        Some(json!({ "name": "Hi.png" })),
-    )
-    .await;
-    assert!(dir.join("Lobby/Hi.png").exists() && !dir.join("Lobby/Hello.png").exists());
-    let r = app
-        .call(
-            "PATCH",
-            &format!("/v1/media-folders/{top}"),
-            Some(json!({ "name": "Foyer" })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert!(dir.join("Foyer/Hi.png").exists());
-
-    // Moving to the managed library copies the bytes and keeps the sha and the playlist.
-    let managed = app.folder(&g).await;
-    let r = app
-        .call(
-            "PATCH",
-            &format!("/v1/media/{media}"),
-            Some(json!({ "folder_id": managed })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["library_id"], "managed");
-    assert_eq!(r.json()["sha256"], sha.as_str());
-    assert!(!dir.join("Foyer/Hi.png").exists());
-    assert!(app.state.blob_path(&sha).exists());
-    let p = app
-        .call("GET", &format!("/v1/playlists/{pl}"), None)
-        .await
-        .json();
-    assert_eq!(p["items"][0]["media_id"], media.as_str());
-
-    // A quota smaller than the file refuses the upload.
-    let r = app
-        .call(
-            "PATCH",
-            &format!("/v1/libraries/{lib}"),
-            Some(json!({ "quota_bytes": 3 })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let r = file_as(&app, &app.token, &top, "Big.png", b"too big for it").await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(r.json()["free_bytes"], 3);
-
-    let r = app
-        .call("DELETE", &format!("/v1/libraries/{lib}"), None)
-        .await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_not_empty");
-    let r = app.call("DELETE", "/v1/libraries/managed", None).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
-}
-
-#[tokio::test]
-async fn managed_library_uses_configured_default_storage() {
-    let (app, _endpoint, store) = App::with_default_s3().await;
+async fn the_default_library_uses_configured_storage() {
+    let app = App::new().await;
+    let store = app.store.clone();
 
     let r = app.call("GET", "/v1/libraries/managed", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let v = r.json();
-    assert_eq!(v["kind"], "s3");
+    assert!(v.get("kind").is_none() && v.get("path").is_none());
     assert_eq!(v["storage_locked"], true);
     assert_eq!(v["s3"]["bucket"], "media");
     assert_eq!(v["s3"]["prefix"], "signage/libraries/managed");
@@ -4730,7 +4547,7 @@ async fn managed_library_uses_configured_default_storage() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["name"], "Main");
-    assert_eq!(r.json()["quota_bytes"], 1000);
+    assert_eq!(r.json()["free_bytes"], 1000);
 
     let r = app
         .call(
@@ -4739,28 +4556,12 @@ async fn managed_library_uses_configured_default_storage() {
             Some(json!({ "s3": { "bucket": "other" } })),
         )
         .await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
-    let r = app
-        .call(
-            "PATCH",
-            "/v1/libraries/managed",
-            Some(json!({ "path": "/tmp" })),
-        )
-        .await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "storage_locked");
     let r = app.call("DELETE", "/v1/libraries/managed", None).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_managed");
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_default");
 
-    // Files really go to S3, under the managed library's configured prefix.
     let folder = id(&folder_as(&app, &app.token, "managed", None, "Lobby").await);
-    let r = file_as(
-        &app,
-        &app.token,
-        &folder,
-        "One.png",
-        b"managed default storage",
-    )
-    .await;
+    let r = file_as(&app, &app.token, &folder, "One.png", b"default storage").await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(
         store
@@ -4768,72 +4569,345 @@ async fn managed_library_uses_configured_default_storage() {
             .unwrap()
             .get("signage/libraries/managed/Lobby/One.png")
             .unwrap(),
-        b"managed default storage"
-    );
-    assert!(
-        !app.state
-            .blob_path(r.json()["sha256"].as_str().unwrap())
-            .exists(),
-        "the managed library no longer writes to the local blob store"
+        b"default storage"
     );
 }
 
 #[tokio::test]
-async fn default_storage_creates_libraries_with_their_own_prefix() {
-    let (app, endpoint, store) = App::with_default_s3().await;
+async fn libraries_on_default_storage_get_their_own_prefix() {
+    let app = App::new().await;
 
-    // No kind or storage settings: the default storage, under this library's id.
     let r = app
         .call("POST", "/v1/libraries", Some(json!({ "name": "Cloud" })))
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let v = r.json();
     let lib = v["id"].as_str().unwrap().to_string();
-    assert_eq!(v["kind"], "s3");
     assert_eq!(v["s3"]["prefix"], format!("signage/libraries/{lib}"));
     assert!(v["s3"].get("secret_access_key").is_none());
-    assert!(v.get("storage_locked").is_none());
+    assert_eq!(v["storage_locked"], true);
+
+    // Its storage is the configuration's: no part of it can be changed, so no configured secret is ever stored.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/libraries/{lib}"),
+            Some(json!({ "s3": { "endpoint": "http://elsewhere.invalid" } })),
+        )
+        .await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "storage_locked");
+
+    // Testing it as it is works; settings in the request are not completed with the configured secret.
+    let r = app
+        .call(
+            "POST",
+            "/v1/libraries/test",
+            Some(json!({ "library_id": lib })),
+        )
+        .await;
+    assert_eq!(r.json()["ok"], true, "{:?}", r.body);
+    let r = app
+        .call(
+            "POST",
+            "/v1/libraries/test",
+            Some(json!({ "library_id": lib, "s3": { "endpoint": app.endpoint } })),
+        )
+        .await;
+    assert_eq!(r.json()["ok"], false, "{:?}", r.body);
 
     let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
     let r = file_as(&app, &app.token, &folder, "One.png", b"default storage").await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(
-        store
+        app.store
             .lock()
             .unwrap()
             .get(&format!("signage/libraries/{lib}/Lobby/One.png"))
             .unwrap(),
         b"default storage"
     );
+    let r = app
+        .call("DELETE", &format!("/v1/libraries/{lib}"), None)
+        .await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "library_not_empty");
 
     // A library with its own S3 settings keeps using them.
-    let own = id(&app
-        .call(
-            "POST",
-            "/v1/libraries",
-            Some(json!({
-                "name": "Own", "kind": "s3",
-                "s3": { "endpoint": endpoint, "region": "us-east-1", "bucket": "media", "prefix": "own",
-                        "path_style": true, "access_key_id": "AKID", "secret_access_key": "SECRET" }
-            })),
-        )
-        .await);
+    let own = s3_library(&app, &app.endpoint, json!({ "prefix": "own" }), None).await;
     let r = app.call("GET", &format!("/v1/libraries/{own}"), None).await;
     assert_eq!(r.json()["s3"]["prefix"], "own");
     assert!(r.json()["s3"].get("secret_access_key").is_none());
+    assert!(r.json().get("storage_locked").is_none());
 }
 
 #[tokio::test]
-async fn creating_a_library_without_default_storage_requires_s3_settings() {
-    let app = App::new().await;
+async fn without_default_storage_uploads_are_refused() {
+    let app = App::bare().await;
     for body in [
-        json!({ "name": "Cloud", "kind": "s3" }),
         json!({ "name": "Cloud" }),
+        json!({ "name": "Cloud", "s3": {} }),
     ] {
         let r = app.call("POST", "/v1/libraries", Some(body)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
         assert_eq!(r.json()["reason"], "s3_settings_incomplete", "{:?}", r.body);
     }
+
+    let r = app.call("GET", "/v1/libraries/managed", None).await;
+    assert_eq!(r.json()["storage_locked"], true);
+    assert!(r.json().get("s3").is_none());
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/libraries/managed",
+            Some(json!({ "s3": { "bucket": "other" } })),
+        )
+        .await;
+    assert_eq!(code(r, StatusCode::CONFLICT).await, "storage_locked");
+    let r = app
+        .call(
+            "POST",
+            "/v1/libraries/test",
+            Some(json!({ "library_id": "managed" })),
+        )
+        .await;
+    assert_eq!(r.json()["ok"], false);
+
+    // Folders are only records, so they still work.
+    let folder = id(&folder_as(&app, &app.token, "managed", None, "Lobby").await);
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/media-folders/{folder}"),
+            Some(json!({ "name": "Foyer" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    let sha = hex::encode(Sha256::digest(b"x"));
+    let r = s3_target(&app, &folder, "One.png", &sha, 1).await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "storage_not_configured"
+    );
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "One.png", "kind": "image", "sha256": sha, "mime": "image/png" })),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "storage_not_configured"
+    );
+    let r = app
+        .call("DELETE", &format!("/v1/media-folders/{folder}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+}
+
+/// Changing the endpoint, bucket, prefix and credentials keeps media reachable once the objects are copied.
+#[tokio::test]
+async fn default_storage_moves_with_the_configuration() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (_, in_default) = app.media(&g, "image", "image/png", b"in the default").await;
+    let lib = id(&app
+        .call("POST", "/v1/libraries", Some(json!({ "name": "Cloud" })))
+        .await);
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+    let r = file_as(&app, &app.token, &folder, "Two.png", b"in a second library").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let in_second = r.json()["sha256"].as_str().unwrap().to_string();
+    let thumb = app.upload_bucket(b"a thumbnail").await;
+
+    let rows: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT s3, s3_secret FROM libraries")
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(None, None), (None, None)]);
+
+    let (endpoint, store) = fake_s3().await;
+    for (key, data) in app.store.lock().unwrap().iter() {
+        let key = key.replacen("signage/", "moved/here/", 1);
+        store.lock().unwrap().insert(key, data.clone());
+    }
+    app.store.lock().unwrap().clear();
+    let mut storage = default_storage(&endpoint);
+    storage.s3.bucket = "elsewhere".into();
+    storage.s3.prefix = "moved/here".into();
+    storage.s3.access_key_id = "OTHERKEY".into();
+    storage.secret = "OTHERSECRET".into();
+    let app = app.restart(storage).await;
+
+    for (sha, data) in [
+        (&in_default, &b"in the default"[..]),
+        (&in_second, b"in a second library"),
+        (&thumb, b"a thumbnail"),
+    ] {
+        let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
+        let url = r.headers[header::LOCATION].to_str().unwrap().to_string();
+        assert!(
+            url.starts_with(&format!("{endpoint}/elsewhere/moved/here/libraries/")),
+            "{url}"
+        );
+        assert!(url.contains("OTHERKEY"), "{url}");
+        assert_eq!(app.blob(sha).await.unwrap(), data);
+    }
+    let r = app.call("GET", &format!("/v1/libraries/{lib}"), None).await;
+    assert_eq!(
+        r.json()["s3"]["prefix"],
+        format!("moved/here/libraries/{lib}")
+    );
+}
+
+#[tokio::test]
+async fn moves_within_one_bucket_are_copied_by_the_store() {
+    let (endpoint, store, log) = fake_s3_logged().await;
+    let app = App::with(|c| c.default_storage = Some(default_storage(&endpoint))).await;
+    let g = app.team().await;
+    let second = id(&app
+        .call("POST", "/v1/libraries", Some(json!({ "name": "Cloud" })))
+        .await);
+    let to = id(&folder_as(&app, &app.token, &second, None, "To").await);
+    let move_to = |media: String, folder: String| {
+        let app = &app;
+        async move {
+            app.call(
+                "PATCH",
+                &format!("/v1/media/{media}"),
+                Some(json!({ "folder_id": folder, "name": "Moved.png" })),
+            )
+            .await
+        }
+    };
+
+    let (media, sha) = app.media(&g, "image", "image/png", b"stays inside").await;
+    log.lock().unwrap().clear();
+    let r = move_to(media.clone(), to.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["library_id"], second.as_str());
+    {
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l == "PUT copy"), "{log:?}");
+        assert!(!log.iter().any(|l| l == "GET" || l == "PUT"), "{log:?}");
+    }
+    let key = format!("signage/libraries/{second}/To/Moved.png");
+    assert_eq!(store.lock().unwrap()[&key], b"stays inside");
+    assert_eq!(store.lock().unwrap().len(), 1, "the old object is gone");
+    assert_eq!(app.blob(&sha).await.unwrap(), b"stays inside");
+
+    // Other credentials: the bytes come through the server.
+    let other = s3_library(&app, &endpoint, json!({ "access_key_id": "OTHER" }), None).await;
+    let other_folder = id(&folder_as(&app, &app.token, &other, None, "Other").await);
+    log.lock().unwrap().clear();
+    let r = move_to(media.clone(), other_folder).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    {
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l == "GET"), "{log:?}");
+        assert!(log.iter().any(|l| l == "PUT"), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("copy")), "{log:?}");
+    }
+    assert_eq!(app.blob(&sha).await.unwrap(), b"stays inside");
+    assert_eq!(std::fs::read_dir(app.state.tmp_dir()).unwrap().count(), 0);
+
+    // Two libraries on the same prefix share the object: moving between them must not delete it.
+    let a = s3_library(&app, &endpoint, json!({ "prefix": "shared" }), None).await;
+    let b = s3_library(&app, &endpoint, json!({ "prefix": "shared" }), Some(3)).await;
+    let a_folder = id(&folder_as(&app, &app.token, &a, None, "Same").await);
+    let b_folder = id(&folder_as(&app, &app.token, &b, None, "Same").await);
+    let r = move_to(media.clone(), a_folder).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // The destination's quota still applies to a move.
+    let r = move_to(media.clone(), b_folder.clone()).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    assert_eq!(r.json()["free_bytes"], 3);
+    app.call(
+        "PATCH",
+        &format!("/v1/libraries/{b}"),
+        Some(json!({ "quota_bytes": null })),
+    )
+    .await;
+    let r = move_to(media, b_folder).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(app.blob(&sha).await.unwrap(), b"stays inside");
+
+    // Large files are copied in parts.
+    let mib = 1024 * 1024;
+    let big: Vec<u8> = (0..6 * mib).map(|i| (i % 241) as u8).collect();
+    let small_parts = json!({ "prefix": "parts-a", "part_size_mib": 5 });
+    let a = s3_library(&app, &endpoint, small_parts, None).await;
+    let small_parts = json!({ "prefix": "parts-b", "part_size_mib": 5 });
+    let b = s3_library(&app, &endpoint, small_parts, None).await;
+    let a_folder = id(&folder_as(&app, &app.token, &a, None, "Big").await);
+    let b_folder = id(&folder_as(&app, &app.token, &b, None, "Big").await);
+    let (large, _) = app.media(&g, "video", "video/quicktime", &big).await;
+    // Into the first from the default library (other prefix, same bucket and credentials), then on to the second.
+    let r = move_to(large.clone(), a_folder).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    log.lock().unwrap().clear();
+    let r = move_to(large, b_folder).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    {
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l == "PUT part-copy"), "{log:?}");
+        assert!(!log.iter().any(|l| l == "GET" || l == "PUT"), "{log:?}");
+    }
+    assert_eq!(store.lock().unwrap()["parts-b/Big/Moved.png"], big);
+}
+
+#[tokio::test]
+async fn the_s3_migration_removes_local_libraries_and_their_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = Config::defaults(dir.path().to_path_buf());
+        c.bonjour = false;
+        c
+    };
+    let db = build_state(cfg()).await.unwrap().db.clone();
+    for sql in [
+        "ALTER TABLE libraries ADD COLUMN kind TEXT NOT NULL DEFAULT 's3'",
+        "ALTER TABLE libraries ADD COLUMN path TEXT",
+        "INSERT INTO libraries (id, name, kind, path, position, created_at) VALUES ('dir', 'Drive', 'local', '/srv', 1, 'now')",
+        "INSERT INTO media_folders (id, library_id, name, created_at) VALUES ('f', 'dir', 'Top', 'now')",
+        "INSERT INTO media_folders (id, library_id, parent_id, name, created_at) VALUES ('g', 'dir', 'f', 'Sub', 'now')",
+        "INSERT INTO media_folders (id, library_id, name, created_at) VALUES ('k', 'managed', 'Kept', 'now')",
+        "INSERT INTO media (id, library_id, folder_id, name, path, kind, sha256, mime, size, created_at) VALUES ('m', 'dir', 'g', 'a', 'Top/Sub/a', 'image', 'x', 'image/png', 1, 'now')",
+        "INSERT INTO media (id, library_id, folder_id, name, path, kind, sha256, mime, size, created_at) VALUES ('n', 'managed', 'k', 'b', 'Kept/b', 'image', 'y', 'image/png', 1, 'now')",
+        "INSERT INTO teams (id, name, created_at) VALUES ('t', 'T', 'now')",
+        "INSERT INTO playlists (id, home_team_id, name, items, beds, version, loop, defaults, updated_at) VALUES ('p', 't', 'P', '[{\"media_id\":\"m\"}]', '[]', 1, 1, '{}', 'now')",
+        "INSERT INTO playlist_media (playlist_id, media_id) VALUES ('p', 'm')",
+        "PRAGMA user_version = 19",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&db)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().await;
+    let db = build_state(cfg()).await.unwrap().db.clone();
+    let column = |sql: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(column("SELECT id FROM libraries").await, ["managed"]);
+    assert_eq!(column("SELECT id FROM media_folders").await, ["k"]);
+    assert_eq!(column("SELECT id FROM media").await, ["n"]);
+    assert_eq!(column("SELECT items FROM playlists").await, ["[]"]);
+    assert!(column("SELECT media_id FROM playlist_media")
+        .await
+        .is_empty());
+    assert!(column(
+        "SELECT name FROM pragma_table_info('libraries') WHERE name IN ('kind', 'path')"
+    )
+    .await
+    .is_empty());
 }
 
 /// A tiny path-style S3: PUT (with checksum check and copy), GET, HEAD, DELETE, ListObjectsV2 and
@@ -4861,13 +4935,20 @@ async fn fake_s3_bad_checksum() -> (
     fake_s3_with(false, true).await
 }
 
-async fn fake_s3_with(
-    r2: bool,
-    bad_checksum: bool,
-) -> (
-    String,
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
-) {
+type S3Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A fake S3 that also records each request's method and whether it was a server-side copy.
+async fn fake_s3_logged() -> (String, S3Store, S3Log) {
+    let log = S3Log::default();
+    let (endpoint, store) = fake_s3_serve(false, false, log.clone()).await;
+    (endpoint, store, log)
+}
+
+async fn fake_s3_with(r2: bool, bad_checksum: bool) -> (String, S3Store) {
+    fake_s3_serve(r2, bad_checksum, S3Log::default()).await
+}
+
+async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3Store) {
     use axum::{extract::Request as AxReq, response::IntoResponse};
     use base64::Engine;
     type Store = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
@@ -4891,6 +4972,7 @@ async fn fake_s3_with(
         let store = s2.clone();
         let meta = meta.clone();
         let uploads = uploads.clone();
+        let log = log.clone();
         async move {
             let method = req.method().clone();
             let uri = req.uri().clone();
@@ -4899,6 +4981,15 @@ async fn fake_s3_with(
             let (_, key) = path.split_once('/').unwrap_or((path.as_str(), ""));
             let key = key.to_string();
             let query = uri.query().unwrap_or_default().to_string();
+            let copy = match (
+                headers.contains_key("x-amz-copy-source"),
+                query.contains("uploadId"),
+            ) {
+                (false, _) => "",
+                (true, false) => " copy",
+                (true, true) => " part-copy",
+            };
+            log.lock().unwrap().push(format!("{method}{copy}"));
             let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
             let b64 =
                 |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(d));
@@ -5118,7 +5209,7 @@ async fn s3_library(app: &App, endpoint: &str, s3_extra: Value, quota: Option<i6
             s3[k] = v.clone();
         }
     }
-    let mut body = json!({ "name": "Cloud", "kind": "s3", "s3": s3 });
+    let mut body = json!({ "name": "Cloud", "s3": s3 });
     if let Some(q) = quota {
         body["quota_bytes"] = json!(q);
     }
@@ -5155,7 +5246,7 @@ async fn s3_library_uploads_redirects_and_moves() {
         .call(
             "POST",
             "/v1/libraries",
-            Some(json!({ "name": "Cloud", "kind": "s3", "s3": s3 })),
+            Some(json!({ "name": "Cloud", "s3": s3 })),
         )
         .await);
     assert!(store.lock().unwrap().is_empty(), "the probe cleans up");
@@ -5220,7 +5311,7 @@ async fn s3_library_uploads_redirects_and_moves() {
         b"sky bytes"
     );
 
-    // Renames copy within the bucket; moving a managed file in uploads it.
+    // Renames copy within the bucket; moving a file in from another endpoint uploads it.
     app.call_as(
         &o.le,
         "PATCH",
@@ -5252,7 +5343,12 @@ async fn s3_library_uploads_redirects_and_moves() {
             .unwrap(),
         b"managed bytes"
     );
-    assert!(!app.state.blob_path(&other_sha).exists());
+    assert!(!app
+        .store
+        .lock()
+        .unwrap()
+        .values()
+        .any(|v| hex::encode(Sha256::digest(v)) == other_sha));
 
     // Folder renames and deletes reach the bucket.
     let r = app
@@ -5283,7 +5379,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .call(
             "POST",
             "/v1/libraries",
-            Some(json!({ "name": "Cloud", "kind": "s3", "s3": s3 })),
+            Some(json!({ "name": "Cloud", "s3": s3 })),
         )
         .await);
     let r = app
@@ -5468,7 +5564,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Moving a large managed file in uploads it in parts.
+    // Moving a large file in from another endpoint uploads it in parts.
     let big: Vec<u8> = (0..6 * mib).map(|i| (i % 241) as u8).collect();
     let (managed, _) = app.media(&o.lobby, "video", "video/quicktime", &big).await;
     let r = app
@@ -5858,7 +5954,8 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
 
 #[tokio::test]
 async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
-    let (app, endpoint, store) = App::with_default_s3().await;
+    let app = App::new().await;
+    let (endpoint, store) = (app.endpoint.clone(), app.store.clone());
     let data = b"thumbnail bytes";
     let sha = hex::encode(Sha256::digest(data));
 
@@ -5941,7 +6038,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
     // Without default storage and without an S3 library there is nowhere to put a blob.
-    let app = App::new().await;
+    let app = App::bare().await;
     let r = app
         .call(
             "POST",
@@ -6008,7 +6105,8 @@ async fn blob_uploads_use_the_folder_library_and_need_folder_edit() {
 
 #[tokio::test]
 async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
-    let (app, _endpoint, store) = App::with_default_s3().await;
+    let app = App::new().await;
+    let store = app.store.clone();
     let g = app.team().await;
     let folder = app.folder(&g).await;
 
@@ -6021,10 +6119,9 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     let body = |name: &str, thumbnail: &str| json!({ "folder_id": folder, "name": name, "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumbnail });
 
-    // A blob in the local store is not a bucket blob.
-    let local = app.upload(b"local thumbnail").await;
+    // A media file is not a bucket blob.
     let r = app
-        .call("POST", "/v1/media", Some(body("One.png", &local)))
+        .call("POST", "/v1/media", Some(body("One.png", &main_sha)))
         .await;
     assert_eq!(
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
@@ -6228,7 +6325,8 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
 #[tokio::test]
 async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
-    let (app, _endpoint, store) = App::with_default_s3().await;
+    let app = App::new().await;
+    let store = app.store.clone();
     let g = app.team().await;
     let folder = app.folder(&g).await;
 
@@ -6293,7 +6391,7 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
 #[tokio::test]
 async fn deleting_a_library_removes_its_bucket_blob_rows() {
     let (endpoint, _store) = fake_s3().await;
-    let app = App::new().await;
+    let app = App::bare().await;
     let lib = s3_library(&app, &endpoint, json!({}), None).await;
     let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
 
@@ -6309,7 +6407,7 @@ async fn deleting_a_library_removes_its_bucket_blob_rows() {
         .json();
     assert!(s3_put(&up, data).await.status().is_success());
 
-    // Without a folder, the oldest S3 library is used when there is no default storage.
+    // Without a folder, the oldest library with its own storage is used when there is no default storage.
     let other = b"oldest s3 blob";
     let other_sha = hex::encode(Sha256::digest(other));
     let up = app
@@ -6367,7 +6465,7 @@ async fn media_source_sha256_lookup() {
     assert_eq!(r.json()[0]["source_sha256"], sha.as_str());
 
     let original = hex::encode(Sha256::digest(b"original-prores"));
-    let transcoded = app.upload(b"hevc-bytes").await;
+    let transcoded = app.put_file(&folder, "t.mov", b"hevc-bytes").await;
     let r = app
         .call(
             "POST",
@@ -6419,7 +6517,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": "Cut.mov", "sha256": new_sha, "size": 10, "mime": "video/quicktime", "replaces": media_id })))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    app.upload(b"second-cut").await;
+    assert!(s3_put(&r.json(), b"second-cut").await.status().is_success());
 
     let r = app
         .call("POST", &format!("/v1/media/{media_id}/replace"), Some(json!({ "name": "Cut.png", "kind": "image", "sha256": new_sha, "mime": "image/png" })))
@@ -6450,10 +6548,8 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     assert_eq!(r.json()["duration_ms"], 5000);
     assert!(r.json().get("width").map_or(true, |w| w.is_null()));
 
-    let r = app
-        .call("HEAD", &format!("/v1/blobs/{old_sha}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.blob(&old_sha).await, None);
+    assert_eq!(app.blob(&new_sha).await.unwrap(), b"second-cut");
     let r = app.call("GET", &format!("/v1/playlists/{pid}"), None).await;
     assert_eq!(r.json()["version"], 2);
 
@@ -7468,6 +7564,8 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
         content_groups: Default::default(),
         folders: Default::default(),
         files: Default::default(),
+        endpoint: String::new(),
+        store: Default::default(),
         _dir: dir,
     };
     let app = &app;
@@ -7517,7 +7615,7 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
         .send("GET", "/v1/me", Some(&t), &[], Body::empty(), false)
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    let sha = app.upload(b"hello").await;
+    let sha = app.upload_bucket(b"hello").await;
     let r = app
         .send(
             "GET",
@@ -7528,35 +7626,19 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
             false,
         )
         .await;
-    assert_eq!(r.status, StatusCode::OK, "blob reads still accept it");
+    assert_eq!(r.status, StatusCode::FOUND, "blob reads still accept it");
+    assert_eq!(r.headers["referrer-policy"], "no-referrer");
     let r = app
         .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}?token={t}"),
+            "POST",
+            &format!("/v1/blobs/uploads?token={t}"),
             None,
             &[],
-            Body::from("x"),
-            false,
+            Body::from(json!({ "sha256": sha, "size": 5 }).to_string()),
+            true,
         )
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "but writes do not");
-    // Blobs can't run as a page in a browser, whatever content type was declared for them.
-    let r = app
-        .send(
-            "GET",
-            &format!("/v1/blobs/{sha}"),
-            Some(&t),
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.headers["x-content-type-options"], "nosniff");
-    assert_eq!(
-        r.headers["content-security-policy"],
-        "sandbox; default-src 'none'"
-    );
-    assert_eq!(r.headers["content-disposition"], "attachment");
     assert_eq!(
         app.send("GET", "/v1/info", None, &[], Body::empty(), false)
             .await
@@ -7601,73 +7683,13 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 19",
+        "stillframe_db_schema_version 20",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
-}
-
-#[tokio::test]
-async fn uploads_are_bounded() {
-    let app = App::with(|c| {
-        c.max_upload_bytes = 100;
-        c.min_free_bytes = 0;
-    })
-    .await;
-    let big = vec![7u8; 500];
-    let sha = hex::encode(Sha256::digest(&big));
-    // Declared too large: refused before reading.
-    let r = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}"),
-            Some(&app.token),
-            &[("content-length", "500")],
-            Body::from(big.clone()),
-            false,
-        )
-        .await;
-    assert_eq!(
-        (r.status, r.json()["code"].as_str()),
-        (StatusCode::PAYLOAD_TOO_LARGE, Some("upload_too_large"))
-    );
-    // No Content-Length: still stopped as the body grows, and nothing is left behind.
-    let r = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}"),
-            Some(&app.token),
-            &[],
-            Body::from_stream(futures_util::stream::iter(
-                big.chunks(50)
-                    .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(c)))
-                    .collect::<Vec<_>>(),
-            )),
-            false,
-        )
-        .await;
-    assert_eq!(
-        (r.status, r.json()["code"].as_str()),
-        (StatusCode::PAYLOAD_TOO_LARGE, Some("upload_too_large"))
-    );
-    assert_eq!(std::fs::read_dir(app.state.tmp_dir()).unwrap().count(), 0);
-    // A small one is fine.
-    let small = vec![1u8; 40];
-    let sha = hex::encode(Sha256::digest(&small));
-    let r = app
-        .send(
-            "PUT",
-            &format!("/v1/blobs/{sha}"),
-            Some(&app.token),
-            &[],
-            Body::from(small),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -7782,6 +7804,14 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     drop(first);
 
     // A database one version behind is migrated, after a snapshot of the old one.
+    sqlx::query("ALTER TABLE libraries ADD COLUMN kind TEXT NOT NULL DEFAULT 's3'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE libraries ADD COLUMN path TEXT")
+        .execute(&db)
+        .await
+        .unwrap();
     sqlx::query("DROP TABLE media_upload_targets")
         .execute(&db)
         .await
@@ -7859,7 +7889,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v19-"));
+        .starts_with("pre-migrate-v10-to-v20-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -7868,7 +7898,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 19);
+    assert_eq!(v, 20);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")

@@ -143,8 +143,7 @@ pub async fn healthz(State(s): State<AppState>) -> (axum::http::StatusCode, Json
 }
 
 /// Counts every response by method and status for `/v1/metrics`, and sets headers that keep a browser from
-/// treating API output as a page: stored media can carry any content type a client declared, and a blob URL may
-/// carry a `?token=`, so a blob opened in a browser must not run as HTML on this origin.
+/// treating API output as a page. A blob URL may carry a `?token=`, which must not travel on to storage as a referrer.
 pub async fn count_requests(
     State(s): State<AppState>,
     req: axum::extract::Request,
@@ -156,7 +155,6 @@ pub async fn count_requests(
         m @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") => m.to_string(),
         _ => "OTHER".to_string(),
     };
-    let blob = req.uri().path().starts_with("/v1/blobs/");
     let mut resp = next.run(req).await;
     *s.requests
         .lock()
@@ -165,13 +163,6 @@ pub async fn count_requests(
     let h = resp.headers_mut();
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
-    if blob {
-        h.insert(
-            "content-security-policy",
-            "sandbox; default-src 'none'".parse().unwrap(),
-        );
-        h.insert("content-disposition", "attachment".parse().unwrap());
-    }
     resp
 }
 
