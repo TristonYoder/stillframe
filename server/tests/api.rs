@@ -156,7 +156,7 @@ async fn info_and_auth() {
     let r = app.send("GET", "/v1/info", None, &[], Body::empty(), false).await;
     assert_eq!(r.status, StatusCode::OK);
     let v = r.json();
-    assert_eq!(v["slug"], "simplescreen");
+    assert_eq!(v["slug"], "stillframe");
     assert_eq!(v["api_version"], 1);
     assert!(v["server_id"].as_str().unwrap().len() == 36);
 
@@ -237,7 +237,7 @@ async fn organizations() {
     assert_eq!(
         r.json(),
         json!({
-            "organizations": [{ "id": org_id, "name": "Simple Screen", "team_count": 0, "role": "admin" }],
+            "organizations": [{ "id": org_id, "name": "Stillframe", "team_count": 0, "role": "admin" }],
             "can_create": false,
             "invites": [],
         })
@@ -276,7 +276,7 @@ async fn organizations() {
     let r = app.send("GET", "/v1/device/manifest", Some(&device), &[("X-Organization", "other-org")], Body::empty(), false).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["organization_id"], org_id.as_str());
-    assert_eq!(r.json()["organization_name"], "Simple Screen");
+    assert_eq!(r.json()["organization_name"], "Stillframe");
     let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
     let r = app.call_as(&device, "GET", "/v1/me/organizations", None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -295,7 +295,7 @@ async fn org_settings_first_run() {
     assert_eq!(r.status, StatusCode::OK);
     let v = r.json();
     assert_eq!(v["configured"], false);
-    assert_eq!(v["org_name"], "Simple Screen");
+    assert_eq!(v["org_name"], "Stillframe");
     assert_eq!(v["locked"], json!([]));
     assert!(v["timezone"].as_str().unwrap().parse::<chrono_tz::Tz>().is_ok());
 
@@ -2883,7 +2883,7 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is approved once");
     // No usable token is stored anywhere while the key waits to be collected.
     let stored: Vec<(String,)> = sqlx::query_as("SELECT grant_json FROM device_authorizations WHERE grant_json IS NOT NULL").fetch_all(&app.state.db).await.unwrap();
-    assert!(stored.iter().all(|(g,)| !g.contains("ssk_")));
+    assert!(stored.iter().all(|(g,)| !g.contains("sfk_")));
     let r = device_poll(app, &device_code, true).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
@@ -2892,7 +2892,7 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(r.json()["token_type"], "Bearer");
     let key = r.json()["access_token"].as_str().unwrap().to_string();
     let key_id = r.json()["key_id"].as_str().unwrap().to_string();
-    assert!(screen_server::auth::key_well_formed(&key) && key.len() == 60 && key.starts_with("ssk_"));
+    assert!(screen_server::auth::key_well_formed(&key) && key.len() == 60 && key.starts_with("sfk_"));
     assert_eq!(device_poll(app, &device_code, true).await.json()["error"], "invalid_grant", "delivered once");
     let hashed: Option<(String,)> = sqlx::query_as("SELECT token_hash FROM api_keys WHERE id = ?").bind(&key_id).fetch_optional(&app.state.db).await.unwrap();
     assert_eq!(hashed.unwrap().0.len(), 64, "only a SHA-256 is stored");
@@ -2952,7 +2952,7 @@ async fn api_keys_and_device_code_claim() {
     bad.push(if last == '0' { '1' } else { '0' });
     assert!(!screen_server::auth::key_well_formed(&bad));
     assert_eq!(app.call_as(&bad, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(app.call_as("ssk_nonsense", "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.call_as("sfk_nonsense", "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
     let unknown = screen_server::auth::generate_key();
     assert_eq!(app.call_as(&unknown, "GET", "/v1/me", None).await.status, StatusCode::UNAUTHORIZED);
 
@@ -3126,7 +3126,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 17", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["stillframe_screens 0", "stillframe_db_schema_version 17", "stillframe_build_info{version=", "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");

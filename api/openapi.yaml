@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: Simple Screen API
+  title: Stillframe API
   version: 1.0.0
   description: |
-    Contract for the Simple Screen server (product name configurable via branding.toml).
+    Contract for the Stillframe server (product name configurable via branding.toml).
     Spec-first: the Rust server and Swift clients conform to this file.
 
     Conventions:
@@ -31,7 +31,7 @@ info:
     - Media blobs are content-addressed by lowercase hex SHA-256 and immutable.
     - Errors always use the `Error` schema.
     - Auth: `Authorization: Bearer <token>`. Token is an OIDC JWT (users), the
-      bootstrap token (server admin), a device token (paired screens), or an API key (`ssk_...`, for
+      bootstrap token (server admin), a device token (paired screens), or an API key (`sfk_...`, for
       control surfaces such as Bitfocus Companion; see `/v1/api-keys`).
       `?token=` is accepted only on blob GET/HEAD and the WebSocket upgrade (clients that cannot set headers) and ignored elsewhere.
     - A node is a paired device (an Apple TV, or a Mac/iPad that drives several outputs). A node owns the
@@ -1942,7 +1942,7 @@ paths:
         (default: every team the caller holds that role in; a server admin's default follows every team,
         including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
         and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
-        `role: admin`. A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`ssk_` + 48 hex + 8 hex checksum) is returned once and
+        `role: admin`. A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
         only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
         in the audit log.
       requestBody:

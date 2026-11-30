@@ -115,7 +115,7 @@ in
       replicas = lib.mkOption {
         type = lib.types.listOf (lib.types.attrsOf lib.types.anything);
         default = [ ];
-        example = lib.literalExpression ''[ { url = "s3://my-bucket/simplescreen"; } ]'';
+        example = lib.literalExpression ''[ { url = "s3://my-bucket/stillframe"; } ]'';
         description = ''
           Litestream replica definitions (see https://litestream.io/reference/config/). Do not put credentials here:
           the config lands in the world-readable Nix store. Give them to the service with `environmentFile`.

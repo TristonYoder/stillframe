@@ -1,18 +1,18 @@
 # Product naming. The server and flake read it at build time; the Apple apps read it through a submodule of this repo.
 
 [product]
-name = "Simple Screen"          # human-readable display name
-slug = "simplescreen"           # lowercase, no spaces: binaries, nix attr, docker image, Bonjour
+name = "Stillframe"          # human-readable display name
+slug = "stillframe"           # lowercase, no spaces: binaries, nix attr, docker image, Bonjour
 short = "Screen"                # Swift module/type prefix (ScreenKit, ScreenPlayback, ...)
-repository = "https://github.com/TristonYoder/simplescreen"
+repository = "https://github.com/TristonYoder/stillframe"
 
 [apple]
-bundle_id_prefix = "studio.sevenand.simplescreen"
+bundle_id_prefix = "dev.7co.stillframe"
 development_team = ""           # Apple Team ID; empty = sign locally / automatic
-player_name = "Simple Screen"   # tvOS app display name
-editor_name = "Simple Screen Studio"
+player_name = "Stillframe"      # tvOS app display name
+editor_name = "Stillframe Studio"
 
 [network]
-bonjour_type = "_simplescreen._tcp"
+bonjour_type = "_stillframe._tcp"
 default_port = 8420
-default_server = "simplescreen.7co.dev"  # hosted server offered on first launch (HTTPS, host only); empty = no default, custom server only
+default_server = "app.stillfra.me"  # hosted server offered on first launch (HTTPS, host only); empty = no default, custom server only

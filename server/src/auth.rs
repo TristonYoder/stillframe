@@ -43,12 +43,12 @@ pub enum Kind {
 }
 
 /// Every API key token starts with this, so it is never mistaken for a device token or a JWT.
-pub const KEY_PREFIX: &str = "ssk_";
+pub const KEY_PREFIX: &str = "sfk_";
 
 const KEY_BODY_LEN: usize = 48; // 24 random bytes, hex
 const KEY_CHECK_LEN: usize = 8; // 4 bytes of SHA-256 over prefix + body, hex
 
-/// A new key: `ssk_` + 192 random bits (hex) + an 8 hex checksum. The checksum lets a typo or a scanner's false
+/// A new key: `sfk_` + 192 random bits (hex) + an 8 hex checksum. The checksum lets a typo or a scanner's false
 /// positive be refused (and recognised by secret scanners) without a database lookup; it adds no secrecy.
 pub fn generate_key() -> String {
     let mut raw = [0u8; KEY_BODY_LEN / 2];

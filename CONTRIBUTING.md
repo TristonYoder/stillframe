@@ -1,6 +1,6 @@
-# Contributing to Simple Screen
+# Contributing to Stillframe
 
-Thanks for helping. Simple Screen is open core: this repository is licensed
+Thanks for helping. Stillframe is open core: this repository is licensed
 under the [GNU AGPL-3.0](LICENSE), and the operator, 7 and Co LLC, also runs a
 hosted service that includes proprietary components (such as multi-organization
 hosting) that are not part of this repository.
