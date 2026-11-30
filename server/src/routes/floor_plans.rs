@@ -10,6 +10,7 @@ use sqlx::FromRow;
 use crate::{
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
+    library,
     state::AppState,
     util::{is_sha256, new_id, now},
 };
@@ -64,7 +65,7 @@ fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
 
 async fn check_blob(s: &AppState, input: &FloorPlanInput) -> ApiResult<()> {
     if let Some(sha) = &input.image_sha256 {
-        if tokio::fs::metadata(s.blob_path(sha)).await.is_err() {
+        if !library::bucket_blob_valid(s, sha).await? {
             return Err(
                 ApiError::unprocessable("blob_missing", "upload the image blob first")
                     .because("image"),
@@ -153,6 +154,13 @@ pub async fn update(
         .bind(&id)
         .execute(&s.db)
         .await?;
+    if let Some(old) = existing
+        .image_sha256
+        .as_deref()
+        .filter(|old| Some(*old) != input.image_sha256.as_deref())
+    {
+        library::gc_blob(&s, old).await?;
+    }
     broadcast(&s);
     Ok(Json(fetch(&s, &id).await?))
 }
@@ -163,7 +171,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
-    fetch(&s, &id).await?;
+    let existing = fetch(&s, &id).await?;
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE screens SET placement_plan_id = NULL, placement_x = NULL, placement_y = NULL WHERE placement_plan_id = ?")
         .bind(&id)
@@ -174,6 +182,9 @@ pub async fn delete(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(sha) = &existing.image_sha256 {
+        library::gc_blob(&s, sha).await?;
+    }
     broadcast(&s);
     Ok(StatusCode::NO_CONTENT)
 }

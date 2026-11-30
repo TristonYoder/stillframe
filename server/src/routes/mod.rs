@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/content-groups", get(content_groups::list).post(content_groups::create))
         .route("/v1/content-groups/{id}", patch(content_groups::patch).delete(content_groups::delete))
         .route("/v1/content-groups/{id}/usage", get(content_groups::usage))
+        .route("/v1/blobs/uploads", post(blobs::upload))
         .route(
             "/v1/blobs/{sha}",
             get(blobs::get).head(blobs::get).put(blobs::put).layer(DefaultBodyLimit::disable()),

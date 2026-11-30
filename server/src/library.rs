@@ -357,6 +357,70 @@ pub async fn media_access(
         .then_some("playlist"))
 }
 
+/// Key of a thumbnail or floor plan image inside a library's bucket.
+pub fn bucket_blob_key(sha: &str) -> String {
+    format!(".stillframe/blobs/{sha}")
+}
+
+/// The bucket-blob rows for `sha`, oldest first.
+pub async fn bucket_blob_rows(s: &AppState, sha: &str) -> ApiResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT library_id, size FROM bucket_blobs WHERE sha256 = ? ORDER BY created_at, library_id",
+    )
+    .bind(sha)
+    .fetch_all(&s.db)
+    .await?)
+}
+
+/// Whether a bucket-blob row has its object in the bucket at the recorded size.
+pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
+    for (lib_id, size) in bucket_blob_rows(s, sha).await? {
+        let Ok(lib) = library(s, &lib_id).await else {
+            continue;
+        };
+        let Backend::S3(b) = lib.backend(s)? else {
+            continue;
+        };
+        if b.head(&bucket_blob_key(sha))
+            .await?
+            .is_some_and(|(actual, _)| actual == size)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn forget_bucket_blob(s: &AppState, sha: &str, library_id: &str) -> ApiResult<()> {
+    sqlx::query("DELETE FROM bucket_blobs WHERE sha256 = ? AND library_id = ?")
+        .bind(sha)
+        .bind(library_id)
+        .execute(&s.db)
+        .await?;
+    Ok(())
+}
+
+/// Deletes the bucket object and row for every library holding `sha`.
+async fn delete_bucket_blobs(s: &AppState, sha: &str) -> ApiResult<()> {
+    for (lib_id, _) in bucket_blob_rows(s, sha).await? {
+        let key = bucket_blob_key(sha);
+        let result = async {
+            let lib = library(s, &lib_id).await?;
+            match lib.backend(s)? {
+                Backend::S3(b) => b.delete(&key).await,
+                _ => Ok(()),
+            }
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!("deleting bucket blob {sha} from {lib_id}: {}", e.message);
+            continue;
+        }
+        forget_bucket_blob(s, sha, &lib_id).await?;
+    }
+    Ok(())
+}
+
 /// Deletes a managed blob once nothing refers to its sha any more.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(
@@ -369,8 +433,47 @@ pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     .await?;
     if n == 0 {
         let _ = tokio::fs::remove_file(s.blob_path(sha)).await;
+        delete_bucket_blobs(s, sha).await?;
     }
     Ok(())
+}
+
+/// Removes bucket-blob rows older than 24 hours that no thumbnail or floor plan refers to.
+pub async fn sweep_bucket_blobs_once(s: &AppState) {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let stale: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT b.sha256, b.library_id FROM bucket_blobs b
+         WHERE b.created_at < ?
+           AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)",
+    )
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+    for (sha, lib_id) in stale {
+        let key = bucket_blob_key(&sha);
+        let result = async {
+            let lib = library(s, &lib_id).await?;
+            match lib.backend(s)? {
+                Backend::S3(b) => b.delete(&key).await,
+                _ => Ok(()),
+            }
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                "deleting stale bucket blob {sha} from {lib_id}: {}",
+                e.message
+            );
+            continue;
+        }
+        let _ = forget_bucket_blob(s, &sha, &lib_id).await;
+    }
 }
 
 /// Removes a file's bytes and then its record, or marks it missing when playlists use it.

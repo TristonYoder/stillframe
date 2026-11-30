@@ -209,6 +209,35 @@ impl App {
         sha
     }
 
+    /// Signs a bucket blob, uploads it, and returns its sha.
+    async fn upload_bucket_in(&self, token: &str, folder: Option<&str>, data: &[u8]) -> String {
+        let sha = hex::encode(Sha256::digest(data));
+        let mut body = json!({ "sha256": sha, "size": data.len() });
+        if let Some(folder) = folder {
+            body["folder_id"] = json!(folder);
+        }
+        let r = self
+            .call_as(token, "POST", "/v1/blobs/uploads", Some(body))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        let up = r.json();
+        if !up["already_present"].as_bool().unwrap() {
+            let mut req = reqwest::Client::new()
+                .put(up["url"].as_str().unwrap())
+                .body(data.to_vec());
+            for (k, v) in up["headers"].as_object().unwrap() {
+                req = req.header(k.as_str(), v.as_str().unwrap());
+            }
+            assert!(req.send().await.unwrap().status().is_success());
+        }
+        sha
+    }
+
+    async fn upload_bucket(&self, data: &[u8]) -> String {
+        let token = self.token.clone();
+        self.upload_bucket_in(&token, None, data).await
+    }
+
     /// A top-level managed-library folder granted to `team`.
     async fn folder(&self, team: &str) -> String {
         if let Some(f) = self.folders.lock().unwrap().get(team) {
@@ -1474,7 +1503,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
 
 #[tokio::test]
 async fn floor_plans_and_placement() {
-    let app = App::new().await;
+    let (app, _endpoint, _store) = App::with_default_s3().await;
     let g = app.team().await;
     let (screen, _) = pair(&app, &g, "Hall", None).await;
 
@@ -1487,7 +1516,7 @@ async fn floor_plans_and_placement() {
         )
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let sha = app.upload(b"map").await;
+    let sha = app.upload_bucket(b"map").await;
     let r = app
         .call("POST", "/v1/floor-plans", Some(json!({ "team_id": g, "name": " Ground ", "image_sha256": sha, "image_width": 1600, "image_height": 900 })))
         .await;
@@ -5828,6 +5857,502 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
 }
 
 #[tokio::test]
+async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
+    let (app, endpoint, store) = App::with_default_s3().await;
+    let data = b"thumbnail bytes";
+    let sha = hex::encode(Sha256::digest(data));
+
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": data.len() })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let up = r.json();
+    assert_eq!(up["already_present"], false);
+    assert_eq!(up["method"], "PUT");
+    assert!(up["expires_at"].is_string());
+    let headers = up["headers"].as_object().unwrap();
+    assert_eq!(headers["x-amz-meta-sha256"], json!(sha));
+    assert!(headers.contains_key("x-amz-checksum-sha256"));
+    assert!(
+        !headers.contains_key("content-length"),
+        "the client's HTTP stack sends it"
+    );
+    assert!(up["url"].as_str().unwrap().starts_with(&endpoint));
+
+    let (row_sha, row_lib, row_size): (String, String, i64) =
+        sqlx::query_as("SELECT sha256, library_id, size FROM bucket_blobs WHERE sha256 = ?")
+            .bind(&sha)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (row_sha.as_str(), row_lib.as_str(), row_size),
+        (sha.as_str(), "managed", data.len() as i64)
+    );
+
+    assert!(s3_put(&up, data).await.status().is_success());
+    let key = format!("signage/libraries/managed/.stillframe/blobs/{sha}");
+    assert_eq!(store.lock().unwrap().get(&key).unwrap(), data);
+
+    // Media lookup comes first, then bucket blobs; both GET and HEAD redirect to the bucket.
+    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    let loc = r.headers[header::LOCATION].to_str().unwrap().to_string();
+    assert!(loc.starts_with(&endpoint) && loc.contains("X-Amz-Signature"));
+    assert_eq!(
+        &reqwest::get(&loc).await.unwrap().bytes().await.unwrap()[..],
+        data
+    );
+    let r = app.call("HEAD", &format!("/v1/blobs/{sha}"), None).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert!(r.headers.contains_key(header::LOCATION));
+
+    // Asking again sees the object already in the bucket.
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": data.len() })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["already_present"], true);
+
+    // 25 MiB is the limit; an invalid hash is refused.
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": 25 * 1024 * 1024 + 1 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": "nope", "size": 1 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Without default storage and without an S3 library there is nowhere to put a blob.
+    let app = App::new().await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": data.len() })),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "storage_not_configured"
+    );
+}
+
+#[tokio::test]
+async fn blob_uploads_use_the_folder_library_and_need_folder_edit() {
+    let (endpoint, store) = fake_s3().await;
+    let o = org_with(|c| c.default_storage = Some(default_storage(&endpoint))).await;
+    let app = &o.app;
+    let lib = s3_library(app, &endpoint, json!({}), None).await;
+    let folder = id(&folder_as(app, &app.token, &lib, None, "Lobby").await);
+    app.call(
+        "PUT",
+        &format!("/v1/libraries/{lib}/teams"),
+        Some(json!({ "team_ids": [o.lobby] })),
+    )
+    .await;
+
+    // A viewer cannot sign a bucket upload, even in a folder their team reaches.
+    let data = b"folder blob";
+    let sha = hex::encode(Sha256::digest(data));
+    let r = app
+        .call_as(
+            &o.lv,
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": data.len(), "folder_id": folder })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // An editor uses the folder's library.
+    let sha = app.upload_bucket_in(&o.le, Some(&folder), data).await;
+    let key = format!("signage/.stillframe/blobs/{sha}");
+    assert_eq!(store.lock().unwrap().get(&key).unwrap(), data);
+    let (row_lib,): (String,) =
+        sqlx::query_as("SELECT library_id FROM bucket_blobs WHERE sha256 = ?")
+            .bind(&sha)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(row_lib, lib);
+
+    // Without a folder the configured default storage wins over the folder's library.
+    let other = b"default blob";
+    let other_sha = app.upload_bucket_in(&o.le, None, other).await;
+    let (row_lib,): (String,) =
+        sqlx::query_as("SELECT library_id FROM bucket_blobs WHERE sha256 = ?")
+            .bind(&other_sha)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(row_lib, "managed");
+}
+
+#[tokio::test]
+async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
+    let (app, _endpoint, store) = App::with_default_s3().await;
+    let g = app.team().await;
+    let folder = app.folder(&g).await;
+
+    let main = b"main bytes";
+    let main_sha = hex::encode(Sha256::digest(main));
+    let up = s3_target(&app, &folder, "Main.png", &main_sha, main.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, main).await.status().is_success());
+
+    let body = |name: &str, thumbnail: &str| json!({ "folder_id": folder, "name": name, "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumbnail });
+
+    // A blob in the local store is not a bucket blob.
+    let local = app.upload(b"local thumbnail").await;
+    let r = app
+        .call("POST", "/v1/media", Some(body("One.png", &local)))
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+
+    // Signing is not enough: the object must be in the bucket at the recorded size.
+    let thumb = b"thumbnail bytes";
+    let thumb_sha = hex::encode(Sha256::digest(thumb));
+    let sign = || {
+        app.call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": thumb_sha, "size": thumb.len() })),
+        )
+    };
+    let up = sign().await.json();
+    let r = app
+        .call("POST", "/v1/media", Some(body("One.png", &thumb_sha)))
+        .await;
+    assert_eq!(r.json()["reason"], "thumbnail");
+
+    assert!(s3_put(&up, thumb).await.status().is_success());
+    let r = app
+        .call("POST", "/v1/media", Some(body("Main.png", &thumb_sha)))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let media = id(&r);
+    assert_eq!(r.json()["thumbnail_sha256"], thumb_sha);
+    let r = app
+        .call("GET", &format!("/v1/blobs/{thumb_sha}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::FOUND);
+
+    // A recorded size that no longer matches the object refuses registration.
+    sqlx::query("UPDATE bucket_blobs SET size = size + 1 WHERE sha256 = ?")
+        .bind(&thumb_sha)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call("POST", "/v1/media", Some(body("Two.png", &thumb_sha)))
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+    sqlx::query("UPDATE bucket_blobs SET size = size - 1 WHERE sha256 = ?")
+        .bind(&thumb_sha)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    // Replacing the file needs the new thumbnail in the bucket, and frees the old one.
+    let new_thumb = b"new thumbnail";
+    let new_thumb_sha = hex::encode(Sha256::digest(new_thumb));
+    let replace_url = format!("/v1/media/{media}/replace");
+    let replace = |thumbnail: &str| {
+        app.call(
+            "POST",
+            &replace_url,
+            Some(json!({ "name": "Main.png", "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumbnail })),
+        )
+    };
+    let r = replace(&new_thumb_sha).await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": new_thumb_sha, "size": new_thumb.len() })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, new_thumb).await.status().is_success());
+    let r = replace(&new_thumb_sha).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["thumbnail_sha256"], new_thumb_sha);
+    let old_key = format!("signage/libraries/managed/.stillframe/blobs/{thumb_sha}");
+    assert!(!store.lock().unwrap().contains_key(&old_key));
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
+        .bind(&thumb_sha)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // Floor plan images follow the same rule.
+    let plan = b"plan image";
+    let plan_sha = hex::encode(Sha256::digest(plan));
+    let plan_body = |sha: &str| json!({ "name": "Ground", "image_sha256": sha });
+    let r = app
+        .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": plan_sha, "size": plan.len() })),
+        )
+        .await
+        .json();
+    let r = app
+        .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+    assert!(s3_put(&up, plan).await.status().is_success());
+    let r = app
+        .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let plan_id = id(&r);
+
+    let new_plan = b"new plan image";
+    let new_plan_sha = hex::encode(Sha256::digest(new_plan));
+    let r = app
+        .call(
+            "PUT",
+            &format!("/v1/floor-plans/{plan_id}"),
+            Some(plan_body(&new_plan_sha)),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": new_plan_sha, "size": new_plan.len() })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, new_plan).await.status().is_success());
+    let r = app
+        .call(
+            "PUT",
+            &format!("/v1/floor-plans/{plan_id}"),
+            Some(plan_body(&new_plan_sha)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["image_sha256"], new_plan_sha);
+    let old_key = format!("signage/libraries/managed/.stillframe/blobs/{plan_sha}");
+    assert!(!store.lock().unwrap().contains_key(&old_key));
+
+    // A wrong recorded size refuses the update.
+    let bad = b"bad plan image";
+    let bad_sha = hex::encode(Sha256::digest(bad));
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": bad_sha, "size": bad.len() })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, bad).await.status().is_success());
+    sqlx::query("UPDATE bucket_blobs SET size = size + 1 WHERE sha256 = ?")
+        .bind(&bad_sha)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call(
+            "PUT",
+            &format!("/v1/floor-plans/{plan_id}"),
+            Some(plan_body(&bad_sha)),
+        )
+        .await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "blob_missing"
+    );
+
+    // Deleting the plan frees its image.
+    let r = app
+        .call("DELETE", &format!("/v1/floor-plans/{plan_id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let key = format!("signage/libraries/managed/.stillframe/blobs/{new_plan_sha}");
+    assert!(!store.lock().unwrap().contains_key(&key));
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
+        .bind(&new_plan_sha)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
+    let (app, _endpoint, store) = App::with_default_s3().await;
+    let g = app.team().await;
+    let folder = app.folder(&g).await;
+
+    // Never referenced.
+    let orphan = b"orphan blob";
+    let orphan_sha = hex::encode(Sha256::digest(orphan));
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": orphan_sha, "size": orphan.len() })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, orphan).await.status().is_success());
+
+    // Referenced by a media thumbnail.
+    let thumb = b"kept thumbnail";
+    let thumb_sha = app.upload_bucket(thumb).await;
+    let main = b"cleanup main";
+    let main_sha = hex::encode(Sha256::digest(main));
+    let up = s3_target(&app, &folder, "Main.png", &main_sha, main.len() as i64)
+        .await
+        .json();
+    assert!(s3_put(&up, main).await.status().is_success());
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Main.png", "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumb_sha })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+
+    sqlx::query("UPDATE bucket_blobs SET created_at = '2000-01-01T00:00:00.000Z'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+
+    let orphan_key = format!("signage/libraries/managed/.stillframe/blobs/{orphan_sha}");
+    let thumb_key = format!("signage/libraries/managed/.stillframe/blobs/{thumb_sha}");
+    {
+        let store = store.lock().unwrap();
+        assert!(!store.contains_key(&orphan_key));
+        assert_eq!(store.get(&thumb_key).unwrap(), thumb);
+    }
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
+        .bind(&orphan_sha)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
+        .bind(&thumb_sha)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn deleting_a_library_removes_its_bucket_blob_rows() {
+    let (endpoint, _store) = fake_s3().await;
+    let app = App::new().await;
+    let lib = s3_library(&app, &endpoint, json!({}), None).await;
+    let folder = id(&folder_as(&app, &app.token, &lib, None, "Lobby").await);
+
+    let data = b"library blob";
+    let sha = hex::encode(Sha256::digest(data));
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": data.len(), "folder_id": folder })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, data).await.status().is_success());
+
+    // Without a folder, the oldest S3 library is used when there is no default storage.
+    let other = b"oldest s3 blob";
+    let other_sha = hex::encode(Sha256::digest(other));
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": other_sha, "size": other.len() })),
+        )
+        .await
+        .json();
+    let (row_lib,): (String,) =
+        sqlx::query_as("SELECT library_id FROM bucket_blobs WHERE sha256 = ?")
+            .bind(&other_sha)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(row_lib, lib);
+    assert!(s3_put(&up, other).await.status().is_success());
+
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE library_id = ?")
+        .bind(&lib)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+
+    let r = app
+        .call("DELETE", &format!("/v1/media-folders/{folder}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = app
+        .call("DELETE", &format!("/v1/libraries/{lib}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE library_id = ?")
+        .bind(&lib)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
 async fn media_source_sha256_lookup() {
     let app = App::new().await;
     let g = app.team().await;
@@ -7076,7 +7601,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 18",
+        "stillframe_db_schema_version 19",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -7261,6 +7786,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .execute(&db)
         .await
         .unwrap();
+    sqlx::query("DROP TABLE bucket_blobs")
+        .execute(&db)
+        .await
+        .unwrap();
     for undo in [
         "ALTER TABLE nodes DROP COLUMN capabilities",
         "DROP INDEX screen_events_screen_created",
@@ -7330,7 +7859,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v18-"));
+        .starts_with("pre-migrate-v10-to-v19-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -7339,7 +7868,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 18);
+    assert_eq!(v, 19);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")

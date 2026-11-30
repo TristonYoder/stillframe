@@ -8,23 +8,124 @@ use axum::{
     Json,
 };
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    access,
     auth::Principal,
-    error::{ApiError, ApiResult},
-    library,
+    error::{ApiError, ApiJson, ApiResult},
+    library::{self, Access},
+    reach::World,
     state::AppState,
     storage::Backend,
-    util::{is_sha256, new_id},
+    util::{is_sha256, new_id, now},
 };
 
 const READ_BUF: usize = 256 * 1024;
+const BLOB_MAX_BYTES: i64 = 25 * 1024 * 1024;
 // Private: these bytes were fetched with credentials, so a shared cache in front of the server must not keep them.
 const CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
+#[derive(Deserialize)]
+pub struct UploadInput {
+    sha256: String,
+    size: i64,
+    folder_id: Option<String>,
+}
+
+/// The library a bucket blob goes to: the folder's, else the configured default storage, else the oldest S3 library.
+async fn upload_library(
+    s: &AppState,
+    p: &Principal,
+    folder_id: Option<&str>,
+) -> ApiResult<library::LibraryRow> {
+    if let Some(folder_id) = folder_id {
+        let (w, tree) = (World::load(s).await?, library::Tree::load(s).await?);
+        let folder = tree.get(folder_id)?;
+        access::require_folder(p, &w, &tree, folder_id, Access::Edit)?;
+        return library::library(s, &folder.library_id).await;
+    }
+    let managed = library::library(s, "managed").await?;
+    if managed.uses_default_storage(s) {
+        return Ok(managed);
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM libraries WHERE kind = 's3' ORDER BY created_at, id LIMIT 1",
+        library::LIBRARY_COLUMNS
+    )))
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(|| {
+        ApiError::unprocessable(
+            "storage_not_configured",
+            "no S3 storage is configured for blobs",
+        )
+    })
+}
+
+pub async fn upload(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<UploadInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !p.is_editor_anywhere() {
+        return Err(ApiError::forbidden());
+    }
+    if !is_sha256(&input.sha256) {
+        return Err(
+            ApiError::bad_request("sha256 must be 64 lowercase hex characters")
+                .because("sha256_invalid"),
+        );
+    }
+    if input.size < 0 {
+        return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
+    }
+    if input.size > BLOB_MAX_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "blobs are limited to 25 MiB",
+        )
+        .with("max_bytes", BLOB_MAX_BYTES));
+    }
+    let lib = upload_library(&s, &p, input.folder_id.as_deref()).await?;
+    let Backend::S3(b) = lib.backend(&s)? else {
+        return Err(ApiError::unprocessable(
+            "storage_not_configured",
+            "the library does not use S3 storage",
+        ));
+    };
+    let key = library::bucket_blob_key(&input.sha256);
+    let present = b
+        .head(&key)
+        .await?
+        .is_some_and(|(size, _)| size == input.size);
+    sqlx::query(
+        "INSERT INTO bucket_blobs (sha256, library_id, size, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (sha256, library_id) DO UPDATE SET size = excluded.size, created_at = excluded.created_at",
+    )
+    .bind(&input.sha256)
+    .bind(&lib.id)
+    .bind(input.size)
+    .bind(now())
+    .execute(&s.db)
+    .await?;
+    if present {
+        return Ok(Json(json!({ "already_present": true })));
+    }
+    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
+    let headers: serde_json::Map<String, serde_json::Value> =
+        headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    Ok(Json(json!({
+        "already_present": false, "method": "PUT", "url": url, "headers": headers,
+        "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })))
+}
 
 pub async fn put(
     State(s): State<AppState>,
@@ -162,6 +263,14 @@ async fn locate(s: &AppState, sha: &str) -> ApiResult<Located> {
             }
             Backend::S3(b) => return Ok(Located::Redirect(b.get_url(&path))),
             Backend::Managed => {}
+        }
+    }
+    for (lib_id, _) in library::bucket_blob_rows(s, sha).await? {
+        let Ok(lib) = library::library(s, &lib_id).await else {
+            continue;
+        };
+        if let Backend::S3(b) = lib.backend(s)? {
+            return Ok(Located::Redirect(b.get_url(&library::bucket_blob_key(sha))));
         }
     }
     Err(ApiError::not_found())

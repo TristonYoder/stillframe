@@ -427,6 +427,38 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/blobs/uploads:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: createBlobUpload
+      tags: [blobs]
+      description: |
+        Editor role in at least one team; with `folder_id`, editor role in a team that reaches that folder.
+        Says where to upload a thumbnail or floor plan image: a presigned S3 `PUT` to
+        `.stillframe/blobs/<sha256>` under the selected library's prefix. Without `folder_id` the
+        configured default storage library is used, else the oldest S3 library; 422
+        `storage_not_configured` when neither exists. The URL signs the declared `size` (at most
+        25 MiB) and SHA-256, so it accepts only exactly those bytes; `Content-Length` is not in the
+        returned headers because the client's HTTP stack sends it. Every `PUT` must carry the returned
+        headers, including `x-amz-checksum-sha256` and `x-amz-meta-sha256`. `already_present` means
+        the bytes are already in the bucket and no upload is needed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BlobUploadInput' }
+      responses:
+        '200':
+          description: Where to upload
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaUpload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/blobs/{sha256}:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -451,7 +483,8 @@ paths:
         `Accept-Ranges: bytes`, `Content-Type` from the media record (or application/octet-stream).
         Files in the managed library and in local libraries are served directly. Files only in an S3
         library answer `302` to a presigned URL (or the library's CDN URL), with `Cache-Control: no-store`;
-        clients must not forward their `Authorization` header to it.
+        clients must not forward their `Authorization` header to it. Media is looked up first, then
+        thumbnails and floor plan images uploaded with `createBlobUpload`.
       parameters:
         - name: Range
           in: header
@@ -481,9 +514,9 @@ paths:
       description: |
         Upload raw bytes. Requires editor role in at least one team.
         Server streams to disk while hashing; rejects with 422 if the hash doesn't match the path.
-        Idempotent: returns 200 if the blob already exists, 201 if newly stored. Used for thumbnails,
-        floor plan images, and media going to the managed or a local library (`createMediaUpload` says
-        which). 507 `insufficient_storage` when the server's disk is full.
+        Idempotent: returns 200 if the blob already exists, 201 if newly stored. Used for media going
+        to the managed or a local library (`createMediaUpload` says which). Thumbnails and floor plan
+        images use `createBlobUpload` instead. 507 `insufficient_storage` when the server's disk is full.
       requestBody:
         required: true
         content:
@@ -1850,7 +1883,7 @@ paths:
     post:
       operationId: createFloorPlan
       tags: [floor-plans]
-      description: Server admin only. Upload the image with `PUT /v1/blobs/{sha256}` first. User sockets get `floor_plans_changed`.
+      description: Server admin only. Upload the image with `createBlobUpload` first. User sockets get `floor_plans_changed`.
       requestBody:
         required: true
         content:
@@ -2822,6 +2855,7 @@ components:
             - `screen_offline`
             - `screen_required`
             - `setting_locked`: `org_name`, `timezone`
+            - `storage_not_configured`: no default or S3 library is available for bucket blobs
             - `storage_unreachable`: `probe_failed`, `s3`
             - `content_group_exists`
             - `content_group_not_held`
@@ -3168,6 +3202,17 @@ components:
         sha256: { type: string }
         size: { type: integer, format: int64 }
 
+    BlobUploadInput:
+      type: object
+      required: [sha256, size]
+      properties:
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size: { type: integer, format: int64, description: 'Bytes; at most 25 MiB' }
+        folder_id:
+          type: string
+          format: uuid
+          description: 'Use this folder''s library; otherwise the default storage library, or the oldest S3 library when there is no default'
+
     MediaKind:
       type: string
       enum: [video, image, audio]
@@ -3195,7 +3240,7 @@ components:
         thumbnail_sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: Optional JPEG thumbnail uploaded with `putBlob`; it stays in the managed store
+          description: Optional JPEG thumbnail uploaded with `createBlobUpload`; it stays in the bucket
 
     MediaPatch:
       type: object
@@ -3874,7 +3919,7 @@ components:
         image_sha256:
           type: [string, 'null']
           pattern: '^[0-9a-f]{64}$'
-          description: Uploaded blob; null draws a blank canvas
+          description: Uploaded with `createBlobUpload`; null draws a blank canvas
         image_width: { type: [integer, 'null'], minimum: 1 }
         image_height: { type: [integer, 'null'], minimum: 1 }
         position: { type: integer, description: Sort order; defaults to last }

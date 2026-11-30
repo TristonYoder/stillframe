@@ -614,6 +614,8 @@ pub async fn sweep_uploads_once(s: &AppState) {
             .execute(&s.db)
             .await;
     }
+
+    library::sweep_bucket_blobs_once(s).await;
 }
 
 pub async fn create(
@@ -647,7 +649,7 @@ pub async fn create(
     }
     if let Some(t) = &input.thumbnail_sha256 {
         check_sha(t)?;
-        if tokio::fs::metadata(s.blob_path(t)).await.is_err() {
+        if !library::bucket_blob_valid(&s, t).await? {
             return Err(ApiError::unprocessable(
                 "blob_missing",
                 "thumbnail blob has not been uploaded",
@@ -865,7 +867,7 @@ pub async fn replace(
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     if let Some(t) = &input.thumbnail_sha256 {
         check_sha(t)?;
-        if tokio::fs::metadata(s.blob_path(t)).await.is_err() {
+        if !library::bucket_blob_valid(&s, t).await? {
             return Err(ApiError::unprocessable(
                 "blob_missing",
                 "thumbnail blob has not been uploaded",
