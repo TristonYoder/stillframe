@@ -20,7 +20,9 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
         return Err(ApiError::forbidden());
     }
     let team_count = if p.server_admin {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM teams").fetch_one(&s.db).await?;
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM teams")
+            .fetch_one(&s.db)
+            .await?;
         n as usize
     } else {
         p.memberships.len()
@@ -38,7 +40,8 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
 }
 
 pub async fn create(Unscoped(_): Unscoped) -> ApiError {
-    ApiError::not_supported("this server hosts a single organization").because("single_organization")
+    ApiError::not_supported("this server hosts a single organization")
+        .because("single_organization")
 }
 
 pub async fn accept_invite(Unscoped(_): Unscoped, Path(_id): Path<String>) -> ApiError {
@@ -90,14 +93,25 @@ pub async fn patch_settings(
         return Err(ApiError::bad_request("org_name must not be empty").because("org_name_empty"));
     }
     if name.is_some() && s.cfg.org_name.is_some() {
-        return Err(ApiError::conflict("setting_locked", "org_name is set by an environment variable").because("org_name"));
+        return Err(ApiError::conflict(
+            "setting_locked",
+            "org_name is set by an environment variable",
+        )
+        .because("org_name"));
     }
     if let Some(t) = &timezone {
         if s.cfg.org_timezone.is_some() {
-            return Err(ApiError::conflict("setting_locked", "timezone is set by an environment variable").because("timezone"));
+            return Err(ApiError::conflict(
+                "setting_locked",
+                "timezone is set by an environment variable",
+            )
+            .because("timezone"));
         }
         if schedule::parse_tz(t).is_none() {
-            return Err(ApiError::unprocessable("invalid_timezone", "timezone must be an IANA zone name"));
+            return Err(ApiError::unprocessable(
+                "invalid_timezone",
+                "timezone must be an IANA zone name",
+            ));
         }
     }
 

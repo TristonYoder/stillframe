@@ -9,8 +9,8 @@ use tokio::sync::{watch, Notify};
 
 use crate::{
     auth::{DeviceInfo, Oidc, Principal, Role},
-    error::ApiError,
     config::Config,
+    error::ApiError,
     hub::Hub,
     models::{NodeStatus, ScreenStatus},
     util::{new_id, random_token},
@@ -75,10 +75,17 @@ impl AppState {
         self.cfg.data_dir.join("tmp")
     }
 
-    pub async fn require_team(&self, p: &Principal, team_id: &str, min: Role) -> Result<(), ApiError> {
+    pub async fn require_team(
+        &self,
+        p: &Principal,
+        team_id: &str,
+        min: Role,
+    ) -> Result<(), ApiError> {
         p.require(team_id, min)?;
-        let found: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM teams WHERE id = ?").bind(team_id).fetch_optional(&self.db).await?;
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM teams WHERE id = ?")
+            .bind(team_id)
+            .fetch_optional(&self.db)
+            .await?;
         found.map(|_| ()).ok_or_else(ApiError::not_found)
     }
 
@@ -164,25 +171,39 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
-    let db = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
+    let db = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(opts)
+        .await?;
     migrate(&db, &cfg.data_dir).await?;
     // The audit log is kept for 400 days, not forever.
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(400)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(cutoff).execute(&db).await?;
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(400))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("DELETE FROM audit_log WHERE at < ?")
+        .bind(cutoff)
+        .execute(&db)
+        .await?;
 
     let existing: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = 'server_id'").fetch_optional(&db).await?;
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'server_id'")
+            .fetch_optional(&db)
+            .await?;
     let server_id = match existing {
         Some((v,)) => v,
         None => {
             let id = new_id();
-            sqlx::query("INSERT INTO settings (key, value) VALUES ('server_id', ?)").bind(&id).execute(&db).await?;
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('server_id', ?)")
+                .bind(&id)
+                .execute(&db)
+                .await?;
             id
         }
     };
 
     let stored: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone')").fetch_all(&db).await?;
+        sqlx::query_as("SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone')")
+            .fetch_all(&db)
+            .await?;
     let mut org = StoredOrg::default();
     for (k, v) in stored {
         match k.as_str() {
@@ -195,7 +216,13 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .oidc_issuer
         .clone()
         .map(|issuer| {
-            Oidc::new(issuer, cfg.oidc_client_id.clone(), cfg.oidc_audience.clone(), cfg.oidc_groups_claim.clone(), cfg.oidc_admin_groups.clone())
+            Oidc::new(
+                issuer,
+                cfg.oidc_client_id.clone(),
+                cfg.oidc_audience.clone(),
+                cfg.oidc_groups_claim.clone(),
+                cfg.oidc_admin_groups.clone(),
+            )
         })
         .transpose()?;
 
@@ -244,7 +271,12 @@ fn load_or_create_bootstrap(dir: &std::path::Path) -> anyhow::Result<String> {
         }
     }
     let token = random_token(32);
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
     f.write_all(token.as_bytes())?;
     tracing::info!("generated bootstrap token at {}", path.display());
     Ok(token)
@@ -286,24 +318,43 @@ async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let mut tx = db.begin().await?;
         sqlx::raw_sql(*sql).execute(&mut *tx).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {}", i + 1))).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {}",
+            i + 1
+        )))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
     }
     restrict_db_files(data_dir);
     Ok(())
 }
 
-async fn snapshot(db: &SqlitePool, data_dir: &std::path::Path, from: i64, to: i64) -> anyhow::Result<()> {
+async fn snapshot(
+    db: &SqlitePool,
+    data_dir: &std::path::Path,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = data_dir.join("backups");
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let name = format!("pre-migrate-v{from}-to-v{to}-{}.sqlite", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
+    let name = format!(
+        "pre-migrate-v{from}-to-v{to}-{}.sqlite",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+    );
     let path = dir.join(&name);
-    sqlx::query("VACUUM INTO ?").bind(path.to_string_lossy().to_string()).execute(db).await?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(path.to_string_lossy().to_string())
+        .execute(db)
+        .await?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!("saved a pre-migration snapshot to {}", path.display());
-    let mut old: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-")).collect();
+    let mut old: Vec<_> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
+        .collect();
     // Oldest first by modification time (names carry unpadded version numbers, which sort wrongly as text).
     old.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     while old.len() > 3 {

@@ -21,7 +21,11 @@ pub struct ListQuery {
     all: bool,
 }
 
-pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<ListQuery>) -> ApiResult<Json<Vec<Value>>> {
+pub async fn list(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
     let rows: Vec<Notice> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTICE_COLUMNS} FROM notices WHERE (user_sub = ?1 OR (user_sub IS NULL AND ?2)) \
@@ -35,7 +39,11 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     Ok(Json(rows.iter().map(Notice::to_json).collect()))
 }
 
-pub async fn dismiss(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn dismiss(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     super::assignments::require_user(&p)?;
     let res = sqlx::query(
         "UPDATE notices SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ? AND (user_sub = ? OR (user_sub IS NULL AND ?))",

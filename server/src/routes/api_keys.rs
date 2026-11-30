@@ -78,7 +78,10 @@ const COLUMNS: &str = "id, name, role, team_ids AS team_ids_json, created_by, cr
 
 impl ApiKey {
     fn parse(mut self) -> Self {
-        self.team_ids = self.team_ids_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
+        self.team_ids = self
+            .team_ids_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok());
         self
     }
 }
@@ -107,7 +110,12 @@ fn iso(t: DateTime<Utc>) -> String {
 /// The expiry to store: the requested one within the caller's limits, or the default.
 /// `capped`: apply the two-year limit to everyone (the device-code path, where an unauthenticated requester started
 /// the request), not only to non-admins.
-fn expiry_for(p: &Principal, expires_at: Option<DateTime<Utc>>, never: bool, capped: bool) -> ApiResult<Option<String>> {
+fn expiry_for(
+    p: &Principal,
+    expires_at: Option<DateTime<Utc>>,
+    never: bool,
+    capped: bool,
+) -> ApiResult<Option<String>> {
     if never {
         if !p.server_admin {
             return Err(ApiError::forbidden());
@@ -117,11 +125,21 @@ fn expiry_for(p: &Principal, expires_at: Option<DateTime<Utc>>, never: bool, cap
     let now = Utc::now();
     match expires_at {
         None => Ok(Some(iso(now + Days::days(DEFAULT_LIFETIME_DAYS)))),
-        Some(e) if e <= now => Err(ApiError::unprocessable("invalid_expiry", "expires_at must be in the future").because("in_the_past")),
-        Some(e) if e < now + Days::minutes(5) => Err(ApiError::unprocessable("invalid_expiry", "expires_at must be at least five minutes away").because("too_soon")),
-        Some(e) if (capped || !p.server_admin) && e > now + Days::days(MAX_LIFETIME_DAYS) => {
-            Err(ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away").because("too_far").with("max_days", MAX_LIFETIME_DAYS))
-        }
+        Some(e) if e <= now => Err(ApiError::unprocessable(
+            "invalid_expiry",
+            "expires_at must be in the future",
+        )
+        .because("in_the_past")),
+        Some(e) if e < now + Days::minutes(5) => Err(ApiError::unprocessable(
+            "invalid_expiry",
+            "expires_at must be at least five minutes away",
+        )
+        .because("too_soon")),
+        Some(e) if (capped || !p.server_admin) && e > now + Days::days(MAX_LIFETIME_DAYS) => Err(
+            ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away")
+                .because("too_far")
+                .with("max_days", MAX_LIFETIME_DAYS),
+        ),
         Some(e) => Ok(Some(iso(e))),
     }
 }
@@ -156,20 +174,34 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     // Keys are credentials that outlive sessions: no one gets an unlimited supply.
     let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
     if held >= MAX_KEYS_PER_PERSON {
-        return Err(ApiError::unprocessable("too_many_keys", "you already hold the maximum number of API keys, revoke one first").with("max", MAX_KEYS_PER_PERSON));
+        return Err(ApiError::unprocessable(
+            "too_many_keys",
+            "you already hold the maximum number of API keys, revoke one first",
+        )
+        .with("max", MAX_KEYS_PER_PERSON));
     }
     if wanted_role == KeyRole::Monitor {
         if !p.server_admin {
             return Err(ApiError::forbidden());
         }
-        return Ok(Grant { name: name.to_string(), role: "monitor".into(), team_ids: None, expires_at, created_by: p.subject.clone(), created_by_name: p.display_name.clone(), client_name: None });
+        return Ok(Grant {
+            name: name.to_string(),
+            role: "monitor".into(),
+            team_ids: None,
+            expires_at,
+            created_by: p.subject.clone(),
+            created_by_name: p.display_name.clone(),
+            client_name: None,
+        });
     }
     let role = match wanted_role {
         KeyRole::Viewer => Role::Viewer,
         KeyRole::Editor => Role::Editor,
         _ => Role::Admin,
     };
-    let all_teams: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams ORDER BY id").fetch_all(&s.db).await?;
+    let all_teams: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams ORDER BY id")
+        .fetch_all(&s.db)
+        .await?;
     let known = |id: &str| all_teams.iter().any(|(t,)| t == id);
     let team_ids: Option<Vec<String>> = if role == Role::Admin {
         if !p.server_admin {
@@ -183,30 +215,61 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
                 ids.sort();
                 ids.dedup();
                 if let Some(bad) = ids.iter().find(|t| !known(t)) {
-                    return Err(ApiError::unprocessable("invalid_team", "team does not exist").with("team", bad));
+                    return Err(
+                        ApiError::unprocessable("invalid_team", "team does not exist")
+                            .with("team", bad),
+                    );
                 }
                 if let Some(bad) = ids.iter().find(|t| p.role_in(t).is_none_or(|r| r < role)) {
-                    return Err(ApiError::unprocessable("team_not_held", format!("you do not hold the {} role in that team", role_name(role))).with("team", bad));
+                    return Err(ApiError::unprocessable(
+                        "team_not_held",
+                        format!("you do not hold the {} role in that team", role_name(role)),
+                    )
+                    .with("team", bad));
                 }
                 Some(ids)
             }
             // A server admin's default key follows every team, including ones made later.
             None if p.server_admin => None,
-            None => Some(p.memberships.iter().filter(|m| m.role >= role).map(|m| m.team_id.clone()).collect()),
+            None => Some(
+                p.memberships
+                    .iter()
+                    .filter(|m| m.role >= role)
+                    .map(|m| m.team_id.clone())
+                    .collect(),
+            ),
         }
     };
     let team_ids = match team_ids {
-        None if via_claim && role != Role::Admin => Some(all_teams.iter().map(|(t,)| t.clone()).collect::<Vec<_>>()),
+        None if via_claim && role != Role::Admin => {
+            Some(all_teams.iter().map(|(t,)| t.clone()).collect::<Vec<_>>())
+        }
         other => other,
     };
     if role != Role::Admin && team_ids.as_ref().is_some_and(|t| t.is_empty()) {
-        return Err(ApiError::unprocessable("no_teams", format!("you hold no team with the {} role", role_name(role))));
+        return Err(ApiError::unprocessable(
+            "no_teams",
+            format!("you hold no team with the {} role", role_name(role)),
+        ));
     }
-    Ok(Grant { name: name.to_string(), role: role_name(role).to_string(), team_ids, expires_at, created_by: p.subject.clone(), created_by_name: p.display_name.clone(), client_name: None })
+    Ok(Grant {
+        name: name.to_string(),
+        role: role_name(role).to_string(),
+        team_ids,
+        expires_at,
+        created_by: p.subject.clone(),
+        created_by_name: p.display_name.clone(),
+        client_name: None,
+    })
 }
 
 /// Inserts the key row for a grant. Only the SHA-256 of the token is stored.
-pub async fn insert_key<'e>(ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>, id: &str, token: &str, g: &Grant) -> Result<(), sqlx::Error> {
+pub async fn insert_key<'e>(
+    ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    id: &str,
+    token: &str,
+    g: &Grant,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO api_keys (id, name, token_hash, role, team_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -238,25 +301,43 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<ApiKey> {
-    let key: Option<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys WHERE id = ?"))).bind(id).fetch_optional(&s.db).await?;
+    let key: Option<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM api_keys WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?;
     Ok(key.ok_or_else(ApiError::not_found)?.parse())
 }
 
-pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<KeyInput>) -> ApiResult<(StatusCode, Json<Value>)> {
+pub async fn create(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<KeyInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let (key, token) = mint(&s, &p, &input).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "key": key, "token": token }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "key": key, "token": token })),
+    ))
 }
 
 /// Server admins see every key; everyone else sees their own.
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
     let rows: Vec<ApiKey> = if p.server_admin {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"))).fetch_all(&s.db).await?
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"
+        )))
+        .fetch_all(&s.db)
+        .await?
     } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id")))
-            .bind(&p.subject)
-            .fetch_all(&s.db)
-            .await?
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id"
+        )))
+        .bind(&p.subject)
+        .fetch_all(&s.db)
+        .await?
     };
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
@@ -272,13 +353,27 @@ async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> 
 }
 
 /// Revokes a key. Its open sockets close at once and its next request is refused.
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
-    sqlx::query("DELETE FROM api_keys WHERE id = ?").bind(&id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM api_keys WHERE id = ?")
+        .bind(&id)
+        .execute(&s.db)
+        .await?;
     s.hub.close_subject(&format!("apikey:{id}"));
     s.touched.lock().remove(&format!("apikey:{id}"));
-    audit::record(&s, Some(&p), "api_key.revoked", Some(&id), json!({ "name": key.name, "created_by": key.created_by })).await;
+    audit::record(
+        &s,
+        Some(&p),
+        "api_key.revoked",
+        Some(&id),
+        json!({ "name": key.name, "created_by": key.created_by }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -294,7 +389,9 @@ fn still_holds(p: &Principal, key: &ApiKey) -> bool {
         _ => return false,
     };
     match &key.team_ids {
-        Some(teams) => teams.iter().all(|t| p.role_in(t).is_some_and(|r| r >= need)),
+        Some(teams) => teams
+            .iter()
+            .all(|t| p.role_in(t).is_some_and(|r| r >= need)),
         None => false,
     }
 }
@@ -307,11 +404,17 @@ pub struct RenewInput {
 }
 
 /// Sets a new expiry (default: a year from now) without changing the token.
-pub async fn renew(State(s): State<AppState>, p: Principal, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<ApiKey>> {
+pub async fn renew(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<ApiKey>> {
     let input: RenewInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
         RenewInput::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
     };
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
@@ -321,8 +424,19 @@ pub async fn renew(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
         return Err(ApiError::forbidden().because("rights_lost"));
     }
     let expires_at = expiry_for(&p, input.expires_at, input.never, false)?;
-    sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?").bind(&expires_at).bind(&id).execute(&s.db).await?;
-    audit::record(&s, Some(&p), "api_key.renewed", Some(&id), json!({ "name": key.name, "was": key.expires_at, "expires_at": expires_at })).await;
+    sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?")
+        .bind(&expires_at)
+        .bind(&id)
+        .execute(&s.db)
+        .await?;
+    audit::record(
+        &s,
+        Some(&p),
+        "api_key.renewed",
+        Some(&id),
+        json!({ "name": key.name, "was": key.expires_at, "expires_at": expires_at }),
+    )
+    .await;
     Ok(Json(fetch(&s, &id).await?))
 }
 
@@ -335,7 +449,10 @@ pub struct ClaimInput {
 }
 
 pub fn normalize_code(code: &str) -> String {
-    code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// Takes one guess from this person's budget, before the lookup. Check and count happen under one lock, so a burst
@@ -361,10 +478,17 @@ fn budget_key(kind: &str, subject: &str) -> String {
 fn reserve(s: &AppState, kind: &str, person: &str, max: u32) -> ApiResult<()> {
     let mut map = s.claim_failures.lock();
     map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
-    let e = map.entry(budget_key(kind, person)).or_insert((0, Instant::now()));
+    let e = map
+        .entry(budget_key(kind, person))
+        .or_insert((0, Instant::now()));
     if e.0 >= max {
         let wait = CLAIM_WINDOW.saturating_sub(e.1.elapsed()).as_secs() + 1;
-        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many wrong codes, wait before trying again").with("retry_after_secs", wait));
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many wrong codes, wait before trying again",
+        )
+        .with("retry_after_secs", wait));
     }
     e.0 += 1;
     if e.0 == max {
@@ -407,8 +531,19 @@ async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult
             Ok(found)
         }
         None => {
-            audit::record(s, Some(p), "api_key.claim_failed", None, json!({ "reason": "unknown_or_expired_code" })).await;
-            Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"))
+            audit::record(
+                s,
+                Some(p),
+                "api_key.claim_failed",
+                None,
+                json!({ "reason": "unknown_or_expired_code" }),
+            )
+            .await;
+            Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "pairing_not_found",
+                "unknown or expired code",
+            ))
         }
     }
 }
@@ -421,12 +556,23 @@ pub struct PreviewQuery {
 /// What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628 section 5.4).
 /// `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A wrong code counts
 /// as a failed attempt, like a claim.
-pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<PreviewQuery>) -> ApiResult<Json<Value>> {
+pub async fn claim_preview(
+    State(s): State<AppState>,
+    p: Principal,
+    crate::error::ApiQuery(q): crate::error::ApiQuery<PreviewQuery>,
+) -> ApiResult<Json<Value>> {
     require_person(&p)?;
     reserve(&s, "preview", &p.subject, PREVIEW_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &q.user_code).await?;
     // A probing approver shows up in the log, once per code (so it cannot be made to write without limit).
-    audit::record_once(&s, &p, "api_key.previewed", &pending.id, json!({ "client_name": pending.client_name, "requester_ip": pending.requester_ip })).await;
+    audit::record_once(
+        &s,
+        &p,
+        "api_key.previewed",
+        &pending.id,
+        json!({ "client_name": pending.client_name, "requester_ip": pending.requester_ip }),
+    )
+    .await;
     Ok(Json(json!({
         "client_name": pending.client_name,
         "user_agent": pending.user_agent,
@@ -439,7 +585,11 @@ pub async fn claim_preview(State(s): State<AppState>, p: Principal, crate::error
 /// Approves the code a control surface is displaying. This only records what the person approved; the surface
 /// collects the key by polling the token endpoint with its `device_code`, and the key is minted then, so no
 /// usable token is stored. The approver never sees the token.
-pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ClaimInput>) -> ApiResult<(StatusCode, Json<Value>)> {
+pub async fn claim(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<ClaimInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
     require_person(&p)?;
     // An unauthenticated requester chose the label and the code, and the approver sees only text: this path never
     // hands out the strongest credentials. Server-admin keys and keys that never expire are made with the direct,
@@ -459,10 +609,19 @@ pub async fn claim(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJ
         .execute(&s.db)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "pairing_not_found", "unknown or expired code"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "pairing_not_found",
+            "unknown or expired code",
+        ));
     }
     audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
-    Ok((StatusCode::CREATED, Json(json!({ "grant": { "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({ "grant": { "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }),
+        ),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -472,7 +631,11 @@ pub struct AuditQuery {
 }
 
 /// Server admins read the audit log, newest first.
-pub async fn audit_log(State(s): State<AppState>, p: Principal, crate::error::ApiQuery(q): crate::error::ApiQuery<AuditQuery>) -> ApiResult<Json<Vec<Value>>> {
+pub async fn audit_log(
+    State(s): State<AppState>,
+    p: Principal,
+    crate::error::ApiQuery(q): crate::error::ApiQuery<AuditQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
     p.require_admin()?;
     #[derive(FromRow)]
     struct Row {
@@ -505,8 +668,14 @@ mod tests {
     #[test]
     fn budgets_of_different_kinds_never_share_a_key() {
         // A subject that imitates another kind's key spends nothing of anyone else's.
-        assert_ne!(budget_key("guess", "pairing\u{1f}u-lobby"), budget_key("pairing", "u-lobby"));
-        assert_ne!(budget_key("guess", "preview:u-view"), budget_key("preview", "u-view"));
+        assert_ne!(
+            budget_key("guess", "pairing\u{1f}u-lobby"),
+            budget_key("pairing", "u-lobby")
+        );
+        assert_ne!(
+            budget_key("guess", "preview:u-view"),
+            budget_key("preview", "u-view")
+        );
         assert_eq!(budget_key("guess", "u1"), budget_key("guess", "u1"));
     }
 }

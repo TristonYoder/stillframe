@@ -17,8 +17,8 @@ use crate::{
     auth::Principal,
     error::{ApiError, ApiResult},
     library,
-    storage::Backend,
     state::AppState,
+    storage::Backend,
     util::{is_sha256, new_id},
 };
 
@@ -37,14 +37,24 @@ pub async fn put(
         return Err(ApiError::forbidden());
     }
     if !is_sha256(&sha) {
-        return Err(ApiError::bad_request("sha256 must be 64 lowercase hex characters").because("sha256_invalid"));
+        return Err(
+            ApiError::bad_request("sha256 must be 64 lowercase hex characters")
+                .because("sha256_invalid"),
+        );
     }
     let dest = s.blob_path(&sha);
     if let Ok(meta) = tokio::fs::metadata(&dest).await {
-        return Ok((StatusCode::OK, Json(json!({ "sha256": sha, "size": meta.len() }))).into_response());
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "sha256": sha, "size": meta.len() })),
+        )
+            .into_response());
     }
 
-    let len: Option<i64> = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    let len: Option<i64> = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
     if len.is_some_and(|l| l as u64 > s.cfg.max_upload_bytes) {
         return Err(too_large(s.cfg.max_upload_bytes));
     }
@@ -64,7 +74,11 @@ pub async fn put(
     };
     if hash != sha {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(ApiError::unprocessable("hash_mismatch", "uploaded bytes do not match the sha256 in the path").because("upload"));
+        return Err(ApiError::unprocessable(
+            "hash_mismatch",
+            "uploaded bytes do not match the sha256 in the path",
+        )
+        .because("upload"));
     }
     if let Some(dir) = dest.parent() {
         tokio::fs::create_dir_all(dir).await?;
@@ -73,11 +87,20 @@ pub async fn put(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.into());
     }
-    Ok((StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "sha256": sha, "size": size })),
+    )
+        .into_response())
 }
 
 fn too_large(max: u64) -> ApiError {
-    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "upload_too_large", "the upload is larger than this server accepts").with("max_bytes", max)
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "upload_too_large",
+        "the upload is larger than this server accepts",
+    )
+    .with("max_bytes", max)
 }
 
 /// Streams the body to `tmp`, hashing as it goes. A body with no Content-Length is held to the upload ceiling and
@@ -89,7 +112,9 @@ async fn write_stream(s: &AppState, tmp: &std::path::Path, body: Body) -> ApiRes
     let mut size = 0u64;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ApiError::bad_request(format!("upload interrupted: {e}")).because("upload_interrupted"))?;
+        let chunk = chunk.map_err(|e| {
+            ApiError::bad_request(format!("upload interrupted: {e}")).because("upload_interrupted")
+        })?;
         hasher.update(&chunk);
         let before = size;
         size += chunk.len() as u64;
@@ -155,16 +180,22 @@ fn parse_range(header: Option<&str>, len: u64) -> RangeSpec {
     if spec.contains(',') {
         return RangeSpec::Full;
     }
-    let Some((a, b)) = spec.split_once('-') else { return RangeSpec::Full };
+    let Some((a, b)) = spec.split_once('-') else {
+        return RangeSpec::Full;
+    };
     let (a, b) = (a.trim(), b.trim());
     if a.is_empty() {
-        let Ok(n) = b.parse::<u64>() else { return RangeSpec::Full };
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeSpec::Full;
+        };
         if n == 0 || len == 0 {
             return RangeSpec::Unsatisfiable;
         }
         return RangeSpec::Part(len.saturating_sub(n), len - 1);
     }
-    let Ok(start) = a.parse::<u64>() else { return RangeSpec::Full };
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeSpec::Full;
+    };
     let end = if b.is_empty() {
         len.saturating_sub(1)
     } else {
@@ -214,9 +245,15 @@ pub async fn get(
     let matches = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == "*" || t.trim().trim_start_matches("W/") == etag));
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim() == "*" || t.trim().trim_start_matches("W/") == etag)
+        });
     if matches {
-        return Ok(resp.status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap());
+        return Ok(resp
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap());
     }
 
     let mime: Option<(String,)> = sqlx::query_as("SELECT mime FROM media WHERE sha256 = ? LIMIT 1")
@@ -228,7 +265,10 @@ pub async fn get(
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     resp = resp.header(header::CONTENT_TYPE, content_type);
 
-    let range = parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), len);
+    let range = parse_range(
+        headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+        len,
+    );
     let (status, start, count) = match range {
         RangeSpec::Full => (StatusCode::OK, 0, len),
         RangeSpec::Part(a, b) => {

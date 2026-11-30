@@ -15,11 +15,13 @@ use crate::{
 };
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<NodeRow> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?")))
-        .bind(id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 pub fn outputs_of(row: &NodeRow) -> Vec<Output> {
@@ -27,10 +29,11 @@ pub fn outputs_of(row: &NodeRow) -> Vec<Output> {
 }
 
 pub async fn screen_ids(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens WHERE node_id = ? ORDER BY name, id")
-        .bind(node_id)
-        .fetch_all(&s.db)
-        .await?;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM screens WHERE node_id = ? ORDER BY name, id")
+            .bind(node_id)
+            .fetch_all(&s.db)
+            .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -59,7 +62,11 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Node>>> {
     super::assignments::require_user(&p)?;
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {NODE_COLUMNS} FROM nodes ORDER BY name"))).fetch_all(&s.db).await?;
+    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM nodes ORDER BY name"
+    )))
+    .fetch_all(&s.db)
+    .await?;
     let mut out = vec![];
     for row in rows {
         out.push(to_node(&s, row).await?);
@@ -67,7 +74,11 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(out))
 }
 
-pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Node>> {
+pub async fn get(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Node>> {
     super::assignments::require_user(&p)?;
     let row = fetch_row(&s, &id).await?;
     Ok(Json(to_node(&s, row).await?))
@@ -92,13 +103,18 @@ pub async fn patch(
         if name.trim().is_empty() {
             return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
         }
-        sqlx::query("UPDATE nodes SET name = ? WHERE id = ?").bind(name.trim()).bind(&id).execute(&s.db).await?;
+        sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
+            .bind(name.trim())
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
     }
     if let Some(mode) = input.mode.filter(|m| *m != Mode::parse(&row.mode)) {
         let by = p.subject.clone();
         crate::assignments::set_mode(&s, row, mode, &by, false).await?;
     } else {
-        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": id }));
+        s.hub
+            .broadcast_all(&json!({ "type": "node_updated", "node_id": id }));
     }
     Ok(Json(to_node(&s, fetch_row(&s, &id).await?).await?))
 }
@@ -136,21 +152,35 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
     fetch_row(&s, &id).await?;
-    let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?")))
-        .bind(&id)
-        .fetch_all(&s.db)
-        .await?;
+    let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?"
+    )))
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await?;
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
     let removed_by_helper = if keep {
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("DELETE FROM assignments WHERE node_id = ?").bind(&id).execute(&mut *tx).await?;
-        sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?").bind(&id).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM nodes WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM assignments WHERE node_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM nodes WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         false
     } else {
-        crate::routes::screens::delete_rows(&s, &p, rows, Some(&id)).await?.removed_node.is_some()
+        crate::routes::screens::delete_rows(&s, &p, rows, Some(&id))
+            .await?
+            .removed_node
+            .is_some()
     };
 
     // The screen-deletion helper has already done this when it unpairs the node as part of `screens=delete`.
@@ -159,7 +189,8 @@ pub async fn delete(
         s.node_statuses.lock().remove(&id);
         s.hub.send_node(&id, &json!({ "type": "unpaired" }));
         s.hub.close_node(&id);
-        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": &id }));
+        s.hub
+            .broadcast_all(&json!({ "type": "node_updated", "node_id": &id }));
     }
     if keep {
         for screen_id in &screen_ids {
@@ -167,7 +198,11 @@ pub async fn delete(
             let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
             s.broadcast_screen(screen_id, &offline).await;
             s.hub.send_subscribers(screen_id, Some(&id), &offline);
-            s.broadcast_screen(screen_id, &json!({ "type": "screen_updated", "screen_id": screen_id })).await;
+            s.broadcast_screen(
+                screen_id,
+                &json!({ "type": "screen_updated", "screen_id": screen_id }),
+            )
+            .await;
         }
     }
     crate::audit::record(

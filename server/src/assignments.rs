@@ -192,34 +192,52 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
     let mut seen = HashSet::new();
     for job in &input.jobs {
         if *job == Job::Off || !seen.insert(*job) {
-            return Err(ApiError::unprocessable("invalid_capabilities", "jobs must list program, control or confidence once each")
-                .because("capabilities_invalid")
-                .with("field", "jobs"));
+            return Err(ApiError::unprocessable(
+                "invalid_capabilities",
+                "jobs must list program, control or confidence once each",
+            )
+            .because("capabilities_invalid")
+            .with("field", "jobs"));
         }
     }
     if !(0..=16).contains(&input.max_virtual_outputs) {
-        return Err(ApiError::unprocessable("invalid_capabilities", "max_virtual_outputs must be between 0 and 16")
-            .because("capabilities_invalid")
-            .with("field", "max_virtual_outputs")
-            .with("max", 16));
+        return Err(ApiError::unprocessable(
+            "invalid_capabilities",
+            "max_virtual_outputs must be between 0 and 16",
+        )
+        .because("capabilities_invalid")
+        .with("field", "max_virtual_outputs")
+        .with("max", 16));
     }
-    Ok(Capabilities { platform: input.platform, jobs: input.jobs, max_virtual_outputs: input.max_virtual_outputs })
+    Ok(Capabilities {
+        platform: input.platform,
+        jobs: input.jobs,
+        max_virtual_outputs: input.max_virtual_outputs,
+    })
 }
 
 /// A node that has not reported capabilities (or has an unreadable report) keeps allowing every job.
 pub fn capabilities_of(node: &NodeRow) -> Option<Capabilities> {
-    node.capabilities.as_deref().and_then(|v| serde_json::from_str(v).ok())
+    node.capabilities
+        .as_deref()
+        .and_then(|v| serde_json::from_str(v).ok())
 }
 
 fn check_capabilities(node: &NodeRow, set: &[Assignment]) -> ApiResult<()> {
-    let Some(caps) = capabilities_of(node) else { return Ok(()) };
+    let Some(caps) = capabilities_of(node) else {
+        return Ok(());
+    };
     for a in set {
         if !caps.supports(a.job) {
-            return Err(invalid(format!("job {} is not supported on {}", a.job.as_str(), caps.platform.as_str()))
-                .because("job_not_supported")
-                .with("job", a.job.as_str())
-                .with("output", &a.output_key)
-                .with("platform", caps.platform.as_str()));
+            return Err(invalid(format!(
+                "job {} is not supported on {}",
+                a.job.as_str(),
+                caps.platform.as_str()
+            ))
+            .because("job_not_supported")
+            .with("job", a.job.as_str())
+            .with("output", &a.output_key)
+            .with("platform", caps.platform.as_str()));
         }
     }
     Ok(())
@@ -255,8 +273,12 @@ fn to_assignment(r: AssignmentRow) -> Assignment {
 const COLUMNS: &str = "output_key, job, screen_id, settings, updated_by, updated_at";
 
 pub async fn load(s: &AppState, node_id: &str) -> ApiResult<Vec<Assignment>> {
-    let rows: Vec<AssignmentRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"))).bind(node_id).fetch_all(&s.db).await?;
+    let rows: Vec<AssignmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"
+    )))
+    .bind(node_id)
+    .fetch_all(&s.db)
+    .await?;
     Ok(rows.into_iter().map(to_assignment).collect())
 }
 
@@ -271,7 +293,11 @@ pub async fn body(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> 
 
 /// Does `node_id` hold a control assignment targeting `screen_id`? (`read` also accepts confidence.)
 pub async fn targets(s: &AppState, node_id: &str, screen_id: &str, read: bool) -> ApiResult<bool> {
-    let jobs = if read { "('control', 'confidence')" } else { "('control')" };
+    let jobs = if read {
+        "('control', 'confidence')"
+    } else {
+        "('control')"
+    };
     let found: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM assignments WHERE node_id = ? AND screen_id = ? AND job IN {jobs} LIMIT 1"
     )))
@@ -319,11 +345,23 @@ async fn check(
     // Bounded input: a player is untrusted, and these lists are stored and sent to every viewer. Off entries need no
     // matching output, so without limits they would take any amount of data.
     if set.len() > MAX_ASSIGNMENTS {
-        return Err(invalid("too many assignments").because("too_many_assignments").with("max", MAX_ASSIGNMENTS));
+        return Err(invalid("too many assignments")
+            .because("too_many_assignments")
+            .with("max", MAX_ASSIGNMENTS));
     }
     let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
-    if set.iter().any(|a| long(&a.output_key) || a.settings.format.as_deref().is_some_and(long) || a.settings.audio.as_ref().and_then(|x| x.device.as_deref()).is_some_and(long)) {
-        return Err(invalid("an assignment field is too long").because("assignment_too_long").with("max", crate::models::MAX_DEVICE_TEXT));
+    if set.iter().any(|a| {
+        long(&a.output_key)
+            || a.settings.format.as_deref().is_some_and(long)
+            || a.settings
+                .audio
+                .as_ref()
+                .and_then(|x| x.device.as_deref())
+                .is_some_and(long)
+    }) {
+        return Err(invalid("an assignment field is too long")
+            .because("assignment_too_long")
+            .with("max", crate::models::MAX_DEVICE_TEXT));
     }
 
     let mut keys = HashSet::new();
@@ -332,7 +370,11 @@ async fn check(
             return Err(invalid("output_key must not be empty").because("output_key_empty"));
         }
         if !keys.insert(a.output_key.as_str()) {
-            return Err(invalid(format!("duplicate assignment for output {}", a.output_key)).because("output_repeated").with("output", &a.output_key));
+            return Err(
+                invalid(format!("duplicate assignment for output {}", a.output_key))
+                    .because("output_repeated")
+                    .with("output", &a.output_key),
+            );
         }
         if a.settings.clock.is_some_and(|c| c != 12 && c != 24) {
             return Err(invalid("clock must be 12 or 24").because("clock_invalid"));
@@ -340,7 +382,10 @@ async fn check(
         if mode != Mode::Player && !matches!(a.job, Job::Control | Job::Confidence | Job::Off) {
             return Err(ApiError::unprocessable(
                 "job_not_allowed_in_mode",
-                format!("{} devices can only use control, confidence or off", mode.as_str()),
+                format!(
+                    "{} devices can only use control, confidence or off",
+                    mode.as_str()
+                ),
             )
             .because("mode_jobs")
             .with("mode", mode.as_str()));
@@ -349,25 +394,53 @@ async fn check(
             continue;
         }
         let Some(output) = outputs.iter().find(|o| o.key == a.output_key) else {
-            return Err(ApiError::unprocessable("unknown_output", format!("output {} is not in the node's reported outputs", a.output_key)).with("output", &a.output_key));
+            return Err(ApiError::unprocessable(
+                "unknown_output",
+                format!(
+                    "output {} is not in the node's reported outputs",
+                    a.output_key
+                ),
+            )
+            .with("output", &a.output_key));
         };
-        if a.job == Job::Control && matches!(output.kind, OutputKind::Decklink | OutputKind::Virtual) {
-            return Err(ApiError::unprocessable("control_needs_input", format!("output {} cannot take input", output.key)).with("output", &output.key));
+        if a.job == Job::Control
+            && matches!(output.kind, OutputKind::Decklink | OutputKind::Virtual)
+        {
+            return Err(ApiError::unprocessable(
+                "control_needs_input",
+                format!("output {} cannot take input", output.key),
+            )
+            .with("output", &output.key));
         }
         let Some(screen_id) = a.screen_id.as_deref() else {
             if a.job == Job::Program {
                 continue; // the device creates the screen through POST /v1/device/screens
             }
-            return Err(ApiError::unprocessable("screen_required", "screen_id is required for this job"));
+            return Err(ApiError::unprocessable(
+                "screen_required",
+                "screen_id is required for this job",
+            ));
         };
         let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?").bind(screen_id).fetch_optional(&s.db).await?;
+            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+                .bind(screen_id)
+                .fetch_optional(&s.db)
+                .await?;
         let Some((owner,)) = row else {
-            return Err(ApiError::unprocessable("unknown_screen", "screen does not exist"));
+            return Err(ApiError::unprocessable(
+                "unknown_screen",
+                "screen does not exist",
+            ));
         };
         // Every program output of a screen is on one node.
-        if a.job == Job::Program && owner.as_deref().is_some_and(|o| o != node.id) && !releasing.contains(screen_id) {
-            return Err(ApiError::unprocessable("screen_must_be_local", "that screen is played by another node; move it instead"));
+        if a.job == Job::Program
+            && owner.as_deref().is_some_and(|o| o != node.id)
+            && !releasing.contains(screen_id)
+        {
+            return Err(ApiError::unprocessable(
+                "screen_must_be_local",
+                "that screen is played by another node; move it instead",
+            ));
         }
     }
 
@@ -379,7 +452,11 @@ async fn check(
         }
     }
     if audio.values().any(|n| *n > 1) {
-        return Err(ApiError::unprocessable("audio_conflict", "a screen can play audio on one output only").because("one_output"));
+        return Err(ApiError::unprocessable(
+            "audio_conflict",
+            "a screen can play audio on one output only",
+        )
+        .because("one_output"));
     }
     if !audio.is_empty() {
         let others: Vec<(Option<String>, String, String)> = sqlx::query_as(
@@ -392,9 +469,14 @@ async fn check(
             if ignore_nodes.contains(&other_node.as_str()) {
                 continue;
             }
-            let on = serde_json::from_str::<AssignmentSettings>(&settings).is_ok_and(|x| x.audio_on());
+            let on =
+                serde_json::from_str::<AssignmentSettings>(&settings).is_ok_and(|x| x.audio_on());
             if on && id.as_deref().is_some_and(|id| audio.contains_key(id)) {
-                return Err(ApiError::unprocessable("audio_conflict", "another device already plays audio for that screen").because("other_device"));
+                return Err(ApiError::unprocessable(
+                    "audio_conflict",
+                    "another device already plays audio for that screen",
+                )
+                .because("other_device"));
             }
         }
     }
@@ -405,15 +487,27 @@ async fn check(
 /// targeted before or after.
 pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<String>)> {
     let shape = |a: Option<&Assignment>| {
-        a.filter(|a| a.job != Job::Off)
-            .map(|a| (a.job, a.screen_id.clone(), serde_json::to_value(&a.settings).unwrap_or_default()))
+        a.filter(|a| a.job != Job::Off).map(|a| {
+            (
+                a.job,
+                a.screen_id.clone(),
+                serde_json::to_value(&a.settings).unwrap_or_default(),
+            )
+        })
     };
-    let mut keys: Vec<&str> = old.iter().chain(new).map(|a| a.output_key.as_str()).collect();
+    let mut keys: Vec<&str> = old
+        .iter()
+        .chain(new)
+        .map(|a| a.output_key.as_str())
+        .collect();
     keys.sort();
     keys.dedup();
     let mut out = vec![];
     for key in keys {
-        let (o, n) = (old.iter().find(|a| a.output_key == key), new.iter().find(|a| a.output_key == key));
+        let (o, n) = (
+            old.iter().find(|a| a.output_key == key),
+            new.iter().find(|a| a.output_key == key),
+        );
         if shape(o) == shape(n) {
             continue;
         }
@@ -445,7 +539,9 @@ pub fn overlay_outputs(outputs: &mut [Output], set: &[Assignment]) {
     for o in outputs {
         let a = set.iter().find(|a| a.output_key == o.key);
         o.role = a.map_or(OutputRole::None, |a| a.job.role());
-        o.screen_id = a.filter(|a| a.job == Job::Program).and_then(|a| a.screen_id.clone());
+        o.screen_id = a
+            .filter(|a| a.job == Job::Program)
+            .and_then(|a| a.screen_id.clone());
     }
 }
 
@@ -465,12 +561,23 @@ pub async fn apply_set(
     applied: bool,
 ) -> ApiResult<Applied> {
     let stamp = now();
-    let before: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens WHERE node_id = ?").bind(&node.id).fetch_all(&mut **tx).await?;
-    sqlx::query("DELETE FROM assignments WHERE node_id = ?").bind(&node.id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?").bind(&node.id).execute(&mut **tx).await?;
+    let before: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens WHERE node_id = ?")
+        .bind(&node.id)
+        .fetch_all(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM assignments WHERE node_id = ?")
+        .bind(&node.id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?")
+        .bind(&node.id)
+        .execute(&mut **tx)
+        .await?;
     let mut claimed = vec![];
     for a in set {
-        let screen_id = (a.job != Job::Off).then_some(a.screen_id.as_deref()).flatten();
+        let screen_id = (a.job != Job::Off)
+            .then_some(a.screen_id.as_deref())
+            .flatten();
         sqlx::query(
             "INSERT INTO assignments (node_id, output_key, job, screen_id, settings, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
@@ -485,21 +592,30 @@ pub async fn apply_set(
         .await?;
         if let (Job::Program, Some(id)) = (a.job, screen_id) {
             // Only an unplaced screen, or one this node already released above, can be claimed.
-            let res = sqlx::query("UPDATE screens SET node_id = ? WHERE id = ? AND (node_id IS NULL OR node_id = ?)")
-                .bind(&node.id)
-                .bind(id)
-                .bind(&node.id)
-                .execute(&mut **tx)
-                .await?;
+            let res = sqlx::query(
+                "UPDATE screens SET node_id = ? WHERE id = ? AND (node_id IS NULL OR node_id = ?)",
+            )
+            .bind(&node.id)
+            .bind(id)
+            .bind(&node.id)
+            .execute(&mut **tx)
+            .await?;
             if res.rows_affected() == 0 {
-                return Err(ApiError::conflict("version_conflict", "assignments were modified; base_version is stale").because("assignments"));
+                return Err(ApiError::conflict(
+                    "version_conflict",
+                    "assignments were modified; base_version is stale",
+                )
+                .because("assignments"));
             }
             if !claimed.iter().any(|c| c == id) {
                 claimed.push(id.to_string());
             }
         }
     }
-    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?").bind(&node.id).fetch_one(&mut **tx).await?;
+    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?")
+        .bind(&node.id)
+        .fetch_one(&mut **tx)
+        .await?;
     let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
     overlay_outputs(&mut outputs, set);
     let version: i64 = sqlx::query_scalar(
@@ -512,20 +628,38 @@ pub async fn apply_set(
     .bind(&node.id)
     .fetch_one(&mut **tx)
     .await?;
-    let released = before.into_iter().map(|(id,)| id).filter(|id| !claimed.contains(id)).collect();
-    Ok(Applied { version, released, claimed })
+    let released = before
+        .into_iter()
+        .map(|(id,)| id)
+        .filter(|id| !claimed.contains(id))
+        .collect();
+    Ok(Applied {
+        version,
+        released,
+        claimed,
+    })
 }
 
 /// Pushes the consequences of a committed change to the device, Studio and watching nodes.
 pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
-    s.hub.send_node(&node.id, &json!({ "type": "assignments_changed", "version": applied.version }));
-    s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node.id }));
+    s.hub.send_node(
+        &node.id,
+        &json!({ "type": "assignments_changed", "version": applied.version }),
+    );
+    s.hub
+        .broadcast_all(&json!({ "type": "node_updated", "node_id": node.id }));
     for id in applied.released.iter().chain(&applied.claimed) {
-        s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id })).await;
+        s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id }))
+            .await;
     }
     for id in &applied.released {
         let owner: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?").bind(id).fetch_optional(&s.db).await.ok().flatten();
+            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&s.db)
+                .await
+                .ok()
+                .flatten();
         let unplaced = match owner {
             Some((node_id,)) => node_id.is_none(),
             None => true,
@@ -557,29 +691,53 @@ pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
         Err(_) => return,
     };
     let set: HashSet<String> = rows.into_iter().map(|(id,)| id).collect();
-    let Some(previous) = s.hub.set_subscriptions(node_id, set.clone()) else { return };
+    let Some(previous) = s.hub.set_subscriptions(node_id, set.clone()) else {
+        return;
+    };
     for id in set.difference(&previous) {
         let status = s.statuses.lock().get(id).cloned();
         if let Some(status) = status {
-            s.hub.send_node(node_id, &json!({ "type": "screen_status", "screen_id": id, "status": status }));
+            s.hub.send_node(
+                node_id,
+                &json!({ "type": "screen_status", "screen_id": id, "status": status }),
+            );
             continue;
         }
         let owner: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?").bind(id).fetch_optional(&s.db).await.ok().flatten();
-        if owner.and_then(|(n,)| n).is_some_and(|n| s.hub.is_online(&n)) {
-            s.hub.send_node(node_id, &json!({ "type": "screen_online", "screen_id": id }));
+            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&s.db)
+                .await
+                .ok()
+                .flatten();
+        if owner
+            .and_then(|(n,)| n)
+            .is_some_and(|n| s.hub.is_online(&n))
+        {
+            s.hub.send_node(
+                node_id,
+                &json!({ "type": "screen_online", "screen_id": id }),
+            );
         }
     }
 }
 
 /// Rewrites `nodes.outputs` role and screen_id from the assignments stored in `tx`.
-pub async fn sync_reported_outputs(tx: &mut Transaction<'_, Sqlite>, node_id: &str) -> ApiResult<()> {
-    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?").bind(node_id).fetch_one(&mut **tx).await?;
-    let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
-    let rows: Vec<AssignmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key")))
+pub async fn sync_reported_outputs(
+    tx: &mut Transaction<'_, Sqlite>,
+    node_id: &str,
+) -> ApiResult<()> {
+    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?")
         .bind(node_id)
-        .fetch_all(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
+    let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
+    let rows: Vec<AssignmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"
+    )))
+    .bind(node_id)
+    .fetch_all(&mut **tx)
+    .await?;
     let set: Vec<Assignment> = rows.into_iter().map(to_assignment).collect();
     overlay_outputs(&mut outputs, &set);
     sqlx::query("UPDATE nodes SET outputs = ? WHERE id = ?")
@@ -591,7 +749,11 @@ pub async fn sync_reported_outputs(tx: &mut Transaction<'_, Sqlite>, node_id: &s
 }
 
 pub fn version_conflict(current: serde_json::Value) -> ApiError {
-    let mut e = ApiError::conflict("version_conflict", "assignments were modified; base_version is stale").because("assignments");
+    let mut e = ApiError::conflict(
+        "version_conflict",
+        "assignments were modified; base_version is stale",
+    )
+    .because("assignments");
     e.current = Some(current);
     e
 }
@@ -614,7 +776,10 @@ pub async fn replace(
     }
     validate(s, &node, &input.assignments).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?").bind(&node.id).fetch_one(&mut *tx).await?;
+    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&node.id)
+        .fetch_one(&mut *tx)
+        .await?;
     if current.0 != input.base_version {
         drop(tx);
         return Err(version_conflict(body(s, &node).await?));
@@ -632,7 +797,13 @@ pub async fn replace(
 }
 
 /// Changes what a device is for. Leaving player releases its screens (unplaced) and drops its program jobs.
-pub async fn set_mode(s: &AppState, node: NodeRow, mode: Mode, updated_by: &str, by_device: bool) -> ApiResult<()> {
+pub async fn set_mode(
+    s: &AppState,
+    node: NodeRow,
+    mode: Mode,
+    updated_by: &str,
+    by_device: bool,
+) -> ApiResult<()> {
     let version = node.assignments_version;
     let mut set = load(s, &node.id).await?;
     if mode != Mode::Player {
@@ -641,12 +812,19 @@ pub async fn set_mode(s: &AppState, node: NodeRow, mode: Mode, updated_by: &str,
     // A mode change re-saves every job it keeps; unsupported ones are refused rather than silently dropped.
     check_capabilities(&node, &set)?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?").bind(&node.id).fetch_one(&mut *tx).await?;
+    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&node.id)
+        .fetch_one(&mut *tx)
+        .await?;
     if current.0 != version {
         drop(tx);
         return Err(version_conflict(body(s, &node).await?));
     }
-    sqlx::query("UPDATE nodes SET mode = ? WHERE id = ?").bind(mode.as_str()).bind(&node.id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE nodes SET mode = ? WHERE id = ?")
+        .bind(mode.as_str())
+        .bind(&node.id)
+        .execute(&mut *tx)
+        .await?;
     let applied = match apply_set(&mut tx, &node, &set, updated_by, by_device).await {
         Err(e) if e.code == "version_conflict" => {
             drop(tx);

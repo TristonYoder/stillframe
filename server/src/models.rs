@@ -156,7 +156,10 @@ impl Default for PlaylistDefaults {
         Self {
             then: DefaultThen::Auto,
             while_waiting: DefaultWaiting::HoldLastFrame,
-            transition: Transition { kind: TransitionType::Dissolve, duration_ms: 1000 },
+            transition: Transition {
+                kind: TransitionType::Dissolve,
+                duration_ms: 1000,
+            },
             image_duration_ms: 10000,
             clip_audio: DefaultClipAudio::DuckBed,
         }
@@ -322,7 +325,11 @@ pub const PLAYLIST_COLUMNS: &str =
     "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(self, content_group_ids: Vec<String>, team_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(
+        self,
+        content_group_ids: Vec<String>,
+        team_ids: Vec<String>,
+    ) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
             team_ids,
@@ -412,7 +419,13 @@ fn clip(s: &mut Option<String>) {
 impl ScreenStatus {
     /// Cuts every free-text field to `MAX_DEVICE_TEXT`.
     pub fn clip(&mut self) {
-        for f in [&mut self.item_id, &mut self.app_version, &mut self.os_version, &mut self.model, &mut self.message] {
+        for f in [
+            &mut self.item_id,
+            &mut self.app_version,
+            &mut self.os_version,
+            &mut self.model,
+            &mut self.message,
+        ] {
             clip(f);
         }
     }
@@ -679,9 +692,19 @@ mod tests {
         st.item_id = Some("ok".into());
         st.clip();
         assert_eq!(st.model.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
-        assert_eq!(st.message.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(
+            st.message.as_ref().unwrap().chars().count(),
+            MAX_DEVICE_TEXT
+        );
         assert_eq!(st.item_id.as_deref(), Some("ok"));
-        let mut o = OutputStatus { key: long.clone(), connected: true, format: Some(long.clone()), audio_device: None, dropped_frames: None, late_frames: None };
+        let mut o = OutputStatus {
+            key: long.clone(),
+            connected: true,
+            format: Some(long.clone()),
+            audio_device: None,
+            dropped_frames: None,
+            late_frames: None,
+        };
         o.clip();
         assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);

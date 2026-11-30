@@ -58,13 +58,21 @@ pub fn generate_key() -> String {
 }
 
 fn key_checksum(body: &str) -> String {
-    hex::encode(&sha2::Sha256::digest(format!("{KEY_PREFIX}{body}").as_bytes())[..KEY_CHECK_LEN / 2])
+    hex::encode(
+        &sha2::Sha256::digest(format!("{KEY_PREFIX}{body}").as_bytes())[..KEY_CHECK_LEN / 2],
+    )
 }
 
 /// True when `token` has the key shape and its checksum matches.
 pub fn key_well_formed(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix(KEY_PREFIX) else { return false };
-    if rest.len() != KEY_BODY_LEN + KEY_CHECK_LEN || !rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    let Some(rest) = token.strip_prefix(KEY_PREFIX) else {
+        return false;
+    };
+    if rest.len() != KEY_BODY_LEN + KEY_CHECK_LEN
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return false;
     }
     let (body, check) = rest.split_at(KEY_BODY_LEN);
@@ -73,8 +81,14 @@ pub fn key_well_formed(token: &str) -> bool {
 
 /// Whether the key behind a socket still exists and hasn't expired.
 pub async fn key_still_valid(state: &AppState, subject: &str) -> bool {
-    let Some(id) = subject.strip_prefix("apikey:") else { return true };
-    let row: Result<Option<(Option<String>,)>, _> = sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = ?").bind(id).fetch_optional(&state.db).await;
+    let Some(id) = subject.strip_prefix("apikey:") else {
+        return true;
+    };
+    let row: Result<Option<(Option<String>,)>, _> =
+        sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await;
     match row {
         Ok(Some((exp,))) => exp.is_none_or(|e| e.as_str() > now().as_str()),
         Ok(None) => false,
@@ -104,7 +118,10 @@ impl Principal {
         if self.server_admin {
             return Some(Role::Admin);
         }
-        self.memberships.iter().find(|m| m.team_id == team_id).map(|m| m.role)
+        self.memberships
+            .iter()
+            .find(|m| m.team_id == team_id)
+            .map(|m| m.role)
     }
 
     pub fn can_view(&self, team_id: &str) -> bool {
@@ -181,14 +198,19 @@ where
 pub const ORGANIZATION_HEADER: &str = "x-organization";
 
 async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Principal, ApiError> {
-    let token = bearer(parts).or_else(|| query_token(parts)).ok_or_else(ApiError::unauthorized)?;
+    let token = bearer(parts)
+        .or_else(|| query_token(parts))
+        .ok_or_else(ApiError::unauthorized)?;
     let p = authenticate(state, &token).await?;
     // A monitor key reads metrics and nothing else, whatever a handler would otherwise let any signed-in caller do.
     if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
         return Err(ApiError::forbidden());
     }
     // Every write draws on its principal's budget, so no credential can write at unbounded speed.
-    if !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+    if !matches!(
+        parts.method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
         crate::limits::admit_write(state, &p)?;
     }
     Ok(p)
@@ -206,16 +228,26 @@ fn check_organization(state: &AppState, parts: &Parts) -> Result<(), ApiError> {
 use axum::extract::FromRef;
 
 fn bearer(parts: &Parts) -> Option<String> {
-    let value = parts.headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let value = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim().to_string())
 }
 
 /// `?token=` exists for clients that cannot set headers: a media player fetching a blob, and a WebSocket upgrade.
 /// Anywhere else a token in a URL would only leak into proxy logs and referrers, so it is ignored there.
 fn query_token_allowed(parts: &Parts) -> bool {
     let path = parts.uri.path();
-    path == "/v1/ws" || (matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) && path.starts_with("/v1/blobs/"))
+    path == "/v1/ws"
+        || (matches!(
+            parts.method,
+            axum::http::Method::GET | axum::http::Method::HEAD
+        ) && path.starts_with("/v1/blobs/"))
 }
 
 fn query_token(parts: &Parts) -> Option<String> {
@@ -315,24 +347,39 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         vec![]
     } else {
         // NULL means every team. A value that is present but unreadable must not widen into "every team": it means none.
-        let wanted: Option<Vec<String>> = team_ids.as_deref().map(|j| serde_json::from_str(j).unwrap_or_default());
-        let teams: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM teams ORDER BY name").fetch_all(&state.db).await?;
+        let wanted: Option<Vec<String>> = team_ids
+            .as_deref()
+            .map(|j| serde_json::from_str(j).unwrap_or_default());
+        let teams: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, name FROM teams ORDER BY name")
+                .fetch_all(&state.db)
+                .await?;
         teams
             .into_iter()
             .filter(|(tid, _)| wanted.as_ref().is_none_or(|w| w.contains(tid)))
-            .map(|(team_id, team_name)| Membership { team_id, team_name, role })
+            .map(|(team_id, team_name)| Membership {
+                team_id,
+                team_name,
+                role,
+            })
             .collect()
     };
     let due = {
         let mut touched = state.touched.lock();
-        let due = touched.get(&subject).is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        let due = touched
+            .get(&subject)
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
         if due {
             touched.insert(subject.clone(), Instant::now());
         }
         due
     };
     if due {
-        let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?").bind(now()).bind(&id).execute(&state.db).await;
+        let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(&id)
+            .execute(&state.db)
+            .await;
     }
     Ok(Principal {
         kind: Kind::ApiKey,
@@ -348,34 +395,56 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     })
 }
 
-async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result<Principal, ApiError> {
-    let subject = claims["sub"].as_str().ok_or_else(ApiError::unauthorized)?.to_string();
+async fn user_principal(
+    state: &AppState,
+    oidc: &Oidc,
+    claims: &Value,
+) -> Result<Principal, ApiError> {
+    let subject = claims["sub"]
+        .as_str()
+        .ok_or_else(ApiError::unauthorized)?
+        .to_string();
     let display_name = claims["name"]
         .as_str()
         .or_else(|| claims["preferred_username"].as_str())
         .map(String::from);
     let email = claims["email"].as_str().map(String::from);
     let idp_groups: Vec<String> = match claims.get(&oidc.groups_claim) {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
         Some(Value::String(s)) => vec![s.clone()],
         _ => vec![],
     };
     let server_admin = idp_groups.iter().any(|g| oidc.admin_groups.contains(g));
 
     let rows: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT id, name, oidc_bindings FROM teams").fetch_all(&state.db).await?;
+        sqlx::query_as("SELECT id, name, oidc_bindings FROM teams")
+            .fetch_all(&state.db)
+            .await?;
     let mut memberships = vec![];
     for (id, name, bindings) in rows {
         let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
-        let best = bindings.iter().filter(|b| idp_groups.contains(&b.claim_value)).map(|b| b.role).max();
+        let best = bindings
+            .iter()
+            .filter(|b| idp_groups.contains(&b.claim_value))
+            .map(|b| b.role)
+            .max();
         if let Some(role) = best {
-            memberships.push(Membership { team_id: id, team_name: name, role });
+            memberships.push(Membership {
+                team_id: id,
+                team_name: name,
+                role,
+            });
         }
     }
 
     let due = {
         let mut touched = state.touched.lock();
-        let due = touched.get(&subject).is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        let due = touched
+            .get(&subject)
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
         if due {
             touched.insert(subject.clone(), Instant::now());
         }
@@ -407,7 +476,9 @@ async fn user_principal(state: &AppState, oidc: &Oidc, claims: &Value) -> Result
         node_id: None,
         monitor: false,
         // A NumericDate may be fractional (RFC 7519): floor it, so a socket still ends at the token's expiry.
-        token_exp: claims["exp"].as_i64().or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
+        token_exp: claims["exp"]
+            .as_i64()
+            .or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
         owner: None,
     })
 }
@@ -452,24 +523,52 @@ impl Oidc {
             .user_agent(format!("{}-server", crate::BRAND_SLUG))
             .build()
             .expect("http client");
-        Ok(Self { issuer, client_id, expected_aud, groups_claim, admin_groups, http, cache: Default::default(), refresh_gate: Mutex::new(()) })
+        Ok(Self {
+            issuer,
+            client_id,
+            expected_aud,
+            groups_claim,
+            admin_groups,
+            http,
+            cache: Default::default(),
+            refresh_gate: Mutex::new(()),
+        })
     }
 
     /// GET with a size cap: discovery and key documents are small, and a misbehaving endpoint must not make us buffer more.
     async fn get_limited(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-        let bytes = self.http.get(url).send().await?.error_for_status()?.bytes().await?;
-        anyhow::ensure!(bytes.len() <= 1 << 20, "response from {url} is larger than 1 MiB");
+        let bytes = self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        anyhow::ensure!(
+            bytes.len() <= 1 << 20,
+            "response from {url} is larger than 1 MiB"
+        );
         Ok(bytes.to_vec())
     }
 
-    async fn fetch_keys(&self, known_uri: Option<String>) -> anyhow::Result<(Option<String>, Vec<(String, DecodingKey)>)> {
+    async fn fetch_keys(
+        &self,
+        known_uri: Option<String>,
+    ) -> anyhow::Result<(Option<String>, Vec<(String, DecodingKey)>)> {
         let uri = match known_uri {
             Some(u) => u,
             None => {
-                let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
+                let url = format!(
+                    "{}/.well-known/openid-configuration",
+                    self.issuer.trim_end_matches('/')
+                );
                 let doc: Value = serde_json::from_slice(&self.get_limited(&url).await?)?;
                 if let Some(iss) = doc["issuer"].as_str() {
-                    anyhow::ensure!(iss.trim_end_matches('/') == self.issuer.trim_end_matches('/'), "the discovery document names a different issuer");
+                    anyhow::ensure!(
+                        iss.trim_end_matches('/') == self.issuer.trim_end_matches('/'),
+                        "the discovery document names a different issuer"
+                    );
                 }
                 match doc["jwks_uri"].as_str() {
                     Some(u) => u.to_string(),
@@ -481,7 +580,11 @@ impl Oidc {
         let keys = set
             .keys
             .iter()
-            .filter_map(|jwk| DecodingKey::from_jwk(jwk).ok().map(|k| (jwk.common.key_id.clone().unwrap_or_default(), k)))
+            .filter_map(|jwk| {
+                DecodingKey::from_jwk(jwk)
+                    .ok()
+                    .map(|k| (jwk.common.key_id.clone().unwrap_or_default(), k))
+            })
             .collect();
         Ok((Some(uri), keys))
     }
@@ -508,7 +611,9 @@ impl Oidc {
         }
         let uri = {
             let mut c = self.cache.lock();
-            if c.fetched.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            if c.fetched
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
                 return None;
             }
             c.fetched = Some(Instant::now());
@@ -544,15 +649,20 @@ impl Oidc {
         ) {
             return Err(ApiError::unauthorized());
         }
-        let key = self.key_for(header.kid.as_deref()).await.ok_or_else(ApiError::unauthorized)?;
+        let key = self
+            .key_for(header.kid.as_deref())
+            .await
+            .ok_or_else(ApiError::unauthorized)?;
         let mut v = Validation::new(header.alg);
         v.set_issuer(&[&self.issuer]);
         v.set_audience(&[&self.expected_aud]);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         v.validate_nbf = true;
-        decode::<Value>(token, &key, &v).map(|d| d.claims).map_err(|e| {
-            tracing::debug!("jwt rejected: {e}");
-            ApiError::unauthorized()
-        })
+        decode::<Value>(token, &key, &v)
+            .map(|d| d.claims)
+            .map_err(|e| {
+                tracing::debug!("jwt rejected: {e}");
+                ApiError::unauthorized()
+            })
     }
 }

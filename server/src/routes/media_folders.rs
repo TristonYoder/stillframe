@@ -34,7 +34,9 @@ fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
 
 fn name_taken(e: sqlx::Error) -> ApiError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict("name_taken", "that name is already used here").because("folder"),
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            ApiError::conflict("name_taken", "that name is already used here").because("folder")
+        }
         _ => e.into(),
     }
 }
@@ -45,7 +47,11 @@ pub struct ListQuery {
     team_id: Option<String>,
 }
 
-pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<ListQuery>) -> ApiResult<Json<Vec<Value>>> {
+pub async fn list(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
     if let Some(t) = &q.team_id {
         s.require_team(&p, t, Role::Viewer).await?;
@@ -53,12 +59,19 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     let mut access: Vec<(String, Access)> = vec![];
     for id in tree.folders.keys() {
-        if q.library_id.as_ref().is_some_and(|l| *l != tree.folders[id].library_id) {
+        if q.library_id
+            .as_ref()
+            .is_some_and(|l| *l != tree.folders[id].library_id)
+        {
             continue;
         }
         let a = match &q.team_id {
             Some(t) if access::team_reaches_folder(&w, &tree, t, id) => {
-                if p.role_in(t).is_some_and(|r| r >= Role::Editor) { Access::Edit } else { Access::View }
+                if p.role_in(t).is_some_and(|r| r >= Role::Editor) {
+                    Access::Edit
+                } else {
+                    Access::View
+                }
             }
             Some(_) => Access::None,
             None => access::folder_access(&p, &w, &tree, id),
@@ -79,18 +92,32 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     access.extend(ancestors.into_iter().map(|id| (id, Access::None)));
     let mut out: Vec<(String, String, Value)> = access
         .into_iter()
-        .map(|(id, a)| (tree.folders[&id].library_id.clone(), tree.path(&id).to_lowercase(), folder_json(&tree, &id, a)))
+        .map(|(id, a)| {
+            (
+                tree.folders[&id].library_id.clone(),
+                tree.path(&id).to_lowercase(),
+                folder_json(&tree, &id, a),
+            )
+        })
         .collect();
     out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     Ok(Json(out.into_iter().map(|(_, _, v)| v).collect()))
 }
 
-pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn get(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;
     access::require_folder(&p, &w, &tree, &id, Access::View)?;
-    Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))))
+    Ok(Json(folder_json(
+        &tree,
+        &id,
+        access::folder_access(&p, &w, &tree, &id),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -106,7 +133,13 @@ pub async fn create(
     ApiJson(input): ApiJson<FolderInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     super::assignments::require_user(&p)?;
-    crate::limits::quota(&s, "SELECT COUNT(*) FROM media_folders", crate::limits::MAX_MEDIA_FOLDERS, "media folders").await?;
+    crate::limits::quota(
+        &s,
+        "SELECT COUNT(*) FROM media_folders",
+        crate::limits::MAX_MEDIA_FOLDERS,
+        "media folders",
+    )
+    .await?;
     let name = library::check_name(&input.name)?;
     let lib = library::library(&s, &input.library_id).await?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
@@ -118,7 +151,11 @@ pub async fn create(
         Some(pid) => {
             let parent = tree.get(pid)?;
             if parent.library_id != lib.id {
-                return Err(ApiError::unprocessable("invalid_folder", "the parent folder is in another library").because("parent_other_library"));
+                return Err(ApiError::unprocessable(
+                    "invalid_folder",
+                    "the parent folder is in another library",
+                )
+                .because("parent_other_library"));
             }
             access::require_folder(&p, &w, &tree, pid, Access::Edit)?;
             format!("{}/{name}", tree.path(pid))
@@ -135,12 +172,22 @@ pub async fn create(
         .await
         .map_err(name_taken)?;
     if let Err(e) = lib.backend()?.mkdir(&path).await {
-        sqlx::query("DELETE FROM media_folders WHERE id = ?").bind(&id).execute(&s.db).await?;
+        sqlx::query("DELETE FROM media_folders WHERE id = ?")
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
         return Err(e);
     }
     library::changed(&s, input.parent_id.as_deref());
     let tree = Tree::load(&s).await?;
-    Ok((StatusCode::CREATED, Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id)))))
+    Ok((
+        StatusCode::CREATED,
+        Json(folder_json(
+            &tree,
+            &id,
+            access::folder_access(&p, &w, &tree, &id),
+        )),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -176,14 +223,22 @@ pub async fn patch(
         Some(Some(pid)) => {
             let target = tree.get(pid)?;
             if target.library_id != folder.library_id || tree.subtree(&id).contains(pid) {
-                return Err(ApiError::unprocessable("invalid_folder", "a folder can't move into itself, a subfolder, or another library").because("move_invalid"));
+                return Err(ApiError::unprocessable(
+                    "invalid_folder",
+                    "a folder can't move into itself, a subfolder, or another library",
+                )
+                .because("move_invalid"));
             }
             access::require_folder(&p, &w, &tree, pid, Access::Edit)?;
             Some(pid.clone())
         }
     };
     if name == folder.name && parent == folder.parent_id {
-        return Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))));
+        return Ok(Json(folder_json(
+            &tree,
+            &id,
+            access::folder_access(&p, &w, &tree, &id),
+        )));
     }
     let old_path = tree.path(&id);
     let new_path = match &parent {
@@ -200,7 +255,9 @@ pub async fn patch(
     .fetch_optional(&s.db)
     .await?;
     if taken.is_some() {
-        return Err(ApiError::conflict("name_taken", "that name is already used here").because("folder"));
+        return Err(
+            ApiError::conflict("name_taken", "that name is already used here").because("folder"),
+        );
     }
     let lib = library::library(&s, &folder.library_id).await?;
     if !old_path.eq(&new_path) {
@@ -226,10 +283,18 @@ pub async fn patch(
     tx.commit().await?;
     library::changed(&s, None);
     let tree = Tree::load(&s).await?;
-    Ok(Json(folder_json(&tree, &id, access::folder_access(&p, &w, &tree, &id))))
+    Ok(Json(folder_json(
+        &tree,
+        &id,
+        access::folder_access(&p, &w, &tree, &id),
+    )))
 }
 
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     let folder = tree.get(&id)?.clone();
@@ -250,22 +315,30 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     let lib = library::library(&s, &folder.library_id).await?;
     lib.backend()?.remove_dir(&tree.path(&id)).await?;
     for f in sub.iter().rev() {
-        sqlx::query("DELETE FROM media_folders WHERE id = ?").bind(f).execute(&s.db).await?;
+        sqlx::query("DELETE FROM media_folders WHERE id = ?")
+            .bind(f)
+            .execute(&s.db)
+            .await?;
     }
     library::changed(&s, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn usage(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     let _heavy = crate::limits::heavy(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
     tree.get(&id)?;
     access::require_folder(&p, &w, &tree, &id, Access::View)?;
-    let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
-        .bind(serde_json::to_string(&tree.subtree(&id))?)
-        .fetch_all(&s.db)
-        .await?;
+    let ids: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
+            .bind(serde_json::to_string(&tree.subtree(&id))?)
+            .fetch_all(&s.db)
+            .await?;
     let ids: Vec<String> = ids.into_iter().map(|(i,)| i).collect();
     Ok(Json(library::usage(&s, &p, &ids).await?))
 }

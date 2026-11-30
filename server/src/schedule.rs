@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
+    Timelike, Utc,
+};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -101,7 +104,11 @@ impl EntryRow {
             title: self.title,
             screen_ids: serde_json::from_str(&self.screen_ids).unwrap_or_default(),
             content_group_ids: serde_json::from_str(&self.content_group_ids).unwrap_or_default(),
-            kind: if self.kind == "once" { EntryKind::Once } else { EntryKind::Weekly },
+            kind: if self.kind == "once" {
+                EntryKind::Once
+            } else {
+                EntryKind::Weekly
+            },
             enabled: self.enabled,
             days: serde_json::from_str(&self.days).unwrap_or_default(),
             start_time: self.start_time,
@@ -158,16 +165,28 @@ pub struct Override {
 }
 
 pub fn parse_time(s: &str) -> Option<NaiveTime> {
-    NaiveTime::parse_from_str(s, TIME_FORMAT_SECONDS).ok().or_else(|| NaiveTime::parse_from_str(s, TIME_FORMAT).ok())
+    NaiveTime::parse_from_str(s, TIME_FORMAT_SECONDS)
+        .ok()
+        .or_else(|| NaiveTime::parse_from_str(s, TIME_FORMAT).ok())
 }
 
 /// `HH:MM`, or `HH:MM:SS` when the seconds aren't zero.
 pub fn format_time(t: NaiveTime) -> String {
-    t.format(if t.second() == 0 { TIME_FORMAT } else { TIME_FORMAT_SECONDS }).to_string()
+    t.format(if t.second() == 0 {
+        TIME_FORMAT
+    } else {
+        TIME_FORMAT_SECONDS
+    })
+    .to_string()
 }
 
 pub fn format_local(dt: NaiveDateTime) -> String {
-    dt.format(if dt.second() == 0 { LOCAL_FORMAT } else { LOCAL_FORMAT_SECONDS }).to_string()
+    dt.format(if dt.second() == 0 {
+        LOCAL_FORMAT
+    } else {
+        LOCAL_FORMAT_SECONDS
+    })
+    .to_string()
 }
 
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
@@ -175,38 +194,55 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 }
 
 pub fn parse_local(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, LOCAL_FORMAT_SECONDS).ok().or_else(|| NaiveDateTime::parse_from_str(s, LOCAL_FORMAT).ok())
+    NaiveDateTime::parse_from_str(s, LOCAL_FORMAT_SECONDS)
+        .ok()
+        .or_else(|| NaiveDateTime::parse_from_str(s, LOCAL_FORMAT).ok())
 }
 
 /// Wall clock to instant; a time skipped by a DST jump moves forward an hour, a repeated one takes the first.
 pub fn local_to_utc(tz: &Tz, dt: NaiveDateTime) -> DateTime<Utc> {
     let local = match tz.from_local_datetime(&dt) {
         LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => Some(t),
-        LocalResult::None => tz.from_local_datetime(&(dt + Duration::hours(1))).earliest(),
+        LocalResult::None => tz
+            .from_local_datetime(&(dt + Duration::hours(1)))
+            .earliest(),
     };
-    local.map(|t| t.with_timezone(&Utc)).unwrap_or_else(|| Utc.from_utc_datetime(&dt))
+    local
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&dt))
 }
 
 /// Occurrences of an entry that overlap `[from, to)`.
-pub fn occurrences(e: &Entry, tz: &Tz, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn occurrences(
+    e: &Entry,
+    tz: &Tz,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
     if !e.enabled {
         return vec![];
     }
     let overlaps = |s: DateTime<Utc>, t: DateTime<Utc>| s < to && t > from;
     match e.kind {
         EntryKind::Once => {
-            let (Some(s), Some(t)) =
-                (e.starts_at.as_deref().and_then(parse_local), e.ends_at.as_deref().and_then(parse_local))
-            else {
+            let (Some(s), Some(t)) = (
+                e.starts_at.as_deref().and_then(parse_local),
+                e.ends_at.as_deref().and_then(parse_local),
+            ) else {
                 return vec![];
             };
             let (s, t) = (local_to_utc(tz, s), local_to_utc(tz, t));
-            if overlaps(s, t) { vec![(s, t)] } else { vec![] }
+            if overlaps(s, t) {
+                vec![(s, t)]
+            } else {
+                vec![]
+            }
         }
         EntryKind::Weekly => {
-            let (Some(st), Some(et)) =
-                (e.start_time.as_deref().and_then(parse_time), e.end_time.as_deref().and_then(parse_time))
-            else {
+            let (Some(st), Some(et)) = (
+                e.start_time.as_deref().and_then(parse_time),
+                e.end_time.as_deref().and_then(parse_time),
+            ) else {
                 return vec![];
             };
             let starts_on = e.starts_on.as_deref().and_then(parse_date);
@@ -216,10 +252,15 @@ pub fn occurrences(e: &Entry, tz: &Tz, from: DateTime<Utc>, to: DateTime<Utc>) -
             let last = to.with_timezone(tz).date_naive();
             let mut out = vec![];
             while day <= last {
-                let in_range =
-                    starts_on.is_none_or(|d| day >= d) && ends_on.is_none_or(|d| day <= d) && !skips.contains(&day);
+                let in_range = starts_on.is_none_or(|d| day >= d)
+                    && ends_on.is_none_or(|d| day <= d)
+                    && !skips.contains(&day);
                 if in_range && e.days.contains(&(day.weekday().number_from_monday() as u8)) {
-                    let end_day = if et <= st { day + Duration::days(1) } else { day };
+                    let end_day = if et <= st {
+                        day + Duration::days(1)
+                    } else {
+                        day
+                    };
                     let s = local_to_utc(tz, day.and_time(st));
                     let t = local_to_utc(tz, end_day.and_time(et));
                     if overlaps(s, t) {
@@ -296,14 +337,21 @@ pub fn resolve(
     let mut out: Vec<Segment> = vec![];
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let best = cands.iter().filter(|c| c.start <= a && c.end >= b).max_by(|x, y| x.rank.cmp(&y.rank));
+        let best = cands
+            .iter()
+            .filter(|c| c.start <= a && c.end >= b)
+            .max_by(|x, y| x.rank.cmp(&y.rank));
         let seg = match best {
             Some(c) => Segment {
                 starts_at: a,
                 ends_at: b,
                 playlist_id: c.playlist_id.clone(),
                 source: c.rank.0,
-                display: if c.playlist_id.is_some() { Display::Playlist } else { Display::Blank },
+                display: if c.playlist_id.is_some() {
+                    Display::Playlist
+                } else {
+                    Display::Blank
+                },
                 entry_id: c.entry_id.clone(),
                 team_id: c.team_id.clone(),
             },
@@ -312,13 +360,20 @@ pub fn resolve(
                 ends_at: b,
                 playlist_id: fallback.map(String::from),
                 source: Source::Default,
-                display: if fallback.is_some() { Display::Playlist } else { Display::Home },
+                display: if fallback.is_some() {
+                    Display::Playlist
+                } else {
+                    Display::Home
+                },
                 entry_id: None,
                 team_id: None,
             },
         };
         if let Some(last) = out.last_mut() {
-            if last.playlist_id == seg.playlist_id && last.source == seg.source && last.entry_id == seg.entry_id {
+            if last.playlist_id == seg.playlist_id
+                && last.source == seg.source
+                && last.entry_id == seg.entry_id
+            {
                 last.ends_at = b;
                 continue;
             }
@@ -340,23 +395,30 @@ pub fn parse_tz(name: &str) -> Option<Tz> {
 }
 
 pub async fn team_entries(s: &AppState, team_id: &str) -> ApiResult<Vec<Entry>> {
-    let rows: Vec<EntryRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE team_id = ? ORDER BY created_at")))
-            .bind(team_id)
-            .fetch_all(&s.db)
-            .await?;
+    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE team_id = ? ORDER BY created_at"
+    )))
+    .bind(team_id)
+    .fetch_all(&s.db)
+    .await?;
     Ok(rows.into_iter().map(EntryRow::into_entry).collect())
 }
 
 pub async fn all_entries(s: &AppState) -> ApiResult<Vec<Entry>> {
-    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {ENTRY_COLUMNS} FROM schedule_entries ORDER BY created_at")))
-        .fetch_all(&s.db)
-        .await?;
+    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ENTRY_COLUMNS} FROM schedule_entries ORDER BY created_at"
+    )))
+    .fetch_all(&s.db)
+    .await?;
     Ok(rows.into_iter().map(EntryRow::into_entry).collect())
 }
 
 pub async fn all_screens(s: &AppState) -> ApiResult<Vec<ScreenRow>> {
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens ORDER BY name, id"))).fetch_all(&s.db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens ORDER BY name, id"
+    )))
+    .fetch_all(&s.db)
+    .await?)
 }
 
 pub fn screen_override(row: &ScreenRow) -> Option<Override> {
@@ -365,7 +427,11 @@ pub fn screen_override(row: &ScreenRow) -> Option<Override> {
     }
     Some(Override {
         playlist_id: row.override_playlist_id.clone(),
-        until: row.override_until.as_deref().and_then(|u| DateTime::parse_from_rfc3339(u).ok()).map(|d| d.to_utc()),
+        until: row
+            .override_until
+            .as_deref()
+            .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
+            .map(|d| d.to_utc()),
         team_id: row.override_team_id.clone(),
     })
 }
@@ -385,29 +451,78 @@ pub fn screen_segments(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Vec<Segment> {
-    let applying: Vec<(&Entry, Match)> = entries.iter().filter_map(|e| w.applies(e, &row.id).map(|m| (e, m))).collect();
-    let fallback = row.fallback_playlist_id.as_deref().filter(|p| crate::access::playlist_available(w, p, &row.id));
-    let ovr = if with_override { screen_override(row) } else { None }
-        .filter(|o| o.playlist_id.as_deref().is_none_or(|p| crate::access::playlist_available(w, p, &row.id)));
-    resolve(&applying, fallback, ovr.as_ref(), &screen_tz(row, org), from, to)
+    let applying: Vec<(&Entry, Match)> = entries
+        .iter()
+        .filter_map(|e| w.applies(e, &row.id).map(|m| (e, m)))
+        .collect();
+    let fallback = row
+        .fallback_playlist_id
+        .as_deref()
+        .filter(|p| crate::access::playlist_available(w, p, &row.id));
+    let ovr = if with_override {
+        screen_override(row)
+    } else {
+        None
+    }
+    .filter(|o| {
+        o.playlist_id
+            .as_deref()
+            .is_none_or(|p| crate::access::playlist_available(w, p, &row.id))
+    });
+    resolve(
+        &applying,
+        fallback,
+        ovr.as_ref(),
+        &screen_tz(row, org),
+        from,
+        to,
+    )
 }
 
-pub async fn screen_timeline(s: &AppState, row: &ScreenRow, from: DateTime<Utc>, to: DateTime<Utc>) -> ApiResult<Vec<Segment>> {
+pub async fn screen_timeline(
+    s: &AppState,
+    row: &ScreenRow,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> ApiResult<Vec<Segment>> {
     let w = World::load(s).await?;
     let entries = all_entries(s).await?;
-    Ok(screen_segments(&w, row, &entries, &s.org_tz(), true, from, to))
+    Ok(screen_segments(
+        &w,
+        row,
+        &entries,
+        &s.org_tz(),
+        true,
+        from,
+        to,
+    ))
 }
 
 /// Schedule without the override for the next 14 days.
-pub async fn base_timeline(s: &AppState, row: &ScreenRow, now: DateTime<Utc>) -> ApiResult<Vec<Segment>> {
+pub async fn base_timeline(
+    s: &AppState,
+    row: &ScreenRow,
+    now: DateTime<Utc>,
+) -> ApiResult<Vec<Segment>> {
     let w = World::load(s).await?;
     let entries = all_entries(s).await?;
-    Ok(screen_segments(&w, row, &entries, &s.org_tz(), false, now, now + MAX_RANGE))
+    Ok(screen_segments(
+        &w,
+        row,
+        &entries,
+        &s.org_tz(),
+        false,
+        now,
+        now + MAX_RANGE,
+    ))
 }
 
 /// Every device refetches (with If-None-Match, so unchanged manifests cost a 304).
 pub async fn notify_screens(s: &AppState) {
-    let ids: Vec<(String, Option<String>)> = sqlx::query_as("SELECT id, node_id FROM screens").fetch_all(&s.db).await.unwrap_or_default();
+    let ids: Vec<(String, Option<String>)> = sqlx::query_as("SELECT id, node_id FROM screens")
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default();
     for (id, node_id) in ids {
         s.notify_manifest(node_id.as_deref(), &id, 0);
     }
@@ -421,7 +536,8 @@ pub async fn notify_all(s: &AppState) {
 }
 
 pub fn broadcast_changed(s: &AppState, team_id: &str) {
-    s.hub.broadcast_all(&json!({ "type": "schedule_changed", "team_id": team_id }));
+    s.hub
+        .broadcast_all(&json!({ "type": "schedule_changed", "team_id": team_id }));
 }
 
 // MARK: Clashes
@@ -436,7 +552,10 @@ pub struct Clash {
 }
 
 fn once_span(e: &Entry, tz: &Tz) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let (Some(a), Some(b)) = (e.starts_at.as_deref().and_then(parse_local), e.ends_at.as_deref().and_then(parse_local)) else {
+    let (Some(a), Some(b)) = (
+        e.starts_at.as_deref().and_then(parse_local),
+        e.ends_at.as_deref().and_then(parse_local),
+    ) else {
         return None;
     };
     Some((local_to_utc(tz, a), local_to_utc(tz, b)))
@@ -461,7 +580,11 @@ pub fn find_clashes(
             .filter_map(|e| once_span(e, &tz).map(|(a, b)| (e, a, b)))
             .filter(|(_, _, b)| *b > now)
             .collect();
-        spans.sort_by(|x, y| x.0.created_at.cmp(&y.0.created_at).then(x.0.id.cmp(&y.0.id)));
+        spans.sort_by(|x, y| {
+            x.0.created_at
+                .cmp(&y.0.created_at)
+                .then(x.0.id.cmp(&y.0.id))
+        });
         for i in 0..spans.len() {
             for j in i + 1..spans.len() {
                 let (a, b) = (&spans[i], &spans[j]);
@@ -470,7 +593,12 @@ pub fn find_clashes(
                 }
                 let (start, end) = (a.1.max(b.1), a.2.min(b.2));
                 if start < end {
-                    out.push(Clash { entry_ids: [a.0.id.clone(), b.0.id.clone()], screen_id: row.id.clone(), starts_at: start, ends_at: end });
+                    out.push(Clash {
+                        entry_ids: [a.0.id.clone(), b.0.id.clone()],
+                        screen_id: row.id.clone(),
+                        starts_at: start,
+                        ends_at: end,
+                    });
                 }
             }
         }
@@ -486,23 +614,35 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
     let screens = all_screens(s).await?;
     let entries = all_entries(s).await?;
     let clashes = find_clashes(&w, &screens, &entries, &s.org_tz(), Utc::now(), None);
-    let flagged: HashSet<&str> = clashes.iter().flat_map(|c| c.entry_ids.iter().map(String::as_str)).collect();
+    let flagged: HashSet<&str> = clashes
+        .iter()
+        .flat_map(|c| c.entry_ids.iter().map(String::as_str))
+        .collect();
     let mut newly: HashSet<String> = HashSet::new();
     for e in &entries {
         let now_flagged = flagged.contains(e.id.as_str());
         if now_flagged == e.needs_resolution {
             continue;
         }
-        sqlx::query("UPDATE schedule_entries SET needs_resolution = ? WHERE id = ?").bind(now_flagged).bind(&e.id).execute(&s.db).await?;
+        sqlx::query("UPDATE schedule_entries SET needs_resolution = ? WHERE id = ?")
+            .bind(now_flagged)
+            .bind(&e.id)
+            .execute(&s.db)
+            .await?;
         if now_flagged {
             newly.insert(e.id.clone());
         } else {
             crate::notices::resolve_entry(s, &e.id).await?;
         }
     }
-    let caused: Vec<Clash> = clashes.into_iter().filter(|c| c.entry_ids.iter().any(|id| newly.contains(id))).collect();
+    let caused: Vec<Clash> = clashes
+        .into_iter()
+        .filter(|c| c.entry_ids.iter().any(|id| newly.contains(id)))
+        .collect();
     for id in &newly {
-        let Some(e) = entries.iter().find(|e| &e.id == id) else { continue };
+        let Some(e) = entries.iter().find(|e| &e.id == id) else {
+            continue;
+        };
         let mine: Vec<&Clash> = caused.iter().filter(|c| c.entry_ids.contains(id)).collect();
         let detail = json!({ "clashes": mine, "title": e.title, "team_id": e.team_id });
         let mut to: Vec<String> = e.created_by.iter().cloned().collect();
@@ -512,7 +652,15 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
             }
         }
         for sub in to {
-            crate::notices::create(s, Some(&sub), "schedule_conflict", None, Some(id), detail.clone()).await?;
+            crate::notices::create(
+                s,
+                Some(&sub),
+                "schedule_conflict",
+                None,
+                Some(id),
+                detail.clone(),
+            )
+            .await?;
         }
     }
     if !newly.is_empty() {
@@ -538,7 +686,8 @@ pub async fn run(s: AppState) {
         if let Err(e) = tick(&s, now, &mut active, &mut next).await {
             tracing::warn!("schedule tick failed: {e:?}");
         }
-        let wait = (next - Utc::now()).to_std().unwrap_or_default() + std::time::Duration::from_millis(50);
+        let wait =
+            (next - Utc::now()).to_std().unwrap_or_default() + std::time::Duration::from_millis(50);
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = s.schedule_wake.notified() => {}
@@ -560,8 +709,14 @@ async fn tick(
             .fetch_all(&s.db)
             .await?;
     for (id,) in &expired {
-        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"))).bind(id).execute(&s.db).await?;
-        s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id })).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"
+        )))
+        .bind(id)
+        .execute(&s.db)
+        .await?;
+        s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id }))
+            .await;
     }
 
     let w = World::load(s).await?;
@@ -574,7 +729,11 @@ async fn tick(
         if let Some(previous) = active.insert(row.id.clone(), current.clone()) {
             if previous != current {
                 s.notify_manifest(row.node_id.as_deref(), &row.id, 0);
-                s.broadcast_screen(&row.id, &json!({ "type": "screen_updated", "screen_id": row.id })).await;
+                s.broadcast_screen(
+                    &row.id,
+                    &json!({ "type": "screen_updated", "screen_id": row.id }),
+                )
+                .await;
             }
         }
         if let Some(change) = next_change(&segs) {
@@ -630,7 +789,18 @@ mod tests {
     }
 
     fn m<'a>(es: &[&'a Entry]) -> Vec<(&'a Entry, Match)> {
-        es.iter().map(|e| (*e, if e.screen_ids.is_empty() { Match::TeamWide } else { Match::Screen })).collect()
+        es.iter()
+            .map(|e| {
+                (
+                    *e,
+                    if e.screen_ids.is_empty() {
+                        Match::TeamWide
+                    } else {
+                        Match::Screen
+                    },
+                )
+            })
+            .collect()
     }
 
     fn utc(s: &str) -> DateTime<Utc> {
@@ -639,7 +809,13 @@ mod tests {
 
     fn summary(segs: &[Segment]) -> Vec<(String, String, Option<String>)> {
         segs.iter()
-            .map(|g| (g.starts_at.format("%a %H:%M").to_string(), g.ends_at.format("%a %H:%M").to_string(), g.playlist_id.clone()))
+            .map(|g| {
+                (
+                    g.starts_at.format("%a %H:%M").to_string(),
+                    g.ends_at.format("%a %H:%M").to_string(),
+                    g.playlist_id.clone(),
+                )
+            })
             .collect()
     }
 
@@ -679,21 +855,48 @@ mod tests {
         assert_eq!(parse_time("09:30:15"), NaiveTime::from_hms_opt(9, 30, 15));
         assert_eq!(format_time(parse_time("09:30:00").unwrap()), "09:30");
         assert_eq!(format_time(parse_time("09:30:15").unwrap()), "09:30:15");
-        assert_eq!(format_local(parse_local("2026-11-20T18:00:00").unwrap()), "2026-11-20T18:00");
-        assert_eq!(format_local(parse_local("2026-11-20T18:00:05").unwrap()), "2026-11-20T18:00:05");
+        assert_eq!(
+            format_local(parse_local("2026-11-20T18:00:00").unwrap()),
+            "2026-11-20T18:00"
+        );
+        assert_eq!(
+            format_local(parse_local("2026-11-20T18:00:05").unwrap()),
+            "2026-11-20T18:00:05"
+        );
         let cue = weekly("1", "cue", &[5], "09:30:15", "09:31:45");
-        let segs = resolve(&m(&[&cue]), None, None, &Tz::UTC, utc("2026-11-20T09:00:00Z"), utc("2026-11-20T10:00:00Z"));
+        let segs = resolve(
+            &m(&[&cue]),
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-20T09:00:00Z"),
+            utc("2026-11-20T10:00:00Z"),
+        );
         assert_eq!(segs[1].starts_at, utc("2026-11-20T09:30:15Z"));
         assert_eq!(segs[1].ends_at, utc("2026-11-20T09:31:45Z"));
         let launch = once("2", "launch", "2026-11-20T09:40:30", "2026-11-20T09:41");
-        let segs = resolve(&m(&[&launch]), None, None, &Tz::UTC, utc("2026-11-20T09:00:00Z"), utc("2026-11-20T10:00:00Z"));
+        let segs = resolve(
+            &m(&[&launch]),
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-20T09:00:00Z"),
+            utc("2026-11-20T10:00:00Z"),
+        );
         assert_eq!(segs[1].starts_at, utc("2026-11-20T09:40:30Z"));
     }
 
     #[test]
     fn overnight_and_weekday_filter() {
         let late = weekly("1", "late", &[6], "22:00", "02:00");
-        let segs = resolve(&m(&[&late]), None, None, &Tz::UTC, utc("2026-11-21T20:00:00Z"), utc("2026-11-22T04:00:00Z"));
+        let segs = resolve(
+            &m(&[&late]),
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-21T20:00:00Z"),
+            utc("2026-11-22T04:00:00Z"),
+        );
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[1].playlist_id.as_deref(), Some("late"));
         assert_eq!(segs[1].ends_at, utc("2026-11-22T02:00:00Z"));
@@ -706,20 +909,48 @@ mod tests {
         let mut specific = weekly("1", "specific", &[1, 2, 3, 4, 5, 6, 7], "09:00", "10:00");
         specific.screen_ids = vec!["s1".into()];
         let newer = weekly("3", "newer", &[1, 2, 3, 4, 5, 6, 7], "09:30", "11:00");
-        let segs = resolve(&m(&[&team_wide, &specific, &newer]), None, None, &Tz::UTC, utc("2026-11-18T08:00:00Z"), utc("2026-11-18T12:00:00Z"));
-        let names: Vec<_> = segs.iter().map(|g| g.playlist_id.clone().unwrap()).collect();
+        let segs = resolve(
+            &m(&[&team_wide, &specific, &newer]),
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-18T08:00:00Z"),
+            utc("2026-11-18T12:00:00Z"),
+        );
+        let names: Vec<_> = segs
+            .iter()
+            .map(|g| g.playlist_id.clone().unwrap())
+            .collect();
         assert_eq!(names, vec!["team", "specific", "newer", "team"]);
     }
 
     #[test]
     fn override_wins_until_expiry() {
         let lunch = weekly("1", "lunch", &[3], "11:00", "14:00");
-        let o = Override { playlist_id: Some("manual".into()), until: Some(utc("2026-11-18T12:00:00Z")), team_id: None };
-        let segs = resolve(&m(&[&lunch]), Some("house"), Some(&o), &Tz::UTC, utc("2026-11-18T10:00:00Z"), utc("2026-11-18T15:00:00Z"));
-        let names: Vec<_> = segs.iter().map(|g| (g.source, g.playlist_id.clone().unwrap())).collect();
+        let o = Override {
+            playlist_id: Some("manual".into()),
+            until: Some(utc("2026-11-18T12:00:00Z")),
+            team_id: None,
+        };
+        let segs = resolve(
+            &m(&[&lunch]),
+            Some("house"),
+            Some(&o),
+            &Tz::UTC,
+            utc("2026-11-18T10:00:00Z"),
+            utc("2026-11-18T15:00:00Z"),
+        );
+        let names: Vec<_> = segs
+            .iter()
+            .map(|g| (g.source, g.playlist_id.clone().unwrap()))
+            .collect();
         assert_eq!(
             names,
-            vec![(Source::Override, "manual".into()), (Source::Weekly, "lunch".into()), (Source::Default, "house".into())]
+            vec![
+                (Source::Override, "manual".into()),
+                (Source::Weekly, "lunch".into()),
+                (Source::Default, "house".into())
+            ]
         );
     }
 
@@ -729,18 +960,46 @@ mod tests {
         let mut e = weekly("1", "holiday", &[1, 2, 3, 4, 5, 6, 7], "09:00", "17:00");
         e.starts_on = Some("2026-11-20".into());
         e.ends_on = Some("2026-11-21".into());
-        let segs = resolve(&m(&[&e]), None, None, &tz, utc("2026-11-19T00:00:00Z"), utc("2026-11-23T00:00:00Z"));
-        let on: Vec<_> = segs.iter().filter(|g| g.playlist_id.is_some()).map(|g| g.starts_at).collect();
-        assert_eq!(on, vec![utc("2026-11-20T14:00:00Z"), utc("2026-11-21T14:00:00Z")]);
+        let segs = resolve(
+            &m(&[&e]),
+            None,
+            None,
+            &tz,
+            utc("2026-11-19T00:00:00Z"),
+            utc("2026-11-23T00:00:00Z"),
+        );
+        let on: Vec<_> = segs
+            .iter()
+            .filter(|g| g.playlist_id.is_some())
+            .map(|g| g.starts_at)
+            .collect();
+        assert_eq!(
+            on,
+            vec![utc("2026-11-20T14:00:00Z"), utc("2026-11-21T14:00:00Z")]
+        );
     }
 
     #[test]
     fn skip_dates_drop_one_occurrence() {
         let mut e = weekly("1", "breakfast", &[1, 2, 3, 4, 5, 6, 7], "07:00", "11:00");
         e.skip_dates = vec!["2026-11-19".into()];
-        let segs = resolve(&m(&[&e]), None, None, &Tz::UTC, utc("2026-11-18T00:00:00Z"), utc("2026-11-21T00:00:00Z"));
-        let on: Vec<_> = segs.iter().filter(|g| g.playlist_id.is_some()).map(|g| g.starts_at).collect();
-        assert_eq!(on, vec![utc("2026-11-18T07:00:00Z"), utc("2026-11-20T07:00:00Z")]);
+        let segs = resolve(
+            &m(&[&e]),
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-18T00:00:00Z"),
+            utc("2026-11-21T00:00:00Z"),
+        );
+        let on: Vec<_> = segs
+            .iter()
+            .filter(|g| g.playlist_id.is_some())
+            .map(|g| g.starts_at)
+            .collect();
+        assert_eq!(
+            on,
+            vec![utc("2026-11-18T07:00:00Z"), utc("2026-11-20T07:00:00Z")]
+        );
     }
 
     #[test]
@@ -748,14 +1007,20 @@ mod tests {
         let team_wide = weekly("2", "team", &[3], "09:00", "11:00");
         let grouped = weekly("1", "grouped", &[3], "10:00", "12:00");
         let segs = resolve(
-            &[(&team_wide, Match::TeamWide), (&grouped, Match::ContentGroup)],
+            &[
+                (&team_wide, Match::TeamWide),
+                (&grouped, Match::ContentGroup),
+            ],
             None,
             None,
             &Tz::UTC,
             utc("2026-11-18T08:00:00Z"),
             utc("2026-11-18T13:00:00Z"),
         );
-        let got: Vec<_> = segs.iter().map(|g| (g.display, g.playlist_id.clone())).collect();
+        let got: Vec<_> = segs
+            .iter()
+            .map(|g| (g.display, g.playlist_id.clone()))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -769,16 +1034,39 @@ mod tests {
 
     fn world() -> World {
         let mut w = World::default();
-        let set = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<HashSet<String>>();
-        w.teams.insert("lobby".into(), crate::reach::TeamInfo { name: "Lobby".into(), all: false, content_groups: set(&["front"]) });
-        w.teams.insert("ops".into(), crate::reach::TeamInfo { name: "Ops".into(), all: true, content_groups: set(&[]) });
-        w.screen_content_groups.insert("s_front".into(), set(&["front"]));
-        w.screen_content_groups.insert("s_back".into(), set(&["back"]));
+        let set = |xs: &[&str]| {
+            xs.iter()
+                .map(|x| x.to_string())
+                .collect::<HashSet<String>>()
+        };
+        w.teams.insert(
+            "lobby".into(),
+            crate::reach::TeamInfo {
+                name: "Lobby".into(),
+                all: false,
+                content_groups: set(&["front"]),
+            },
+        );
+        w.teams.insert(
+            "ops".into(),
+            crate::reach::TeamInfo {
+                name: "Ops".into(),
+                all: true,
+                content_groups: set(&[]),
+            },
+        );
+        w.screen_content_groups
+            .insert("s_front".into(), set(&["front"]));
+        w.screen_content_groups
+            .insert("s_back".into(), set(&["back"]));
         w.screen_content_groups.insert("s_none".into(), set(&[]));
-        w.playlist_content_groups.insert("p_front".into(), set(&["front"]));
-        w.playlist_content_groups.insert("p_ungrouped".into(), set(&[]));
+        w.playlist_content_groups
+            .insert("p_front".into(), set(&["front"]));
+        w.playlist_content_groups
+            .insert("p_ungrouped".into(), set(&[]));
         w.playlist_teams.insert("p_front".into(), set(&["lobby"]));
-        w.playlist_teams.insert("p_ungrouped".into(), set(&["lobby"]));
+        w.playlist_teams
+            .insert("p_ungrouped".into(), set(&["lobby"]));
         w
     }
 
@@ -790,7 +1078,10 @@ mod tests {
         assert!(w.reaches("ops", "s_back"));
         assert!(!w.reaches("ops", "s_none"));
         assert!(!w.reaches("lobby", "s_none"));
-        assert_eq!(w.screen_teams("s_front"), vec!["lobby".to_string(), "ops".to_string()]);
+        assert_eq!(
+            w.screen_teams("s_front"),
+            vec!["lobby".to_string(), "ops".to_string()]
+        );
         assert!(w.team_holds("ops", "anything"));
         assert!(!w.team_holds("lobby", "back"));
     }
@@ -800,7 +1091,11 @@ mod tests {
         let w = world();
         assert!(crate::access::playlist_available(&w, "p_front", "s_front"));
         assert!(!crate::access::playlist_available(&w, "p_front", "s_back"));
-        assert!(!crate::access::playlist_available(&w, "p_ungrouped", "s_front"));
+        assert!(!crate::access::playlist_available(
+            &w,
+            "p_ungrouped",
+            "s_front"
+        ));
         assert_eq!(w.available_on("s_front"), vec!["p_front".to_string()]);
     }
 
@@ -815,12 +1110,20 @@ mod tests {
         let mut ops = wide_lobby.clone();
         ops.team_id = "ops".into();
         assert_eq!(w.applies(&ops, "s_back"), None, "playlist not available");
-        assert_eq!(w.applies(&ops, "s_none"), None, "ungrouped screens play nothing");
+        assert_eq!(
+            w.applies(&ops, "s_none"),
+            None,
+            "ungrouped screens play nothing"
+        );
         let mut blank = ops.clone();
         blank.playlist_id = None;
         blank.content_group_ids = vec!["back".into()];
         assert_eq!(w.applies(&blank, "s_back"), Some(Match::ContentGroup));
-        assert_eq!(w.applies(&blank, "s_front"), None, "content group doesn't match");
+        assert_eq!(
+            w.applies(&blank, "s_front"),
+            None,
+            "content group doesn't match"
+        );
         blank.screen_ids = vec!["s_front".into()];
         assert_eq!(w.applies(&blank, "s_front"), Some(Match::Screen));
     }

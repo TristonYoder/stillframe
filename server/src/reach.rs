@@ -37,36 +37,68 @@ pub struct World {
 impl World {
     pub async fn load(s: &AppState) -> ApiResult<World> {
         let mut w = World::default();
-        let teams: Vec<(String, String, String)> = sqlx::query_as("SELECT id, name, screen_access FROM teams").fetch_all(&s.db).await?;
+        let teams: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, name, screen_access FROM teams")
+                .fetch_all(&s.db)
+                .await?;
         for (id, name, access) in teams {
-            w.teams.insert(id, TeamInfo { name, all: access == "all", content_groups: HashSet::new() });
+            w.teams.insert(
+                id,
+                TeamInfo {
+                    name,
+                    all: access == "all",
+                    content_groups: HashSet::new(),
+                },
+            );
         }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT team_id, content_group_id FROM team_content_groups").fetch_all(&s.db).await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT team_id, content_group_id FROM team_content_groups")
+                .fetch_all(&s.db)
+                .await?;
         for (team, content_group) in rows {
             if let Some(t) = w.teams.get_mut(&team) {
                 t.content_groups.insert(content_group);
             }
         }
-        let screens: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens").fetch_all(&s.db).await?;
+        let screens: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens")
+            .fetch_all(&s.db)
+            .await?;
         for (id,) in screens {
             w.screen_content_groups.insert(id, HashSet::new());
         }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT screen_id, content_group_id FROM screen_content_groups").fetch_all(&s.db).await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT screen_id, content_group_id FROM screen_content_groups")
+                .fetch_all(&s.db)
+                .await?;
         for (screen, content_group) in rows {
-            w.screen_content_groups.entry(screen).or_default().insert(content_group);
+            w.screen_content_groups
+                .entry(screen)
+                .or_default()
+                .insert(content_group);
         }
-        let playlists: Vec<(String,)> = sqlx::query_as("SELECT id FROM playlists").fetch_all(&s.db).await?;
+        let playlists: Vec<(String,)> = sqlx::query_as("SELECT id FROM playlists")
+            .fetch_all(&s.db)
+            .await?;
         for (id,) in playlists {
             w.playlist_content_groups.insert(id.clone(), HashSet::new());
             w.playlist_teams.insert(id, HashSet::new());
         }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT playlist_id, team_id FROM playlist_teams").fetch_all(&s.db).await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT playlist_id, team_id FROM playlist_teams")
+                .fetch_all(&s.db)
+                .await?;
         for (pl, team) in rows {
             w.playlist_teams.entry(pl).or_default().insert(team);
         }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT playlist_id, content_group_id FROM playlist_content_groups").fetch_all(&s.db).await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT playlist_id, content_group_id FROM playlist_content_groups")
+                .fetch_all(&s.db)
+                .await?;
         for (pl, content_group) in rows {
-            w.playlist_content_groups.entry(pl).or_default().insert(content_group);
+            w.playlist_content_groups
+                .entry(pl)
+                .or_default()
+                .insert(content_group);
         }
         Ok(w)
     }
@@ -81,18 +113,32 @@ impl World {
 
     /// Ungrouped screens grant nothing: no team reaches them, `screen_access: all` included.
     pub fn reaches(&self, team: &str, screen: &str) -> bool {
-        let (Some(t), Some(content_groups)) = (self.teams.get(team), self.content_groups_of(screen)) else { return false };
+        let (Some(t), Some(content_groups)) =
+            (self.teams.get(team), self.content_groups_of(screen))
+        else {
+            return false;
+        };
         !content_groups.is_empty() && (t.all || !t.content_groups.is_disjoint(content_groups))
     }
 
     pub fn screen_teams(&self, screen: &str) -> Vec<String> {
-        let mut ids: Vec<String> = self.teams.keys().filter(|t| self.reaches(t, screen)).cloned().collect();
+        let mut ids: Vec<String> = self
+            .teams
+            .keys()
+            .filter(|t| self.reaches(t, screen))
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
 
     pub fn team_screens(&self, team: &str) -> Vec<String> {
-        let mut ids: Vec<String> = self.screen_content_groups.keys().filter(|s| self.reaches(team, s)).cloned().collect();
+        let mut ids: Vec<String> = self
+            .screen_content_groups
+            .keys()
+            .filter(|s| self.reaches(team, s))
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
@@ -118,18 +164,28 @@ impl World {
     }
 
     pub fn playlist_in_team(&self, playlist: &str, team: &str) -> bool {
-        self.playlist_teams.get(playlist).is_some_and(|t| t.contains(team))
+        self.playlist_teams
+            .get(playlist)
+            .is_some_and(|t| t.contains(team))
     }
 
     pub fn playlist_team_ids(&self, playlist: &str) -> Vec<String> {
-        let mut ids: Vec<String> = self.playlist_teams.get(playlist).into_iter().flatten().cloned().collect();
+        let mut ids: Vec<String> = self
+            .playlist_teams
+            .get(playlist)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
 
     /// Whether `team` may put the content group `content_group` on its playlists or entries.
     pub fn team_holds(&self, team: &str, content_group: &str) -> bool {
-        self.teams.get(team).is_some_and(|t| t.all || t.content_groups.contains(content_group))
+        self.teams
+            .get(team)
+            .is_some_and(|t| t.all || t.content_groups.contains(content_group))
     }
 
     /// How an entry targets a screen, ignoring reach and availability.
@@ -141,7 +197,10 @@ impl World {
             return Some(Match::Screen);
         }
         let content_groups = self.content_groups_of(screen)?;
-        e.content_group_ids.iter().any(|t| content_groups.contains(t)).then_some(Match::ContentGroup)
+        e.content_group_ids
+            .iter()
+            .any(|t| content_groups.contains(t))
+            .then_some(Match::ContentGroup)
     }
 
     /// Whether an entry plays on a screen: its team reaches the screen, it targets it, and its playlist
@@ -150,7 +209,10 @@ impl World {
         if self.ungrouped(screen) || !self.reaches(&e.team_id, screen) {
             return None;
         }
-        if e.playlist_id.as_deref().is_some_and(|p| !crate::access::playlist_available(self, p, screen)) {
+        if e.playlist_id
+            .as_deref()
+            .is_some_and(|p| !crate::access::playlist_available(self, p, screen))
+        {
             return None;
         }
         self.target(e, screen)
@@ -175,7 +237,8 @@ impl Principal {
     }
 
     pub fn edits_team(&self, team: &str) -> bool {
-        self.role_in(team).is_some_and(|r| r >= crate::auth::Role::Editor)
+        self.role_in(team)
+            .is_some_and(|r| r >= crate::auth::Role::Editor)
     }
 
     /// 404 if the caller can't see the screen, 403 if they see it but can't operate it.
@@ -213,9 +276,17 @@ pub async fn check_content_groups(s: &AppState, ids: &[String]) -> ApiResult<Vec
         if !seen.insert(id.clone()) {
             continue;
         }
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM content_groups WHERE id = ?").bind(id).fetch_optional(&s.db).await?;
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM content_groups WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&s.db)
+            .await?;
         if found.is_none() {
-            return Err(ApiError::unprocessable("invalid_content_group", format!("content group {id} does not exist")).because("content_group_unknown").with("content_group", id));
+            return Err(ApiError::unprocessable(
+                "invalid_content_group",
+                format!("content group {id} does not exist"),
+            )
+            .because("content_group_unknown")
+            .with("content_group", id));
         }
         out.push(id.clone());
     }

@@ -19,7 +19,9 @@ use crate::{
 };
 
 async fn device_row(s: &AppState, p: &Principal) -> ApiResult<NodeRow> {
-    nodes::fetch_row(s, device_node(p)?).await.map_err(|_| ApiError::unauthorized())
+    nodes::fetch_row(s, device_node(p)?)
+        .await
+        .map_err(|_| ApiError::unauthorized())
 }
 
 pub(super) fn require_user(p: &Principal) -> ApiResult<()> {
@@ -46,7 +48,12 @@ pub async fn device_put(
     let node = device_row(&s, &p).await?;
     if input.base_version == node.assignments_version {
         let allowed = assignments::assigned_screens(&s, &node.id).await?;
-        let foreign = input.assignments.iter().filter(|a| a.job != Job::Off).filter_map(|a| a.screen_id.as_ref()).any(|id| !allowed.contains(id));
+        let foreign = input
+            .assignments
+            .iter()
+            .filter(|a| a.job != Job::Off)
+            .filter_map(|a| a.screen_id.as_ref())
+            .any(|id| !allowed.contains(id));
         if foreign {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -56,7 +63,9 @@ pub async fn device_put(
         }
     }
     let by = node.id.clone();
-    Ok(Json(assignments::replace(&s, node, input, &by, true).await?))
+    Ok(Json(
+        assignments::replace(&s, node, input, &by, true).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -94,14 +103,23 @@ pub async fn device_command(
 
 // MARK: Editor
 
-pub async fn node_get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn node_get(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     require_user(&p)?;
     let node = nodes::fetch_row(&s, &id).await?;
     Ok(Json(assignments::body(&s, &node).await?))
 }
 
 /// Each changed output needs the caller to operate every screen it touches; one touching none is admin only.
-fn check_changes(p: &Principal, w: &World, old: &[Assignment], new: &[Assignment]) -> ApiResult<()> {
+fn check_changes(
+    p: &Principal,
+    w: &World,
+    old: &[Assignment],
+    new: &[Assignment],
+) -> ApiResult<()> {
     for (_, screens) in assignments::changes(old, new) {
         if screens.is_empty() {
             p.require_admin()?;
@@ -129,7 +147,9 @@ pub async fn node_put(
         check_changes(&p, &w, &current, &input.assignments)?;
     }
     let by = p.subject.clone();
-    Ok(Json(assignments::replace(&s, node, input, &by, false).await?))
+    Ok(Json(
+        assignments::replace(&s, node, input, &by, false).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -149,23 +169,41 @@ pub async fn move_screen(
     let w = World::load(&s).await?;
     let screen = super::screens::fetch_row(&s, &id).await?;
     p.require_operate(&w, &id)?;
-    let target = nodes::fetch_row(&s, &input.node_id).await.map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
+    let target = nodes::fetch_row(&s, &input.node_id)
+        .await
+        .map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
     if Mode::parse(&target.mode) != Mode::Player {
-        return Err(ApiError::unprocessable("job_not_allowed_in_mode", "only player devices can play screens").because("screens_need_player"));
+        return Err(ApiError::unprocessable(
+            "job_not_allowed_in_mode",
+            "only player devices can play screens",
+        )
+        .because("screens_need_player"));
     }
     let outputs: Vec<Output> = nodes::outputs_of(&target);
     if !outputs.iter().any(|o| o.key == input.output_key) {
-        return Err(ApiError::unprocessable("unknown_output", "output_key is not in the node's reported outputs"));
+        return Err(ApiError::unprocessable(
+            "unknown_output",
+            "output_key is not in the node's reported outputs",
+        ));
     }
     let old_node_id = screen.node_id.clone();
     let mut target_set = assignments::load(&s, &target.id).await?;
-    let is_program = |a: &Assignment| a.job == Job::Program && a.screen_id.as_deref() == Some(id.as_str());
+    let is_program =
+        |a: &Assignment| a.job == Job::Program && a.screen_id.as_deref() == Some(id.as_str());
     if old_node_id.as_deref() == Some(target.id.as_str())
-        && target_set.iter().filter(|a| is_program(a)).map(|a| a.output_key.as_str()).eq([input.output_key.as_str()])
+        && target_set
+            .iter()
+            .filter(|a| is_program(a))
+            .map(|a| a.output_key.as_str())
+            .eq([input.output_key.as_str()])
     {
         return Ok(Json(super::screens::to_screen(&s, screen).await?));
     }
-    if let Some(displaced) = target_set.iter().find(|a| a.output_key == input.output_key && a.job != Job::Off).and_then(|a| a.screen_id.clone()) {
+    if let Some(displaced) = target_set
+        .iter()
+        .find(|a| a.output_key == input.output_key && a.job != Job::Off)
+        .and_then(|a| a.screen_id.clone())
+    {
         if displaced != id && !p.operates_screen(&w, &displaced) {
             return Err(ApiError::forbidden());
         }
@@ -208,11 +246,18 @@ pub async fn move_screen(
         updated_by: None,
         updated_at: None,
     };
-    match target_set.iter_mut().find(|a| a.output_key == input.output_key) {
+    match target_set
+        .iter_mut()
+        .find(|a| a.output_key == input.output_key)
+    {
         Some(a) => *a = new,
         None => target_set.push(new),
     }
-    let releasing: HashSet<&str> = if old_node.is_some() { HashSet::from([id.as_str()]) } else { HashSet::new() };
+    let releasing: HashSet<&str> = if old_node.is_some() {
+        HashSet::from([id.as_str()])
+    } else {
+        HashSet::new()
+    };
     let ignore_old: Vec<&str> = old_node.iter().map(|(row, _)| row.id.as_str()).collect();
     assignments::validate_move(&s, &target, &target_set, &ignore_old, &releasing).await?;
     if let Some((row, set)) = &old_node {
@@ -220,24 +265,45 @@ pub async fn move_screen(
     }
 
     let target_version = target.assignments_version;
-    let old_version = old_node.as_ref().map(|(row, _)| (row.id.clone(), row.assignments_version));
+    let old_version = old_node
+        .as_ref()
+        .map(|(row, _)| (row.id.clone(), row.assignments_version));
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let fresh: Option<(Option<String>,)> = sqlx::query_as("SELECT node_id FROM screens WHERE id = ?").bind(&id).fetch_optional(&mut *tx).await?;
+    let fresh: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some((fresh,)) = fresh else {
         drop(tx);
         return Err(ApiError::not_found());
     };
     if fresh != old_node_id {
-        { drop(tx); return Err(stale(&s, &target).await) };
+        {
+            drop(tx);
+            return Err(stale(&s, &target).await);
+        };
     }
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?").bind(&target.id).fetch_one(&mut *tx).await?;
+    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&target.id)
+        .fetch_one(&mut *tx)
+        .await?;
     if current.0 != target_version {
-        { drop(tx); return Err(stale(&s, &target).await) };
+        {
+            drop(tx);
+            return Err(stale(&s, &target).await);
+        };
     }
     if let Some((old_id, old_ver)) = &old_version {
-        let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?").bind(old_id).fetch_one(&mut *tx).await?;
+        let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+            .bind(old_id)
+            .fetch_one(&mut *tx)
+            .await?;
         if current.0 != *old_ver {
-            { drop(tx); return Err(stale(&s, &target).await) };
+            {
+                drop(tx);
+                return Err(stale(&s, &target).await);
+            };
         }
     }
     let old_applied = if let Some((row, set)) = &old_node {
@@ -253,9 +319,9 @@ pub async fn move_screen(
     };
     let applied = match assignments::apply_set(&mut tx, &target, &target_set, &by, false).await {
         Err(e) if e.code == "version_conflict" => {
-                drop(tx);
-                return Err(stale(&s, &target).await);
-            }
+            drop(tx);
+            return Err(stale(&s, &target).await);
+        }
         other => other?,
     };
     tx.commit().await?;
@@ -263,7 +329,9 @@ pub async fn move_screen(
         assignments::announce(&s, row, a).await;
     }
     assignments::announce(&s, &target, &applied).await;
-    Ok(Json(super::screens::to_screen(&s, super::screens::fetch_row(&s, &id).await?).await?))
+    Ok(Json(
+        super::screens::to_screen(&s, super::screens::fetch_row(&s, &id).await?).await?,
+    ))
 }
 
 async fn stale(s: &AppState, target: &NodeRow) -> ApiError {

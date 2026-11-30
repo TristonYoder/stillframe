@@ -44,9 +44,15 @@ pub async fn auth_config(State(s): State<AppState>) -> Json<Value> {
 pub async fn me(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
     let memberships: Vec<Membership> = if p.server_admin {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, name FROM teams ORDER BY name").fetch_all(&s.db).await?;
+            sqlx::query_as("SELECT id, name FROM teams ORDER BY name")
+                .fetch_all(&s.db)
+                .await?;
         rows.into_iter()
-            .map(|(team_id, team_name)| Membership { team_id, team_name, role: Role::Admin })
+            .map(|(team_id, team_name)| Membership {
+                team_id,
+                team_name,
+                role: Role::Admin,
+            })
             .collect()
     } else {
         p.memberships.clone()
@@ -64,7 +70,10 @@ pub async fn me(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value
         v["email"] = json!(e);
     }
     let tz: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT timezone FROM users WHERE subject = ?").bind(&p.subject).fetch_optional(&s.db).await?;
+        sqlx::query_as("SELECT timezone FROM users WHERE subject = ?")
+            .bind(&p.subject)
+            .fetch_optional(&s.db)
+            .await?;
     if let Some((Some(z),)) = tz {
         v["timezone"] = json!(z);
     }
@@ -86,13 +95,23 @@ pub struct MePatch {
     timezone: Option<Option<String>>,
 }
 
-pub async fn patch_me(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<MePatch>) -> ApiResult<Json<Value>> {
+pub async fn patch_me(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<MePatch>,
+) -> ApiResult<Json<Value>> {
     if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
     if let Some(tz) = &input.timezone {
-        if tz.as_deref().is_some_and(|z| crate::schedule::parse_tz(z).is_none()) {
-            return Err(ApiError::unprocessable("invalid_timezone", "timezone must be an IANA zone"));
+        if tz
+            .as_deref()
+            .is_some_and(|z| crate::schedule::parse_tz(z).is_none())
+        {
+            return Err(ApiError::unprocessable(
+                "invalid_timezone",
+                "timezone must be an IANA zone",
+            ));
         }
         sqlx::query(
             "INSERT INTO users (subject, display_name, email, last_seen_at, timezone) VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -111,16 +130,26 @@ pub async fn patch_me(State(s): State<AppState>, p: Principal, ApiJson(input): A
 
 /// Liveness and database reachability, for container and gateway health checks. No auth, no detail.
 pub async fn healthz(State(s): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
-    match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&s.db).await {
+    match sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&s.db)
+        .await
+    {
         Ok(_) => (axum::http::StatusCode::OK, Json(json!({ "status": "ok" }))),
-        Err(_) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "status": "unavailable" }))),
+        Err(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unavailable" })),
+        ),
     }
 }
 
 /// Counts every response by method and status for `/v1/metrics`, and sets headers that keep a browser from
 /// treating API output as a page: stored media can carry any content type a client declared, and a blob URL may
 /// carry a `?token=`, so a blob opened in a browser must not run as HTML on this origin.
-pub async fn count_requests(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+pub async fn count_requests(
+    State(s): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
     // Only the standard methods get their own label: the method string is client input, and an unbounded label set
     // would let anyone grow this map without limit.
     let method = match req.method().as_str() {
@@ -129,25 +158,39 @@ pub async fn count_requests(State(s): State<AppState>, req: axum::extract::Reque
     };
     let blob = req.uri().path().starts_with("/v1/blobs/");
     let mut resp = next.run(req).await;
-    *s.requests.lock().entry((method, resp.status().as_u16())).or_insert(0) += 1;
+    *s.requests
+        .lock()
+        .entry((method, resp.status().as_u16()))
+        .or_insert(0) += 1;
     let h = resp.headers_mut();
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
     if blob {
-        h.insert("content-security-policy", "sandbox; default-src 'none'".parse().unwrap());
+        h.insert(
+            "content-security-policy",
+            "sandbox; default-src 'none'".parse().unwrap(),
+        );
         h.insert("content-disposition", "attachment".parse().unwrap());
     }
     resp
 }
 
 /// Prometheus text exposition. Server admins and `monitor` keys only (give a scraper a monitor key). Gauges are read at scrape time.
-pub async fn metrics(State(s): State<AppState>, p: Principal) -> ApiResult<axum::response::Response> {
+pub async fn metrics(
+    State(s): State<AppState>,
+    p: Principal,
+) -> ApiResult<axum::response::Response> {
     use std::fmt::Write;
     p.require_monitor()?;
     let slug = crate::BRAND_SLUG;
     let count = |sql: &'static str| {
         let db = s.db.clone();
-        async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&db).await.unwrap_or(0) }
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&db)
+                .await
+                .unwrap_or(0)
+        }
     };
     let screens = count("SELECT COUNT(*) FROM screens").await;
     let nodes = count("SELECT COUNT(*) FROM nodes").await;
@@ -156,28 +199,61 @@ pub async fn metrics(State(s): State<AppState>, p: Principal) -> ApiResult<axum:
         let db = s.db.clone();
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM device_authorizations WHERE expires_at > ? AND api_key_id IS NULL").bind(crate::util::now()).fetch_one(&db).await.unwrap_or(0)
     };
-    let schema: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&s.db).await.unwrap_or(0);
+    let schema: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&s.db)
+        .await
+        .unwrap_or(0);
     let (node_sockets, user_sockets) = s.hub.counts();
     let online = s.hub.online_nodes().len();
     let mut out = String::new();
     let mut gauge = |name: &str, help: &str, v: i64| {
-        let _ = writeln!(out, "# HELP {slug}_{name} {help}\n# TYPE {slug}_{name} gauge\n{slug}_{name} {v}");
+        let _ = writeln!(
+            out,
+            "# HELP {slug}_{name} {help}\n# TYPE {slug}_{name} gauge\n{slug}_{name} {v}"
+        );
     };
     gauge("screens", "Screens known to the server", screens);
     gauge("nodes", "Paired devices", nodes);
     gauge("nodes_online", "Devices with a live socket", online as i64);
     gauge("node_sockets", "Open device sockets", node_sockets as i64);
-    gauge("user_sockets", "Open user and API key sockets", user_sockets as i64);
+    gauge(
+        "user_sockets",
+        "Open user and API key sockets",
+        user_sockets as i64,
+    );
     gauge("api_keys", "API keys, including expired ones", keys);
-    gauge("device_codes_pending", "Sign-in codes waiting to be claimed", pending);
+    gauge(
+        "device_codes_pending",
+        "Sign-in codes waiting to be claimed",
+        pending,
+    );
     gauge("db_schema_version", "SQLite schema version", schema);
-    gauge("uptime_seconds", "Seconds since start", s.started.elapsed().as_secs() as i64);
+    gauge(
+        "uptime_seconds",
+        "Seconds since start",
+        s.started.elapsed().as_secs() as i64,
+    );
     let _ = writeln!(out, "# HELP {slug}_build_info Version\n# TYPE {slug}_build_info gauge\n{slug}_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "# HELP {slug}_http_responses_total Responses by method and status\n# TYPE {slug}_http_responses_total counter");
-    let mut rows: Vec<_> = s.requests.lock().iter().map(|((m, st), n)| (m.clone(), *st, *n)).collect();
+    let mut rows: Vec<_> = s
+        .requests
+        .lock()
+        .iter()
+        .map(|((m, st), n)| (m.clone(), *st, *n))
+        .collect();
     rows.sort();
     for (m, st, n) in rows {
-        let _ = writeln!(out, "{slug}_http_responses_total{{method=\"{m}\",status=\"{st}\"}} {n}");
+        let _ = writeln!(
+            out,
+            "{slug}_http_responses_total{{method=\"{m}\",status=\"{st}\"}} {n}"
+        );
     }
-    Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], out).into_response())
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response())
 }

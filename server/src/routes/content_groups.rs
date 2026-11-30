@@ -29,12 +29,21 @@ pub struct ContentGroup {
 const COLUMNS: &str = "id, name, color, created_at";
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<ContentGroup> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM content_groups WHERE id = ?"))).bind(id).fetch_optional(&s.db).await?.ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM content_groups WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 fn exists(e: sqlx::Error) -> ApiError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict("content_group_exists", "a content group with that name exists"),
+        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict(
+            "content_group_exists",
+            "a content group with that name exists",
+        ),
         _ => e.into(),
     }
 }
@@ -48,12 +57,19 @@ fn clean_name(name: &str) -> ApiResult<String> {
 }
 
 fn changed(s: &AppState) {
-    s.hub.broadcast_all(&json!({ "type": "content_groups_changed" }));
+    s.hub
+        .broadcast_all(&json!({ "type": "content_groups_changed" }));
 }
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ContentGroup>>> {
     super::assignments::require_user(&p)?;
-    Ok(Json(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM content_groups ORDER BY name COLLATE NOCASE"))).fetch_all(&s.db).await?))
+    Ok(Json(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM content_groups ORDER BY name COLLATE NOCASE"
+        )))
+        .fetch_all(&s.db)
+        .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -62,9 +78,19 @@ pub struct ContentGroupInput {
     color: Option<String>,
 }
 
-pub async fn create(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<ContentGroupInput>) -> ApiResult<(StatusCode, Json<ContentGroup>)> {
+pub async fn create(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<ContentGroupInput>,
+) -> ApiResult<(StatusCode, Json<ContentGroup>)> {
     p.require_admin()?;
-    crate::limits::quota(&s, "SELECT COUNT(*) FROM content_groups", crate::limits::MAX_CONTENT_GROUPS, "content groups").await?;
+    crate::limits::quota(
+        &s,
+        "SELECT COUNT(*) FROM content_groups",
+        crate::limits::MAX_CONTENT_GROUPS,
+        "content groups",
+    )
+    .await?;
     let name = clean_name(&input.name)?;
     let id = new_id();
     sqlx::query("INSERT INTO content_groups (id, name, color, created_at) VALUES (?, ?, ?, ?)")
@@ -86,7 +112,12 @@ pub struct ContentGroupPatch {
     color: Option<Option<String>>,
 }
 
-pub async fn patch(State(s): State<AppState>, p: Principal, Path(id): Path<String>, ApiJson(input): ApiJson<ContentGroupPatch>) -> ApiResult<Json<ContentGroup>> {
+pub async fn patch(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<ContentGroupPatch>,
+) -> ApiResult<Json<ContentGroup>> {
     p.require_admin()?;
     let current = fetch(&s, &id).await?;
     let name = match &input.name {
@@ -94,15 +125,29 @@ pub async fn patch(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
         None => current.name,
     };
     let color = input.color.unwrap_or(current.color);
-    sqlx::query("UPDATE content_groups SET name = ?, color = ? WHERE id = ?").bind(&name).bind(&color).bind(&id).execute(&s.db).await.map_err(exists)?;
+    sqlx::query("UPDATE content_groups SET name = ?, color = ? WHERE id = ?")
+        .bind(&name)
+        .bind(&color)
+        .bind(&id)
+        .execute(&s.db)
+        .await
+        .map_err(exists)?;
     changed(&s);
     Ok(Json(fetch(&s, &id).await?))
 }
 
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     fetch(&s, &id).await?;
-    let screens: Vec<(String,)> = sqlx::query_as("SELECT screen_id FROM screen_content_groups WHERE content_group_id = ?").bind(&id).fetch_all(&s.db).await?;
+    let screens: Vec<(String,)> =
+        sqlx::query_as("SELECT screen_id FROM screen_content_groups WHERE content_group_id = ?")
+            .bind(&id)
+            .fetch_all(&s.db)
+            .await?;
     let mut tx = s.db.begin().await?;
     sqlx::query(
         "UPDATE schedule_entries SET content_group_ids = (SELECT json_group_array(value) FROM json_each(schedule_entries.content_group_ids) WHERE value != ?1) \
@@ -111,7 +156,10 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     .bind(&id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM content_groups WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM content_groups WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     for (screen,) in &screens {
         notices::sync_ungrouped(&s, screen).await?;
@@ -130,12 +178,26 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     Ok(Json(json!({ "clashes": clashes, "warnings": warnings })))
 }
 
-pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn usage(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     fetch(&s, &id).await?;
     let ids = |rows: Vec<(String,)>| rows.into_iter().map(|(x,)| x).collect::<Vec<_>>();
-    let screens = ids(sqlx::query_as("SELECT screen_id FROM screen_content_groups WHERE content_group_id = ? ORDER BY screen_id").bind(&id).fetch_all(&s.db).await?);
-    let teams = ids(sqlx::query_as("SELECT team_id FROM team_content_groups WHERE content_group_id = ? ORDER BY team_id").bind(&id).fetch_all(&s.db).await?);
+    let screens = ids(sqlx::query_as(
+        "SELECT screen_id FROM screen_content_groups WHERE content_group_id = ? ORDER BY screen_id",
+    )
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await?);
+    let teams = ids(sqlx::query_as(
+        "SELECT team_id FROM team_content_groups WHERE content_group_id = ? ORDER BY team_id",
+    )
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await?);
     let playlists =
         ids(sqlx::query_as("SELECT playlist_id FROM playlist_content_groups WHERE content_group_id = ? ORDER BY playlist_id").bind(&id).fetch_all(&s.db).await?);
     let entries = ids(sqlx::query_as(
@@ -144,5 +206,7 @@ pub async fn usage(State(s): State<AppState>, p: Principal, Path(id): Path<Strin
     .bind(&id)
     .fetch_all(&s.db)
     .await?);
-    Ok(Json(json!({ "screen_ids": screens, "team_ids": teams, "playlist_ids": playlists, "entry_ids": entries })))
+    Ok(Json(
+        json!({ "screen_ids": screens, "team_ids": teams, "playlist_ids": playlists, "entry_ids": entries }),
+    ))
 }

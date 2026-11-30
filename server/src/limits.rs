@@ -11,20 +11,23 @@
 
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use crate::{
     auth::{Kind, Principal},
     error::{ApiError, ApiResult},
     state::AppState,
     util::now,
 };
+use axum::http::StatusCode;
 
 // ---- body limits --------------------------------------------------------------------------------------------------
 
 /// The longest string a field may hold, by its JSON key. Names and labels reach every viewer, so they are short.
 fn string_cap(key: Option<&str>) -> usize {
     match key {
-        Some("name" | "title" | "label" | "codec" | "mime" | "source_filename" | "format" | "kind" | "color" | "timezone" | "org_name") => 255,
+        Some(
+            "name" | "title" | "label" | "codec" | "mime" | "source_filename" | "format" | "kind"
+            | "color" | "timezone" | "org_name",
+        ) => 255,
         Some("path" | "endpoint" | "cdn_base_url" | "public_url" | "bucket" | "prefix") => 1024,
         _ => 2048,
     }
@@ -49,7 +52,10 @@ const MAX_DEPTH: usize = 24;
 const MAX_JSON_NODES: usize = 200_000;
 
 fn too_big(code: &'static str, msg: String, field: Option<&str>, max: usize) -> ApiError {
-    ApiError::bad_request(msg).because(code).with("field", field.unwrap_or("")).with("max", max)
+    ApiError::bad_request(msg)
+        .because(code)
+        .with("field", field.unwrap_or(""))
+        .with("max", max)
 }
 
 /// Validates a JSON body while it is read, without building a tree: a hostile body is refused at its first violation
@@ -68,12 +74,20 @@ impl<'a> Check<'a> {
         E::custom("limit")
     }
     fn child(&self, key: Option<String>) -> Check<'a> {
-        Check { key, depth: self.depth + 1, nodes: self.nodes, fail: self.fail }
+        Check {
+            key,
+            depth: self.depth + 1,
+            nodes: self.nodes,
+            fail: self.fail,
+        }
     }
     fn tick<E: serde::de::Error>(&self) -> Result<(), E> {
         self.nodes.set(self.nodes.get() + 1);
         if self.depth > MAX_DEPTH || self.nodes.get() > MAX_JSON_NODES {
-            return Err(self.bad(ApiError::bad_request("the request body is too deeply nested or too large").because("too_complex")));
+            return Err(self.bad(
+                ApiError::bad_request("the request body is too deeply nested or too large")
+                    .because("too_complex"),
+            ));
         }
         Ok(())
     }
@@ -115,7 +129,12 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
         // Bytes bound characters, so only count characters when the byte length could exceed the cap.
         if v.len() > cap && v.chars().count() > cap {
             let k = self.key.as_deref();
-            return Err(self.bad(too_big("field_too_long", format!("{} is longer than {cap} characters", k.unwrap_or("a value")), k, cap)));
+            return Err(self.bad(too_big(
+                "field_too_long",
+                format!("{} is longer than {cap} characters", k.unwrap_or("a value")),
+                k,
+                cap,
+            )));
         }
         Ok(())
     }
@@ -123,11 +142,19 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
         self.tick()?;
         let cap = array_cap(self.key.as_deref());
         let mut n = 0;
-        while seq.next_element_seed(self.child(self.key.clone()))?.is_some() {
+        while seq
+            .next_element_seed(self.child(self.key.clone()))?
+            .is_some()
+        {
             n += 1;
             if n > cap {
                 let k = self.key.as_deref();
-                return Err(self.bad(too_big("too_many_items", format!("{} has more than {cap} entries", k.unwrap_or("a list")), k, cap)));
+                return Err(self.bad(too_big(
+                    "too_many_items",
+                    format!("{} has more than {cap} entries", k.unwrap_or("a list")),
+                    k,
+                    cap,
+                )));
             }
         }
         Ok(())
@@ -137,10 +164,17 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
         let mut seen = std::collections::HashSet::new();
         while let Some(k) = map.next_key::<String>()? {
             if k.len() > 256 {
-                return Err(self.bad(too_big("field_too_long", "a field name is too long".into(), None, 256)));
+                return Err(self.bad(too_big(
+                    "field_too_long",
+                    "a field name is too long".into(),
+                    None,
+                    256,
+                )));
             }
             if !seen.insert(k.clone()) {
-                return Err(self.bad(ApiError::bad_request(format!("{k} appears twice")).because("duplicate_field")));
+                return Err(self.bad(
+                    ApiError::bad_request(format!("{k} appears twice")).because("duplicate_field"),
+                ));
             }
             map.next_value_seed(self.child(Some(k)))?;
         }
@@ -153,7 +187,16 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
 pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
     let (nodes, fail) = (std::cell::Cell::new(0), std::cell::RefCell::new(None));
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let r = serde::de::DeserializeSeed::deserialize(Check { key: None, depth: 0, nodes: &nodes, fail: &fail }, &mut de).and_then(|_| de.end());
+    let r = serde::de::DeserializeSeed::deserialize(
+        Check {
+            key: None,
+            depth: 0,
+            nodes: &nodes,
+            fail: &fail,
+        },
+        &mut de,
+    )
+    .and_then(|_| de.end());
     if let Some(e) = fail.into_inner() {
         return Err(e);
     }
@@ -198,18 +241,27 @@ impl Budgets {
 }
 
 fn limited(wait: u64) -> ApiError {
-    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "slow down").with("retry_after_secs", wait)
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "slow down")
+        .with("retry_after_secs", wait)
 }
 
 /// Writes (anything but GET, HEAD and OPTIONS) per principal: a paired player is the least trusted and gets the
 /// tightest allowance, people and keys a roomier one that still stops a loop from writing thousands of rows a second.
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
-    let (rate, burst) = if p.kind == Kind::Device { (5.0, 20.0) } else { (40.0, 200.0) };
-    s.budgets.admit(&format!("w\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
+    let (rate, burst) = if p.kind == Kind::Device {
+        (5.0, 20.0)
+    } else {
+        (40.0, 200.0)
+    };
+    s.budgets
+        .admit(&format!("w\u{1f}{}", p.subject), rate, burst)
+        .map_err(limited)?;
     // A person's keys share one allowance between them, kept apart from the person's own so a key cannot be used to
     // starve its maker.
     if let Some(o) = &p.owner {
-        s.budgets.admit(&format!("wk\u{1f}{o}"), 40.0, 200.0).map_err(limited)?;
+        s.budgets
+            .admit(&format!("wk\u{1f}{o}"), 40.0, 200.0)
+            .map_err(limited)?;
     }
     Ok(())
 }
@@ -225,10 +277,18 @@ pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
 
 /// Opening sockets, per principal: a connect and disconnect loop costs a broadcast to every viewer each time.
 pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
-    let (rate, burst) = if p.kind == Kind::Device { (0.5, 5.0) } else { (2.0, 10.0) };
-    s.budgets.admit(&format!("c\u{1f}{}", p.subject), rate, burst).map_err(limited)?;
+    let (rate, burst) = if p.kind == Kind::Device {
+        (0.5, 5.0)
+    } else {
+        (2.0, 10.0)
+    };
+    s.budgets
+        .admit(&format!("c\u{1f}{}", p.subject), rate, burst)
+        .map_err(limited)?;
     if let Some(o) = &p.owner {
-        s.budgets.admit(&format!("ck\u{1f}{o}"), 2.0, 10.0).map_err(limited)?;
+        s.budgets
+            .admit(&format!("ck\u{1f}{o}"), 2.0, 10.0)
+            .map_err(limited)?;
     }
     Ok(())
 }
@@ -239,7 +299,9 @@ pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
 /// told to come back, instead of every worker being pinned by whoever asks most.
 /// Heavy reads run on the same threads as everything else, so leave at least one core free.
 pub fn heavy_permits() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 4)
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get().saturating_sub(1))
+        .clamp(1, 4)
 }
 
 /// One principal may hold only this many heavy permits at once, so a requester with a loop cannot take every permit
@@ -251,7 +313,11 @@ pub const HEAVY_PER_PRINCIPAL: usize = 1;
 pub const MAX_USER_SOCKETS: usize = 20;
 
 fn busy() -> ApiError {
-    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy with other large requests, try again shortly")
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "busy",
+        "the server is busy with other large requests, try again shortly",
+    )
 }
 
 /// A principal's slots: its own subject, plus (for an API key) its owner, so all keys of one person share that cap.
@@ -291,11 +357,18 @@ impl Drop for HeavyGuard<'_> {
     }
 }
 
-async fn heavy_with<'a>(semaphore: &'a tokio::sync::Semaphore, slots: &'a HeavySlots, p: &Principal) -> ApiResult<HeavyGuard<'a>> {
+async fn heavy_with<'a>(
+    semaphore: &'a tokio::sync::Semaphore,
+    slots: &'a HeavySlots,
+    p: &Principal,
+) -> ApiResult<HeavyGuard<'a>> {
     let keys = heavy_slots(p);
     {
         let mut map = slots.lock();
-        if keys.iter().any(|k| map.get(k).copied().unwrap_or(0) >= HEAVY_PER_PRINCIPAL) {
+        if keys
+            .iter()
+            .any(|k| map.get(k).copied().unwrap_or(0) >= HEAVY_PER_PRINCIPAL)
+        {
             return Err(busy().because("per_principal_limit"));
         }
         for key in &keys {
@@ -309,7 +382,11 @@ async fn heavy_with<'a>(semaphore: &'a tokio::sync::Semaphore, slots: &'a HeavyS
             return Err(busy());
         }
     };
-    Ok(HeavyGuard { _permit: permit, slots, keys })
+    Ok(HeavyGuard {
+        _permit: permit,
+        slots,
+        keys,
+    })
 }
 
 /// Takes a heavy permit for `p`, refusing a principal that already has one before waiting on the global semaphore.
@@ -320,10 +397,20 @@ pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'
 // ---- caps on how many rows exist ---------------------------------------------------------------------------------
 
 /// Fails with 422 `quota_exceeded` when `count_sql` (a `SELECT COUNT(*)`) already reaches `max`.
-pub async fn quota(s: &AppState, count_sql: &'static str, max: i64, what: &'static str) -> ApiResult<()> {
+pub async fn quota(
+    s: &AppState,
+    count_sql: &'static str,
+    max: i64,
+    what: &'static str,
+) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(count_sql).fetch_one(&s.db).await?;
     if n >= max {
-        return Err(ApiError::unprocessable("quota_exceeded", format!("this server already holds the maximum number of {what}")).with("what", what).with("max", max));
+        return Err(ApiError::unprocessable(
+            "quota_exceeded",
+            format!("this server already holds the maximum number of {what}"),
+        )
+        .with("what", what)
+        .with("max", max));
     }
     Ok(())
 }
@@ -355,7 +442,12 @@ async fn scoped_quota(
 ) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(count_sql).bind(key).fetch_one(&s.db).await?;
     if n >= max {
-        return Err(ApiError::unprocessable("quota_exceeded", format!("{owner} already holds the maximum number of {what}")).with("what", what).with("max", max));
+        return Err(ApiError::unprocessable(
+            "quota_exceeded",
+            format!("{owner} already holds the maximum number of {what}"),
+        )
+        .with("what", what)
+        .with("max", max));
     }
     Ok(())
 }
@@ -377,8 +469,22 @@ pub async fn quota_for_team(
 
 /// Per-person cap on rows the person created or claimed. Applies to server admins too. A key's rows belong to its
 /// owner, so making another key does not give someone else's allowance.
-pub async fn quota_for_person(s: &AppState, p: &Principal, count_sql: &'static str, max: i64, what: &'static str) -> ApiResult<()> {
-    scoped_quota(s, count_sql, p.owner.as_deref().unwrap_or(&p.subject), max, what, "you").await
+pub async fn quota_for_person(
+    s: &AppState,
+    p: &Principal,
+    count_sql: &'static str,
+    max: i64,
+    what: &'static str,
+) -> ApiResult<()> {
+    scoped_quota(
+        s,
+        count_sql,
+        p.owner.as_deref().unwrap_or(&p.subject),
+        max,
+        what,
+        "you",
+    )
+    .await
 }
 
 // ---- retention ---------------------------------------------------------------------------------------------------
@@ -394,7 +500,8 @@ const SWEEP_BATCH: i64 = 2000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
 fn days_ago(d: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::days(d)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    (chrono::Utc::now() - chrono::Duration::days(d))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Runs one bounded delete until fewer than a batch's worth of rows are left, yielding between batches so writers
@@ -478,10 +585,20 @@ mod tests {
 
     #[tokio::test]
     async fn deletion_is_batched_and_stops_on_a_short_batch() {
-        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)").execute(&db).await.unwrap();
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .execute(&db)
+            .await
+            .unwrap();
         for _ in 0..4500 {
-            sqlx::query("INSERT INTO t DEFAULT VALUES").execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO t DEFAULT VALUES")
+                .execute(&db)
+                .await
+                .unwrap();
         }
         let calls = AtomicUsize::new(0);
         let deleted = delete_batches(&db, |limit| {
@@ -490,9 +607,16 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 3, "2000 + 2000 + 500, then stop");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "2000 + 2000 + 500, then stop"
+        );
         assert_eq!(deleted, 4500);
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&db).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t")
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert_eq!(left, 0);
     }
 
@@ -505,11 +629,20 @@ mod tests {
     fn bodies_are_checked_without_a_tree_and_repeated_keys_are_refused() {
         assert!(check_json(br#"{"name":"ok","items":[1,2,3]}"#).is_ok());
         let reason = |b: &[u8]| check_json(b).unwrap_err().reason.map(String::from);
-        assert_eq!(reason(br#"{"role":"viewer","role":"monitor"}"#).as_deref(), Some("duplicate_field"));
-        assert_eq!(reason(format!(r#"{{"name":"{}"}}"#, "x".repeat(300)).as_bytes()).as_deref(), Some("field_too_long"));
+        assert_eq!(
+            reason(br#"{"role":"viewer","role":"monitor"}"#).as_deref(),
+            Some("duplicate_field")
+        );
+        assert_eq!(
+            reason(format!(r#"{{"name":"{}"}}"#, "x".repeat(300)).as_bytes()).as_deref(),
+            Some("field_too_long")
+        );
         let long = format!("[{}]", vec!["0"; 2001].join(","));
         assert_eq!(reason(long.as_bytes()).as_deref(), Some("too_many_items"));
-        assert_eq!(reason("[".repeat(100).as_bytes()).as_deref(), Some("too_complex"));
+        assert_eq!(
+            reason("[".repeat(100).as_bytes()).as_deref(),
+            Some("too_complex")
+        );
         assert_eq!(reason(b"{not json").as_deref(), Some("invalid_body"));
     }
 
@@ -523,12 +656,19 @@ mod tests {
             *at = Instant::now() - IDLE_BUCKET - Duration::from_secs(1);
         }
         let _ = b.admit("again", 1000.0, 1.0);
-        assert!(b.map.lock().len() < 5, "idle buckets are dropped once they would be full again");
+        assert!(
+            b.map.lock().len() < 5,
+            "idle buckets are dropped once they would be full again"
+        );
     }
 
     fn principal(subject: &str, owner: Option<&str>) -> Principal {
         Principal {
-            kind: if owner.is_some() { Kind::ApiKey } else { Kind::User },
+            kind: if owner.is_some() {
+                Kind::ApiKey
+            } else {
+                Kind::User
+            },
             subject: subject.into(),
             display_name: None,
             email: None,
@@ -552,9 +692,14 @@ mod tests {
         assert_eq!(busy.code, "busy");
         assert_eq!(busy.reason, Some("per_principal_limit"));
         // Another principal still gets a permit out of the same global pool.
-        let other = heavy_with(&semaphore, &slots, &principal("bob", None)).await.unwrap();
+        let other = heavy_with(&semaphore, &slots, &principal("bob", None))
+            .await
+            .unwrap();
         drop(held);
-        assert!(!slots.lock().contains_key(&heavy_slots(&alice)[0]), "alice's slot is gone while bob still holds his");
+        assert!(
+            !slots.lock().contains_key(&heavy_slots(&alice)[0]),
+            "alice's slot is gone while bob still holds his"
+        );
         let again = heavy_with(&semaphore, &slots, &alice).await.unwrap();
         drop(other);
         drop(again);
@@ -565,12 +710,21 @@ mod tests {
     async fn api_keys_of_one_owner_share_the_heavy_slot() {
         let semaphore = tokio::sync::Semaphore::new(4);
         let slots = HeavySlots::default();
-        let held = heavy_with(&semaphore, &slots, &principal("apikey:one", Some("alice"))).await.unwrap();
-        let busy = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice"))).await.err().unwrap();
+        let held = heavy_with(&semaphore, &slots, &principal("apikey:one", Some("alice")))
+            .await
+            .unwrap();
+        let busy = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice")))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(busy.reason, Some("per_principal_limit"));
-        let other = heavy_with(&semaphore, &slots, &principal("apikey:three", Some("bob"))).await.unwrap();
+        let other = heavy_with(&semaphore, &slots, &principal("apikey:three", Some("bob")))
+            .await
+            .unwrap();
         drop(held);
-        let again = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice"))).await.unwrap();
+        let again = heavy_with(&semaphore, &slots, &principal("apikey:two", Some("alice")))
+            .await
+            .unwrap();
         drop(other);
         drop(again);
         assert!(slots.lock().is_empty());

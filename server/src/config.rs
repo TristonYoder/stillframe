@@ -78,7 +78,10 @@ impl Config {
             min_free_bytes: 512 * 1024 * 1024,
             listen_mode: 0o666,
             trust_forwarded_for: false,
-            default_timezone: iana_time_zone::get_timezone().ok().filter(|t| t.parse::<chrono_tz::Tz>().is_ok()).unwrap_or_else(|| "UTC".into()),
+            default_timezone: iana_time_zone::get_timezone()
+                .ok()
+                .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
+                .unwrap_or_else(|| "UTC".into()),
         }
     }
 
@@ -112,7 +115,9 @@ impl Config {
                 .or_else(|| file.get(key).cloned())
                 .filter(|s| !s.is_empty())
         };
-        let mut cfg = Self::defaults(PathBuf::from(get("data_dir").unwrap_or_else(|| "./data".into())));
+        let mut cfg = Self::defaults(PathBuf::from(
+            get("data_dir").unwrap_or_else(|| "./data".into()),
+        ));
         if let Some(p) = get("port") {
             cfg.port = p.parse()?;
         }
@@ -127,19 +132,30 @@ impl Config {
             cfg.oidc_groups_claim = c;
         }
         if let Some(g) = get("oidc_admin_groups") {
-            cfg.oidc_admin_groups =
-                g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            cfg.oidc_admin_groups = g
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Some(t) = get("oidc_token_type") {
-            anyhow::ensure!(t == "access_token" || t == "id_token", "invalid oidc_token_type");
+            anyhow::ensure!(
+                t == "access_token" || t == "id_token",
+                "invalid oidc_token_type"
+            );
             cfg.oidc_token_type = t;
         }
         if let Some(b) = get("bonjour") {
             cfg.bonjour = matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
-        cfg.org_name = get("org_name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        cfg.org_name = get("org_name")
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
         if let Some(t) = get("org_timezone") {
-            anyhow::ensure!(t.parse::<chrono_tz::Tz>().is_ok(), "invalid org_timezone {t}");
+            anyhow::ensure!(
+                t.parse::<chrono_tz::Tz>().is_ok(),
+                "invalid org_timezone {t}"
+            );
             cfg.org_timezone = Some(t);
         }
         if get("timezone").is_some() {
@@ -158,7 +174,10 @@ impl Config {
         if let Some(r) = get("library_roots") {
             for root in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let p = PathBuf::from(root);
-                anyhow::ensure!(p.is_absolute(), "library_roots entries must be absolute paths: {root}");
+                anyhow::ensure!(
+                    p.is_absolute(),
+                    "library_roots entries must be absolute paths: {root}"
+                );
                 cfg.library_roots.push(p);
             }
         }
@@ -169,11 +188,15 @@ impl Config {
             cfg.min_free_bytes = v.parse()?;
         }
         if let Some(b) = get("trust_forwarded_for") {
-            cfg.trust_forwarded_for = matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            cfg.trust_forwarded_for =
+                matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
         if let Some(v) = get("listen_mode") {
             cfg.listen_mode = u32::from_str_radix(v.trim_start_matches("0o"), 8)?;
-            anyhow::ensure!(cfg.listen_mode & 0o600 == 0o600, "listen_mode must at least give the owner read and write (e.g. 660)");
+            anyhow::ensure!(
+                cfg.listen_mode & 0o600 == 0o600,
+                "listen_mode must at least give the owner read and write (e.g. 660)"
+            );
         }
         Ok(cfg)
     }

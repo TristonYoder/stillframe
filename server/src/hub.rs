@@ -50,10 +50,14 @@ impl Hub {
     pub fn register_node(&self, node_id: &str) -> (u64, mpsc::Receiver<Out>) {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(QUEUE);
-        let old = self
-            .devices
-            .lock()
-            .insert(node_id.to_string(), Device { conn, tx, subs: HashSet::new() });
+        let old = self.devices.lock().insert(
+            node_id.to_string(),
+            Device {
+                conn,
+                tx,
+                subs: HashSet::new(),
+            },
+        );
         if let Some(old) = old {
             let _ = push(&old.tx, Out::Close);
         }
@@ -109,8 +113,15 @@ impl Hub {
     }
 
     /// Replaces the screens a node watches. Returns the previous set, or `None` when the node is offline.
-    pub fn set_subscriptions(&self, node_id: &str, screens: HashSet<String>) -> Option<HashSet<String>> {
-        self.devices.lock().get_mut(node_id).map(|d| std::mem::replace(&mut d.subs, screens))
+    pub fn set_subscriptions(
+        &self,
+        node_id: &str,
+        screens: HashSet<String>,
+    ) -> Option<HashSet<String>> {
+        self.devices
+            .lock()
+            .get_mut(node_id)
+            .map(|d| std::mem::replace(&mut d.subs, screens))
     }
 
     /// Sends `msg` to every online node watching `screen_id`, except `except` (the node that plays it).
@@ -119,7 +130,11 @@ impl Hub {
         let mut devices = self.devices.lock();
         let stuck: Vec<String> = devices
             .iter()
-            .filter(|(id, d)| d.subs.contains(screen_id) && except != Some(id.as_str()) && !push(&d.tx, Out::Msg(text.clone())))
+            .filter(|(id, d)| {
+                d.subs.contains(screen_id)
+                    && except != Some(id.as_str())
+                    && !push(&d.tx, Out::Msg(text.clone()))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in stuck {
@@ -142,10 +157,19 @@ impl Hub {
 
     /// Registers a user socket unless the person already holds `max` (count and insert under one lock). An API key
     /// counts towards its maker, so a person's own sessions and all their keys share this cap.
-    pub fn try_register_user(&self, principal: Principal, max: usize) -> Option<(u64, mpsc::Receiver<Out>)> {
+    pub fn try_register_user(
+        &self,
+        principal: Principal,
+        max: usize,
+    ) -> Option<(u64, mpsc::Receiver<Out>)> {
         let mut users = self.users.lock();
         let person = principal.person();
-        if users.values().filter(|u| u.principal.person() == person).count() >= max {
+        if users
+            .values()
+            .filter(|u| u.principal.person() == person)
+            .count()
+            >= max
+        {
             return None;
         }
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
@@ -174,7 +198,11 @@ impl Hub {
     /// Open user sockets counted against one cap key: a person's subject includes the sockets of every API key they
     /// made, since a key is counted under its owner.
     pub fn user_sockets(&self, subject: &str) -> usize {
-        self.users.lock().values().filter(|u| u.principal.person() == subject).count()
+        self.users
+            .lock()
+            .values()
+            .filter(|u| u.principal.person() == subject)
+            .count()
     }
 
     fn broadcast_where(&self, msg: &Value, to: impl Fn(&Principal) -> bool) {
@@ -190,7 +218,9 @@ impl Hub {
 
     /// Admins and members of any of `teams` (the teams that reach a screen).
     pub fn broadcast_teams(&self, teams: &[String], msg: &Value) {
-        self.broadcast_where(msg, |p| p.server_admin || p.memberships.iter().any(|m| teams.contains(&m.team_id)));
+        self.broadcast_where(msg, |p| {
+            p.server_admin || p.memberships.iter().any(|m| teams.contains(&m.team_id))
+        });
     }
 
     pub fn broadcast_all(&self, msg: &Value) {

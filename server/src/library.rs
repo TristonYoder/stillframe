@@ -29,19 +29,32 @@ pub struct LibraryRow {
     pub created_at: String,
 }
 
-pub const LIBRARY_COLUMNS: &str = "id, name, kind, path, s3, s3_secret, quota_bytes, position, created_at";
+pub const LIBRARY_COLUMNS: &str =
+    "id, name, kind, path, s3, s3_secret, quota_bytes, position, created_at";
 
 impl LibraryRow {
     pub fn s3_settings(&self) -> Option<S3Settings> {
-        self.s3.as_deref().and_then(|t| serde_json::from_str(t).ok())
+        self.s3
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok())
     }
 
     pub fn backend(&self) -> ApiResult<Backend> {
         Ok(match self.kind.as_str() {
-            "local" => Backend::Local(self.path.clone().ok_or_else(|| ApiError::internal("local library without path"))?.into()),
+            "local" => Backend::Local(
+                self.path
+                    .clone()
+                    .ok_or_else(|| ApiError::internal("local library without path"))?
+                    .into(),
+            ),
             "s3" => {
-                let cfg = self.s3_settings().ok_or_else(|| ApiError::internal("s3 library without settings"))?;
-                Backend::S3(Box::new(S3::new(&cfg, self.s3_secret.as_deref().unwrap_or_default())?))
+                let cfg = self
+                    .s3_settings()
+                    .ok_or_else(|| ApiError::internal("s3 library without settings"))?;
+                Backend::S3(Box::new(S3::new(
+                    &cfg,
+                    self.s3_secret.as_deref().unwrap_or_default(),
+                )?))
             }
             _ => Backend::Managed,
         })
@@ -49,18 +62,21 @@ impl LibraryRow {
 }
 
 pub async fn library(s: &AppState, id: &str) -> ApiResult<LibraryRow> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {LIBRARY_COLUMNS} FROM libraries WHERE id = ?")))
-        .bind(id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {LIBRARY_COLUMNS} FROM libraries WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 pub async fn used_bytes(s: &AppState, library_id: &str) -> ApiResult<i64> {
-    let (n,): (Option<i64>,) = sqlx::query_as("SELECT SUM(size) FROM media WHERE library_id = ? AND missing_at IS NULL")
-        .bind(library_id)
-        .fetch_one(&s.db)
-        .await?;
+    let (n,): (Option<i64>,) =
+        sqlx::query_as("SELECT SUM(size) FROM media WHERE library_id = ? AND missing_at IS NULL")
+            .bind(library_id)
+            .fetch_one(&s.db)
+            .await?;
     Ok(n.unwrap_or(0))
 }
 
@@ -78,7 +94,12 @@ pub async fn free_bytes(s: &AppState, lib: &LibraryRow) -> ApiResult<Option<i64>
 }
 
 pub fn insufficient(free: i64) -> ApiError {
-    let mut e = ApiError::new(axum::http::StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", "not enough space in the library").with("free_bytes", free);
+    let mut e = ApiError::new(
+        axum::http::StatusCode::INSUFFICIENT_STORAGE,
+        "insufficient_storage",
+        "not enough space in the library",
+    )
+    .with("free_bytes", free);
     e.extra = Some(json!({ "free_bytes": free }));
     e
 }
@@ -94,7 +115,10 @@ pub async fn ensure_space(s: &AppState, lib: &LibraryRow, size: i64) -> ApiResul
 pub fn check_name(name: &str) -> ApiResult<String> {
     let n = name.trim();
     if n.is_empty() || n.len() > 255 || n.starts_with('.') || n.contains(['/', '\\', '\0']) {
-        return Err(ApiError::bad_request("names can't be empty, start with a dot, or contain / or \\").because("name_invalid"));
+        return Err(ApiError::bad_request(
+            "names can't be empty, start with a dot, or contain / or \\",
+        )
+        .because("name_invalid"));
     }
     Ok(n.to_string())
 }
@@ -136,9 +160,14 @@ impl Tree {
     pub async fn load(s: &AppState) -> ApiResult<Tree> {
         let mut t = Tree::default();
         let rows: Vec<FolderRow> =
-            sqlx::query_as("SELECT id, library_id, parent_id, name, created_at FROM media_folders").fetch_all(&s.db).await?;
+            sqlx::query_as("SELECT id, library_id, parent_id, name, created_at FROM media_folders")
+                .fetch_all(&s.db)
+                .await?;
         t.folders = rows.into_iter().map(|f| (f.id.clone(), f)).collect();
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT library_id, team_id FROM library_teams").fetch_all(&s.db).await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT library_id, team_id FROM library_teams")
+                .fetch_all(&s.db)
+                .await?;
         for (lib, team) in rows {
             t.library_teams.entry(lib).or_default().insert(team);
         }
@@ -154,7 +183,9 @@ impl Tree {
         let mut out = vec![];
         let mut cur = self.folders.get(id).and_then(|f| f.parent_id.as_deref());
         while let Some(pid) = cur {
-            let Some(f) = self.folders.get(pid) else { break };
+            let Some(f) = self.folders.get(pid) else {
+                break;
+            };
             if out.len() > 256 {
                 break;
             }
@@ -165,7 +196,9 @@ impl Tree {
     }
 
     pub fn path(&self, id: &str) -> String {
-        let Some(f) = self.folders.get(id) else { return String::new() };
+        let Some(f) = self.folders.get(id) else {
+            return String::new();
+        };
         let mut parts: Vec<&str> = self.ancestors(id).iter().map(|a| a.name.as_str()).collect();
         parts.reverse();
         parts.push(&f.name);
@@ -178,7 +211,12 @@ impl Tree {
         let mut i = 0;
         while i < out.len() {
             let cur = out[i].clone();
-            out.extend(self.folders.values().filter(|f| f.parent_id.as_deref() == Some(&cur)).map(|f| f.id.clone()));
+            out.extend(
+                self.folders
+                    .values()
+                    .filter(|f| f.parent_id.as_deref() == Some(&cur))
+                    .map(|f| f.id.clone()),
+            );
             i += 1;
         }
         out
@@ -188,15 +226,16 @@ impl Tree {
     pub fn teams_of_library(&self, library: &str) -> HashSet<String> {
         self.library_teams.get(library).cloned().unwrap_or_default()
     }
-
 }
 
 pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?")))
-        .bind(id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 /// Media ids used by playlists of the given teams.
@@ -212,7 +251,13 @@ pub async fn used_by_teams(s: &AppState, teams: &[String]) -> ApiResult<HashSet<
 }
 
 /// What `p` may do with `m`, or None if it's not visible to them.
-pub async fn media_access(s: &AppState, p: &Principal, w: &World, tree: &Tree, m: &Media) -> ApiResult<Option<&'static str>> {
+pub async fn media_access(
+    s: &AppState,
+    p: &Principal,
+    w: &World,
+    tree: &Tree,
+    m: &Media,
+) -> ApiResult<Option<&'static str>> {
     if let Some(f) = &m.folder_id {
         match crate::access::folder_access(p, w, tree, f) {
             Access::Edit => return Ok(Some("edit")),
@@ -221,10 +266,17 @@ pub async fn media_access(s: &AppState, p: &Principal, w: &World, tree: &Tree, m
         }
     }
     if p.server_admin {
-        return Ok(Some(if m.missing_at.is_some() { "playlist" } else { "edit" }));
+        return Ok(Some(if m.missing_at.is_some() {
+            "playlist"
+        } else {
+            "edit"
+        }));
     }
     let teams: Vec<String> = p.memberships.iter().map(|m| m.team_id.clone()).collect();
-    Ok(used_by_teams(s, &teams).await?.contains(&m.id).then_some("playlist"))
+    Ok(used_by_teams(s, &teams)
+        .await?
+        .contains(&m.id)
+        .then_some("playlist"))
 }
 
 /// Deletes a managed blob once nothing refers to its sha any more.
@@ -256,28 +308,51 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
     .fetch_all(&s.db)
     .await?;
     if users.is_empty() {
-        sqlx::query("DELETE FROM media WHERE id = ?").bind(&m.id).execute(&s.db).await?;
+        sqlx::query("DELETE FROM media WHERE id = ?")
+            .bind(&m.id)
+            .execute(&s.db)
+            .await?;
         if let Some(t) = &m.thumbnail_sha256 {
             gc_blob(s, t).await?;
         }
     } else if m.missing_at.is_none() {
-        sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?").bind(now()).bind(&m.id).execute(&s.db).await?;
+        sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?")
+            .bind(now())
+            .bind(&m.id)
+            .execute(&s.db)
+            .await?;
         let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
-        let mut subs: Vec<&str> = users.iter().filter_map(|u| u.2.as_deref()).filter(|u| *u != p.subject).collect();
+        let mut subs: Vec<&str> = users
+            .iter()
+            .filter_map(|u| u.2.as_deref())
+            .filter(|u| *u != p.subject)
+            .collect();
         subs.sort();
         subs.dedup();
         for sub in subs {
-            notices::create_media(s, sub, &m.id, json!({
-                "media_id": m.id, "name": m.name, "path": m.path, "playlist_ids": playlist_ids,
-                "deleted_by": p.display_name.clone().unwrap_or_else(|| p.subject.clone()),
-            }))
+            notices::create_media(
+                s,
+                sub,
+                &m.id,
+                json!({
+                    "media_id": m.id, "name": m.name, "path": m.path, "playlist_ids": playlist_ids,
+                    "deleted_by": p.display_name.clone().unwrap_or_else(|| p.subject.clone()),
+                }),
+            )
             .await?;
         }
         for (pl, team, _) in &users {
-            let (version,): (i64,) =
-                sqlx::query_as("UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version").bind(pl).fetch_one(&s.db).await?;
+            let (version,): (i64,) = sqlx::query_as(
+                "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
+            )
+            .bind(pl)
+            .fetch_one(&s.db)
+            .await?;
             s.notify_screens_for_playlist(pl, version).await;
-            s.hub.broadcast_team(team, &json!({ "type": "schedule_changed", "team_id": team }));
+            s.hub.broadcast_team(
+                team,
+                &json!({ "type": "schedule_changed", "team_id": team }),
+            );
         }
     }
     if m.library_id == "managed" && m.missing_at.is_none() {
@@ -295,12 +370,23 @@ pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()>
     .fetch_all(&s.db)
     .await?;
     for (pl,) in &users {
-        let (version,): (i64,) =
-            sqlx::query_as("UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version").bind(pl).fetch_one(&s.db).await?;
+        let (version,): (i64,) = sqlx::query_as(
+            "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
+        )
+        .bind(pl)
+        .fetch_one(&s.db)
+        .await?;
         s.notify_screens_for_playlist(pl, version).await;
-        let teams: Vec<(String,)> = sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ?").bind(pl).fetch_all(&s.db).await?;
+        let teams: Vec<(String,)> =
+            sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ?")
+                .bind(pl)
+                .fetch_all(&s.db)
+                .await?;
         for (team,) in &teams {
-            s.hub.broadcast_team(team, &json!({ "type": "schedule_changed", "team_id": team }));
+            s.hub.broadcast_team(
+                team,
+                &json!({ "type": "schedule_changed", "team_id": team }),
+            );
         }
     }
     Ok(())
@@ -336,7 +422,11 @@ pub fn changed(s: &AppState, folder_id: Option<&str>) {
 }
 
 /// Playlists using any of `media_ids`, for the delete confirmation.
-pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResult<serde_json::Value> {
+pub async fn usage(
+    s: &AppState,
+    p: &Principal,
+    media_ids: &[String],
+) -> ApiResult<serde_json::Value> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT pl.id, pl.name, pl.home_team_id, t.name, pm.media_id FROM playlist_media pm
          JOIN playlists pl ON pl.id = pm.playlist_id JOIN teams t ON t.id = pl.home_team_id
@@ -349,14 +439,22 @@ pub async fn usage(s: &AppState, p: &Principal, media_ids: &[String]) -> ApiResu
     let mut by_playlist: HashMap<String, (String, String, String, i64)> = HashMap::new();
     let mut items_json: HashMap<String, String> = HashMap::new();
     for (id, name, team, team_name, _) in &rows {
-        by_playlist.entry(id.clone()).or_insert((name.clone(), team.clone(), team_name.clone(), 0));
+        by_playlist
+            .entry(id.clone())
+            .or_insert((name.clone(), team.clone(), team_name.clone(), 0));
         if !items_json.contains_key(id) {
             let (items, beds): (String, String) =
-                sqlx::query_as("SELECT items, beds FROM playlists WHERE id = ?").bind(id).fetch_one(&s.db).await?;
+                sqlx::query_as("SELECT items, beds FROM playlists WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&s.db)
+                    .await?;
             items_json.insert(id.clone(), format!("{items}\n{beds}"));
         }
     }
-    let members: HashMap<String, bool> = by_playlist.iter().map(|(id, (_, team, _, _))| (id.clone(), p.can_view(team))).collect();
+    let members: HashMap<String, bool> = by_playlist
+        .iter()
+        .map(|(id, (_, team, _, _))| (id.clone(), p.can_view(team)))
+        .collect();
     let count = media_ids.len();
     // Counting tokens in every playlist body is CPU-bound; the rows are owned, so run it on a blocking thread.
     Ok(tokio::task::spawn_blocking(move || {

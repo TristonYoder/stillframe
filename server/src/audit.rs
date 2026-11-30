@@ -9,13 +9,28 @@ use crate::{
 };
 
 /// Records an event. A failure to write is logged, never propagated: auditing must not break the action.
-pub async fn record(s: &AppState, actor: Option<&Principal>, action: &str, target: Option<&str>, detail: Value) {
-    let (sub, name) = actor.map(|p| (Some(p.subject.as_str()), p.display_name.as_deref())).unwrap_or((None, None));
+pub async fn record(
+    s: &AppState,
+    actor: Option<&Principal>,
+    action: &str,
+    target: Option<&str>,
+    detail: Value,
+) {
+    let (sub, name) = actor
+        .map(|p| (Some(p.subject.as_str()), p.display_name.as_deref()))
+        .unwrap_or((None, None));
     record_as(s, sub, name, action, target, detail).await
 }
 
 /// Like `record`, for an actor known only by subject (a key minted later on someone's behalf).
-pub async fn record_as(s: &AppState, sub: Option<&str>, name: Option<&str>, action: &str, target: Option<&str>, detail: Value) {
+pub async fn record_as(
+    s: &AppState,
+    sub: Option<&str>,
+    name: Option<&str>,
+    action: &str,
+    target: Option<&str>,
+    detail: Value,
+) {
     tracing::info!(target: "audit", action, actor = sub, target, %detail, "audit");
     // Keep the log bounded without a timer: every thousand writes, drop rows older than the retention.
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -42,7 +57,8 @@ pub const RETENTION_DAYS: i64 = 400;
 pub const MAX_ROWS: i64 = 200_000;
 
 pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     crate::limits::delete_batches(&s.db, |limit| {
         sqlx::query("DELETE FROM audit_log WHERE rowid IN (SELECT rowid FROM audit_log WHERE at < ? LIMIT ?)")
             .bind(cutoff.clone())
@@ -66,7 +82,13 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
 
 /// Records an event unless one with the same action and target exists (one atomic statement, so concurrent callers
 /// cannot each add one).
-pub async fn record_once(s: &AppState, actor: &Principal, action: &str, target: &str, detail: Value) {
+pub async fn record_once(
+    s: &AppState,
+    actor: &Principal,
+    action: &str,
+    target: &str,
+    detail: Value,
+) {
     let res = sqlx::query(
         "INSERT INTO audit_log (id, at, actor, actor_name, action, target, detail) \
          SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE action = ? AND target = ?)",

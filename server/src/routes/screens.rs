@@ -14,8 +14,8 @@ use crate::{
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{
-        CommandName, Screen, ScreenCommand, ScreenOverride, ScreenOverrideInput, ScreenPatch, ScreenPlacement, ScreenRow, ScreenState,
-        ScreenStatus, SCREEN_COLUMNS,
+        CommandName, Screen, ScreenCommand, ScreenOverride, ScreenOverrideInput, ScreenPatch,
+        ScreenPlacement, ScreenRow, ScreenState, ScreenStatus, SCREEN_COLUMNS,
     },
     notices::{self, Actor},
     reach::{self, World},
@@ -37,7 +37,11 @@ pub struct Warning {
 fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<String>>) -> Screen {
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     let status = if online {
-        s.statuses.lock().get(&row.id).cloned().unwrap_or_else(|| ScreenStatus::simple(ScreenState::Idle))
+        s.statuses
+            .lock()
+            .get(&row.id)
+            .cloned()
+            .unwrap_or_else(|| ScreenStatus::simple(ScreenState::Idle))
     } else {
         ScreenStatus::simple(ScreenState::Offline)
     };
@@ -50,10 +54,18 @@ fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<S
         team_id: row.override_team_id.clone(),
     });
     let placement = match (row.placement_plan_id, row.placement_x, row.placement_y) {
-        (Some(floor_plan_id), Some(x), Some(y)) => Some(ScreenPlacement { floor_plan_id, x, y }),
+        (Some(floor_plan_id), Some(x), Some(y)) => Some(ScreenPlacement {
+            floor_plan_id,
+            x,
+            y,
+        }),
         _ => None,
     };
-    let mut content_group_ids: Vec<String> = w.screen_content_groups.get(&row.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
+    let mut content_group_ids: Vec<String> = w
+        .screen_content_groups
+        .get(&row.id)
+        .map(|t| t.iter().cloned().collect())
+        .unwrap_or_default();
     content_group_ids.sort();
     Screen {
         team_ids: w.screen_teams(&row.id),
@@ -93,11 +105,13 @@ pub async fn to_screen(s: &AppState, row: ScreenRow) -> ApiResult<Screen> {
 }
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE id = ?")))
-        .bind(id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 #[derive(Deserialize)]
@@ -105,7 +119,11 @@ pub struct ListQuery {
     team_id: Option<String>,
 }
 
-pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery<ListQuery>) -> ApiResult<Json<Vec<Screen>>> {
+pub async fn list(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> ApiResult<Json<Vec<Screen>>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     if let Some(t) = &q.team_id {
@@ -120,7 +138,11 @@ pub async fn list(State(s): State<AppState>, p: Principal, ApiQuery(q): ApiQuery
     Ok(Json(views(&s, &w, rows).await?))
 }
 
-pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Screen>> {
+pub async fn get(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Screen>> {
     let w = World::load(&s).await?;
     let row = fetch_row(&s, &id).await?;
     if !p.sees_screen(&w, &id) {
@@ -131,15 +153,30 @@ pub async fn get(State(s): State<AppState>, p: Principal, Path(id): Path<String>
 
 /// A playlist someone may show on a screen: one of their team's (any team for admins and devices)
 /// that is available there. Returns its version.
-async fn check_playlist(s: &AppState, w: &World, p: &Principal, screen: &str, playlist: Option<&str>) -> ApiResult<i64> {
+async fn check_playlist(
+    s: &AppState,
+    w: &World,
+    p: &Principal,
+    screen: &str,
+    playlist: Option<&str>,
+) -> ApiResult<i64> {
     let Some(pid) = playlist else { return Ok(0) };
-    let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?").bind(pid).fetch_optional(&s.db).await?;
-    let (version,) = found.ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
+    let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?")
+        .bind(pid)
+        .fetch_optional(&s.db)
+        .await?;
+    let (version,) =
+        found.ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
     if !(p.is_device() || access::can_edit_playlist(p, w, pid)) {
         return Err(access::playlist_not_team(w, pid));
     }
     if !access::playlist_available(w, pid, screen) {
-        return Err(access::playlist_unavailable(w, pid, screen, "not_on_screen"));
+        return Err(access::playlist_unavailable(
+            w,
+            pid,
+            screen,
+            "not_on_screen",
+        ));
     }
     Ok(version)
 }
@@ -155,13 +192,18 @@ pub async fn patch(
     p.require_operate(&w, &id)?;
     let actor = Actor::of(&p, &w, &id);
     let name = match &patch.name {
-        Some(n) if n.trim().is_empty() => return Err(ApiError::bad_request("name must not be empty").because("name_empty")),
+        Some(n) if n.trim().is_empty() => {
+            return Err(ApiError::bad_request("name must not be empty").because("name_empty"))
+        }
         Some(n) => Some(n.trim().to_string()),
         None => None,
     };
     let timezone = match &patch.timezone {
         Some(Some(t)) if schedule::parse_tz(t.trim()).is_none() => {
-            return Err(ApiError::unprocessable("invalid_timezone", "timezone must be an IANA zone name"))
+            return Err(ApiError::unprocessable(
+                "invalid_timezone",
+                "timezone must be an IANA zone name",
+            ))
         }
         Some(t) => Some(t.as_ref().map(|t| t.trim().to_string())),
         None => None,
@@ -172,16 +214,29 @@ pub async fn patch(
     }
     if let Some(Some(pl)) = &patch.placement {
         if !(0.0..=1.0).contains(&pl.x) || !(0.0..=1.0).contains(&pl.y) {
-            return Err(ApiError::bad_request("placement x and y must be between 0 and 1").because("placement_invalid"));
+            return Err(
+                ApiError::bad_request("placement x and y must be between 0 and 1")
+                    .because("placement_invalid"),
+            );
         }
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM floor_plans WHERE id = ?").bind(&pl.floor_plan_id).fetch_optional(&s.db).await?;
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM floor_plans WHERE id = ?")
+            .bind(&pl.floor_plan_id)
+            .fetch_optional(&s.db)
+            .await?;
         if found.is_none() {
-            return Err(ApiError::unprocessable("invalid_floor_plan", "floor plan does not exist"));
+            return Err(ApiError::unprocessable(
+                "invalid_floor_plan",
+                "floor plan does not exist",
+            ));
         }
     }
 
     if let Some(n) = &name {
-        sqlx::query("UPDATE screens SET name = ? WHERE id = ?").bind(n).bind(&id).execute(&s.db).await?;
+        sqlx::query("UPDATE screens SET name = ? WHERE id = ?")
+            .bind(n)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
         notices::log(&s, &id, "renamed", &actor, json!({ "name": n })).await;
     }
     if let Some(placement) = &patch.placement {
@@ -196,11 +251,26 @@ pub async fn patch(
         notices::log(&s, &id, "placed", &actor, json!({ "placement": pl })).await;
     }
     if let Some(fallback) = &patch.fallback_playlist_id {
-        sqlx::query("UPDATE screens SET fallback_playlist_id = ? WHERE id = ?").bind(fallback).bind(&id).execute(&s.db).await?;
-        notices::log(&s, &id, "fallback", &actor, json!({ "playlist_id": fallback })).await;
+        sqlx::query("UPDATE screens SET fallback_playlist_id = ? WHERE id = ?")
+            .bind(fallback)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
+        notices::log(
+            &s,
+            &id,
+            "fallback",
+            &actor,
+            json!({ "playlist_id": fallback }),
+        )
+        .await;
     }
     if let Some(tz) = &timezone {
-        sqlx::query("UPDATE screens SET timezone = ? WHERE id = ?").bind(tz).bind(&id).execute(&s.db).await?;
+        sqlx::query("UPDATE screens SET timezone = ? WHERE id = ?")
+            .bind(tz)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
         notices::log(&s, &id, "timezone", &actor, json!({ "timezone": tz })).await;
         schedule::refresh_clashes(&s, Some(&p)).await?;
     }
@@ -220,18 +290,32 @@ pub struct ContentGroupIds {
 /// Warnings for a screen whose fallback or override is no longer available.
 pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
     let mut out = vec![];
-    if let Some(pl) = row.fallback_playlist_id.as_deref().filter(|p| !access::playlist_available(w, p, &row.id)) {
+    if let Some(pl) = row
+        .fallback_playlist_id
+        .as_deref()
+        .filter(|p| !access::playlist_available(w, p, &row.id))
+    {
         out.push(Warning {
             code: "fallback_unavailable",
-            message: format!("{}: the fallback playlist is no longer available; the home menu shows instead", row.name),
+            message: format!(
+                "{}: the fallback playlist is no longer available; the home menu shows instead",
+                row.name
+            ),
             screen_id: Some(row.id.clone()),
             playlist_id: Some(pl.to_string()),
         });
     }
-    if let Some(pl) = row.override_playlist_id.as_deref().filter(|p| row.override_set && !access::playlist_available(w, p, &row.id)) {
+    if let Some(pl) = row
+        .override_playlist_id
+        .as_deref()
+        .filter(|p| row.override_set && !access::playlist_available(w, p, &row.id))
+    {
         out.push(Warning {
             code: "override_unavailable",
-            message: format!("{}: the override playlist is no longer available and is skipped", row.name),
+            message: format!(
+                "{}: the override playlist is no longer available and is skipped",
+                row.name
+            ),
             screen_id: Some(row.id.clone()),
             playlist_id: Some(pl.to_string()),
         });
@@ -250,20 +334,43 @@ pub async fn put_content_groups(
     let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
     let before = reach::screen_team_ids(&s, &id).await?;
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM screen_content_groups WHERE screen_id = ?").bind(&id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM screen_content_groups WHERE screen_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     for t in &content_groups {
-        sqlx::query("INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)",
+        )
+        .bind(&id)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     let w = World::load(&s).await?;
     let warnings = availability_warnings(&w, &row);
     let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
     notices::sync_ungrouped(&s, &id).await?;
-    notices::log(&s, &id, "content_groups", &Actor::of(&p, &w, &id), json!({ "content_group_ids": content_groups })).await;
-    s.hub.broadcast_teams(&before, &json!({ "type": "screen_updated", "screen_id": id }));
+    notices::log(
+        &s,
+        &id,
+        "content_groups",
+        &Actor::of(&p, &w, &id),
+        json!({ "content_group_ids": content_groups }),
+    )
+    .await;
+    s.hub.broadcast_teams(
+        &before,
+        &json!({ "type": "screen_updated", "screen_id": id }),
+    );
     changed(&s, &row, 0).await;
-    let screen = views(&s, &w, vec![fetch_row(&s, &id).await?]).await?.remove(0);
-    Ok(Json(json!({ "screen": screen, "clashes": clashes, "warnings": warnings })))
+    let screen = views(&s, &w, vec![fetch_row(&s, &id).await?])
+        .await?
+        .remove(0);
+    Ok(Json(
+        json!({ "screen": screen, "clashes": clashes, "warnings": warnings }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -283,7 +390,12 @@ struct EventRow {
     created_at: String,
 }
 
-pub async fn events(State(s): State<AppState>, p: Principal, Path(id): Path<String>, ApiQuery(q): ApiQuery<EventsQuery>) -> ApiResult<Json<Vec<Value>>> {
+pub async fn events(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<EventsQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
     let w = World::load(&s).await?;
     fetch_row(&s, &id).await?;
     if !p.sees_screen(&w, &id) {
@@ -324,13 +436,20 @@ pub async fn set_override_row(
 ) -> ApiResult<()> {
     let version = check_playlist(s, w, p, &row.id, playlist).await?;
     if until.is_some_and(|u| u <= chrono::Utc::now()) {
-        return Err(ApiError::unprocessable("invalid_override", "until must be in the future"));
+        return Err(ApiError::unprocessable(
+            "invalid_override",
+            "until must be in the future",
+        ));
     }
     let actor = Actor::of(p, w, &row.id);
     let team = match playlist {
         Some(pl) => {
             let teams = w.playlist_team_ids(pl);
-            teams.iter().find(|t| p.edits_team(t)).or(teams.first()).cloned()
+            teams
+                .iter()
+                .find(|t| p.edits_team(t))
+                .or(teams.first())
+                .cloned()
         }
         None => actor.team_id.clone(),
     };
@@ -348,14 +467,38 @@ pub async fn set_override_row(
     .bind(&row.id)
     .execute(&s.db)
     .await?;
-    notices::log(s, &row.id, "override", &actor, json!({ "playlist_id": playlist, "until": until })).await;
+    notices::log(
+        s,
+        &row.id,
+        "override",
+        &actor,
+        json!({ "playlist_id": playlist, "until": until }),
+    )
+    .await;
     changed(s, row, version).await;
     Ok(())
 }
 
-pub async fn clear_override_row(s: &AppState, w: &World, p: &Principal, row: &ScreenRow) -> ApiResult<()> {
-    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"))).bind(&row.id).execute(&s.db).await?;
-    notices::log(s, &row.id, "override_cleared", &Actor::of(p, w, &row.id), json!({})).await;
+pub async fn clear_override_row(
+    s: &AppState,
+    w: &World,
+    p: &Principal,
+    row: &ScreenRow,
+) -> ApiResult<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"
+    )))
+    .bind(&row.id)
+    .execute(&s.db)
+    .await?;
+    notices::log(
+        s,
+        &row.id,
+        "override_cleared",
+        &Actor::of(p, w, &row.id),
+        json!({}),
+    )
+    .await;
     changed(s, row, 0).await;
     Ok(())
 }
@@ -377,14 +520,20 @@ pub async fn set_override(
     p.require_operate(&w, &id)?;
     let until = match (input.until, input.until_next_change) {
         (Some(u), _) => Some(u),
-        (None, true) => schedule::next_change(&schedule::base_timeline(&s, &row, chrono::Utc::now()).await?),
+        (None, true) => {
+            schedule::next_change(&schedule::base_timeline(&s, &row, chrono::Utc::now()).await?)
+        }
         (None, false) => None,
     };
     set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until).await?;
     Ok(Json(to_screen(&s, fetch_row(&s, &id).await?).await?))
 }
 
-pub async fn clear_override(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<Json<Screen>> {
+pub async fn clear_override(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Screen>> {
     let w = World::load(&s).await?;
     let row = fetch_row(&s, &id).await?;
     p.require_operate(&w, &id)?;
@@ -410,7 +559,11 @@ pub struct BulkOverride {
     all: bool,
 }
 
-pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<BulkOverride>) -> ApiResult<Json<Value>> {
+pub async fn bulk_override(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<BulkOverride>,
+) -> ApiResult<Json<Value>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let mut targets: Vec<String> = vec![];
@@ -429,7 +582,9 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
     let mut by_content_group: Vec<&String> = w
         .screen_content_groups
         .iter()
-        .filter(|(id, t)| (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id))
+        .filter(|(id, t)| {
+            (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id)
+        })
         .map(|(id, _)| id)
         .collect();
     by_content_group.sort();
@@ -439,7 +594,10 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
         }
     }
     if targets.is_empty() {
-        return Err(ApiError::unprocessable("no_screens", "no screens you operate match"));
+        return Err(ApiError::unprocessable(
+            "no_screens",
+            "no screens you operate match",
+        ));
     }
     crate::limits::charge_rows(&s, &p, targets.len())?;
     if let (false, Some(pl)) = (input.clear, &input.playlist_id) {
@@ -453,7 +611,11 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
         let row = fetch_row(&s, &id).await?;
         if input.clear {
             clear_override_row(&s, &w, &p, &row).await?;
-        } else if input.playlist_id.as_deref().is_some_and(|pl| !access::playlist_available(&w, pl, &id)) {
+        } else if input
+            .playlist_id
+            .as_deref()
+            .is_some_and(|pl| !access::playlist_available(&w, pl, &id))
+        {
             warnings.push(Warning {
                 code: "override_unavailable",
                 message: format!("{}: the playlist is not available on this screen", row.name),
@@ -464,7 +626,9 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
         } else {
             let until = match (input.until, input.until_next_change) {
                 (Some(u), _) => Some(u),
-                (None, true) => schedule::next_change(&schedule::base_timeline(&s, &row, chrono::Utc::now()).await?),
+                (None, true) => schedule::next_change(
+                    &schedule::base_timeline(&s, &row, chrono::Utc::now()).await?,
+                ),
                 (None, false) => None,
             };
             set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until).await?;
@@ -476,7 +640,11 @@ pub async fn bulk_override(State(s): State<AppState>, p: Principal, ApiJson(inpu
 }
 
 pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
-    s.broadcast_screen(screen_id, &json!({ "type": "screen_updated", "screen_id": screen_id })).await;
+    s.broadcast_screen(
+        screen_id,
+        &json!({ "type": "screen_updated", "screen_id": screen_id }),
+    )
+    .await;
 }
 
 /// The outcome of deleting screens, shared by `deleteScreen` and `deleteNode`.
@@ -488,18 +656,30 @@ pub struct DeletedScreens {
 
 /// Deletes `rows` with exactly the rules of `DELETE /v1/screens/{id}`, for one screen or several at once.
 /// `remove_node` additionally unpaired that node, even if none of the screens belongs to it.
-pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remove_node: Option<&str>) -> ApiResult<DeletedScreens> {
+pub async fn delete_rows(
+    s: &AppState,
+    p: &Principal,
+    rows: Vec<ScreenRow>,
+    remove_node: Option<&str>,
+) -> ApiResult<DeletedScreens> {
     // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
     let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
     for row in &rows {
-        deleted.push((row.id.clone(), row.node_id.clone(), reach::screen_team_ids(s, &row.id).await?));
+        deleted.push((
+            row.id.clone(),
+            row.node_id.clone(),
+            reach::screen_team_ids(s, &row.id).await?,
+        ));
     }
 
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let mut node_ids: Vec<String> = vec![];
     for row in &rows {
         let pointing: Vec<(String,)> =
-            sqlx::query_as("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?").bind(&row.id).fetch_all(&mut *tx).await?;
+            sqlx::query_as("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?")
+                .bind(&row.id)
+                .fetch_all(&mut *tx)
+                .await?;
         for (node_id,) in pointing {
             if !node_ids.iter().any(|n| n == &node_id) {
                 node_ids.push(node_id);
@@ -515,11 +695,17 @@ pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remo
             .bind(&row.id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM screens WHERE id = ?").bind(&row.id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM screens WHERE id = ?")
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
     }
     if let Some(node_id) = remove_node {
         // No job of a deleted node may survive it, including control jobs on another node's screen.
-        sqlx::query("DELETE FROM assignments WHERE node_id = ?").bind(node_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM assignments WHERE node_id = ?")
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await?;
         if !node_ids.iter().any(|n| n == node_id) {
             node_ids.push(node_id.to_string());
         }
@@ -528,15 +714,26 @@ pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remo
     let mut versions = Vec::new();
     let mut removed_node = None;
     for node_id in &node_ids {
-        let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM nodes WHERE id = ?").bind(node_id).fetch_optional(&mut *tx).await?;
+        let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM nodes WHERE id = ?")
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         if exists.is_none() {
             continue;
         }
-        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE node_id = ?").bind(node_id).fetch_one(&mut *tx).await?;
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&mut *tx)
+            .await?;
         // `nodes.single` is the pairing kind, not a screen count. Unpair only when nothing is left.
-        let owned = rows.iter().any(|r| r.node_id.as_deref() == Some(node_id.as_str()));
+        let owned = rows
+            .iter()
+            .any(|r| r.node_id.as_deref() == Some(node_id.as_str()));
         if remove_node == Some(node_id.as_str()) || (owned && remaining == 0) {
-            sqlx::query("DELETE FROM nodes WHERE id = ?").bind(node_id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM nodes WHERE id = ?")
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await?;
             removed_node = Some(node_id.clone());
             continue;
         }
@@ -555,7 +752,8 @@ pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remo
         s.statuses.lock().remove(screen_id);
         let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
         s.hub.broadcast_teams(teams, &offline);
-        s.hub.send_subscribers(screen_id, owner.as_deref(), &offline);
+        s.hub
+            .send_subscribers(screen_id, owner.as_deref(), &offline);
     }
     if let Some(node_id) = &removed_node {
         s.forget_device_tokens(node_id);
@@ -565,12 +763,17 @@ pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remo
         if remove_node.is_some() {
             // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a
             // node keeps its existing socket-only unpaired behaviour.
-            s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+            s.hub
+                .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
         }
     }
     for (node_id, version) in &versions {
-        s.hub.send_node(node_id, &json!({ "type": "assignments_changed", "version": version }));
-        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        s.hub.send_node(
+            node_id,
+            &json!({ "type": "assignments_changed", "version": version }),
+        );
+        s.hub
+            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
         crate::assignments::refresh_subscriptions(s, node_id).await;
     }
     let screen_ids: Vec<String> = deleted.into_iter().map(|(id, _, _)| id).collect();
@@ -581,7 +784,11 @@ pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remo
     Ok(DeletedScreens { removed_node })
 }
 
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
     delete_rows(&s, &p, vec![row], None).await?;
@@ -598,17 +805,29 @@ pub async fn command(
     let row = fetch_row(&s, &id).await?;
     p.require_operate(&w, &id)?;
     let status = send_command(&s, &row, &cmd)?;
-    notices::log(&s, &id, "command", &Actor::of(&p, &w, &id), json!({ "command": cmd })).await;
+    notices::log(
+        &s,
+        &id,
+        "command",
+        &Actor::of(&p, &w, &id),
+        json!({ "command": cmd }),
+    )
+    .await;
     Ok(status)
 }
 
 /// Validates a command and delivers it to the node that plays the screen.
 pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiResult<StatusCode> {
     if matches!(cmd.name, CommandName::Jump) && cmd.item_index.is_none_or(|i| i < 0) {
-        return Err(ApiError::bad_request("jump requires a non-negative item_index").because("item_index_invalid"));
+        return Err(
+            ApiError::bad_request("jump requires a non-negative item_index")
+                .because("item_index_invalid"),
+        );
     }
     if cmd.step_index.is_some_and(|i| i < 0) {
-        return Err(ApiError::bad_request("step_index must not be negative").because("step_index_invalid"));
+        return Err(
+            ApiError::bad_request("step_index must not be negative").because("step_index_invalid")
+        );
     }
     if cmd.on.is_some() && !matches!(cmd.name, CommandName::Blackout) {
         return Err(ApiError::bad_request("on only applies to blackout").because("on_invalid"));
@@ -619,14 +838,25 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
     }
     // The player toggles blackout. For an explicit state, skip the send when it already matches.
     if let (CommandName::Blackout, Some(want)) = (cmd.name, cmd.on) {
-        let now_on = s.statuses.lock().get(&row.id).and_then(|st| st.blackout).unwrap_or(false);
+        let now_on = s
+            .statuses
+            .lock()
+            .get(&row.id)
+            .and_then(|st| st.blackout)
+            .unwrap_or(false);
         if now_on == want {
             return Ok(StatusCode::ACCEPTED);
         }
     }
-    let wire = ScreenCommand { on: None, ..cmd.clone() };
+    let wire = ScreenCommand {
+        on: None,
+        ..cmd.clone()
+    };
     let delivered = row.node_id.as_deref().is_some_and(|n| {
-        s.hub.send_node(n, &json!({ "type": "command", "screen_id": row.id, "command": wire }))
+        s.hub.send_node(
+            n,
+            &json!({ "type": "command", "screen_id": row.id, "command": wire }),
+        )
     });
     if !delivered {
         return Err(ApiError::conflict("screen_offline", "screen is offline"));
@@ -648,7 +878,11 @@ pub struct BulkCommand {
 
 /// Sends one command to many screens: those in `screen_ids`, those carrying any of `content_group_ids`, or (`all`) every
 /// screen the caller operates. Offline screens are reported, not failed.
-pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input): ApiJson<BulkCommand>) -> ApiResult<Json<Value>> {
+pub async fn bulk_command(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<BulkCommand>,
+) -> ApiResult<Json<Value>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let mut targets: Vec<String> = vec![];
@@ -667,7 +901,9 @@ pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input
     let mut matched: Vec<&String> = w
         .screen_content_groups
         .iter()
-        .filter(|(id, t)| (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id))
+        .filter(|(id, t)| {
+            (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id)
+        })
         .map(|(id, _)| id)
         .collect();
     matched.sort();
@@ -677,7 +913,10 @@ pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input
         }
     }
     if targets.is_empty() {
-        return Err(ApiError::unprocessable("no_screens", "no screens you operate match"));
+        return Err(ApiError::unprocessable(
+            "no_screens",
+            "no screens you operate match",
+        ));
     }
     crate::limits::charge_rows(&s, &p, targets.len())?;
     let mut delivered = vec![];
@@ -686,7 +925,14 @@ pub async fn bulk_command(State(s): State<AppState>, p: Principal, ApiJson(input
         let row = fetch_row(&s, &id).await?;
         match send_command(&s, &row, &input.command) {
             Ok(_) => {
-                notices::log(&s, &id, "command", &Actor::of(&p, &w, &id), json!({ "command": input.command })).await;
+                notices::log(
+                    &s,
+                    &id,
+                    "command",
+                    &Actor::of(&p, &w, &id),
+                    json!({ "command": input.command }),
+                )
+                .await;
                 delivered.push(id);
             }
             Err(e) if e.code == "screen_offline" => offline.push(id),

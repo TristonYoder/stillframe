@@ -49,10 +49,15 @@ fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
     if input.image_sha256.as_deref().is_some_and(|h| !is_sha256(h)) {
-        return Err(ApiError::bad_request("image_sha256 must be 64 lowercase hex characters").because("sha256_invalid"));
+        return Err(
+            ApiError::bad_request("image_sha256 must be 64 lowercase hex characters")
+                .because("sha256_invalid"),
+        );
     }
     if input.image_width.is_some_and(|w| w < 1) || input.image_height.is_some_and(|h| h < 1) {
-        return Err(ApiError::bad_request("image size must be positive").because("image_size_invalid"));
+        return Err(
+            ApiError::bad_request("image size must be positive").because("image_size_invalid")
+        );
     }
     Ok(())
 }
@@ -60,29 +65,37 @@ fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
 async fn check_blob(s: &AppState, input: &FloorPlanInput) -> ApiResult<()> {
     if let Some(sha) = &input.image_sha256 {
         if tokio::fs::metadata(s.blob_path(sha)).await.is_err() {
-            return Err(ApiError::unprocessable("blob_missing", "upload the image blob first").because("image"));
+            return Err(
+                ApiError::unprocessable("blob_missing", "upload the image blob first")
+                    .because("image"),
+            );
         }
     }
     Ok(())
 }
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<FloorPlan> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM floor_plans WHERE id = ?")))
-        .bind(id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or_else(ApiError::not_found)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM floor_plans WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 fn broadcast(s: &AppState) {
-    s.hub.broadcast_all(&json!({ "type": "floor_plans_changed" }));
+    s.hub
+        .broadcast_all(&json!({ "type": "floor_plans_changed" }));
 }
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<FloorPlan>>> {
     super::assignments::require_user(&p)?;
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM floor_plans ORDER BY position, created_at")))
-        .fetch_all(&s.db)
-        .await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM floor_plans ORDER BY position, created_at"
+    )))
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(rows))
 }
 
@@ -97,7 +110,9 @@ pub async fn create(
     let position = match input.position {
         Some(n) => n,
         None => {
-            let (max,): (Option<i64>,) = sqlx::query_as("SELECT MAX(position) FROM floor_plans").fetch_one(&s.db).await?;
+            let (max,): (Option<i64>,) = sqlx::query_as("SELECT MAX(position) FROM floor_plans")
+                .fetch_one(&s.db)
+                .await?;
             max.map_or(0, |m| m + 1)
         }
     };
@@ -142,7 +157,11 @@ pub async fn update(
     Ok(Json(fetch(&s, &id).await?))
 }
 
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     p.require_admin()?;
     fetch(&s, &id).await?;
     let mut tx = s.db.begin().await?;
@@ -150,7 +169,10 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
         .bind(&id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM floor_plans WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM floor_plans WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     broadcast(&s);
     Ok(StatusCode::NO_CONTENT)
