@@ -133,10 +133,11 @@ async fn locate(s: &AppState, sha: &str) -> ApiResult<String> {
 
 pub async fn get(
     State(s): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(sha): Path<String>,
 ) -> ApiResult<Response> {
-    if !is_sha256(&sha) {
+    // A file the caller may not see answers like one that doesn't exist.
+    if !is_sha256(&sha) || !library::blob_readable(&s, &p, &sha).await? {
         return Err(ApiError::not_found());
     }
     Ok(Response::builder()

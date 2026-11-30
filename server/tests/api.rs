@@ -3307,11 +3307,203 @@ async fn remote_command_manifest_and_blob_access() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let sha = app.upload_bucket(b"thumbnail bytes").await;
+    // The followed screens' files are readable; a blob nothing refers to is not.
+    let (media, file) = app.media(&g, "image", "image/png", b"on screen").await;
     let r = app
-        .call_as(&ct, "GET", &format!("/v1/blobs/{sha}"), None)
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "team_ids": [g], "name": "Files", "items": [{ "kind": "image", "media_id": media }] })),
+        )
         .await;
-    assert_eq!(r.status, StatusCode::FOUND);
+    app.content_group_playlist(&g, &id(&r)).await;
+    let loose = app.upload_bucket(b"thumbnail bytes").await;
+    assert_eq!(blob_status(&app, &ct, &file).await, StatusCode::FOUND);
+    assert_eq!(blob_status(&app, &ct, &loose).await, StatusCode::NOT_FOUND);
+}
+
+/// `GET` and `HEAD` on a blob, which must agree.
+async fn blob_status(app: &App, token: &str, sha: &str) -> StatusCode {
+    let uri = format!("/v1/blobs/{sha}");
+    let get = app.call_as(token, "GET", &uri, None).await.status;
+    assert_eq!(app.call_as(token, "HEAD", &uri, None).await.status, get);
+    get
+}
+
+/// A lobby image with a thumbnail: (media id, file sha, thumbnail sha).
+async fn image_with_thumbnail(app: &App, team: &str, name: &str) -> (String, String, String) {
+    let folder = app.folder(team).await;
+    let thumb = app
+        .upload_bucket(format!("{name} thumbnail").as_bytes())
+        .await;
+    let file = app.put_file(&folder, name, name.as_bytes()).await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": name, "kind": "image", "sha256": file, "mime": "image/png", "thumbnail_sha256": thumb })),
+        )
+        .await;
+    (id(&r), file, thumb)
+}
+
+#[tokio::test]
+async fn people_and_keys_read_only_the_blobs_they_can_see() {
+    use StatusCode as S;
+    let o = org().await;
+    let app = &o.app;
+    let (media, file, thumb) = image_with_thumbnail(app, &o.lobby, "poster").await;
+    let plan = app.upload_bucket(b"floor plan").await;
+    let loose = app.upload_bucket(b"nothing refers to this").await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/floor-plans",
+            Some(json!({ "name": "Ground", "image_sha256": plan })),
+        )
+        .await;
+    assert_eq!(r.status, S::CREATED, "{:?}", r.body);
+    let mut keys = vec![];
+    for team in [&o.lobby, &o.kitchen] {
+        let r = app
+            .call(
+                "POST",
+                "/v1/api-keys",
+                Some(json!({ "name": "Reader", "role": "viewer", "team_ids": [team] })),
+            )
+            .await;
+        assert_eq!(r.status, S::CREATED, "{:?}", r.body);
+        keys.push(r.json()["token"].as_str().unwrap().to_string());
+    }
+    let (lobby_key, kitchen_key) = (&keys[0], &keys[1]);
+
+    for sha in [&file, &thumb] {
+        for token in [&app.token, &o.le, &o.lv, lobby_key] {
+            assert_eq!(blob_status(app, token, sha).await, S::FOUND);
+        }
+        for token in [&o.ke, kitchen_key] {
+            assert_eq!(blob_status(app, token, sha).await, S::NOT_FOUND);
+        }
+    }
+    for token in [&o.le, &o.ke, lobby_key, kitchen_key] {
+        assert_eq!(blob_status(app, token, &plan).await, S::FOUND);
+        assert_eq!(blob_status(app, token, &loose).await, S::NOT_FOUND);
+    }
+    assert_eq!(blob_status(app, &app.token, &loose).await, S::FOUND);
+
+    // A refusal reads the same as a blob that doesn't exist.
+    let refused = app
+        .call_as(&o.ke, "GET", &format!("/v1/blobs/{file}"), None)
+        .await;
+    let unknown = app
+        .call_as(&o.ke, "GET", &format!("/v1/blobs/{}", "0".repeat(64)), None)
+        .await;
+    assert_eq!(refused.body, unknown.body);
+
+    // Sharing a playlist that uses the file gives the other team "playlist" access to it.
+    let r = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "team_ids": [o.lobby, o.kitchen], "name": "Shared", "items": [{ "kind": "image", "media_id": media }] })),
+        )
+        .await;
+    assert_eq!(r.status, S::CREATED, "{:?}", r.body);
+    let r = app
+        .call_as(&o.ke, "GET", &format!("/v1/media/{media}"), None)
+        .await;
+    assert_eq!(r.json()["access"], "playlist");
+    for sha in [&file, &thumb] {
+        for token in [&o.ke, kitchen_key] {
+            assert_eq!(blob_status(app, token, sha).await, S::FOUND);
+        }
+    }
+}
+
+#[tokio::test]
+async fn devices_read_only_the_blobs_of_screens_they_may_see() {
+    use StatusCode as S;
+    let o = org().await;
+    let app = &o.app;
+    app.content_groups
+        .lock()
+        .unwrap()
+        .insert(o.lobby.clone(), o.front.clone());
+    let (media, file, thumb) = image_with_thumbnail(app, &o.lobby, "poster").await;
+    let (front, front_token) = pair_grouped(app, "Front TV", json!([o.front])).await;
+    let (_, back_token) = pair_grouped(app, "Back TV", json!([o.back])).await;
+    let (node, follower) = pair_mode(app, &o.lobby, "iPad", "controller").await;
+    outputs(app, &follower).await;
+    let plan = app.upload_bucket(b"floor plan").await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/floor-plans",
+            Some(json!({ "name": "Ground", "image_sha256": plan })),
+        )
+        .await;
+    assert_eq!(r.status, S::CREATED, "{:?}", r.body);
+    let r = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "team_ids": [o.lobby], "name": "Loop", "items": [{ "kind": "image", "media_id": media }] })),
+        )
+        .await;
+    let playlist = id(&r);
+
+    // The playlist is on no screen yet.
+    assert_eq!(blob_status(app, &front_token, &file).await, S::NOT_FOUND);
+    let r = app
+        .call(
+            "PUT",
+            &format!("/v1/playlists/{playlist}/content-groups"),
+            Some(json!({ "content_group_ids": [o.front] })),
+        )
+        .await;
+    assert_eq!(r.status, S::OK, "{:?}", r.body);
+
+    let r = app
+        .call_as(&front_token, "GET", "/v1/device/manifest", None)
+        .await;
+    assert_eq!(r.json()["assets"][0]["sha256"], file);
+    for sha in [&file, &thumb] {
+        assert_eq!(blob_status(app, &front_token, sha).await, S::FOUND);
+        assert_eq!(blob_status(app, &back_token, sha).await, S::NOT_FOUND);
+        assert_eq!(blob_status(app, &follower, sha).await, S::NOT_FOUND);
+        let uri = format!("/v1/blobs/{sha}?token={front_token}");
+        let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
+        assert_eq!(
+            r.status,
+            S::FOUND,
+            "media players pass the token in the URL"
+        );
+        let uri = format!("/v1/blobs/{sha}?token={back_token}");
+        let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
+        assert_eq!(r.status, S::NOT_FOUND);
+    }
+    assert_eq!(blob_status(app, &front_token, &plan).await, S::NOT_FOUND);
+
+    // Following the screen, for control or as a confidence monitor, opens its files; stopping closes them.
+    let mut version = 0;
+    for job in ["control", "confidence"] {
+        let r = put_n(
+            app,
+            &node,
+            version,
+            json!([{ "output_key": "a", "job": job, "screen_id": front }]),
+        )
+        .await;
+        assert_eq!(r.status, S::OK, "{:?}", r.body);
+        version = r.json()["version"].as_i64().unwrap();
+        for sha in [&file, &thumb] {
+            assert_eq!(blob_status(app, &follower, sha).await, S::FOUND, "{job}");
+        }
+        let r = put_n(app, &node, version, json!([])).await;
+        assert_eq!(r.status, S::OK, "{:?}", r.body);
+        version = r.json()["version"].as_i64().unwrap();
+        assert_eq!(blob_status(app, &follower, &file).await, S::NOT_FOUND);
+    }
 }
 
 #[tokio::test]
@@ -7683,7 +7875,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 20",
+        "stillframe_db_schema_version 21",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -7889,7 +8081,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v20-"));
+        .starts_with("pre-migrate-v10-to-v21-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -7898,7 +8090,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 20);
+    assert_eq!(v, 21);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")

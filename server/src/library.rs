@@ -338,6 +338,52 @@ pub async fn media_access(
         .then_some("playlist"))
 }
 
+/// Whether `p` may fetch the bytes of `sha`. Written as one query because it runs on every file request.
+///
+/// People and keys: the file or thumbnail of media `media_access` gives them anything on, or any floor plan
+/// image. Devices: the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
+/// screen whose manifest they may read: their own, or one they hold a control or confidence job on.
+pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
+    if p.server_admin {
+        return Ok(true);
+    }
+    // One index lookup per column, rather than an OR across both.
+    const MEDIA_WITH_SHA: &str = "SELECT id FROM media WHERE sha256 = ?1
+         UNION ALL SELECT id FROM media WHERE thumbnail_sha256 = ?1";
+    let (sql, who) = if p.is_device() {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM playlist_media pm
+                JOIN playlist_content_groups pg ON pg.playlist_id = pm.playlist_id
+                JOIN screen_content_groups sg ON sg.content_group_id = pg.content_group_id
+                WHERE pm.media_id IN ({MEDIA_WITH_SHA})
+                  AND sg.screen_id IN (
+                    SELECT id FROM screens WHERE node_id = ?2
+                    UNION ALL SELECT screen_id FROM assignments WHERE node_id = ?2 AND job IN ('control', 'confidence')))"
+        );
+        (sql, p.node_id.clone().unwrap_or_default())
+    } else {
+        // The two EXISTS under `media` are `folder_access` (the library lists a team) and `used_by_teams`.
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
+             OR EXISTS (
+                SELECT 1 FROM media m WHERE m.id IN ({MEDIA_WITH_SHA}) AND (
+                    EXISTS (SELECT 1 FROM media_folders f JOIN library_teams lt ON lt.library_id = f.library_id
+                            WHERE f.id = m.folder_id AND lt.team_id IN (SELECT value FROM json_each(?2)))
+                    OR EXISTS (SELECT 1 FROM playlist_media pm JOIN playlist_teams pt ON pt.playlist_id = pm.playlist_id
+                               WHERE pm.media_id = m.id AND pt.team_id IN (SELECT value FROM json_each(?2)))))"
+        );
+        let teams: Vec<&str> = p.memberships.iter().map(|m| m.team_id.as_str()).collect();
+        (sql, serde_json::to_string(&teams)?)
+    };
+    let (found,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(sha)
+        .bind(who)
+        .fetch_one(&s.db)
+        .await?;
+    Ok(found)
+}
+
 /// Key of a thumbnail or floor plan image inside a library's bucket.
 pub fn bucket_blob_key(sha: &str) -> String {
     format!(".stillframe/blobs/{sha}")

@@ -297,6 +297,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_upload_targets.sql"),
     include_str!("../migrations/0019_bucket_blobs.sql"),
     include_str!("../migrations/0020_s3_only.sql"),
+    include_str!("../migrations/0021_thumbnail_index.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

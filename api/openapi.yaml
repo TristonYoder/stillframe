@@ -467,13 +467,13 @@ paths:
     head:
       operationId: headBlob
       tags: [blobs]
-      description: 302 as `getBlob` if the server knows the blob, else 404.
+      description: 302 as `getBlob` if the server knows the blob and the caller may read it, else 404.
       responses:
         '302':
           description: Exists
           headers:
             Location: { schema: { type: string, format: uri } }
-        '404': { description: Missing }
+        '404': { description: Missing, or not visible to the caller }
     get:
       operationId: getBlob
       tags: [blobs]
@@ -481,6 +481,13 @@ paths:
         `302` to a presigned URL in the library's bucket (or its CDN URL), with `Cache-Control: no-store`;
         clients must not forward their `Authorization` header to it. The bytes never pass through the server.
         Media is looked up first, then thumbnails and floor plan images uploaded with `createBlobUpload`.
+
+        Who may read a blob; everyone else gets the same `404` as for a blob that doesn't exist:
+        - Server admins: any blob, including one no record refers to.
+        - People and API keys: the file or thumbnail of media they have any access to (`edit`, `view`
+          or `playlist`), and every floor plan image.
+        - Devices: the file or thumbnail of media in a playlist available on one of their own screens,
+          or on a screen they hold a `control` or `confidence` assignment on.
       responses:
         '302':
           description: Fetch the bytes from `Location`
