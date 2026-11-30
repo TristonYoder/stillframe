@@ -423,6 +423,27 @@ pub async fn put_outputs(
     Ok(Json(super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?))
 }
 
+/// A device tells the server which jobs it can actually perform. Until it does, every job is allowed.
+pub async fn put_capabilities(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<crate::assignments::CapabilitiesInput>,
+) -> ApiResult<Json<crate::models::Node>> {
+    let node_id = device_node(&p)?;
+    let caps = crate::assignments::checked_capabilities(input)?;
+    let stored = serde_json::to_string(&caps)?;
+    let node = super::nodes::fetch_row(&s, node_id).await.map_err(|_| ApiError::unauthorized())?;
+    if node.capabilities.as_deref() != Some(stored.as_str()) {
+        sqlx::query("UPDATE nodes SET capabilities = ? WHERE id = ?")
+            .bind(&stored)
+            .bind(node_id)
+            .execute(&s.db)
+            .await?;
+        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    }
+    Ok(Json(super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?))
+}
+
 #[derive(Deserialize)]
 pub struct NewScreen {
     output_key: String,

@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::assignments::Capabilities;
 use crate::auth::Role;
 
 pub fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
@@ -604,9 +605,11 @@ pub struct NodeRow {
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,
+    /// JSON `Capabilities`, or NULL for a device that has not reported any.
+    pub capabilities: Option<String>,
 }
 
-pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version";
+pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OutputStatus {
@@ -653,6 +656,8 @@ pub struct Node {
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<NodeStatus>,

@@ -1333,8 +1333,9 @@ paths:
         that targets no screen before or after (for example a program job waiting for its screen) is
         admin only. Unchanged outputs need nothing. `base_version` must equal the current version, else
         409 `version_conflict` with the current `Assignments` in `Error.current`. The validation rules
-        are those of `putDeviceAssignments` (without its `target_not_assigned` limit). The node gets
-        `assignments_changed`.
+        are those of `putDeviceAssignments` (without its `target_not_assigned` limit), including
+        capabilities: a job the node's reported capabilities do not list is 422 `invalid_assignments`
+        reason `job_not_supported`. The node gets `assignments_changed`.
       requestBody:
         required: true
         content:
@@ -2345,7 +2346,7 @@ paths:
     get:
       operationId: getDeviceNode
       tags: [device]
-      description: Device token only. The calling node and every screen it plays.
+      description: Device token only. The calling node (including its reported `capabilities`) and every screen it plays.
       responses:
         '200':
           description: Node and its screens
@@ -2378,6 +2379,36 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Node' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/device/capabilities:
+    put:
+      operationId: putDeviceCapabilities
+      tags: [device]
+      description: |
+        Device token only. Reports what this node can do. `platform` is the hardware family; `jobs` is
+        the subset of `program`, `control` and `confidence` it offers (`off` is always allowed and must
+        not be listed), and `max_virtual_outputs` is 0..16. An Apple TV, for example, reports `program`
+        (shown to users as Screen) and `confidence`. The report is stored on the node and returned as
+        `Node.capabilities`; it is omitted until first reported. Saved assignments that use a job no
+        longer listed are refused with 422 `invalid_assignments` reason `job_not_supported`, but jobs
+        already saved are left untouched until that node's assignments are edited again. Re-reporting
+        the same capabilities is a no-op. Every user socket gets `node_updated` when the report changes.
+        422 `invalid_capabilities` (reason `capabilities_invalid`) for a repeated or `off` job, or a cap
+        outside 0..16; 400 for a malformed body or unknown platform.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Capabilities' }
+      responses:
+        '200':
+          description: The updated node
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Node' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
@@ -2437,7 +2468,9 @@ paths:
         program outputs are on another node), `control_needs_input` (output kind decklink or virtual),
         `unknown_screen`, `unknown_output` (output not in the reported outputs; allowed only for job
         `off`), `screen_required` (control and confidence need `screen_id`), `audio_conflict` (one
-        audio-enabled assignment per screen across the org), `invalid_assignments`. A program job without
+        audio-enabled assignment per screen across the org), `invalid_assignments` (including reason
+        `job_not_supported` with `params.job`, `params.output` and `params.platform` when a job is not in
+        the node's reported capabilities; unknown capabilities allow every job). A program job without
         `screen_id` is stored as is and the screen is created with `createDeviceScreen`. Removing a
         screen's last program job unplaces the screen (it is never deleted).
       requestBody:
@@ -2463,6 +2496,8 @@ paths:
       description: |
         Device token only. Changes what the device is for. Leaving player releases the node's screens
         (they become unplaced, keeping schedule and placement) and drops its program assignments.
+        The jobs that remain are saved again, so one outside the node's reported capabilities is refused
+        with 422 `invalid_assignments` reason `job_not_supported` (unknown capabilities allow everything).
         Bumps the assignments version. Returns the new `Assignments`.
       requestBody:
         required: true
@@ -2477,6 +2512,7 @@ paths:
               schema: { $ref: '#/components/schemas/Assignments' }
         '400': { description: Unknown mode, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/device/screens/{screenId}/command:
     parameters:
@@ -2723,7 +2759,8 @@ components:
             - `hash_mismatch`: `joined`, `object`, `upload`
             - `insufficient_storage`
             - `internal`
-            - `invalid_assignments`: `clock_invalid`, `output_key_empty`, `output_repeated`
+            - `invalid_assignments`: `clock_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`
+            - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16)
             - `invalid_floor_plan`
             - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_library`, `parent_unknown`
             - `invalid_outputs`: `output_empty`, `output_repeated`
@@ -2781,8 +2818,8 @@ components:
             Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
             `kind`/`expected` (media kinds), `content_group`/`content_groups`, `team`/`team_ids`,
             `folder`, `library`, `library_name`, `playlist`, `screen`, `playlist_content_groups`,
-            `screen_content_groups`, `role`, `output`, `mode`, `claim_value`, `part`,
-            `part_count`, `free_bytes` (on `insufficient_storage`), `detail` (raw storage or S3 text).
+            `screen_content_groups`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`, `claim_value`, `part`,
+            `part_count`, `free_bytes` (on `insufficient_storage`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
         current:
@@ -3830,6 +3867,29 @@ components:
         `program` shows the screen (a screen may have several program outputs, all on one node, all
         identical; at most one with audio). `control` and `confidence` target a screen on any node.
 
+    CapabilityPlatform:
+      type: string
+      enum: [tvos, ios, ipados, macos, other]
+
+    CapabilityJob:
+      type: string
+      enum: [program, control, confidence]
+      description: "`off` is always available and is therefore not listed."
+
+    Capabilities:
+      type: object
+      description: |
+        What a device reports it can do. Omitted on a node until the device reports it; unknown
+        capabilities allow every job. `program` is shown to users as Screen.
+      required: [platform, jobs, max_virtual_outputs]
+      properties:
+        platform: { $ref: '#/components/schemas/CapabilityPlatform' }
+        jobs:
+          type: array
+          description: The supported jobs, each at most once. `off` is always allowed.
+          items: { $ref: '#/components/schemas/CapabilityJob' }
+        max_virtual_outputs: { type: integer, minimum: 0, maximum: 16 }
+
     AssignmentView:
       type: string
       enum: [remote, operator]
@@ -3941,6 +4001,7 @@ components:
         mode: { $ref: '#/components/schemas/NodeMode' }
         assignments_version: { type: integer, format: int64, description: Desired assignments version; bumps on every change }
         applied_assignments_version: { type: integer, format: int64, description: The version the device last reported (status messages) or applied itself; Pending while lower than assignments_version }
+        capabilities: { $ref: '#/components/schemas/Capabilities', description: Absent when the device has not reported any }
         model: { type: string }
         os_version: { type: string }
         app_version: { type: string }

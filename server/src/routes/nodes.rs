@@ -36,6 +36,7 @@ pub async fn screen_ids(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
 pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
     let screen_ids = screen_ids(s, &row.id).await?;
     let outputs = outputs_of(&row);
+    let capabilities = crate::assignments::capabilities_of(&row);
     Ok(Node {
         online: s.hub.is_online(&row.id),
         status: s.node_statuses.lock().get(&row.id).cloned(),
@@ -49,6 +50,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         mode: row.mode,
         assignments_version: row.assignments_version,
         applied_assignments_version: row.applied_assignments_version,
+        capabilities,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
     })

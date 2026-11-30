@@ -116,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/playlist", put(device::select_playlist))
         .route("/v1/device/node", get(device::node))
         .route("/v1/device/outputs", put(device::put_outputs))
+        .route("/v1/device/capabilities", put(device::put_capabilities))
         .route("/v1/device/screens", post(device::create_screen))
         .route("/v1/device/assignments", get(assignments::device_get).put(assignments::device_put))
         .route("/v1/device/mode", put(assignments::device_mode))

@@ -1244,6 +1244,88 @@ async fn controller_mode_limits_jobs() {
 }
 
 #[tokio::test]
+async fn device_capabilities_limit_jobs() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (node, token, screen) = player(&app, &g, "Apple TV").await;
+
+    // An unreported node omits the field everywhere and still accepts every job.
+    assert!(app.call("GET", "/v1/nodes", None).await.json()[0].get("capabilities").is_none());
+    assert!(app.call("GET", &format!("/v1/nodes/{node}"), None).await.json().get("capabilities").is_none());
+    assert!(app.call_as(&token, "GET", "/v1/device/node", None).await.json()["node"].get("capabilities").is_none());
+    let v = version(&app, &token).await;
+    let first = put_a(&app, &token, v, json!([
+        { "output_key": "a", "job": "program", "screen_id": screen },
+        { "output_key": "b", "job": "control", "screen_id": screen },
+    ])).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let v = first.json()["version"].as_i64().unwrap();
+
+    // Bad reports: unknown platform, missing field, `off` in jobs, repeats, out-of-range cap.
+    for body in [
+        json!({ "platform": "watchos", "jobs": [], "max_virtual_outputs": 1 }),
+        json!({ "platform": "tvos", "jobs": [] }),
+        json!({ "platform": "tvos", "jobs": ["program", "off"], "max_virtual_outputs": 1 }),
+        json!({ "platform": "tvos", "jobs": ["confidence", "confidence"], "max_virtual_outputs": 1 }),
+        json!({ "platform": "tvos", "jobs": [], "max_virtual_outputs": 17 }),
+        json!({ "platform": "tvos", "jobs": [], "max_virtual_outputs": -1 }),
+    ] {
+        let r = app.call_as(&token, "PUT", "/v1/device/capabilities", Some(body.clone())).await;
+        assert!(!r.status.is_success(), "{body}: {:?}", r.body);
+    }
+    let caps = json!({ "platform": "tvos", "jobs": ["program", "confidence"], "max_virtual_outputs": 2 });
+    assert_eq!(app.call("PUT", "/v1/device/capabilities", Some(caps.clone())).await.status, StatusCode::UNAUTHORIZED);
+
+    let principal = screen_server::auth::authenticate(&app.state, &app.token).await.unwrap();
+    let (_conn, mut rx) = app.state.hub.register_user(principal);
+    let r = app.call_as(&token, "PUT", "/v1/device/capabilities", Some(caps.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["capabilities"], caps);
+    assert_eq!(recv_json(&mut rx).await["type"], "node_updated");
+    let r = app.call_as(&token, "PUT", "/v1/device/capabilities", Some(caps.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(rx.try_recv().is_err(), "an unchanged report must not be broadcast");
+
+    for got in [
+        app.call("GET", "/v1/nodes", None).await.json()[0].clone(),
+        app.call("GET", &format!("/v1/nodes/{node}"), None).await.json(),
+        app.call_as(&token, "GET", "/v1/device/node", None).await.json()["node"].clone(),
+    ] {
+        assert_eq!(got["capabilities"], caps);
+    }
+
+    // The control job saved before the report stays until the set is edited again.
+    let cur = app.call_as(&token, "GET", "/v1/device/assignments", None).await.json();
+    assert!(cur["assignments"].as_array().unwrap().iter().any(|a| a["job"] == "control"));
+    let unsupported = || json!([
+        { "output_key": "a", "job": "program", "screen_id": screen },
+        { "output_key": "b", "job": "control", "screen_id": screen },
+    ]);
+    let rejected = |r: Resp| async move {
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+        let body = r.json();
+        assert_eq!(body["code"], "invalid_assignments");
+        assert_eq!(body["reason"], "job_not_supported");
+        assert_eq!(body["params"], json!({ "job": "control", "output": "b", "platform": "tvos" }));
+    };
+    rejected(put_a(&app, &token, v, unsupported()).await).await;
+    rejected(put_n(&app, &node, v, unsupported()).await).await;
+    // A mode change re-saves the control job it keeps, so it is refused too.
+    rejected(app.call_as(&token, "PUT", "/v1/device/mode", Some(json!({ "mode": "controller" }))).await).await;
+
+    let r = put_a(&app, &token, v, json!([
+        { "output_key": "a", "job": "program", "screen_id": screen },
+        { "output_key": "b", "job": "confidence", "screen_id": screen },
+        { "output_key": "dl", "job": "off" },
+    ])).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // Once no unsupported job is left, the same mode change succeeds and drops the program job.
+    let r = app.call_as(&token, "PUT", "/v1/device/mode", Some(json!({ "mode": "controller" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(!r.json()["assignments"].as_array().unwrap().iter().any(|a| a["job"] == "program"));
+}
+
+#[tokio::test]
 async fn unplace_on_job_removal_and_mode_change() {
     let app = App::new().await;
     let g = app.team().await;
@@ -2900,7 +2982,7 @@ async fn health_and_metrics() {
     let r = app.call("GET", "/v1/metrics", None).await;
     assert_eq!(r.status, StatusCode::OK);
     let text = String::from_utf8(r.body.to_vec()).unwrap();
-    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 16", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
+    for want in ["simplescreen_screens 0", "simplescreen_db_schema_version 17", "simplescreen_build_info{version=", "simplescreen_http_responses_total{method=\"GET\",status=\"403\"} 1"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     assert!(!text.contains("/v1/"), "no paths or ids in labels");
@@ -2991,6 +3073,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
 
     // A database one version behind is migrated, after a snapshot of the old one.
     for undo in [
+        "ALTER TABLE nodes DROP COLUMN capabilities",
         "DROP INDEX screen_events_screen_created",
         "ALTER TABLE nodes DROP COLUMN created_by",
         "DROP INDEX team_content_groups_group",
@@ -3025,10 +3108,10 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     let again = build_state(cfg()).await.unwrap();
     let snaps: Vec<_> = std::fs::read_dir(dir.path().join("backups")).unwrap().map(|e| e.unwrap()).collect();
     assert_eq!(snaps.len(), 1);
-    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v16-"));
+    assert!(snaps[0].file_name().to_string_lossy().starts_with("pre-migrate-v10-to-v17-"));
     assert_eq!(snaps[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let v: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&again.db).await.unwrap();
-    assert_eq!(v, 16);
+    assert_eq!(v, 17);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99").execute(&again.db).await.unwrap();

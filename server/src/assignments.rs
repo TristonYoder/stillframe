@@ -40,7 +40,7 @@ impl Mode {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Job {
     Program,
@@ -139,6 +139,92 @@ impl Assignment {
     }
 }
 
+/// The hardware family a device reports. Unknown values are rejected when the body is parsed.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    #[serde(rename = "tvos")]
+    Tvos,
+    #[serde(rename = "ios")]
+    Ios,
+    #[serde(rename = "ipados")]
+    Ipados,
+    #[serde(rename = "macos")]
+    Macos,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Tvos => "tvos",
+            Platform::Ios => "ios",
+            Platform::Ipados => "ipados",
+            Platform::Macos => "macos",
+            Platform::Other => "other",
+        }
+    }
+}
+
+/// What a device says it can do. `off` is always available and is therefore not listed in `jobs`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub platform: Platform,
+    pub jobs: Vec<Job>,
+    pub max_virtual_outputs: i64,
+}
+
+impl Capabilities {
+    fn supports(&self, job: Job) -> bool {
+        job == Job::Off || self.jobs.contains(&job)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CapabilitiesInput {
+    pub platform: Platform,
+    pub jobs: Vec<Job>,
+    pub max_virtual_outputs: i64,
+}
+
+/// Checks the subset of jobs and the virtual-output cap before a device's report is stored.
+pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities> {
+    let mut seen = HashSet::new();
+    for job in &input.jobs {
+        if *job == Job::Off || !seen.insert(*job) {
+            return Err(ApiError::unprocessable("invalid_capabilities", "jobs must list program, control or confidence once each")
+                .because("capabilities_invalid")
+                .with("field", "jobs"));
+        }
+    }
+    if !(0..=16).contains(&input.max_virtual_outputs) {
+        return Err(ApiError::unprocessable("invalid_capabilities", "max_virtual_outputs must be between 0 and 16")
+            .because("capabilities_invalid")
+            .with("field", "max_virtual_outputs")
+            .with("max", 16));
+    }
+    Ok(Capabilities { platform: input.platform, jobs: input.jobs, max_virtual_outputs: input.max_virtual_outputs })
+}
+
+/// A node that has not reported capabilities (or has an unreadable report) keeps allowing every job.
+pub fn capabilities_of(node: &NodeRow) -> Option<Capabilities> {
+    node.capabilities.as_deref().and_then(|v| serde_json::from_str(v).ok())
+}
+
+fn check_capabilities(node: &NodeRow, set: &[Assignment]) -> ApiResult<()> {
+    let Some(caps) = capabilities_of(node) else { return Ok(()) };
+    for a in set {
+        if !caps.supports(a.job) {
+            return Err(invalid(format!("job {} is not supported on {}", a.job.as_str(), caps.platform.as_str()))
+                .because("job_not_supported")
+                .with("job", a.job.as_str())
+                .with("output", &a.output_key)
+                .with("platform", caps.platform.as_str()));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct AssignmentsInput {
     pub base_version: i64,
@@ -228,6 +314,7 @@ async fn check(
 ) -> ApiResult<()> {
     let mode = Mode::parse(&node.mode);
     let outputs = crate::routes::nodes::outputs_of(node);
+    check_capabilities(node, set)?;
 
     // Bounded input: a player is untrusted, and these lists are stored and sent to every viewer. Off entries need no
     // matching output, so without limits they would take any amount of data.
@@ -551,6 +638,8 @@ pub async fn set_mode(s: &AppState, node: NodeRow, mode: Mode, updated_by: &str,
     if mode != Mode::Player {
         set.retain(|a| matches!(a.job, Job::Control | Job::Confidence | Job::Off));
     }
+    // A mode change re-saves every job it keeps; unsupported ones are refused rather than silently dropped.
+    check_capabilities(&node, &set)?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?").bind(&node.id).fetch_one(&mut *tx).await?;
     if current.0 != version {
