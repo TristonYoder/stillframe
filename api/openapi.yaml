@@ -473,7 +473,7 @@ paths:
           description: Exists
           headers:
             Location: { schema: { type: string, format: uri } }
-        '404': { description: Missing, or not visible to the caller }
+        '404': { description: 'Missing, or not visible to the caller' }
     get:
       operationId: getBlob
       tags: [blobs]
