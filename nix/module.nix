@@ -21,6 +21,7 @@ let
     pathStyle = true;
     accessKeyId = slug;
     secretAccessKeyFile = localSecret;
+    environmentFile = null;
   } else cfg.storage;
   hasStorage = s3.bucket != null;
   env = {
@@ -133,6 +134,11 @@ in
         default = null;
         description = "File holding the secret access key. It is passed to the service as a systemd credential, not through the Nix store.";
       };
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "File of KEY=value lines read by systemd, for settings that shouldn't be in the Nix store or a public config, such as ${prefix}_S3_ENDPOINT and ${prefix}_S3_ACCESS_KEY_ID.";
+      };
     };
     localStorage = {
       enable = lib.mkEnableOption ''
@@ -213,8 +219,8 @@ in
         message = "services.${slug}.localStorage.port must differ from services.${slug}.port.";
       }
       {
-        assertion = local.enable || cfg.storage.bucket == null || (cfg.storage.accessKeyId != null && cfg.storage.secretAccessKeyFile != null);
-        message = "services.${slug}.storage needs accessKeyId and secretAccessKeyFile with bucket.";
+        assertion = local.enable || cfg.storage.bucket == null || ((cfg.storage.accessKeyId != null || cfg.storage.environmentFile != null) && cfg.storage.secretAccessKeyFile != null);
+        message = "services.${slug}.storage needs secretAccessKeyFile, and accessKeyId (or an environmentFile that sets it), with bucket.";
       }
       {
         assertion = !ls.enable || ls.replicas != [ ];
@@ -250,6 +256,7 @@ in
         LoadCredential =
           lib.optional (cfg.bootstrapTokenFile != null) "bootstrap-token:${toString cfg.bootstrapTokenFile}"
           ++ lib.optional hasStorage "s3-secret:${toString s3.secretAccessKeyFile}";
+        EnvironmentFile = lib.mkIf (hasStorage && s3.environmentFile != null) (toString s3.environmentFile);
         Restart = "on-failure";
         RestartSec = 2;
         LimitNOFILE = 1048576;
