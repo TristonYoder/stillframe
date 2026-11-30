@@ -1308,6 +1308,22 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteNode
+      tags: [nodes]
+      description: |
+        Server admin only. `screens=keep` (the default) leaves the node's screens in place but unplaced
+        (`node_id` null; their schedules and content groups are unchanged). `screens=delete` deletes those
+        screens exactly as `deleteScreen` does. In both cases the node's assignments are removed, its device
+        token revoked, its socket sent `unpaired` and closed, and cached statuses dropped. Studio receives
+        `node_updated` and the affected screen events. The deletion is written to the audit log as `node.deleted`.
+      parameters:
+        - { name: screens, in: query, required: false, schema: { type: string, enum: [keep, delete], default: keep } }
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/nodes/{nodeId}/assignments:
     parameters:
@@ -2091,8 +2107,9 @@ paths:
       tags: [api-keys]
       description: |
         Server admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
-        `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`.
-        Tokens are never recorded. Rows are kept for 400 days.
+        `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`,
+        and `node.deleted` (with `screens` and the deleted `screen_ids`). Tokens are never recorded.
+        Rows are kept for 400 days.
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
         - { name: action, in: query, required: false, schema: { type: string } }

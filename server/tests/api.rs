@@ -1083,6 +1083,150 @@ async fn node_socket_routes_screen_messages_and_jump() {
     assert_eq!((m["type"].as_str(), m["screen_id"].as_str(), m["version"].as_i64()), (Some("manifest_changed"), Some(a.as_str()), Some(0)));
 }
 
+#[tokio::test]
+async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!([
+        { "key": "a", "kind": "display", "name": "A" },
+        { "key": "b", "kind": "display", "name": "B" },
+    ])))
+    .await;
+    let mk = |key: &str| json!({ "output_key": key, "name": key });
+    let a = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("a"))).await.json()["id"].as_str().unwrap().to_string();
+    let b = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("b"))).await.json()["id"].as_str().unwrap().to_string();
+    let group = app.content_group(&g);
+    assert_eq!(app.call("PUT", &format!("/v1/screens/{a}/content-groups"), Some(json!({ "content_group_ids": [group] }))).await.status, StatusCode::OK);
+
+    // A schedule entry and a content group on the first screen must survive the deletion.
+    let playlist = app.call("POST", "/v1/playlists", Some(json!({ "team_ids": [g], "name": "P", "items": [] }))).await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        app.call("PUT", &format!("/v1/playlists/{playlist}/content-groups"), Some(json!({ "content_group_ids": [group] })))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let entry = app
+        .call(
+            "POST",
+            "/v1/schedule",
+            Some(json!({ "team_id": g, "playlist_id": playlist, "kind": "once", "content_group_ids": [group], "starts_at": at(1, 10), "ends_at": at(1, 12) })),
+        )
+        .await;
+    assert_eq!(entry.status, StatusCode::CREATED, "{:?}", entry.body);
+    let entry_id = entry.json()["id"].as_str().unwrap().to_string();
+
+    let principal = screen_server::auth::authenticate(&app.state, &app.token).await.unwrap();
+    let (_conn, mut rx) = app.state.hub.register_user(principal);
+    let (_node_conn, mut node_rx) = app.state.hub.register_node(&node);
+    let r = app.call("DELETE", &format!("/v1/nodes/{node}"), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+
+    // The device is unpaired: it gets the message, then its socket is closed, and its token is dead.
+    assert_eq!(recv_json(&mut node_rx).await["type"], "unpaired");
+    assert!(matches!(node_rx.recv().await, Some(Out::Close)));
+    assert_eq!(app.call_as(&token, "GET", "/v1/device/node", None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.call("GET", &format!("/v1/nodes/{node}"), None).await.status, StatusCode::NOT_FOUND);
+
+    // Studio hears about the node and both screens, in that order.
+    let mut kinds = vec![];
+    for _ in 0..5 {
+        kinds.push(recv_json(&mut rx).await);
+    }
+    assert_eq!(kinds[0]["type"], "node_updated");
+    assert_eq!(kinds[0]["node_id"], node);
+    for (i, id) in [&a, &b].into_iter().enumerate() {
+        assert_eq!(kinds[1 + i * 2]["type"], "screen_offline");
+        assert_eq!(kinds[2 + i * 2]["type"], "screen_updated");
+        assert_eq!(kinds[1 + i * 2]["screen_id"].as_str(), Some(id.as_str()));
+        assert_eq!(kinds[2 + i * 2]["screen_id"].as_str(), Some(id.as_str()));
+    }
+
+    for id in [&a, &b] {
+        let screen = app.call("GET", &format!("/v1/screens/{id}"), None).await.json();
+        assert!(screen["node_id"].is_null(), "{screen}");
+        assert_eq!(screen["output_keys"], json!([]));
+    }
+    let first = app.call("GET", &format!("/v1/screens/{a}"), None).await.json();
+    assert_eq!(first["content_group_ids"], json!([group]));
+    let entry_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schedule_entries WHERE id = ?")
+        .bind(&entry_id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(entry_count, 1, "the schedule is untouched");
+    let assignments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM assignments WHERE node_id = ?")
+        .bind(&node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(assignments, 0);
+    let log = app.call("GET", "/v1/audit-log?action=node.deleted", None).await.json();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+    assert_eq!(log[0]["target"], json!(node));
+    assert_eq!(log[0]["detail"]["screens"], "keep");
+}
+
+#[tokio::test]
+async fn delete_node_deletes_its_screens_with_the_screen_logic() {
+    let app = App::new().await;
+    let g = app.team().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(&token, "PUT", "/v1/device/outputs", Some(json!([
+        { "key": "a", "kind": "display", "name": "A" },
+        { "key": "b", "kind": "display", "name": "B" },
+    ])))
+    .await;
+    let mk = |key: &str| json!({ "output_key": key, "name": key });
+    let a = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("a"))).await.json()["id"].as_str().unwrap().to_string();
+    let b = app.call_as(&token, "POST", "/v1/device/screens", Some(mk("b"))).await.json()["id"].as_str().unwrap().to_string();
+
+    // Another node watches the first screen: its assignment must go off, like `deleteScreen` does.
+    let (controller, ct) = pair_mode(&app, &g, "iPad", "controller").await;
+    outputs(&app, &ct).await;
+    let r = put_n(&app, &controller, 0, json!([{ "output_key": "a", "job": "control", "screen_id": &a }])).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let (_conn, mut controller_rx) = app.state.hub.register_node(&controller);
+
+    let r = app.call("DELETE", &format!("/v1/nodes/{node}?screens=delete"), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    for id in [&a, &b] {
+        assert_eq!(app.call("GET", &format!("/v1/screens/{id}"), None).await.status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(app.call("GET", &format!("/v1/nodes/{node}"), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.call_as(&token, "GET", "/v1/device/node", None).await.status, StatusCode::UNAUTHORIZED);
+
+    let assignments = app.call("GET", &format!("/v1/nodes/{controller}/assignments"), None).await.json();
+    assert_eq!(assignments["assignments"][0]["job"], "off");
+    assert!(assignments["assignments"][0].get("screen_id").is_none());
+    // The watcher's job is turned off (Studio, not the device, gets the node_updated event).
+    assert_eq!(recv_json(&mut controller_rx).await["type"], "assignments_changed");
+
+    let log = app.call("GET", "/v1/audit-log?action=node.deleted", None).await.json();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+    assert_eq!(log[0]["detail"]["screens"], "delete");
+    let ids: Vec<String> = log[0]["detail"]["screen_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&a) && ids.contains(&b));
+}
+
+#[tokio::test]
+async fn delete_node_is_admin_only_and_validates_its_query() {
+    let o = org().await;
+    let app = &o.app;
+    let (node, _) = pair_node(app, "", "Mini").await;
+    let r = app.call_as(&o.le, "DELETE", &format!("/v1/nodes/{node}"), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.call("GET", &format!("/v1/nodes/{node}"), None).await.status, StatusCode::OK);
+    assert_eq!(app.call("DELETE", "/v1/nodes/unknown", None).await.status, StatusCode::NOT_FOUND);
+    let r = app.call("DELETE", &format!("/v1/nodes/{node}?screens=other"), None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["reason"], "invalid_query");
+}
+
 // MARK: Assignments
 
 async fn pair_mode(app: &App, team: &str, name: &str, mode: &str) -> (String, String) {

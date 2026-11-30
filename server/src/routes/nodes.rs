@@ -1,5 +1,6 @@
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     Json,
 };
 use serde::Deserialize;
@@ -8,8 +9,8 @@ use serde_json::json;
 use crate::{
     assignments::Mode,
     auth::Principal,
-    error::{ApiError, ApiJson, ApiResult},
-    models::{Node, NodeRow, Output, NODE_COLUMNS},
+    error::{ApiError, ApiJson, ApiQuery, ApiResult},
+    models::{Node, NodeRow, Output, ScreenRow, NODE_COLUMNS, SCREEN_COLUMNS},
     state::AppState,
 };
 
@@ -100,4 +101,82 @@ pub async fn patch(
         s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": id }));
     }
     Ok(Json(to_node(&s, fetch_row(&s, &id).await?).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreensMode {
+    #[default]
+    Keep,
+    Delete,
+}
+
+impl ScreensMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ScreensMode::Keep => "keep",
+            ScreensMode::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    screens: ScreensMode,
+}
+
+/// Server-admin deletion of a device. `screens=keep` leaves its screens unplaced; `screens=delete`
+/// deletes them through the same code path as `DELETE /v1/screens/{id}`.
+pub async fn delete(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<DeleteQuery>,
+) -> ApiResult<StatusCode> {
+    p.require_admin()?;
+    fetch_row(&s, &id).await?;
+    let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?")))
+        .bind(&id)
+        .fetch_all(&s.db)
+        .await?;
+    let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let keep = matches!(q.screens, ScreensMode::Keep);
+    let removed_by_helper = if keep {
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM assignments WHERE node_id = ?").bind(&id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?").bind(&id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM nodes WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        false
+    } else {
+        crate::routes::screens::delete_rows(&s, &p, rows, Some(&id)).await?.removed_node.is_some()
+    };
+
+    // The screen-deletion helper has already done this when it unpairs the node as part of `screens=delete`.
+    if !removed_by_helper {
+        s.forget_device_tokens(&id);
+        s.node_statuses.lock().remove(&id);
+        s.hub.send_node(&id, &json!({ "type": "unpaired" }));
+        s.hub.close_node(&id);
+        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": &id }));
+    }
+    if keep {
+        for screen_id in &screen_ids {
+            s.statuses.lock().remove(screen_id);
+            let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
+            s.broadcast_screen(screen_id, &offline).await;
+            s.hub.send_subscribers(screen_id, Some(&id), &offline);
+            s.broadcast_screen(screen_id, &json!({ "type": "screen_updated", "screen_id": screen_id })).await;
+        }
+    }
+    crate::audit::record(
+        &s,
+        Some(&p),
+        "node.deleted",
+        Some(&id),
+        json!({ "screens": q.screens.as_str(), "screen_ids": screen_ids }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }

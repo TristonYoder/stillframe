@@ -479,27 +479,52 @@ pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
     s.broadcast_screen(screen_id, &json!({ "type": "screen_updated", "screen_id": screen_id })).await;
 }
 
-pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    p.require_admin()?;
-    let row = fetch_row(&s, &id).await?;
-    let teams = reach::screen_team_ids(&s, &id).await?;
+/// The outcome of deleting screens, shared by `deleteScreen` and `deleteNode`.
+#[derive(Default)]
+pub struct DeletedScreens {
+    /// Set when the node was unpaired as part of the deletion (its token and socket are already gone).
+    pub removed_node: Option<String>,
+}
+
+/// Deletes `rows` with exactly the rules of `DELETE /v1/screens/{id}`, for one screen or several at once.
+/// `remove_node` additionally unpaired that node, even if none of the screens belongs to it.
+pub async fn delete_rows(s: &AppState, p: &Principal, rows: Vec<ScreenRow>, remove_node: Option<&str>) -> ApiResult<DeletedScreens> {
+    // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
+    let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
+    for row in &rows {
+        deleted.push((row.id.clone(), row.node_id.clone(), reach::screen_team_ids(s, &row.id).await?));
+    }
 
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let pointing: Vec<(String,)> =
-        sqlx::query_as("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?").bind(&id).fetch_all(&mut *tx).await?;
-    // Off, with no screen id, before the row goes away. ON DELETE SET NULL must not leave a live job.
-    sqlx::query("UPDATE assignments SET job = 'off', screen_id = NULL, settings = '{}' WHERE screen_id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM screens WHERE id = ?").bind(&id).execute(&mut *tx).await?;
-
-    let mut node_ids: Vec<String> = pointing.into_iter().map(|(n,)| n).collect();
-    if let Some(owner) = &row.node_id {
-        if !node_ids.iter().any(|n| n == owner) {
-            node_ids.push(owner.clone());
+    let mut node_ids: Vec<String> = vec![];
+    for row in &rows {
+        let pointing: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?").bind(&row.id).fetch_all(&mut *tx).await?;
+        for (node_id,) in pointing {
+            if !node_ids.iter().any(|n| n == &node_id) {
+                node_ids.push(node_id);
+            }
+        }
+        if let Some(owner) = &row.node_id {
+            if !node_ids.iter().any(|n| n == owner) {
+                node_ids.push(owner.clone());
+            }
+        }
+        // Off, with no screen id, before the row goes away. ON DELETE SET NULL must not leave a live job.
+        sqlx::query("UPDATE assignments SET job = 'off', screen_id = NULL, settings = '{}' WHERE screen_id = ?")
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM screens WHERE id = ?").bind(&row.id).execute(&mut *tx).await?;
+    }
+    if let Some(node_id) = remove_node {
+        // No job of a deleted node may survive it, including control jobs on another node's screen.
+        sqlx::query("DELETE FROM assignments WHERE node_id = ?").bind(node_id).execute(&mut *tx).await?;
+        if !node_ids.iter().any(|n| n == node_id) {
+            node_ids.push(node_id.to_string());
         }
     }
+
     let mut versions = Vec::new();
     let mut removed_node = None;
     for node_id in &node_ids {
@@ -509,7 +534,8 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
         }
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE node_id = ?").bind(node_id).fetch_one(&mut *tx).await?;
         // `nodes.single` is the pairing kind, not a screen count. Unpair only when nothing is left.
-        if row.node_id.as_deref() == Some(node_id.as_str()) && remaining == 0 {
+        let owned = rows.iter().any(|r| r.node_id.as_deref() == Some(node_id.as_str()));
+        if remove_node == Some(node_id.as_str()) || (owned && remaining == 0) {
             sqlx::query("DELETE FROM nodes WHERE id = ?").bind(node_id).execute(&mut *tx).await?;
             removed_node = Some(node_id.clone());
             continue;
@@ -525,23 +551,40 @@ pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<Stri
     }
     tx.commit().await?;
 
-    s.statuses.lock().remove(&id);
-    let offline = json!({ "type": "screen_offline", "screen_id": &id });
-    s.hub.broadcast_teams(&teams, &offline);
-    s.hub.send_subscribers(&id, row.node_id.as_deref(), &offline);
+    for (screen_id, owner, teams) in &deleted {
+        s.statuses.lock().remove(screen_id);
+        let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
+        s.hub.broadcast_teams(teams, &offline);
+        s.hub.send_subscribers(screen_id, owner.as_deref(), &offline);
+    }
     if let Some(node_id) = &removed_node {
         s.forget_device_tokens(node_id);
         s.node_statuses.lock().remove(node_id);
         s.hub.send_node(node_id, &json!({ "type": "unpaired" }));
         s.hub.close_node(node_id);
+        if remove_node.is_some() {
+            // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a
+            // node keeps its existing socket-only unpaired behaviour.
+            s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        }
     }
     for (node_id, version) in &versions {
         s.hub.send_node(node_id, &json!({ "type": "assignments_changed", "version": version }));
         s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
-        crate::assignments::refresh_subscriptions(&s, node_id).await;
+        crate::assignments::refresh_subscriptions(s, node_id).await;
     }
-    notices::sync_ungrouped(&s, &id).await?;
-    let _: Vec<Clash> = schedule::refresh_clashes(&s, Some(&p)).await?;
+    let screen_ids: Vec<String> = deleted.into_iter().map(|(id, _, _)| id).collect();
+    for id in &screen_ids {
+        notices::sync_ungrouped(s, id).await?;
+    }
+    let _: Vec<Clash> = schedule::refresh_clashes(s, Some(p)).await?;
+    Ok(DeletedScreens { removed_node })
+}
+
+pub async fn delete(State(s): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    p.require_admin()?;
+    let row = fetch_row(&s, &id).await?;
+    delete_rows(&s, &p, vec![row], None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
