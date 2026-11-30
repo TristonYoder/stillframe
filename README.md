@@ -120,6 +120,32 @@ another team is open to anyone who can edit the folder, by design.
 
 The database lives in `/var/lib/stillframe`. Back up `db.sqlite` and the bucket together.
 
+### Storage
+
+Media needs S3 storage that both the server and every device can reach. Point at your own (R2, Garage, Versity, AWS):
+
+```nix
+services.stillframe.storage = {
+  endpoint = "https://<account>.r2.cloudflarestorage.com";
+  bucket = "stillframe";
+  accessKeyId = "...";
+  secretAccessKeyFile = "/run/secrets/stillframe-s3";
+};
+```
+
+or let the module run a bundled [Versity S3 Gateway](https://github.com/versity/versitygw):
+
+```nix
+services.stillframe.localStorage = {
+  enable = true;
+  publicUrl = "https://media.example.org"; # your reverse proxy to 127.0.0.1:7470
+};
+```
+
+On a LAN without a proxy, set `address = "0.0.0.0"`, `openFirewall = true` and `publicUrl = "http://<host>.local:7470"`.
+
+The bundled storage is off by default and runs as its own service, user, port and data directory (`/var/lib/stillframe-storage`, ordinary files; back it up). It changes nothing about other storage services on the host. A secret is generated on first start unless `secretAccessKeyFile` is set.
+
 ## Docker
 
 CI publishes a multi-arch image (amd64, arm64) to GHCR on every push to `main` (`latest`) and on `v*` tags (the version without the `v`).
@@ -131,6 +157,7 @@ docker run -d --name stillframe -p 8420:8420 \
 docker cp stillframe:/data/bootstrap-token .   # first-run admin token
 ```
 
+- Media needs S3 storage: set `STILLFRAME_S3_ENDPOINT`, `STILLFRAME_S3_BUCKET`, `STILLFRAME_S3_ACCESS_KEY_ID` and `STILLFRAME_S3_SECRET_ACCESS_KEY_FILE`.
 - Configuration is the same `STILLFRAME_*` environment as above. Set `STILLFRAME_ORG_TIMEZONE` (or set the timezone in Studio's first-run setup), since the container has no local timezone and defaults to UTC.
 - The server runs as uid 1000. A named volume gets the right owner automatically. For a bind mount, `chown 1000:1000` the host directory first.
 - The image has no shell, so read files with `docker cp`, not `docker exec`.
