@@ -15,6 +15,12 @@ fn main() {
     };
     println!("cargo:rustc-env=BRAND_NAME={}", get("product", "name"));
     println!("cargo:rustc-env=BRAND_SLUG={}", get("product", "slug"));
-    println!("cargo:rustc-env=BRAND_BONJOUR_TYPE={}", get("network", "bonjour_type"));
-    println!("cargo:rustc-env=BRAND_DEFAULT_PORT={}", get("network", "default_port"));
+    println!(
+        "cargo:rustc-env=BRAND_BONJOUR_TYPE={}",
+        get("network", "bonjour_type")
+    );
+    println!(
+        "cargo:rustc-env=BRAND_DEFAULT_PORT={}",
+        get("network", "default_port")
+    );
 }

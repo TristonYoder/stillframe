@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use axum::response::IntoResponse;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -13,20 +14,101 @@ use tokio::time::{interval_at, Instant};
 
 use crate::{
     auth::Principal,
+    error::ApiError,
     hub::Out,
     models::{NodeStatus, OutputStatus, ScreenStatus},
     state::AppState,
     util::now,
 };
 
-pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
-    up.on_upgrade(move |sock| async move {
-        if p.is_device() {
-            device_socket(s, p, sock).await
-        } else {
-            user_socket(s, p, sock).await
+/// Largest message or frame a socket may send. Status reports are a few hundred bytes; the default (16 MiB frames)
+/// would let any paired device push megabytes at the database and every viewer.
+const MAX_MESSAGE: usize = 64 * 1024;
+/// How long one write to a client may take. A client that stops reading must not hold its connection and task forever.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn send(sock: &mut WebSocket, m: Message) -> bool {
+    tokio::time::timeout(SEND_TIMEOUT, sock.send(m))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
+/// A sliding allowance for one socket: `RATE` messages per second on average with a burst of `BURST`; a flood of
+/// `CLOSE_AFTER` dropped messages in a row ends the connection.
+const RATE: f64 = 20.0;
+const BURST: f64 = 60.0;
+const CLOSE_AFTER: u32 = 600;
+
+enum Admit {
+    Yes,
+    Drop,
+    Close,
+}
+
+struct RateLimiter {
+    tokens: f64,
+    at: std::time::Instant,
+    dropped: u32,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self {
+            tokens: BURST,
+            at: std::time::Instant::now(),
+            dropped: 0,
         }
-    })
+    }
+}
+
+impl RateLimiter {
+    fn admit(&mut self) -> Admit {
+        let now = std::time::Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * RATE).min(BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.dropped = 0;
+            return Admit::Yes;
+        }
+        self.dropped += 1;
+        if self.dropped >= CLOSE_AFTER {
+            Admit::Close
+        } else {
+            Admit::Drop
+        }
+    }
+}
+
+/// Outputs a node may report.
+const MAX_OUTPUTS: usize = 64;
+
+fn too_many_sockets() -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "too_many_sockets",
+        "too many open connections for this account",
+    )
+}
+
+pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
+    // Connecting costs a broadcast to every viewer, so it has a budget too.
+    if let Err(e) = crate::limits::admit_connect(&s, &p) {
+        return e.into_response();
+    }
+    // A key's sockets count towards the person who made it, as do that person's own sessions.
+    if !p.is_device() && s.hub.user_sockets(p.person()) >= s.cfg.max_user_sockets {
+        return too_many_sockets().into_response();
+    }
+    up.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |sock| async move {
+            if p.is_device() {
+                device_socket(s, p, sock).await
+            } else {
+                user_socket(s, p, sock).await
+            }
+        })
 }
 
 #[derive(Deserialize)]
@@ -45,37 +127,60 @@ async fn node_screens(s: &AppState, node_id: &str) -> crate::error::ApiResult<Ve
 }
 
 async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
-    let Some(node_id) = p.node_id.clone() else { return };
+    let Some(node_id) = p.node_id.clone() else {
+        return;
+    };
     let (conn, mut rx) = s.hub.register_node(&node_id);
     touch_last_seen(&s, &node_id).await;
     let mut screens = node_screens(&s, &node_id).await.unwrap_or_default();
     crate::assignments::refresh_subscriptions(&s, &node_id).await;
-    s.hub.broadcast_all(&json!({ "type": "node_online", "node_id": node_id }));
+    s.hub
+        .broadcast_all(&json!({ "type": "node_online", "node_id": node_id }));
     for id in &screens {
-        s.hub.send_subscribers(id, Some(&node_id), &json!({ "type": "screen_online", "screen_id": id }));
+        s.hub.send_subscribers(
+            id,
+            Some(&node_id),
+            &json!({ "type": "screen_online", "screen_id": id }),
+        );
     }
     for id in &screens {
-        s.broadcast_screen(id, &json!({ "type": "screen_online", "screen_id": id })).await;
+        s.broadcast_screen(id, &json!({ "type": "screen_online", "screen_id": id }))
+            .await;
     }
     let hello = json!({ "type": "hello", "server_id": s.server_id }).to_string();
-    let mut alive = sock.send(Message::Text(hello.into())).await.is_ok();
+    let mut alive = send(&mut sock, Message::Text(hello.into())).await;
 
     let mut shutdown = s.shutdown.subscribe();
-    let mut tick = interval_at(Instant::now() + Duration::from_secs(20), Duration::from_secs(20));
+    let mut tick = interval_at(
+        Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
     let mut last_write = std::time::Instant::now();
     let mut reported_info = (None, None, None);
     let mut applied_version = -1;
+    let mut limiter = RateLimiter::default();
     while alive {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(Out::Msg(text)) => alive = sock.send(Message::Text(text.into())).await.is_ok(),
+                Some(Out::Msg(text)) => alive = send(&mut sock, Message::Text(text.into())).await,
                 Some(Out::Close) | None => {
-                    let _ = sock.send(Message::Close(None)).await;
+                    let _ = send(&mut sock, Message::Close(None)).await;
                     alive = false;
                 }
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    // A player may report a few times a second. Beyond that its messages are dropped, and a socket that
+                    // keeps flooding is closed: each message costs queries and a broadcast to every viewer.
+                    match limiter.admit() {
+                        Admit::Yes => {}
+                        Admit::Drop => continue,
+                        Admit::Close => {
+                            tracing::warn!(node_id, "closing a device socket that is flooding");
+                            alive = false;
+                            continue;
+                        }
+                    }
                     let Ok(m) = serde_json::from_str::<ClientMessage>(&text) else { continue };
                     if let Some(v) = m.assignments_version {
                         if v != applied_version {
@@ -86,6 +191,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                     match m.kind.as_str() {
                         "status" => {
                             let Some(mut status) = m.status else { continue };
+                            status.clip();
                             // Ownership is the screens table, not the list from connect. A query failure keeps that list.
                             let current = match node_screens(&s, &node_id).await {
                                 Ok(ids) => ids,
@@ -117,7 +223,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                             }
                         }
                         "node_status" => {
-                            let Some(outputs) = m.outputs else { continue };
+                            let Some(mut outputs) = m.outputs else { continue };
+                            outputs.truncate(MAX_OUTPUTS);
+                            outputs.iter_mut().for_each(|o| o.clip());
                             let status = NodeStatus { outputs, updated_at: now() };
                             s.node_statuses.lock().insert(node_id.clone(), status.clone());
                             s.hub.broadcast_all(&json!({
@@ -131,9 +239,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok(),
+            _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await,
             _ = shutdown.changed() => {
-                let _ = sock.send(Message::Close(None)).await;
+                let _ = send(&mut sock, Message::Close(None)).await;
                 alive = false;
             }
         }
@@ -153,10 +261,16 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
         for id in ids {
             s.statuses.lock().remove(&id);
-            s.broadcast_screen(&id, &json!({ "type": "screen_offline", "screen_id": id })).await;
-            s.hub.send_subscribers(&id, Some(&node_id), &json!({ "type": "screen_offline", "screen_id": id }));
+            s.broadcast_screen(&id, &json!({ "type": "screen_offline", "screen_id": id }))
+                .await;
+            s.hub.send_subscribers(
+                &id,
+                Some(&node_id),
+                &json!({ "type": "screen_offline", "screen_id": id }),
+            );
         }
-        s.hub.broadcast_all(&json!({ "type": "node_offline", "node_id": node_id }));
+        s.hub
+            .broadcast_all(&json!({ "type": "node_offline", "node_id": node_id }));
     }
 }
 
@@ -168,11 +282,16 @@ async fn record_applied_version(s: &AppState, node_id: &str, version: i64) {
         .execute(&s.db)
         .await;
     if res.is_ok_and(|r| r.rows_affected() > 0) {
-        s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        s.hub
+            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
     }
 }
 
-async fn record_device_info(s: &AppState, node_id: &str, info: &(Option<String>, Option<String>, Option<String>)) {
+async fn record_device_info(
+    s: &AppState,
+    node_id: &str,
+    info: &(Option<String>, Option<String>, Option<String>),
+) {
     let _ = sqlx::query(
         "UPDATE nodes SET model = COALESCE(?, model), os_version = COALESCE(?, os_version), app_version = COALESCE(?, app_version) WHERE id = ?",
     )
@@ -186,14 +305,25 @@ async fn record_device_info(s: &AppState, node_id: &str, info: &(Option<String>,
 
 async fn touch_last_seen(s: &AppState, node_id: &str) {
     let stamp = now();
-    let _ = sqlx::query("UPDATE nodes SET last_seen_at = ? WHERE id = ?").bind(&stamp).bind(node_id).execute(&s.db).await;
-    let _ = sqlx::query("UPDATE screens SET last_seen_at = ? WHERE node_id = ?").bind(&stamp).bind(node_id).execute(&s.db).await;
+    let _ = sqlx::query("UPDATE nodes SET last_seen_at = ? WHERE id = ?")
+        .bind(&stamp)
+        .bind(node_id)
+        .execute(&s.db)
+        .await;
+    let _ = sqlx::query("UPDATE screens SET last_seen_at = ? WHERE node_id = ?")
+        .bind(&stamp)
+        .bind(node_id)
+        .execute(&s.db)
+        .await;
 }
 
 async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
-    let (conn, mut rx) = s.hub.register_user(p.clone());
+    let Some((conn, mut rx)) = s.hub.try_register_user(p.clone(), s.cfg.max_user_sockets) else {
+        let _ = send(&mut sock, Message::Close(None)).await;
+        return;
+    };
     let hello = json!({ "type": "hello", "server_id": s.server_id }).to_string();
-    let mut alive = sock.send(Message::Text(hello.into())).await.is_ok();
+    let mut alive = send(&mut sock, Message::Text(hello.into())).await;
     let w = crate::reach::World::load(&s).await.unwrap_or_default();
     for node_id in s.hub.online_nodes() {
         if !alive {
@@ -211,32 +341,86 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             msgs.push(json!({ "type": "screen_online", "screen_id": screen_id }));
             let status = s.statuses.lock().get(&screen_id).cloned();
             if let Some(status) = status {
-                msgs.push(json!({ "type": "screen_status", "screen_id": screen_id, "status": status }));
+                msgs.push(
+                    json!({ "type": "screen_status", "screen_id": screen_id, "status": status }),
+                );
             }
         }
         for m in msgs {
-            alive = alive && sock.send(Message::Text(m.to_string().into())).await.is_ok();
+            alive = alive && send(&mut sock, Message::Text(m.to_string().into())).await;
         }
     }
 
     let mut shutdown = s.shutdown.subscribe();
-    let mut tick = interval_at(Instant::now() + Duration::from_secs(20), Duration::from_secs(20));
+    let mut tick = interval_at(
+        Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
     while alive {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(Out::Msg(text)) => alive = sock.send(Message::Text(text.into())).await.is_ok(),
+                Some(Out::Msg(text)) => alive = send(&mut sock, Message::Text(text.into())).await,
                 Some(Out::Close) | None => alive = false,
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            _ = tick.tick() => alive = sock.send(Message::Ping(Default::default())).await.is_ok(),
+            // A key's socket ends when the key is revoked (also closed at once) or expires.
+            // A key's socket ends when the key is revoked (also closed at once) or expires; a user's when the token
+            // it was opened with expires. Reconnecting needs a fresh one, so removed access does not linger.
+            _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await
+                && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await)
+                && p.token_exp.is_none_or(|e| e > chrono::Utc::now().timestamp()),
             _ = shutdown.changed() => {
-                let _ = sock.send(Message::Close(None)).await;
+                let _ = send(&mut sock, Message::Close(None)).await;
                 alive = false;
             }
         }
     }
     s.hub.unregister_user(conn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_socket_cap_denial_is_a_429_too_many_sockets() {
+        let e = too_many_sockets();
+        assert_eq!(
+            (e.status, e.code),
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_sockets"
+            )
+        );
+        assert!(e.reason.is_none(), "the cap needs no finer reason");
+    }
+
+    #[test]
+    fn a_flooding_device_is_dropped_then_closed() {
+        let mut l = RateLimiter::default();
+        let mut admitted = 0;
+        let mut closed_at = None;
+        for i in 0..2000 {
+            match l.admit() {
+                Admit::Yes => admitted += 1,
+                Admit::Drop => {}
+                Admit::Close => {
+                    closed_at = Some(i);
+                    break;
+                }
+            }
+        }
+        assert!(
+            admitted >= 60 && admitted < 70,
+            "the burst gets through, the rest does not ({admitted})"
+        );
+        assert!(closed_at.is_some(), "a sustained flood ends the connection");
+        // An ordinary player (a message every 100 ms) is never limited.
+        let mut calm = RateLimiter::default();
+        calm.at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        assert!(matches!(calm.admit(), Admit::Yes));
+    }
 }

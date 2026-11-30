@@ -1,0 +1,31 @@
+# cargo-deny: run in CI (`cargo deny check`). Policy for the AGPL-3.0 server.
+
+[advisories]
+# Fail on any known vulnerability, unmaintained or yanked crate unless listed here with a reason.
+version = 2
+yanked = "deny"
+ignore = [
+  # Unmaintained, not vulnerable. The schedule engine is built on chrono and chrono-tz; moving to jiff or time is a
+  # planned migration of its own (see Tooling Review 4.9), not a drive-by change. Revisit when a vulnerability appears.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no vulnerability; migration tracked" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; no vulnerability; migration tracked" },
+]
+
+[licenses]
+version = 2
+# Permissive and weak-copyleft licences that can be linked into an AGPL-3.0 server and shipped in a static binary.
+allow = [
+  "AGPL-3.0-only", # this server
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+  "Unicode-3.0", "MPL-2.0", "Zlib", "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

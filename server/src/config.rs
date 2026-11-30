@@ -1,6 +1,36 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use crate::{BRAND_DEFAULT_PORT, BRAND_SLUG};
+use crate::{storage::S3Settings, BRAND_DEFAULT_PORT, BRAND_SLUG};
+
+/// S3 storage from settings, used by every library without its own storage.
+#[derive(Clone)]
+pub struct DefaultStorage {
+    pub s3: S3Settings,
+    pub secret: String,
+}
+
+impl DefaultStorage {
+    /// The storage for one library: the configured bucket and key prefix, under `libraries/<id>/`.
+    pub fn for_library(&self, id: &str) -> (S3Settings, String) {
+        let mut s3 = self.s3.clone();
+        let base = s3.prefix.trim_matches('/');
+        s3.prefix = if base.is_empty() {
+            format!("libraries/{id}")
+        } else {
+            format!("{base}/libraries/{id}")
+        };
+        (s3, self.secret.clone())
+    }
+}
+
+impl std::fmt::Debug for DefaultStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DefaultStorage")
+            .field("s3", &self.s3)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -25,8 +55,24 @@ pub struct Config {
     pub listen: Option<String>,
     /// Externally reachable base URL (behind a reverse proxy or gateway).
     pub public_url: Option<String>,
-    /// Directories local libraries may live under (`<SLUG>_LIBRARY_ROOTS`, comma-separated).
-    pub library_roots: Vec<PathBuf>,
+    /// S3 storage for libraries without their own (`<SLUG>_S3_*`).
+    pub default_storage: Option<DefaultStorage>,
+    /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-team and
+    /// per-person caps without filling thousands of rows.
+    pub max_playlists_per_team: i64,
+    pub max_playlist_folders_per_team: i64,
+    pub max_schedule_entries_per_team: i64,
+    pub max_media_per_person: i64,
+    pub max_nodes_per_person: i64,
+    /// Open user sockets for one person, shared by their sessions and all their API keys. Tests lower it to exercise
+    /// the cap without opening twenty sockets.
+    pub max_user_sockets: usize,
+    /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
+    /// able to connect, and every request still needs a token. Use 660 with a shared group to restrict it.
+    pub listen_mode: u32,
+    /// Trust the last `X-Forwarded-For` hop as the client address (`<SLUG>_TRUST_FORWARDED_FOR`). Only turn this on behind
+    /// a proxy you control that sets the header; otherwise anyone could claim any address.
+    pub trust_forwarded_for: bool,
 }
 
 impl Config {
@@ -46,9 +92,20 @@ impl Config {
             org_name: None,
             org_timezone: None,
             listen: None,
-            library_roots: vec![],
+            default_storage: None,
             public_url: None,
-            default_timezone: iana_time_zone::get_timezone().ok().filter(|t| t.parse::<chrono_tz::Tz>().is_ok()).unwrap_or_else(|| "UTC".into()),
+            max_playlists_per_team: crate::limits::MAX_PLAYLISTS_PER_TEAM,
+            max_playlist_folders_per_team: crate::limits::MAX_PLAYLIST_FOLDERS_PER_TEAM,
+            max_schedule_entries_per_team: crate::limits::MAX_SCHEDULE_ENTRIES_PER_TEAM,
+            max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
+            max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
+            max_user_sockets: crate::limits::MAX_USER_SOCKETS,
+            listen_mode: 0o666,
+            trust_forwarded_for: false,
+            default_timezone: iana_time_zone::get_timezone()
+                .ok()
+                .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
+                .unwrap_or_else(|| "UTC".into()),
         }
     }
 
@@ -82,7 +139,9 @@ impl Config {
                 .or_else(|| file.get(key).cloned())
                 .filter(|s| !s.is_empty())
         };
-        let mut cfg = Self::defaults(PathBuf::from(get("data_dir").unwrap_or_else(|| "./data".into())));
+        let mut cfg = Self::defaults(PathBuf::from(
+            get("data_dir").unwrap_or_else(|| "./data".into()),
+        ));
         if let Some(p) = get("port") {
             cfg.port = p.parse()?;
         }
@@ -97,19 +156,30 @@ impl Config {
             cfg.oidc_groups_claim = c;
         }
         if let Some(g) = get("oidc_admin_groups") {
-            cfg.oidc_admin_groups =
-                g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            cfg.oidc_admin_groups = g
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Some(t) = get("oidc_token_type") {
-            anyhow::ensure!(t == "access_token" || t == "id_token", "invalid oidc_token_type");
+            anyhow::ensure!(
+                t == "access_token" || t == "id_token",
+                "invalid oidc_token_type"
+            );
             cfg.oidc_token_type = t;
         }
         if let Some(b) = get("bonjour") {
             cfg.bonjour = matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
-        cfg.org_name = get("org_name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        cfg.org_name = get("org_name")
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
         if let Some(t) = get("org_timezone") {
-            anyhow::ensure!(t.parse::<chrono_tz::Tz>().is_ok(), "invalid org_timezone {t}");
+            anyhow::ensure!(
+                t.parse::<chrono_tz::Tz>().is_ok(),
+                "invalid org_timezone {t}"
+            );
             cfg.org_timezone = Some(t);
         }
         if get("timezone").is_some() {
@@ -125,12 +195,85 @@ impl Config {
             cfg.listen = Some(l);
         }
         cfg.public_url = get("public_url").map(|u| u.trim_end_matches('/').to_string());
-        if let Some(r) = get("library_roots") {
-            for root in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let p = PathBuf::from(root);
-                anyhow::ensure!(p.is_absolute(), "library_roots entries must be absolute paths: {root}");
-                cfg.library_roots.push(p);
+        let secret_file = get("s3_secret_access_key_file");
+        let secret = get("s3_secret_access_key");
+        let any_s3 = [
+            "s3_endpoint",
+            "s3_region",
+            "s3_bucket",
+            "s3_prefix",
+            "s3_path_style",
+            "s3_access_key_id",
+        ]
+        .iter()
+        .any(|k| get(k).is_some())
+            || secret_file.is_some()
+            || secret.is_some();
+        if any_s3 {
+            let endpoint = get("s3_endpoint");
+            let bucket = get("s3_bucket");
+            let access_key_id = get("s3_access_key_id");
+            let mut missing = vec![];
+            if endpoint.is_none() {
+                missing.push(format!("{prefix}_S3_ENDPOINT"));
             }
+            if bucket.is_none() {
+                missing.push(format!("{prefix}_S3_BUCKET"));
+            }
+            if access_key_id.is_none() {
+                missing.push(format!("{prefix}_S3_ACCESS_KEY_ID"));
+            }
+            if secret_file.is_none() && secret.is_none() {
+                missing.push(format!(
+                    "{prefix}_S3_SECRET_ACCESS_KEY_FILE or {prefix}_S3_SECRET_ACCESS_KEY"
+                ));
+            }
+            anyhow::ensure!(
+                missing.is_empty(),
+                "default S3 storage is missing {}",
+                missing.join(", ")
+            );
+            let secret = match secret_file {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                        anyhow::anyhow!("reading {prefix}_S3_SECRET_ACCESS_KEY_FILE {path}: {e}")
+                    })?;
+                    let text = text.trim().to_string();
+                    anyhow::ensure!(
+                        !text.is_empty(),
+                        "{prefix}_S3_SECRET_ACCESS_KEY_FILE {path} is empty"
+                    );
+                    text
+                }
+                None => secret.unwrap_or_default(),
+            };
+            let path_style = get("s3_path_style")
+                .map(|b| matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(true);
+            cfg.default_storage = Some(DefaultStorage {
+                s3: S3Settings {
+                    endpoint,
+                    region: get("s3_region").unwrap_or_else(|| "auto".into()),
+                    bucket: bucket.unwrap_or_default(),
+                    prefix: get("s3_prefix").unwrap_or_default(),
+                    path_style,
+                    access_key_id: access_key_id.unwrap_or_default(),
+                    cdn_base_url: None,
+                    part_size_mib: None,
+                },
+                secret,
+            });
+        }
+        if let Some(b) = get("trust_forwarded_for") {
+            cfg.trust_forwarded_for =
+                matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Some(v) = get("listen_mode") {
+            cfg.listen_mode = u32::from_str_radix(v.trim_start_matches("0o"), 8)?;
+            anyhow::ensure!(
+                cfg.listen_mode & 0o600 == 0o600,
+                "listen_mode must at least give the owner read and write (e.g. 660)"
+            );
         }
         Ok(cfg)
     }

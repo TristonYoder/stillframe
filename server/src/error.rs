@@ -18,16 +18,29 @@ pub struct ApiError {
     pub extra: Option<Value>,
     /// Finer-grained machine reason within `code`, for clients that word their own messages.
     pub reason: Option<&'static str>,
-    /// Values the message mentions (item index, tag id, output key...).
+    /// Values the message mentions (item index, content group id, output key...).
     pub params: serde_json::Map<String, Value>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), current: None, conflicts: None, extra: None, reason: None, params: Default::default() }
+        Self {
+            status,
+            code,
+            message: message.into(),
+            current: None,
+            conflicts: None,
+            extra: None,
+            reason: None,
+            params: Default::default(),
+        }
     }
     pub fn unauthorized() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid token")
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid token",
+        )
     }
     pub fn forbidden() -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "insufficient role")
@@ -36,7 +49,11 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
     }
     pub fn organization_not_found() -> Self {
-        Self::new(StatusCode::NOT_FOUND, "organization_not_found", "no such organization on this server")
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "organization_not_found",
+            "no such organization on this server",
+        )
     }
     pub fn not_supported(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "not_supported", msg)
@@ -55,12 +72,19 @@ impl ApiError {
         self
     }
     pub fn with(mut self, key: &str, value: impl serde::Serialize) -> Self {
-        self.params.insert(key.to_string(), serde_json::to_value(value).unwrap_or(Value::Null));
+        self.params.insert(
+            key.to_string(),
+            serde_json::to_value(value).unwrap_or(Value::Null),
+        );
         self
     }
     pub fn internal(err: impl std::fmt::Display) -> Self {
         tracing::error!("internal error: {err}");
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
     }
 }
 
@@ -111,10 +135,36 @@ pub struct ApiJson<T>(pub T);
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(Self(v)),
-            Err(e) => Err(ApiError::bad_request(e.body_text()).because("invalid_body")),
+        // Check the raw bytes against the limits in `limits` (no tree is built), then parse into the target type.
+        let json = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| {
+                let essence = m
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                essence == "application/json" || essence.ends_with("+json")
+            });
+        if !json {
+            return Err(ApiError::bad_request(
+                "expected a JSON body (Content-Type: application/json)",
+            )
+            .because("invalid_body"));
         }
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.body_text()).because("invalid_body"))?;
+        crate::limits::check_json(&bytes)?;
+        serde_json::from_slice::<T>(&bytes).map(Self).map_err(|e| {
+            ApiError::bad_request(format!(
+                "Failed to deserialize the JSON body into the target type: {e}"
+            ))
+            .because("invalid_body")
+        })
     }
 }
 
@@ -123,7 +173,10 @@ pub struct ApiQuery<T>(pub T);
 
 impl<S: Send + Sync, T: DeserializeOwned> axum::extract::FromRequestParts<S> for ApiQuery<T> {
     type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut axum::http::request::Parts, state: &S) -> Result<Self, ApiError> {
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, ApiError> {
         match axum::extract::Query::<T>::from_request_parts(parts, state).await {
             Ok(axum::extract::Query(v)) => Ok(Self(v)),
             Err(e) => Err(ApiError::bad_request(e.body_text()).because("invalid_query")),

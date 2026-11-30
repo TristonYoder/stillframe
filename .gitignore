@@ -4,3 +4,6 @@ result-*
 .direnv/
 /data/
 .DS_Store
+
+.schemathesis/
+.hypothesis/

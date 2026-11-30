@@ -6,7 +6,9 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let cfg = Config::from_env()?;
@@ -14,6 +16,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("data dir {}", cfg.data_dir.display());
     tokio::spawn(screen_server::schedule::run(state.clone()));
     tokio::spawn(screen_server::routes::sweep_uploads(state.clone()));
+    tokio::spawn(screen_server::limits::run(state.clone()));
 
     let shutdown_tx = state.shutdown.clone();
     let shutdown = async move {
@@ -28,14 +31,16 @@ async fn main() -> anyhow::Result<()> {
         let listener = tokio::net::UnixListener::bind(path)?;
         // connect(2) needs write permission. A reverse proxy runs as another user, and systemd's
         // umask would otherwise leave the socket owner-only.
-        // Safe because every request still needs a bearer token; revisit this mode if a gateway ever
-        // passes trusted identity over the socket instead.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+        // Safe by default because every request still needs a bearer token; set listen_mode (e.g. 660) to restrict it,
+        // and restrict it if a gateway ever passes trusted identity over the socket instead.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(cfg.listen_mode))?;
         tracing::info!("{BRAND_SLUG} server {version} listening on unix:{path}");
         if cfg.bonjour {
             tracing::info!("bonjour is not advertised on a unix socket");
         }
-        axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await?;
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(shutdown)
+            .await?;
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(path);
         }
@@ -44,9 +49,21 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind((cfg.bind.as_str(), cfg.port)).await?;
     let port = listener.local_addr()?.port();
-    tracing::info!("{BRAND_SLUG} server {version} listening on {}:{port}", cfg.bind);
-    let daemon = if cfg.bonjour { bonjour::advertise(port, &state.server_id) } else { None };
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await?;
+    tracing::info!(
+        "{BRAND_SLUG} server {version} listening on {}:{port}",
+        cfg.bind
+    );
+    let daemon = if cfg.bonjour {
+        bonjour::advertise(port, &state.server_id)
+    } else {
+        None
+    };
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     if let Some(d) = daemon {
         let _ = d.shutdown();
     }

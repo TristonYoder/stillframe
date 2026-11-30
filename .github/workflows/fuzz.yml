@@ -1,0 +1,54 @@
+name: API fuzzing
+
+# Advisory, and deliberately a separate workflow: it runs third-party code (hash-pinned wheels), so it shares no
+# artifacts, caches or tokens with the workflow that builds and publishes images. It builds its own image.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['server/**', 'api/**', 'ci/**', '.github/workflows/fuzz.yml']
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  schemathesis:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build the image
+        run: nix build .#packages.x86_64-linux.docker -L --out-link image.tar.gz
+
+      - name: Install Schemathesis (hash-checked binary wheels)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: --no-deps -r ci/schemathesis-requirements.txt
+
+      - name: Fuzz a fresh container
+        run: |
+          slug=$(sed -n 's/^slug *= *"\([^"]*\)".*/\1/p' branding.toml)
+          port=$(sed -n 's/^default_port *= *\([0-9]*\).*/\1/p' branding.toml)
+          prefix=$(echo "$slug" | tr '[:lower:]' '[:upper:]')
+          loaded=$(docker load -i image.tar.gz | sed -n 's/^Loaded image: //p')
+          docker run -d --name fuzz -p "$port:$port" -e "${prefix}_BONJOUR=false" "$loaded"
+          trap 'docker rm -f fuzz >/dev/null' EXIT
+          for _ in $(seq 1 30); do curl -sf "http://localhost:$port/v1/info" >/dev/null && break; sleep 1; done
+          docker cp fuzz:/data/bootstrap-token token
+          "$RUNNER_TEMP/venv/bin/schemathesis" run api/openapi.yaml --url "http://localhost:$port" \
+            --header "Authorization: Bearer $(cat token)" --checks not_a_server_error,response_schema_conformance --max-examples 25
+          rm token

@@ -29,7 +29,8 @@ pub struct Notice {
     pub dismissed_at: Option<String>,
 }
 
-pub const NOTICE_COLUMNS: &str = "id, kind, screen_id, entry_id, detail, created_at, resolved_at, dismissed_at";
+pub const NOTICE_COLUMNS: &str =
+    "id, kind, screen_id, entry_id, detail, created_at, resolved_at, dismissed_at";
 
 impl Notice {
     pub fn to_json(&self) -> Value {
@@ -59,13 +60,26 @@ pub async fn create(
         .bind(now())
         .execute(&s.db)
         .await?;
-    let n: Notice = sqlx::query_as(&format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?")).bind(&id).fetch_one(&s.db).await?;
-    s.hub.send_user(user_sub, &json!({ "type": "notice", "notice": n.to_json() }));
+    let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"
+    )))
+    .bind(&id)
+    .fetch_one(&s.db)
+    .await?;
+    s.hub.send_user(
+        user_sub,
+        &json!({ "type": "notice", "notice": n.to_json() }),
+    );
     Ok(())
 }
 
 /// A `media_missing` notice to one user, keyed by the media so it can resolve later.
-pub async fn create_media(s: &AppState, user_sub: &str, media_id: &str, detail: Value) -> ApiResult<()> {
+pub async fn create_media(
+    s: &AppState,
+    user_sub: &str,
+    media_id: &str,
+    detail: Value,
+) -> ApiResult<()> {
     let id = new_id();
     sqlx::query("INSERT INTO notices (id, user_sub, kind, media_id, detail, created_at) VALUES (?, ?, 'media_missing', ?, ?, ?)")
         .bind(&id)
@@ -75,8 +89,16 @@ pub async fn create_media(s: &AppState, user_sub: &str, media_id: &str, detail: 
         .bind(now())
         .execute(&s.db)
         .await?;
-    let n: Notice = sqlx::query_as(&format!("SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?")).bind(&id).fetch_one(&s.db).await?;
-    s.hub.send_user(Some(user_sub), &json!({ "type": "notice", "notice": n.to_json() }));
+    let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"
+    )))
+    .bind(&id)
+    .fetch_one(&s.db)
+    .await?;
+    s.hub.send_user(
+        Some(user_sub),
+        &json!({ "type": "notice", "notice": n.to_json() }),
+    );
     Ok(())
 }
 
@@ -89,20 +111,37 @@ pub async fn resolve_entry(s: &AppState, entry_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Keeps the admins' `untagged_screen` notice in step with the screen's tags.
-pub async fn sync_untagged(s: &AppState, screen_id: &str) -> ApiResult<()> {
-    let (tags,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screen_tags WHERE screen_id = ?").bind(screen_id).fetch_one(&s.db).await?;
+/// Keeps the admins' `ungrouped_screen` notice in step with the screen's content groups.
+pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
+    let (content_groups,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM screen_content_groups WHERE screen_id = ?")
+            .bind(screen_id)
+            .fetch_one(&s.db)
+            .await?;
     let open: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM notices WHERE kind = 'untagged_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
+        "SELECT id FROM notices WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
     )
     .bind(screen_id)
     .fetch_optional(&s.db)
     .await?;
-    let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?").bind(screen_id).fetch_optional(&s.db).await?;
-    match (exists, tags, open) {
-        (Some((name,)), 0, None) => create(s, None, "untagged_screen", Some(screen_id), None, json!({ "screen_name": name })).await?,
+    let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
+        .bind(screen_id)
+        .fetch_optional(&s.db)
+        .await?;
+    match (exists, content_groups, open) {
+        (Some((name,)), 0, None) => {
+            create(
+                s,
+                None,
+                "ungrouped_screen",
+                Some(screen_id),
+                None,
+                json!({ "screen_name": name }),
+            )
+            .await?
+        }
         (None, _, Some(_)) | (Some(_), 1.., Some(_)) => {
-            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'untagged_screen' AND screen_id = ? AND resolved_at IS NULL")
+            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL")
                 .bind(now())
                 .bind(screen_id)
                 .execute(&s.db)
@@ -121,7 +160,11 @@ pub struct Actor {
 
 impl Actor {
     pub fn of(p: &Principal, w: &World, screen_id: &str) -> Self {
-        Actor { sub: p.subject.clone(), name: p.display_name.clone(), team_id: p.acting_team(w, screen_id) }
+        Actor {
+            sub: p.subject.clone(),
+            name: p.display_name.clone(),
+            team_id: p.acting_team(w, screen_id),
+        }
     }
 }
 
@@ -153,5 +196,9 @@ pub async fn log(s: &AppState, screen_id: &str, kind: &str, actor: &Actor, detai
     if let Some(t) = &actor.team_id {
         event["team_id"] = json!(t);
     }
-    s.broadcast_screen(screen_id, &json!({ "type": "screen_activity", "screen_id": screen_id, "event": event })).await;
+    s.broadcast_screen(
+        screen_id,
+        &json!({ "type": "screen_activity", "screen_id": screen_id, "event": event }),
+    )
+    .await;
 }

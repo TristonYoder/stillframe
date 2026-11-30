@@ -10,6 +10,8 @@ on:
     paths-ignore: ['**.md']
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -20,13 +22,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=channel:nixos-unstable
-
-      - uses: DeterminateSystems/magic-nix-cache-action@8a218f9e264e9c3803c9a1ee1c30d8e4ab55be63 # v2
 
       - name: Evaluate flake (all systems)
         run: nix flake check --no-build --all-systems
@@ -34,6 +36,60 @@ jobs:
       - name: cargo test
         working-directory: server
         run: nix develop -c cargo test --locked
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      # Known vulnerabilities, unmaintained or yanked crates, licence policy and registries (see deny.toml).
+      - name: cargo deny
+        run: nix develop -c cargo deny --manifest-path server/Cargo.toml check
+
+      - name: OpenAPI is valid YAML
+        run: nix develop -c yq e '.' api/openapi.yaml > /dev/null
+
+      - name: Lint workflows
+        run: |
+          nix develop -c actionlint
+          nix develop -c zizmor --offline --format plain .github/workflows
+
+      - name: SBOM (CycloneDX, from Cargo.lock)
+        run: nix develop -c syft dir:server -o cyclonedx-json=sbom.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.json
+
+  contract:
+    # The Apple apps are generated from api/openapi.yaml, so a breaking change to it breaks them. Label a pull
+    # request `breaking-api` when the break is intended.
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # tufin/oasdiff v1.41.0, pinned by digest
+      - name: Breaking changes against the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git show "origin/$BASE_REF:api/openapi.yaml" > "$RUNNER_TEMP/base.yaml"
+          docker run --rm --network none -v "$RUNNER_TEMP:/base:ro" -v "$PWD/api:/head:ro" tufin/oasdiff@sha256:cb7cd2acde680a724c9d08c27bc687c83628c02c5869ead033b857935fb4e9f4 breaking /base/base.yaml /head/openapi.yaml --fail-on ERR
 
   nix:
     needs: test
@@ -50,9 +106,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Enable KVM
         run: |
@@ -60,12 +117,15 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
 
-      - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=channel:nixos-unstable
           extra_nix_config: system-features = nixos-test benchmark big-parallel kvm
 
-      - uses: DeterminateSystems/magic-nix-cache-action@8a218f9e264e9c3803c9a1ee1c30d8e4ab55be63 # v2
+      # This job publishes images, so it must not trust a shared cache another run could have written.
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-gha-cache: false
 
       - name: Check KVM
         id: kvm
@@ -91,6 +151,8 @@ jobs:
         run: nix build .#packages.${{ matrix.system }}.docker -L --out-link image.tar.gz
 
       - name: Load image
+        env:
+          OWNER: ${{ github.repository_owner }}
         run: |
           slug=$(nix eval --raw --impure --expr '(builtins.fromTOML (builtins.readFile ./branding.toml)).product.slug')
           port=$(nix eval --raw --impure --expr 'toString (builtins.fromTOML (builtins.readFile ./branding.toml)).network.default_port')
@@ -99,7 +161,7 @@ jobs:
             echo "SLUG=$slug"
             echo "PORT=$port"
             echo "LOADED=$loaded"
-            echo "IMAGE=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/$slug"
+            echo "IMAGE=ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$slug"
           } >> "$GITHUB_ENV"
 
       - name: API smoke test against the image
@@ -112,30 +174,46 @@ jobs:
           TOKEN=$(cat token) BASE="http://localhost:$PORT" ./scripts/smoke.sh
           rm token
 
-      - name: Push arch image
-        if: github.event_name != 'pull_request'
-        run: |
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
-          docker tag "$LOADED" "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"
-          docker push "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"
+      # The publishing job (the only one that can write packages) pushes exactly this file, so nothing in this job
+      # can change what gets published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar.gz
+          retention-days: 2
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: nix
+    needs: [nix, supply-chain]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Multi-arch manifest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+
+      - name: Push the arch images and the multi-arch manifest
+        env:
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           slug=$(sed -n 's/^slug *= *"\([^"]*\)".*/\1/p' branding.toml)
-          image="ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/$slug"
+          image="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$slug"
           sha="sha-${GITHUB_SHA::7}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            loaded=$(docker load -i "image-$arch/image.tar.gz" | sed -n 's/^Loaded image: //p')
+            docker tag "$loaded" "$image:$sha-$arch"
+            docker push "$image:$sha-$arch"
+          done
           tags=(-t "$image:$sha")
           [ "$GITHUB_REF" = refs/heads/main ] && tags+=(-t "$image:latest")
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=(-t "$image:${GITHUB_REF#refs/tags/v}"); fi
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
           docker buildx imagetools create "${tags[@]}" "$image:$sha-amd64" "$image:$sha-arm64"

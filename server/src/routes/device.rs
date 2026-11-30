@@ -2,7 +2,7 @@ use crate::error::ApiQuery;
 use std::collections::{HashMap, HashSet};
 
 use axum::{
-    extract::{State},
+    extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{ItemKind, Media, Output, Playlist, Screen, ScreenRow, MEDIA_COLUMNS, SCREEN_COLUMNS},
@@ -31,31 +32,58 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
 
 /// The screen a device call is about. An explicit `screen_id` must belong to the node (404 otherwise);
 /// without one, the node's only screen is used, so single-screen devices need no changes.
-async fn device_screen(s: &AppState, p: &Principal, explicit: Option<&str>) -> ApiResult<ScreenRow> {
+async fn device_screen(
+    s: &AppState,
+    p: &Principal,
+    explicit: Option<&str>,
+) -> ApiResult<ScreenRow> {
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
         let row = super::screens::fetch_row(s, id).await?;
-        return if row.node_id.as_deref() == Some(node_id) { Ok(row) } else { Err(ApiError::not_found()) };
+        return if row.node_id.as_deref() == Some(node_id) {
+            Ok(row)
+        } else {
+            Err(ApiError::not_found())
+        };
     }
-    let mut rows: Vec<ScreenRow> =
-        sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? LIMIT 2")).bind(node_id).fetch_all(&s.db).await?;
+    let mut rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? LIMIT 2"
+    )))
+    .bind(node_id)
+    .fetch_all(&s.db)
+    .await?;
     if rows.len() == 1 {
         Ok(rows.remove(0))
     } else {
-        Err(ApiError::unprocessable("screen_id_required", "screen_id is required unless the node has exactly one screen"))
+        Err(ApiError::unprocessable(
+            "screen_id_required",
+            "screen_id is required unless the node has exactly one screen",
+        ))
     }
 }
 
 /// Like `device_screen`, but a screen this node holds a control assignment on is accepted too
 /// (remote playlist choice). Confidence-only targets are 403; unrelated screens are 404.
-async fn controlled_screen(s: &AppState, p: &Principal, explicit: Option<&str>) -> ApiResult<ScreenRow> {
+async fn controlled_screen(
+    s: &AppState,
+    p: &Principal,
+    explicit: Option<&str>,
+) -> ApiResult<ScreenRow> {
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
         let row = super::screens::fetch_row(s, id).await?;
-        if row.node_id.as_deref() == Some(node_id) || crate::assignments::targets(s, node_id, id, false).await? {
+        if row.node_id.as_deref() == Some(node_id)
+            || crate::assignments::targets(s, node_id, id, false).await?
+        {
             return Ok(row);
         }
-        return Err(if crate::assignments::targets(s, node_id, id, true).await? { ApiError::forbidden() } else { ApiError::not_found() });
+        return Err(
+            if crate::assignments::targets(s, node_id, id, true).await? {
+                ApiError::forbidden()
+            } else {
+                ApiError::not_found()
+            },
+        );
     }
     device_screen(s, p, None).await
 }
@@ -82,10 +110,18 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         return Ok(vec![]);
     }
     let playlists: Vec<(String, String, Option<String>, String)> =
-        sqlx::query_as("SELECT id, team_id, folder_id, name FROM playlists ORDER BY name, id").fetch_all(&s.db).await?;
-    let playlists: Vec<_> = playlists.into_iter().filter(|p| available.contains(&p.0)).collect();
-    let folders: Vec<(String, String, Option<String>, String)> =
-        sqlx::query_as("SELECT id, team_id, parent_id, name FROM playlist_folders ORDER BY position, name, id").fetch_all(&s.db).await?;
+        sqlx::query_as("SELECT id, home_team_id, folder_id, name FROM playlists ORDER BY name, id")
+            .fetch_all(&s.db)
+            .await?;
+    let playlists: Vec<_> = playlists
+        .into_iter()
+        .filter(|p| available.contains(&p.0))
+        .collect();
+    let folders: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, team_id, parent_id, name FROM playlist_folders ORDER BY position, name, id",
+    )
+    .fetch_all(&s.db)
+    .await?;
 
     fn level(
         team: &str,
@@ -96,23 +132,43 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
     ) -> Vec<PickerNode> {
         let mut out = vec![];
         if depth < 32 {
-            for f in folders.iter().filter(|f| f.1 == team && f.2.as_deref() == parent) {
+            for f in folders
+                .iter()
+                .filter(|f| f.1 == team && f.2.as_deref() == parent)
+            {
                 let mut children = level(team, Some(&f.0), folders, playlists, depth + 1);
                 match children.len() {
                     0 => {}
                     1 => out.push(children.remove(0)),
-                    _ => out.push(PickerNode { kind: "folder", id: f.0.clone(), name: f.3.clone(), children: Some(children) }),
+                    _ => out.push(PickerNode {
+                        kind: "folder",
+                        id: f.0.clone(),
+                        name: f.3.clone(),
+                        children: Some(children),
+                    }),
                 }
             }
         }
-        for p in playlists.iter().filter(|p| p.1 == team && p.2.as_deref() == parent) {
-            out.push(PickerNode { kind: "playlist", id: p.0.clone(), name: p.3.clone(), children: None });
+        for p in playlists
+            .iter()
+            .filter(|p| p.1 == team && p.2.as_deref() == parent)
+        {
+            out.push(PickerNode {
+                kind: "playlist",
+                id: p.0.clone(),
+                name: p.3.clone(),
+                children: None,
+            });
         }
         out
     }
 
-    let mut teams: Vec<(&String, &String)> =
-        w.teams.iter().filter(|(id, _)| playlists.iter().any(|p| &p.1 == *id)).map(|(id, t)| (id, &t.name)).collect();
+    let mut teams: Vec<(&String, &String)> = w
+        .teams
+        .iter()
+        .filter(|(id, _)| playlists.iter().any(|p| &p.1 == *id))
+        .map(|(id, t)| (id, &t.name))
+        .collect();
     teams.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)));
     Ok(teams
         .into_iter()
@@ -122,11 +178,23 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
                 .iter()
                 .filter(|p| &p.1 == id)
                 .map(|p| {
-                    let ok = p.2.as_ref().is_some_and(|f| folders.iter().any(|x| &x.0 == f && &x.1 == id));
-                    (p.0.clone(), p.1.clone(), if ok { p.2.clone() } else { None }, p.3.clone())
+                    let ok =
+                        p.2.as_ref()
+                            .is_some_and(|f| folders.iter().any(|x| &x.0 == f && &x.1 == id));
+                    (
+                        p.0.clone(),
+                        p.1.clone(),
+                        if ok { p.2.clone() } else { None },
+                        p.3.clone(),
+                    )
                 })
                 .collect();
-            PickerNode { kind: "team", id: id.clone(), name: name.clone(), children: Some(level(id, None, &folders, &fixed, 0)) }
+            PickerNode {
+                kind: "team",
+                id: id.clone(),
+                name: name.clone(),
+                children: Some(level(id, None, &folders, &fixed, 0)),
+            }
         })
         .collect())
 }
@@ -154,16 +222,47 @@ pub async fn select_playlist(
 ) -> ApiResult<StatusCode> {
     let screen = controlled_screen(&s, &p, selection.screen_id.as_deref()).await?;
     let w = World::load(&s).await?;
-    if selection.playlist_id.as_deref().is_some_and(|pl| !w.available(pl, &screen.id)) {
-        return Err(ApiError::unprocessable("playlist_unavailable", "playlist is not available on this screen").because("not_on_screen"));
+    if let Some(pl) = selection
+        .playlist_id
+        .as_deref()
+        .filter(|pl| !access::playlist_available(&w, pl, &screen.id))
+    {
+        return Err(access::playlist_unavailable(
+            &w,
+            pl,
+            &screen.id,
+            "not_on_screen",
+        ));
     }
     let base = schedule::base_timeline(&s, &screen, Utc::now()).await?;
-    let scheduled = base.len() > 1 || base.first().is_some_and(|g| g.source != schedule::Source::Default);
+    let scheduled = base.len() > 1
+        || base
+            .first()
+            .is_some_and(|g| g.source != schedule::Source::Default);
     if scheduled {
-        super::screens::set_override_row(&s, &w, &p, &screen, selection.playlist_id.as_deref(), schedule::next_change(&base)).await?;
+        super::screens::set_override_row(
+            &s,
+            &w,
+            &p,
+            &screen,
+            selection.playlist_id.as_deref(),
+            schedule::next_change(&base),
+        )
+        .await?;
     } else {
-        sqlx::query("UPDATE screens SET fallback_playlist_id = ? WHERE id = ?").bind(&selection.playlist_id).bind(&screen.id).execute(&s.db).await?;
-        crate::notices::log(&s, &screen.id, "fallback", &Actor::of(&p, &w, &screen.id), json!({ "playlist_id": selection.playlist_id })).await;
+        sqlx::query("UPDATE screens SET fallback_playlist_id = ? WHERE id = ?")
+            .bind(&selection.playlist_id)
+            .bind(&screen.id)
+            .execute(&s.db)
+            .await?;
+        crate::notices::log(
+            &s,
+            &screen.id,
+            "fallback",
+            &Actor::of(&p, &w, &screen.id),
+            json!({ "playlist_id": selection.playlist_id }),
+        )
+        .await;
         if screen.override_set {
             super::screens::clear_override_row(&s, &w, &p, &screen).await?;
         } else {
@@ -181,14 +280,24 @@ pub async fn manifest(
 ) -> ApiResult<Response> {
     // Read-only access also covers screens this node watches through control or confidence assignments.
     let screen = match q.screen_id.as_deref() {
-        Some(id) if crate::assignments::targets(&s, device_node(&p)?, id, true).await? => super::screens::fetch_row(&s, id).await?,
+        Some(id) if crate::assignments::targets(&s, device_node(&p)?, id, true).await? => {
+            super::screens::fetch_row(&s, id).await?
+        }
         other => device_screen(&s, &p, other).await?,
     };
     let now = Utc::now();
     let w = World::load(&s).await?;
     let entries = schedule::all_entries(&s).await?;
     let org = s.org_tz();
-    let timeline = schedule::screen_segments(&w, &screen, &entries, &org, true, now, now + schedule::DEVICE_HORIZON);
+    let timeline = schedule::screen_segments(
+        &w,
+        &screen,
+        &entries,
+        &org,
+        true,
+        now,
+        now + schedule::DEVICE_HORIZON,
+    );
     let available = w.available_on(&screen.id);
 
     let mut playlists: Vec<Playlist> = vec![];
@@ -197,7 +306,10 @@ pub async fn manifest(
             playlists.push(pl);
         }
     }
-    let missing: Vec<(String,)> = sqlx::query_as("SELECT id FROM media WHERE missing_at IS NOT NULL").fetch_all(&s.db).await?;
+    let missing: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM media WHERE missing_at IS NOT NULL")
+            .fetch_all(&s.db)
+            .await?;
     let missing: HashSet<String> = missing.into_iter().map(|(m,)| m).collect();
     if !missing.is_empty() {
         for pl in playlists.iter_mut() {
@@ -213,19 +325,36 @@ pub async fn manifest(
             }
         }
     }
-    let mut rest: Vec<&Playlist> = playlists.iter().filter(|pl| !order.contains(&pl.id)).collect();
+    let mut rest: Vec<&Playlist> = playlists
+        .iter()
+        .filter(|pl| !order.contains(&pl.id))
+        .collect();
     rest.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     order.extend(rest.into_iter().map(|pl| pl.id.clone()));
-    playlists.sort_by_key(|pl| order.iter().position(|id| *id == pl.id).unwrap_or(usize::MAX));
-    let active = timeline.first().and_then(|g| g.playlist_id.as_ref()).and_then(|id| playlists.iter().find(|pl| &pl.id == id));
+    playlists.sort_by_key(|pl| {
+        order
+            .iter()
+            .position(|id| *id == pl.id)
+            .unwrap_or(usize::MAX)
+    });
+    let active = timeline
+        .first()
+        .and_then(|g| g.playlist_id.as_ref())
+        .and_then(|id| playlists.iter().find(|pl| &pl.id == id));
 
-    let mut tag_ids: Vec<String> = w.screen_tags.get(&screen.id).map(|t| t.iter().cloned().collect()).unwrap_or_default();
-    tag_ids.sort();
-    let tags: Vec<serde_json::Value> = {
+    let mut content_group_ids: Vec<String> = w
+        .screen_content_groups
+        .get(&screen.id)
+        .map(|t| t.iter().cloned().collect())
+        .unwrap_or_default();
+    content_group_ids.sort();
+    let content_groups: Vec<serde_json::Value> = {
         let rows: Vec<(String, String, Option<String>, String)> =
-            sqlx::query_as("SELECT id, name, color, created_at FROM tags ORDER BY name").fetch_all(&s.db).await?;
+            sqlx::query_as("SELECT id, name, color, created_at FROM content_groups ORDER BY name")
+                .fetch_all(&s.db)
+                .await?;
         rows.into_iter()
-            .filter(|t| tag_ids.contains(&t.0))
+            .filter(|t| content_group_ids.contains(&t.0))
             .map(|(id, name, color, created_at)| {
                 let mut v = json!({ "id": id, "name": name, "created_at": created_at });
                 if let Some(c) = color {
@@ -246,15 +375,21 @@ pub async fn manifest(
         "playlists": playlists.iter().map(|pl| json!([pl.id, pl.version])).collect::<Vec<_>>(),
         "name": screen.name,
         "org": org_name,
-        "tags": tags,
+        "content_groups": content_groups,
         "picker": picker,
         "tz": tz.name(),
     });
-    let etag = format!("\"{}\"", &sha256_hex(fingerprint.to_string().as_bytes())[..20]);
+    let etag = format!(
+        "\"{}\"",
+        &sha256_hex(fingerprint.to_string().as_bytes())[..20]
+    );
     let not_modified = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag));
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().trim_start_matches("W/") == etag)
+        });
     let etag_value = HeaderValue::from_str(&etag).map_err(ApiError::internal)?;
     if not_modified {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_value)]).into_response());
@@ -263,17 +398,23 @@ pub async fn manifest(
     let mut media: Vec<Media> = vec![];
     let mut assets = vec![];
     if !playlists.is_empty() {
-        let all: Vec<Media> = sqlx::query_as(&format!(
+        let all: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEDIA_COLUMNS} FROM media WHERE missing_at IS NULL AND id IN (SELECT media_id FROM playlist_media WHERE playlist_id IN \
              (SELECT value FROM json_each(?)))"
-        ))
+        )))
         .bind(serde_json::to_string(&available)?)
         .fetch_all(&s.db)
         .await?;
-        let by_id: HashMap<String, Media> = all.into_iter().map(|m| (m.id.clone(), m.with_access("view"))).collect();
+        let by_id: HashMap<String, Media> = all
+            .into_iter()
+            .map(|m| (m.id.clone(), m.with_access("view")))
+            .collect();
         let mut seen_media: HashSet<String> = HashSet::new();
         let mut seen_blob: HashSet<String> = HashSet::new();
-        let mut add = |id: &str, index: usize, media: &mut Vec<Media>, assets: &mut Vec<serde_json::Value>| {
+        let mut add = |id: &str,
+                       index: usize,
+                       media: &mut Vec<Media>,
+                       assets: &mut Vec<serde_json::Value>| {
             let Some(m) = by_id.get(id) else { return };
             if seen_media.insert(m.id.clone()) {
                 media.push(m.clone());
@@ -302,7 +443,11 @@ pub async fn manifest(
                         }
                     }
                 }
-                for bed in pl.beds.iter().filter(|b| b.start_item_id == item.id.unwrap_or_default()) {
+                for bed in pl
+                    .beds
+                    .iter()
+                    .filter(|b| b.start_item_id == item.id.unwrap_or_default())
+                {
                     for t in &bed.tracks {
                         add(&t.to_string(), index, &mut media, &mut assets);
                     }
@@ -317,7 +462,7 @@ pub async fn manifest(
         "organization_id": s.org_id(),
         "organization_name": org_name,
         "timezone": tz.name(),
-        "tags": tags,
+        "content_groups": content_groups,
         "available_playlist_ids": available,
         "picker": picker,
         "timeline": timeline,
@@ -354,7 +499,12 @@ fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
         ) else {
             return false;
         };
-        let range: Vec<uuid::Uuid> = old[a..=b.max(a)].iter().flatten().filter(|i| kept.contains(i)).copied().collect();
+        let range: Vec<uuid::Uuid> = old[a..=b.max(a)]
+            .iter()
+            .flatten()
+            .filter(|i| kept.contains(i))
+            .copied()
+            .collect();
         match (range.first(), range.last()) {
             (Some(first), Some(last)) if !bed.tracks.is_empty() => {
                 bed.start_item_id = *first;
@@ -370,13 +520,24 @@ fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
 
 pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<serde_json::Value>> {
     let node_id = device_node(&p)?;
-    let row = super::nodes::fetch_row(&s, node_id).await.map_err(|_| ApiError::unauthorized())?;
-    let rows: Vec<ScreenRow> =
-        sqlx::query_as(&format!("SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? ORDER BY name, id")).bind(node_id).fetch_all(&s.db).await?;
+    let row = super::nodes::fetch_row(&s, node_id)
+        .await
+        .map_err(|_| ApiError::unauthorized())?;
+    let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ? ORDER BY name, id"
+    )))
+    .bind(node_id)
+    .fetch_all(&s.db)
+    .await?;
     let w = World::load(&s).await?;
     let screens: Vec<Screen> = super::screens::views(&s, &w, rows).await?;
-    Ok(Json(json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens })))
+    Ok(Json(
+        json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens }),
+    ))
 }
+
+/// Outputs (and so screens) one device may have.
+const MAX_OUTPUTS: usize = 64;
 
 pub async fn put_outputs(
     State(s): State<AppState>,
@@ -384,17 +545,50 @@ pub async fn put_outputs(
     ApiJson(outputs): ApiJson<Vec<Output>>,
 ) -> ApiResult<Json<crate::models::Node>> {
     let node_id = device_node(&p)?;
+    // A player is a device in a public place holding a long-lived token: what it reports is untrusted, stored, and
+    // sent to every viewer. Same limits as the socket path.
+    if outputs.len() > MAX_OUTPUTS {
+        return Err(
+            ApiError::unprocessable("invalid_outputs", "too many outputs")
+                .because("too_many_outputs")
+                .with("max", MAX_OUTPUTS),
+        );
+    }
+    let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
+    if outputs.iter().any(|o| {
+        long(&o.key)
+            || long(&o.name)
+            || o.format.as_deref().is_some_and(long)
+            || o.audio_device.as_deref().is_some_and(long)
+    }) {
+        return Err(
+            ApiError::unprocessable("invalid_outputs", "an output field is too long")
+                .because("output_too_long")
+                .with("max", crate::models::MAX_DEVICE_TEXT),
+        );
+    }
     let mut keys = HashSet::new();
     for o in &outputs {
         if o.key.trim().is_empty() || o.name.trim().is_empty() {
-            return Err(ApiError::unprocessable("invalid_outputs", "output key and name must not be empty").because("output_empty"));
+            return Err(ApiError::unprocessable(
+                "invalid_outputs",
+                "output key and name must not be empty",
+            )
+            .because("output_empty"));
         }
         if !keys.insert(o.key.as_str()) {
-            return Err(ApiError::unprocessable("invalid_outputs", format!("duplicate output key {}", o.key)).because("output_repeated").with("output", &o.key));
+            return Err(ApiError::unprocessable(
+                "invalid_outputs",
+                format!("duplicate output key {}", o.key),
+            )
+            .because("output_repeated")
+            .with("output", &o.key));
         }
     }
     // role and screen_id are copies of the assignments. A hardware report cannot change them.
-    let node = super::nodes::fetch_row(&s, node_id).await.map_err(|_| ApiError::unauthorized())?;
+    let node = super::nodes::fetch_row(&s, node_id)
+        .await
+        .map_err(|_| ApiError::unauthorized())?;
     let set = crate::assignments::load(&s, node_id).await?;
     let mut stored = outputs;
     crate::assignments::overlay_outputs(&mut stored, &set);
@@ -406,8 +600,37 @@ pub async fn put_outputs(
     if res.rows_affected() == 0 {
         return Err(ApiError::unauthorized());
     }
-    s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
-    Ok(Json(super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?))
+    s.hub
+        .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    Ok(Json(
+        super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
+    ))
+}
+
+/// A device tells the server which jobs it can actually perform. Until it does, every job is allowed.
+pub async fn put_capabilities(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<crate::assignments::CapabilitiesInput>,
+) -> ApiResult<Json<crate::models::Node>> {
+    let node_id = device_node(&p)?;
+    let caps = crate::assignments::checked_capabilities(input)?;
+    let stored = serde_json::to_string(&caps)?;
+    let node = super::nodes::fetch_row(&s, node_id)
+        .await
+        .map_err(|_| ApiError::unauthorized())?;
+    if node.capabilities.as_deref() != Some(stored.as_str()) {
+        sqlx::query("UPDATE nodes SET capabilities = ? WHERE id = ?")
+            .bind(&stored)
+            .bind(node_id)
+            .execute(&s.db)
+            .await?;
+        s.hub
+            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    }
+    Ok(Json(
+        super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -416,8 +639,8 @@ pub struct NewScreen {
     name: String,
 }
 
-/// A node creates a new untagged screen on one of its outputs (as its program output). It grants
-/// nothing until an admin tags it.
+/// A node creates a new ungrouped screen on one of its outputs (as its program output). It grants
+/// nothing until an admin puts it in a content group.
 pub async fn create_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -428,13 +651,25 @@ pub async fn create_screen(
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
-    let node = super::nodes::fetch_row(&s, &node_id).await.map_err(|_| ApiError::unauthorized())?;
+    if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
+        return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+    }
+    let node = super::nodes::fetch_row(&s, &node_id)
+        .await
+        .map_err(|_| ApiError::unauthorized())?;
     if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
-        return Err(ApiError::unprocessable("job_not_allowed_in_mode", "only player devices own screens").because("screens_need_player"));
+        return Err(ApiError::unprocessable(
+            "job_not_allowed_in_mode",
+            "only player devices own screens",
+        )
+        .because("screens_need_player"));
     }
     let mut outputs = super::nodes::outputs_of(&node);
     let Some(output) = outputs.iter_mut().find(|o| o.key == input.output_key) else {
-        return Err(ApiError::unprocessable("unknown_output", "output_key is not in the node's reported outputs"));
+        return Err(ApiError::unprocessable(
+            "unknown_output",
+            "output_key is not in the node's reported outputs",
+        ));
     };
     let conflict = || ApiError::conflict("output_has_screen", "that output already has a screen");
 
@@ -442,6 +677,21 @@ pub async fn create_screen(
     output.screen_id = Some(id.clone());
     output.role = crate::models::OutputRole::Program;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    // Counted for life (screens this device ever created, released or not), inside the write transaction, so neither
+    // releasing and recreating nor a burst of requests gets round the cap.
+    let (made,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
+            .bind(&node_id)
+            .bind(&node_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if made >= MAX_OUTPUTS as i64 {
+        return Err(ApiError::unprocessable(
+            "too_many_screens",
+            "this device already has the maximum number of screens",
+        )
+        .with("max", MAX_OUTPUTS));
+    }
     let taken: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
     )
@@ -453,9 +703,10 @@ pub async fn create_screen(
         return Err(conflict());
     }
     let stamp = now();
-    sqlx::query("INSERT INTO screens (id, name, node_id, created_at) VALUES (?, ?, ?, ?)")
+    sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(name)
+        .bind(&node_id)
         .bind(&node_id)
         .bind(&stamp)
         .execute(&mut *tx)
@@ -480,16 +731,35 @@ pub async fn create_screen(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    s.hub.send_node(&node_id, &json!({ "type": "assignments_changed", "version": version }));
+    s.hub.send_node(
+        &node_id,
+        &json!({ "type": "assignments_changed", "version": version }),
+    );
 
     let row = super::screens::fetch_row(&s, &id).await?;
-    let actor = crate::notices::Actor { sub: node_id.clone(), name: Some(node.name.clone()), team_id: None };
-    crate::notices::log(&s, &id, "created", &actor, json!({ "name": name, "node_id": node_id })).await;
-    crate::notices::sync_untagged(&s, &id).await?;
+    let actor = crate::notices::Actor {
+        sub: node_id.clone(),
+        name: Some(node.name.clone()),
+        team_id: None,
+    };
+    crate::notices::log(
+        &s,
+        &id,
+        "created",
+        &actor,
+        json!({ "name": name, "node_id": node_id }),
+    )
+    .await;
+    crate::notices::sync_ungrouped(&s, &id).await?;
     super::screens::broadcast_updated(&s, &id).await;
-    s.hub.broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    s.hub
+        .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
     if s.hub.is_online(&node_id) {
-        s.broadcast_screen(&id, &json!({ "type": "screen_online", "screen_id": id })).await;
+        s.broadcast_screen(&id, &json!({ "type": "screen_online", "screen_id": id }))
+            .await;
     }
-    Ok((StatusCode::CREATED, Json(super::screens::to_screen(&s, row).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(super::screens::to_screen(&s, row).await?),
+    ))
 }

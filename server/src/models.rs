@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::assignments::Capabilities;
 use crate::auth::Role;
 
 pub fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
@@ -155,7 +156,10 @@ impl Default for PlaylistDefaults {
         Self {
             then: DefaultThen::Auto,
             while_waiting: DefaultWaiting::HoldLastFrame,
-            transition: Transition { kind: TransitionType::Dissolve, duration_ms: 1000 },
+            transition: Transition {
+                kind: TransitionType::Dissolve,
+                duration_ms: 1000,
+            },
             image_duration_ms: 10000,
             clip_audio: DefaultClipAudio::DuckBed,
         }
@@ -253,7 +257,12 @@ pub struct Bed {
 
 #[derive(Deserialize)]
 pub struct PlaylistInput {
-    pub team_id: String,
+    /// Teams the playlist is shared with: at least one.
+    #[serde(default)]
+    pub team_ids: Vec<String>,
+    /// Content groups it is available on screens through.
+    #[serde(default)]
+    pub content_group_ids: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub folder_id: Option<String>,
@@ -280,10 +289,10 @@ pub struct PlaylistUpdate {
 #[derive(Serialize, Clone, Debug)]
 pub struct Playlist {
     pub id: String,
-    pub team_id: String,
+    pub team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub name: String,
     pub version: i64,
     #[serde(rename = "loop")]
@@ -299,7 +308,7 @@ pub struct Playlist {
 #[derive(FromRow)]
 pub struct PlaylistRow {
     pub id: String,
-    pub team_id: String,
+    pub home_team_id: String,
     pub folder_id: Option<String>,
     pub name: String,
     pub version: i64,
@@ -313,15 +322,19 @@ pub struct PlaylistRow {
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
+    "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(self, tag_ids: Vec<String>) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(
+        self,
+        content_group_ids: Vec<String>,
+        team_ids: Vec<String>,
+    ) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
-            team_id: self.team_id,
+            team_ids,
             folder_id: self.folder_id,
-            tag_ids,
+            content_group_ids,
             name: self.name,
             version: self.version,
             looping: self.looping,
@@ -391,7 +404,32 @@ pub struct ScreenStatus {
     pub updated_at: Option<String>,
 }
 
+/// Longest device-supplied text kept. A player is a device in a public place holding a long-lived token, so what it
+/// reports is untrusted: it is stored, and sent to every viewer.
+pub const MAX_DEVICE_TEXT: usize = 256;
+
+fn clip(s: &mut Option<String>) {
+    if let Some(t) = s {
+        if t.chars().count() > MAX_DEVICE_TEXT {
+            *t = t.chars().take(MAX_DEVICE_TEXT).collect();
+        }
+    }
+}
+
 impl ScreenStatus {
+    /// Cuts every free-text field to `MAX_DEVICE_TEXT`.
+    pub fn clip(&mut self) {
+        for f in [
+            &mut self.item_id,
+            &mut self.app_version,
+            &mut self.os_version,
+            &mut self.model,
+            &mut self.message,
+        ] {
+            clip(f);
+        }
+    }
+
     pub fn simple(state: ScreenState) -> Self {
         Self {
             state,
@@ -419,7 +457,7 @@ impl ScreenStatus {
 pub struct Screen {
     pub id: String,
     pub name: String,
-    pub tag_ids: Vec<String>,
+    pub content_group_ids: Vec<String>,
     pub team_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_playlist_id: Option<String>,
@@ -524,6 +562,10 @@ pub struct ScreenCommand {
     pub item_index: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_index: Option<i64>,
+    /// With `blackout`: the wanted state. The player only toggles, so the server sends the command only when the
+    /// screen's reported state differs. Never forwarded to the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -576,9 +618,11 @@ pub struct NodeRow {
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,
+    /// JSON `Capabilities`, or NULL for a device that has not reported any.
+    pub capabilities: Option<String>,
 }
 
-pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version";
+pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OutputStatus {
@@ -592,6 +636,16 @@ pub struct OutputStatus {
     pub dropped_frames: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_frames: Option<i64>,
+}
+
+impl OutputStatus {
+    pub fn clip(&mut self) {
+        if self.key.chars().count() > MAX_DEVICE_TEXT {
+            self.key = self.key.chars().take(MAX_DEVICE_TEXT).collect();
+        }
+        clip(&mut self.format);
+        clip(&mut self.audio_device);
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -615,10 +669,44 @@ pub struct Node {
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<NodeStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_text_is_cut_to_a_sane_length() {
+        let long = "x".repeat(10_000);
+        let mut st = ScreenStatus::simple(ScreenState::Playing);
+        st.model = Some(long.clone());
+        st.message = Some("é".repeat(1000));
+        st.item_id = Some("ok".into());
+        st.clip();
+        assert_eq!(st.model.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(
+            st.message.as_ref().unwrap().chars().count(),
+            MAX_DEVICE_TEXT
+        );
+        assert_eq!(st.item_id.as_deref(), Some("ok"));
+        let mut o = OutputStatus {
+            key: long.clone(),
+            connected: true,
+            format: Some(long.clone()),
+            audio_device: None,
+            dropped_frames: None,
+            late_frames: None,
+        };
+        o.clip();
+        assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
+        assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
+    }
 }

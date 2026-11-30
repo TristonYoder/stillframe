@@ -80,7 +80,7 @@
 
       devShells = forAllSystems (system: pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go ]
+          packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer sqlite jq yq-go cargo-deny cargo-audit syft zizmor actionlint ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ xcodegen libiconv ];
         };
       });
@@ -97,12 +97,38 @@
                 package = self.packages.${system}.server;
                 bonjour = false;
                 orgName = "Grace Church";
+                # The bundled storage, reached on loopback.
+                localStorage = { enable = true; publicUrl = "http://127.0.0.1:7470"; };
+                # Continuous replication of the database, to a local directory for the test.
+                backup.litestream = {
+                  enable = true;
+                  replicas = [ { type = "file"; path = "/var/lib/${slug}-replica"; } ];
+                };
               };
+              systemd.tmpfiles.rules = [ "d /var/lib/${slug}-replica 0777 root root -" ];
             };
             testScript = ''
+              import json
+
               machine.wait_for_unit("${slug}.service")
               machine.wait_for_open_port(${toString port})
+              machine.succeed("curl -sf http://localhost:${toString port}/healthz | grep ok")
               machine.succeed("curl -sf http://localhost:${toString port}/v1/info | grep ${slug}")
+              machine.wait_for_unit("${slug}-storage.service")
+              machine.wait_for_open_port(7470)
+              # A thumbnail-sized file goes straight to storage and comes back through a redirect.
+              auth = f"-H 'Authorization: Bearer {machine.succeed('cat /var/lib/${slug}/bootstrap-token').strip()}'"
+              machine.succeed("echo hello > /tmp/f")
+              sha = machine.succeed("sha256sum /tmp/f | cut -d' ' -f1").strip()
+              target = json.loads(machine.succeed(
+                f"curl -sf {auth} -H 'Content-Type: application/json' "
+                f"-d '{{\"sha256\":\"{sha}\",\"size\":6}}' http://localhost:${toString port}/v1/blobs/uploads"
+              ))
+              headers = " ".join(f"-H '{k}: {v}'" for k, v in target["headers"].items())
+              machine.succeed(f"curl -sf -X PUT {headers} --data-binary @/tmp/f '{target['url']}'")
+              machine.succeed(f"curl -sfL {auth} http://localhost:${toString port}/v1/blobs/{sha} | cmp - /tmp/f")
+              machine.wait_for_unit("${slug}-litestream.service")
+              machine.wait_until_succeeds("find /var/lib/${slug}-replica -type f | grep -q .")
               machine.succeed(
                 "curl -sf -H \"Authorization: Bearer $(cat /var/lib/${slug}/bootstrap-token)\" "
                 "http://localhost:${toString port}/v1/me/organizations | grep 'Grace Church'"
