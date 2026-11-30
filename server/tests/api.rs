@@ -647,6 +647,59 @@ async fn org_settings_first_run() {
 }
 
 #[tokio::test]
+async fn org_picture_is_set_shown_and_removed() {
+    let o = org().await;
+    let app = &o.app;
+    let picture = b"a picture";
+    let sha = hex::encode(Sha256::digest(picture));
+    let set = |sha: &str| Some(json!({ "image_sha256": sha }));
+
+    let r = app.call("PATCH", "/v1/settings", set(&sha)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "not uploaded yet"
+    );
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": picture.len() })),
+        )
+        .await
+        .json();
+    assert!(s3_put(&up, picture).await.status().is_success());
+    let r = app.call("PATCH", "/v1/settings", set("nope")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = app.call_as(&o.le, "PATCH", "/v1/settings", set(&sha)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "admins only");
+    let r = app.call("PATCH", "/v1/settings", set(&sha)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["image_sha256"], json!(sha));
+    let orgs = app.call("GET", "/v1/me/organizations", None).await.json();
+    assert_eq!(orgs["organizations"][0]["image_sha256"], json!(sha));
+    // The bootstrap token's account has a plain name.
+    let plain = App::new().await;
+    let me = plain.call("GET", "/v1/me", None).await.json();
+    assert_eq!(me["display_name"], "Server Admin", "{me}");
+
+    // Anyone signed in may see it.
+    let r = app
+        .call_as(&o.le, "GET", &format!("/v1/blobs/{sha}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::FOUND);
+
+    let r = app.call("PATCH", "/v1/settings", set("")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json().get("image_sha256").is_none());
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the removed picture is deleted");
+}
+
+#[tokio::test]
 async fn org_settings_from_env_are_locked() {
     let app = App::with(|c| {
         c.org_name = Some("Grace Church".into());

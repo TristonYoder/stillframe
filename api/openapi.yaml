@@ -2901,6 +2901,7 @@ components:
         name: { type: string }
         team_count: { type: integer, description: Teams the caller belongs to in this org (all teams for admins) }
         role: { $ref: '#/components/schemas/OrganizationRole' }
+        image_sha256: { type: string, description: 'The org picture, fetched with `getBlob`' }
 
     Invite:
       type: object
@@ -2947,12 +2948,16 @@ components:
           description: Settings fixed by env vars (`<SLUG>_ORG_NAME`, `<SLUG>_ORG_TIMEZONE`); PATCH rejects them
           items: { $ref: '#/components/schemas/SettingName' }
         configured: { type: boolean, description: 'False until the org name has been set (by env var or PATCH): drives first-run setup' }
+        image_sha256: { type: string, description: The org picture, fetched with `getBlob` }
 
     SettingsPatch:
       type: object
       properties:
         org_name: { type: string, minLength: 1 }
         timezone: { type: string, description: IANA zone }
+        image_sha256:
+          type: string
+          description: 'The org picture: a blob uploaded with `createBlobUpload`. An empty string removes it.'
 
     Me:
       type: object

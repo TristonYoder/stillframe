@@ -268,7 +268,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             return Ok(Principal {
                 kind: Kind::Bootstrap,
                 subject: "bootstrap".into(),
-                display_name: Some("Bootstrap".into()),
+                display_name: Some("Server Admin".into()),
                 email: None,
                 server_admin: true,
                 memberships: vec![],

@@ -54,6 +54,8 @@ pub struct Inner {
 pub struct StoredOrg {
     pub name: Option<String>,
     pub timezone: Option<String>,
+    /// SHA-256 of the org's picture, a bucket blob.
+    pub image: Option<String>,
 }
 
 #[derive(Clone)]
@@ -96,6 +98,10 @@ impl AppState {
             .clone()
             .or_else(|| self.org.lock().name.clone())
             .unwrap_or_else(|| crate::BRAND_NAME.to_string())
+    }
+
+    pub fn org_image(&self) -> Option<String> {
+        self.org.lock().image.clone()
     }
 
     /// Whether the org name has been set by env or setup.
@@ -194,14 +200,16 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         }
     };
 
-    let stored: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone')")
-            .fetch_all(&db)
-            .await?;
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_image')",
+    )
+    .fetch_all(&db)
+    .await?;
     let mut org = StoredOrg::default();
     for (k, v) in stored {
         match k.as_str() {
             "org_name" => org.name = Some(v),
+            "org_image" => org.image = Some(v),
             _ => org.timezone = Some(v),
         }
     }

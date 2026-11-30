@@ -366,6 +366,7 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
         // The two EXISTS under `media` are `folder_access` (the library lists a team) and `used_by_teams`.
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
+             OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)
              OR EXISTS (
                 SELECT 1 FROM media m WHERE m.id IN ({MEDIA_WITH_SHA}) AND (
                     EXISTS (SELECT 1 FROM media_folders f JOIN library_teams lt ON lt.library_id = f.library_id
@@ -441,11 +442,12 @@ async fn delete_bucket_blobs(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Deletes a thumbnail or floor plan image once nothing refers to its sha any more.
+/// Deletes a thumbnail, floor plan image or org picture once nothing refers to its sha any more.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
-              + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)",
+              + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)
+              + (SELECT COUNT(*) FROM settings WHERE key = 'org_image' AND value = ?1)",
     )
     .bind(sha)
     .fetch_one(&s.db)
@@ -464,7 +466,8 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
         "SELECT b.sha256, b.library_id FROM bucket_blobs b
          WHERE b.created_at < ?
            AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)",
+           AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = b.sha256)",
     )
     .bind(&cutoff)
     .fetch_all(&s.db)

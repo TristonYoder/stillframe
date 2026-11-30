@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     auth::{Principal, Unscoped},
     error::{ApiError, ApiJson, ApiResult},
-    schedule,
+    library, schedule,
     state::AppState,
 };
 
@@ -27,13 +27,17 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
     } else {
         p.memberships.len()
     };
+    let mut organization = json!({
+        "id": s.org_id(),
+        "name": s.org_name(),
+        "team_count": team_count,
+        "role": if p.server_admin { "admin" } else { "member" },
+    });
+    if let Some(sha) = s.org_image() {
+        organization["image_sha256"] = json!(sha);
+    }
     Ok(Json(json!({
-        "organizations": [{
-            "id": s.org_id(),
-            "name": s.org_name(),
-            "team_count": team_count,
-            "role": if p.server_admin { "admin" } else { "member" },
-        }],
+        "organizations": [organization],
         "can_create": false,
         "invites": [],
     })))
@@ -56,13 +60,17 @@ fn settings_json(s: &AppState) -> Value {
     if s.cfg.org_timezone.is_some() {
         locked.push("timezone");
     }
-    json!({
+    let mut settings = json!({
         "organization_id": s.org_id(),
         "org_name": s.org_name(),
         "timezone": s.org_tz().name(),
         "locked": locked,
         "configured": s.org_configured(),
-    })
+    });
+    if let Some(sha) = s.org_image() {
+        settings["image_sha256"] = json!(sha);
+    }
+    settings
 }
 
 pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
@@ -77,6 +85,8 @@ pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<
 pub struct SettingsPatch {
     org_name: Option<String>,
     timezone: Option<String>,
+    /// A bucket blob to show as the org's picture; empty removes it.
+    image_sha256: Option<String>,
 }
 
 pub async fn patch_settings(
@@ -115,7 +125,24 @@ pub async fn patch_settings(
         }
     }
 
+    let image = input.image_sha256;
+    if let Some(sha) = image.as_deref().filter(|sha| !sha.is_empty()) {
+        if !crate::util::is_sha256(sha) {
+            return Err(
+                ApiError::bad_request("image_sha256 must be 64 lowercase hex characters")
+                    .because("sha256_invalid"),
+            );
+        }
+        if !library::bucket_blob_valid(&s, sha).await? {
+            return Err(
+                ApiError::unprocessable("blob_missing", "upload the image blob first")
+                    .because("image"),
+            );
+        }
+    }
+
     let _settings = s.settings_write.lock().await;
+    let before_image = s.org_image();
     let before_tz = s.org_tz();
     let before_name = s.org_name();
     let mut tx = s.db.begin().await?;
@@ -124,6 +151,18 @@ pub async fn patch_settings(
             sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
                 .bind(key)
                 .bind(v)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if let Some(sha) = &image {
+        if sha.is_empty() {
+            sqlx::query("DELETE FROM settings WHERE key = 'org_image'")
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('org_image', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
+                .bind(sha)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -137,6 +176,12 @@ pub async fn patch_settings(
         if timezone.is_some() {
             org.timezone = timezone;
         }
+        if let Some(sha) = &image {
+            org.image = Some(sha.clone()).filter(|sha| !sha.is_empty());
+        }
+    }
+    if let Some(old) = before_image.filter(|old| s.org_image().as_ref() != Some(old)) {
+        library::gc_blob(&s, &old).await?;
     }
     if s.org_tz() != before_tz || s.org_name() != before_name {
         schedule::notify_all(&s).await;
