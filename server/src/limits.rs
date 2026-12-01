@@ -421,14 +421,14 @@ pub const MAX_PLAYLISTS: i64 = 5000;
 pub const MAX_PLAYLIST_FOLDERS: i64 = 2000;
 pub const MAX_MEDIA_FOLDERS: i64 = 5000;
 pub const MAX_SCHEDULE_ENTRIES: i64 = 5000;
-pub const MAX_CONTENT_GROUPS: i64 = 1000;
-pub const MAX_TEAMS: i64 = 500;
+pub const MAX_SPACES: i64 = 500;
+pub const MAX_INVITES_PER_SPACE: i64 = 500;
 pub const MAX_MEDIA: i64 = 200_000;
 
-// Finer caps alongside the global backstops: a busy team or one person must not fill a global cap for everyone.
-pub const MAX_PLAYLISTS_PER_TEAM: i64 = 500;
-pub const MAX_PLAYLIST_FOLDERS_PER_TEAM: i64 = 200;
-pub const MAX_SCHEDULE_ENTRIES_PER_TEAM: i64 = 500;
+// Finer caps alongside the global backstops: a busy space or one person must not fill a global cap for everyone.
+pub const MAX_PLAYLISTS_PER_SPACE: i64 = 500;
+pub const MAX_PLAYLIST_FOLDERS_PER_SPACE: i64 = 200;
+pub const MAX_SCHEDULE_ENTRIES_PER_SPACE: i64 = 500;
 pub const MAX_MEDIA_PER_PERSON: i64 = 20_000;
 pub const MAX_NODES_PER_PERSON: i64 = 200;
 
@@ -452,22 +452,22 @@ async fn scoped_quota(
     Ok(())
 }
 
-/// Per-team cap, checked in addition to the global `quota`. A server admin is subject only to the global backstop.
-pub async fn quota_for_team(
+/// Per-space cap, checked in addition to the global `quota`. An org admin is subject only to the global backstop.
+pub async fn quota_for_space(
     s: &AppState,
     p: &Principal,
     count_sql: &'static str,
-    team_id: &str,
+    space_id: &str,
     max: i64,
     what: &'static str,
 ) -> ApiResult<()> {
-    if p.server_admin {
+    if p.is_org_admin() {
         return Ok(());
     }
-    scoped_quota(s, count_sql, team_id, max, what, "this team").await
+    scoped_quota(s, count_sql, space_id, max, what, "this space").await
 }
 
-/// Per-person cap on rows the person created or claimed. Applies to server admins too. A key's rows belong to its
+/// Per-person cap on rows the person created or claimed. Applies to org admins too. A key's rows belong to its
 /// owner, so making another key does not give someone else's allowance.
 pub async fn quota_for_person(
     s: &AppState,
@@ -672,7 +672,7 @@ mod tests {
             subject: subject.into(),
             display_name: None,
             email: None,
-            server_admin: false,
+            org_role: None,
             memberships: vec![],
             node_id: None,
             monitor: false,

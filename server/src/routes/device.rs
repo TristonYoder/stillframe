@@ -102,15 +102,15 @@ pub struct PickerNode {
     children: Option<Vec<PickerNode>>,
 }
 
-/// Team → folder → playlist, holding only branches with a playlist available on the screen. Teams stay
-/// at the top; a folder with a single child is replaced by it.
+/// Space → folder → playlist, holding only branches with a playlist available on the screen. Spaces stay at the
+/// top; a folder with a single child is replaced by it.
 pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<PickerNode>> {
     let available: HashSet<String> = w.available_on(screen_id).into_iter().collect();
     if available.is_empty() {
         return Ok(vec![]);
     }
     let playlists: Vec<(String, String, Option<String>, String)> =
-        sqlx::query_as("SELECT id, home_team_id, folder_id, name FROM playlists ORDER BY name, id")
+        sqlx::query_as("SELECT id, space_id, folder_id, name FROM playlists ORDER BY name, id")
             .fetch_all(&s.db)
             .await?;
     let playlists: Vec<_> = playlists
@@ -118,13 +118,13 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         .filter(|p| available.contains(&p.0))
         .collect();
     let folders: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, team_id, parent_id, name FROM playlist_folders ORDER BY position, name, id",
+        "SELECT id, space_id, parent_id, name FROM playlist_folders ORDER BY position, name, id",
     )
     .fetch_all(&s.db)
     .await?;
 
     fn level(
-        team: &str,
+        space: &str,
         parent: Option<&str>,
         folders: &[(String, String, Option<String>, String)],
         playlists: &[(String, String, Option<String>, String)],
@@ -134,9 +134,9 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         if depth < 32 {
             for f in folders
                 .iter()
-                .filter(|f| f.1 == team && f.2.as_deref() == parent)
+                .filter(|f| f.1 == space && f.2.as_deref() == parent)
             {
-                let mut children = level(team, Some(&f.0), folders, playlists, depth + 1);
+                let mut children = level(space, Some(&f.0), folders, playlists, depth + 1);
                 match children.len() {
                     0 => {}
                     1 => out.push(children.remove(0)),
@@ -151,7 +151,7 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         }
         for p in playlists
             .iter()
-            .filter(|p| p.1 == team && p.2.as_deref() == parent)
+            .filter(|p| p.1 == space && p.2.as_deref() == parent)
         {
             out.push(PickerNode {
                 kind: "playlist",
@@ -163,17 +163,16 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         out
     }
 
-    let mut teams: Vec<(&String, &String)> = w
-        .teams
+    let mut spaces: Vec<_> = w
+        .spaces
         .iter()
         .filter(|(id, _)| playlists.iter().any(|p| &p.1 == *id))
-        .map(|(id, t)| (id, &t.name))
         .collect();
-    teams.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)));
-    Ok(teams
+    spaces.sort_by(|a, b| (a.1.position, &a.1.name, a.0).cmp(&(b.1.position, &b.1.name, b.0)));
+    Ok(spaces
         .into_iter()
-        .map(|(id, name)| {
-            // A playlist whose folder is gone or belongs elsewhere sits at the team root.
+        .map(|(id, space)| {
+            // A playlist whose folder is gone or belongs elsewhere sits at the space root.
             let fixed: Vec<_> = playlists
                 .iter()
                 .filter(|p| &p.1 == id)
@@ -190,9 +189,9 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
                 })
                 .collect();
             PickerNode {
-                kind: "team",
+                kind: "space",
                 id: id.clone(),
-                name: name.clone(),
+                name: space.name.clone(),
                 children: Some(level(id, None, &folders, &fixed, 0)),
             }
         })
@@ -342,25 +341,14 @@ pub async fn manifest(
         .and_then(|g| g.playlist_id.as_ref())
         .and_then(|id| playlists.iter().find(|pl| &pl.id == id));
 
-    let mut content_group_ids: Vec<String> = w
-        .screen_content_groups
-        .get(&screen.id)
-        .map(|t| t.iter().cloned().collect())
-        .unwrap_or_default();
-    content_group_ids.sort();
-    let content_groups: Vec<serde_json::Value> = {
-        let rows: Vec<(String, String, Option<String>, String)> =
-            sqlx::query_as("SELECT id, name, color, created_at FROM content_groups ORDER BY name")
-                .fetch_all(&s.db)
-                .await?;
-        rows.into_iter()
-            .filter(|t| content_group_ids.contains(&t.0))
-            .map(|(id, name, color, created_at)| {
-                let mut v = json!({ "id": id, "name": name, "created_at": created_at });
-                if let Some(c) = color {
-                    v["color"] = json!(c);
-                }
-                v
+    let spaces: Vec<serde_json::Value> = {
+        let mut ids = w.spaces_of(&screen.id);
+        ids.sort_by_key(|id| w.spaces.get(id).map(|s| (s.position, s.name.clone())));
+        ids.iter()
+            .filter_map(|id| {
+                w.spaces
+                    .get(id)
+                    .map(|s| json!({ "id": id, "name": s.name }))
             })
             .collect()
     };
@@ -375,7 +363,7 @@ pub async fn manifest(
         "playlists": playlists.iter().map(|pl| json!([pl.id, pl.version])).collect::<Vec<_>>(),
         "name": screen.name,
         "org": org_name,
-        "content_groups": content_groups,
+        "spaces": spaces,
         "picker": picker,
         "tz": tz.name(),
     });
@@ -462,7 +450,7 @@ pub async fn manifest(
         "organization_id": s.org_id(),
         "organization_name": org_name,
         "timezone": tz.name(),
-        "content_groups": content_groups,
+        "spaces": spaces,
         "available_playlist_ids": available,
         "picker": picker,
         "timeline": timeline,
@@ -478,7 +466,7 @@ pub async fn manifest(
 
 /// Leaves out items and bed tracks whose file is missing. A bed keeps its range over the items
 /// that remain, and is dropped when none do or it has no tracks left.
-fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
+pub(super) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
     let gone = |m: &uuid::Uuid| missing.contains(&m.to_string());
     let old: Vec<Option<uuid::Uuid>> = pl.items.iter().map(|i| i.id).collect();
     pl.items.retain_mut(|item| match item.kind {
@@ -530,7 +518,7 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
     .fetch_all(&s.db)
     .await?;
     let w = World::load(&s).await?;
-    let screens: Vec<Screen> = super::screens::views(&s, &w, rows).await?;
+    let screens: Vec<Screen> = super::screens::views(&s, &w, None, rows).await?;
     Ok(Json(
         json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens }),
     ))
@@ -600,8 +588,11 @@ pub async fn put_outputs(
     if res.rows_affected() == 0 {
         return Err(ApiError::unauthorized());
     }
-    s.hub
-        .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    s.broadcast_node(
+        node_id,
+        &json!({ "type": "node_updated", "node_id": node_id }),
+    )
+    .await;
     Ok(Json(
         super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
     ))
@@ -625,8 +616,11 @@ pub async fn put_capabilities(
             .bind(node_id)
             .execute(&s.db)
             .await?;
-        s.hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        s.broadcast_node(
+            node_id,
+            &json!({ "type": "node_updated", "node_id": node_id }),
+        )
+        .await;
     }
     Ok(Json(
         super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
@@ -639,8 +633,8 @@ pub struct NewScreen {
     name: String,
 }
 
-/// A node creates a new ungrouped screen on one of its outputs (as its program output). It grants
-/// nothing until an admin puts it in a content group.
+/// A node creates a new screen on one of its outputs (as its program output), in the spaces the node was paired
+/// into. A node paired into none makes a screen that plays nothing until an org admin puts it in a space.
 pub async fn create_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -711,6 +705,14 @@ pub async fn create_screen(
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO screen_spaces (screen_id, space_id) SELECT ?, ns.space_id FROM node_spaces ns
+         JOIN spaces sp ON sp.id = ns.space_id AND NOT sp.everyone WHERE ns.node_id = ?",
+    )
+    .bind(&id)
+    .bind(&node_id)
+    .execute(&mut *tx)
+    .await?;
     // The program job for this output; any settings already stored for it are kept.
     sqlx::query(
         "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?1, ?4) \
@@ -740,7 +742,7 @@ pub async fn create_screen(
     let actor = crate::notices::Actor {
         sub: node_id.clone(),
         name: Some(node.name.clone()),
-        team_id: None,
+        space_id: None,
     };
     crate::notices::log(
         &s,
@@ -750,16 +752,19 @@ pub async fn create_screen(
         json!({ "name": name, "node_id": node_id }),
     )
     .await;
-    crate::notices::sync_ungrouped(&s, &id).await?;
+    crate::notices::sync_spaceless(&s, &id).await?;
     super::screens::broadcast_updated(&s, &id).await;
-    s.hub
-        .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+    s.broadcast_node(
+        &node_id,
+        &json!({ "type": "node_updated", "node_id": node_id }),
+    )
+    .await;
     if s.hub.is_online(&node_id) {
         s.broadcast_screen(&id, &json!({ "type": "screen_online", "screen_id": id }))
             .await;
     }
     Ok((
         StatusCode::CREATED,
-        Json(super::screens::to_screen(&s, row).await?),
+        Json(super::screens::to_screen(&s, None, row).await?),
     ))
 }

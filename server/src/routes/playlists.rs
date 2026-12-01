@@ -7,18 +7,18 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
     access,
-    auth::Principal,
+    auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
+    library::{self, Tree},
     models::{
-        Bed, ItemKind, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem, PlaylistRow,
-        PlaylistUpdate, PLAYLIST_COLUMNS,
+        Bed, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem, PlaylistRow,
+        PlaylistUpdate, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
-    reach::{self, World},
+    reach::World,
     schedule,
     state::AppState,
     util::{new_id, now},
@@ -26,22 +26,22 @@ use crate::{
 
 #[derive(Deserialize)]
 pub struct ListQuery {
-    team_id: Option<String>,
-    scope: Option<String>,
+    space_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub struct Summary {
     id: String,
-    team_ids: Vec<String>,
+    space_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     folder_id: Option<String>,
-    content_group_ids: Vec<String>,
     name: String,
     version: i64,
     item_count: i64,
     total_bytes: i64,
     updated_at: String,
+    #[sqlx(skip)]
+    access: &'static str,
 }
 
 pub async fn list(
@@ -49,89 +49,29 @@ pub async fn list(
     p: Principal,
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> ApiResult<Json<Vec<Summary>>> {
-    let all = summaries(&s, q.team_id.as_deref()).await?;
-    let wide = match q.scope.as_deref() {
-        None | Some("mine") => false,
-        Some("visible") => true,
-        Some(_) => {
-            return Err(
-                ApiError::bad_request("scope must be mine or visible").because("scope_invalid")
-            )
-        }
-    };
-    let w = if wide {
-        Some(World::load(&s).await?)
-    } else {
-        None
-    };
+    super::assignments::require_user(&p)?;
+    if let Some(space) = &q.space_id {
+        access::require_space(&p, space, SpaceRole::Operator)?;
+    }
+    let rows: Vec<Summary> = sqlx::query_as(
+        "SELECT p.id, p.space_id, p.folder_id, p.name, p.version, json_array_length(p.items) AS item_count,
+                COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
+                          WHERE pm.playlist_id = p.id), 0) AS total_bytes,
+                p.updated_at
+         FROM playlists p WHERE (?1 IS NULL OR p.space_id = ?1) ORDER BY p.name",
+    )
+    .bind(&q.space_id)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(
-        all.into_iter()
-            .filter(|r| {
-                access::can_view_playlist_teams(&p, &r.team_ids)
-                    || w.as_ref()
-                        .is_some_and(|w| access::can_see_playlist(&p, w, &r.id))
+        rows.into_iter()
+            .filter(|r| access::can_see_space(&p, &r.space_id))
+            .map(|mut r| {
+                r.access = access::content_access(&p, &r.space_id).as_str();
+                r
             })
             .collect(),
     ))
-}
-
-async fn content_group_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT content_group_id FROM playlist_content_groups WHERE playlist_id = ? ORDER BY content_group_id").bind(playlist).fetch_all(&s.db).await?;
-    Ok(rows.into_iter().map(|(t,)| t).collect())
-}
-
-async fn team_ids(s: &AppState, playlist: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ? ORDER BY team_id")
-            .bind(playlist)
-            .fetch_all(&s.db)
-            .await?;
-    Ok(rows.into_iter().map(|(t,)| t).collect())
-}
-
-pub async fn summaries(s: &AppState, team_id: Option<&str>) -> ApiResult<Vec<Summary>> {
-    let rows: Vec<(String, String, Option<String>, String, i64, i64, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT p.id, (SELECT json_group_array(team_id) FROM (SELECT team_id FROM playlist_teams WHERE playlist_id = p.id ORDER BY team_id)),
-                p.folder_id, p.name, p.version, json_array_length(p.items),
-                COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
-                          WHERE pm.playlist_id = p.id), 0),
-                p.updated_at,
-                (SELECT json_group_array(content_group_id) FROM (SELECT content_group_id FROM playlist_content_groups WHERE playlist_id = p.id ORDER BY content_group_id))
-         FROM playlists p WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM playlist_teams pt WHERE pt.playlist_id = p.id AND pt.team_id = ?1))
-         ORDER BY p.name",
-    )
-    .bind(team_id)
-    .fetch_all(&s.db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                teams,
-                folder_id,
-                name,
-                version,
-                item_count,
-                total_bytes,
-                updated_at,
-                content_groups,
-            )| Summary {
-                id,
-                team_ids: serde_json::from_str(&teams).unwrap_or_default(),
-                folder_id,
-                content_group_ids: content_groups
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default(),
-                name,
-                version,
-                item_count,
-                total_bytes,
-                updated_at,
-            },
-        )
-        .collect())
 }
 
 pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
@@ -142,9 +82,29 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
     .fetch_optional(&s.db)
     .await?;
     let row = row.ok_or_else(ApiError::not_found)?;
-    let content_groups = content_group_ids(s, id).await?;
-    let teams = team_ids(s, id).await?;
-    Ok(row.into_playlist(content_groups, teams)?)
+    Ok(row.into_playlist()?)
+}
+
+fn for_caller(p: &Principal, mut pl: Playlist) -> Playlist {
+    pl.access = access::content_access(p, &pl.space_id).as_str();
+    pl
+}
+
+/// A playlist the caller can see, else `playlist_not_visible` (also for one that does not exist).
+async fn visible(s: &AppState, p: &Principal, id: &str) -> ApiResult<Playlist> {
+    super::assignments::require_user(p)?;
+    match fetch(s, id).await {
+        Ok(pl) if access::can_see_space(p, &pl.space_id) => Ok(for_caller(p, pl)),
+        Ok(_) => Err(access::playlist_not_visible(id)),
+        Err(e) if e.status == StatusCode::NOT_FOUND => Err(access::playlist_not_visible(id)),
+        Err(e) => Err(e),
+    }
+}
+
+async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<Playlist> {
+    let pl = visible(s, p, id).await?;
+    access::require_edit_playlist(p, &pl.space_id, id)?;
+    Ok(pl)
 }
 
 pub async fn get(
@@ -152,28 +112,21 @@ pub async fn get(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Playlist>> {
-    let pl = fetch(&s, &id).await?;
-    if !access::can_view_playlist_teams(&p, &pl.team_ids) {
-        let w = World::load(&s).await?;
-        if !access::can_see_playlist(&p, &w, &pl.id) {
-            return Err(access::playlist_not_visible(&pl.id));
-        }
-    }
-    Ok(Json(pl))
+    Ok(Json(visible(&s, &p, &id).await?))
 }
 
-/// A playlist's folder is one of its teams' folders.
-async fn check_folder(s: &AppState, team_ids: &[String], folder: Option<&str>) -> ApiResult<()> {
+/// A playlist's folder is one of its space's folders.
+async fn check_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
     let Some(f) = folder else { return Ok(()) };
     let found: Option<(String,)> =
-        sqlx::query_as("SELECT team_id FROM playlist_folders WHERE id = ?")
+        sqlx::query_as("SELECT space_id FROM playlist_folders WHERE id = ?")
             .bind(f)
             .fetch_optional(&s.db)
             .await?;
     match found {
-        Some((team,)) if team_ids.contains(&team) => Ok(()),
+        Some((space,)) if space == space_id => Ok(()),
         _ => Err(
-            ApiError::unprocessable("invalid_folder", "folder does not exist in the team")
+            ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
                 .because("folder_unknown"),
         ),
     }
@@ -190,195 +143,48 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<PlaylistPatch>,
 ) -> ApiResult<Json<Playlist>> {
-    let current = fetch(&s, &id).await?;
-    access::require_edit_playlist_teams(&p, &current.team_ids, Some(&id))?;
-    check_folder(&s, &current.team_ids, input.folder_id.as_deref()).await?;
+    let current = editable(&s, &p, &id).await?;
+    check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     sqlx::query("UPDATE playlists SET folder_id = ? WHERE id = ?")
         .bind(&input.folder_id)
         .bind(&id)
         .execute(&s.db)
         .await?;
     s.notify_screens_for_playlist(&id, current.version).await;
-    Ok(Json(fetch(&s, &id).await?))
-}
-
-#[derive(Deserialize)]
-pub struct ContentGroupIds {
-    content_group_ids: Vec<String>,
-}
-
-pub async fn put_content_groups(
-    State(s): State<AppState>,
-    p: Principal,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<ContentGroupIds>,
-) -> ApiResult<Json<Value>> {
-    let current = fetch(&s, &id).await?;
-    access::require_edit_playlist_teams(&p, &current.team_ids, Some(&id))?;
-    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
-    let w = World::load(&s).await?;
-    if !p.server_admin {
-        if let Some(t) = content_groups
-            .iter()
-            .find(|t| !current.team_ids.iter().any(|team| w.team_holds(team, t)))
-        {
-            return Err(ApiError::unprocessable(
-                "invalid_content_group",
-                format!("content group {t} is not held by any of the playlist's teams"),
-            )
-            .because("content_group_not_held")
-            .with("content_group", t));
-        }
-    }
-    let before = w.playlist_screens(&id);
-    let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM playlist_content_groups WHERE playlist_id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    for t in &content_groups {
-        sqlx::query(
-            "INSERT INTO playlist_content_groups (playlist_id, content_group_id) VALUES (?, ?)",
-        )
-        .bind(&id)
-        .bind(t)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
-    let w = World::load(&s).await?;
-    let mut warnings = vec![];
-    let mut touched: Vec<String> = before;
-    touched.extend(w.playlist_screens(&id));
-    touched.sort();
-    touched.dedup();
-    for screen in &touched {
-        let row = super::screens::fetch_row(&s, screen).await?;
-        if row.fallback_playlist_id.as_deref() == Some(id.as_str())
-            || row.override_playlist_id.as_deref() == Some(id.as_str())
-        {
-            warnings.extend(super::screens::availability_warnings(&w, &row));
-        }
-        s.notify_manifest(row.node_id.as_deref(), &row.id, current.version);
-    }
-    s.schedule_wake.notify_one();
-    Ok(Json(
-        json!({ "playlist": fetch(&s, &id).await?, "clashes": clashes, "warnings": warnings }),
-    ))
-}
-
-/// Loads the known teams, then applies the sharing decision. Returned in the order given, without repeats.
-async fn check_teams(
-    s: &AppState,
-    p: &Principal,
-    ids: &[String],
-    keep_own: bool,
-    playlist: Option<&str>,
-) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams")
-        .fetch_all(&s.db)
-        .await?;
-    let known: HashSet<String> = rows.into_iter().map(|(id,)| id).collect();
-    access::check_playlist_teams(p, ids, &known, keep_own, playlist)
-}
-
-#[derive(Deserialize)]
-pub struct TeamIdsBody {
-    team_ids: Vec<String>,
-}
-
-/// Replaces the teams a playlist is shared with. The caller must edit one of the playlist's current teams and one of
-/// the new ones, and the last team cannot be removed.
-pub async fn put_teams(
-    State(s): State<AppState>,
-    p: Principal,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<TeamIdsBody>,
-) -> ApiResult<Json<Playlist>> {
-    let current = fetch(&s, &id).await?;
-    access::require_edit_playlist_teams(&p, &current.team_ids, Some(&id))?;
-    let teams = check_teams(&s, &p, &input.team_ids, true, Some(&id)).await?;
-    let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM playlist_teams WHERE playlist_id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    for team in &teams {
-        sqlx::query("INSERT INTO playlist_teams (playlist_id, team_id) VALUES (?, ?)")
-            .bind(&id)
-            .bind(team)
-            .execute(&mut *tx)
-            .await?;
-    }
-    // The folder belongs to one team: keep it only while that team is still on the playlist.
-    let folder_team: Option<(String,)> = sqlx::query_as("SELECT f.team_id FROM playlists p JOIN playlist_folders f ON f.id = p.folder_id WHERE p.id = ?")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if folder_team.is_some_and(|(t,)| !teams.contains(&t)) {
-        sqlx::query("UPDATE playlists SET folder_id = NULL WHERE id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query("UPDATE playlists SET home_team_id = ? WHERE id = ?")
-        .bind(&teams[0])
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    for team in current.team_ids.iter().chain(teams.iter()) {
-        schedule::broadcast_changed(&s, team);
-    }
-    Ok(Json(fetch(&s, &id).await?))
+    Ok(Json(for_caller(&p, fetch(&s, &id).await?)))
 }
 
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_playlist", msg)
 }
 
+/// Checks the items and beds of a playlist in `space_id`; `existing` is the media it already holds.
 async fn validate(
     s: &AppState,
-    team_ids: &[String],
+    space_id: &str,
     existing: &HashSet<String>,
     defaults: &PlaylistDefaults,
     items: &mut [PlaylistItem],
     beds: &mut [Bed],
 ) -> ApiResult<()> {
-    // Media already in the playlist always stays; adding media needs one of the playlist's teams on the media's library.
-    let mut usable = HashSet::new();
-    for team in team_ids {
-        usable.extend(super::media::usable_by_team(s, team).await?);
-    }
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT m.id, m.kind, m.library_id, l.name FROM media m JOIN libraries l ON l.id = m.library_id",
-    )
-    .fetch_all(&s.db)
-    .await?;
-    let library_of: HashMap<String, (String, String)> = rows
-        .iter()
-        .map(|(id, _, lib, name)| (id.clone(), (lib.clone(), name.clone())))
-        .collect();
-    let media: HashMap<String, (String, String)> = rows
+    let rows: Vec<(String, String, String, bool)> =
+        sqlx::query_as("SELECT id, kind, space_id, missing_at IS NOT NULL FROM media")
+            .fetch_all(&s.db)
+            .await?;
+    let media: HashMap<String, String> = rows
         .into_iter()
-        .filter(|(id, _, _, _)| usable.contains(id) || existing.contains(id))
-        .map(|(id, kind, library_id, _)| (id, (kind, library_id)))
+        .filter(|(id, _, space, missing)| {
+            let held = existing.contains(id);
+            access::media_usable(space_id, space, held) && (held || !missing)
+        })
+        .map(|(id, kind, _, _)| (id, kind))
         .collect();
     let check = |id: &Uuid, kind: &str| -> ApiResult<()> {
         let key = id.to_string();
         match media.get(&key) {
-            None => {
-                let (library_id, library_name) = library_of.get(&key).cloned().unwrap_or_default();
-                Err(access::media_not_addable(
-                    &key,
-                    &library_id,
-                    &library_name,
-                    team_ids,
-                ))
-            }
-            Some((k, _)) if k == kind => Ok(()),
-            Some((k, _)) => Err(invalid(format!("media {id} is {k}, expected {kind}"))
+            None => Err(access::media_not_addable(&key, space_id)),
+            Some(k) if k == kind => Ok(()),
+            Some(k) => Err(invalid(format!("media {id} is {k}, expected {kind}"))
                 .because("media_kind")
                 .with("media", id)
                 .with("kind", k)
@@ -504,94 +310,56 @@ fn referenced_media(items: &[PlaylistItem], beds: &[Bed]) -> HashSet<String> {
     set
 }
 
-pub async fn create(
-    State(s): State<AppState>,
-    p: Principal,
-    ApiJson(mut input): ApiJson<PlaylistInput>,
-) -> ApiResult<(StatusCode, Json<Playlist>)> {
-    let teams = check_teams(&s, &p, &input.team_ids, false, None).await?;
+/// Room for one more playlist in the space.
+async fn check_caps(s: &AppState, p: &Principal, space_id: &str) -> ApiResult<()> {
     crate::limits::quota(
-        &s,
+        s,
         "SELECT COUNT(*) FROM playlists",
         crate::limits::MAX_PLAYLISTS,
         "playlists",
     )
     .await?;
-    for team in &teams {
-        crate::limits::quota_for_team(
-            &s,
-            &p,
-            "SELECT COUNT(*) FROM playlist_teams WHERE team_id = ?",
-            team,
-            s.cfg.max_playlists_per_team,
-            "playlists",
-        )
-        .await?;
-    }
-    if input.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
-    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
-    let w = World::load(&s).await?;
-    if !p.server_admin {
-        if let Some(t) = content_groups
-            .iter()
-            .find(|t| !teams.iter().any(|team| w.team_holds(team, t)))
-        {
-            return Err(ApiError::unprocessable(
-                "invalid_content_group",
-                format!("content group {t} is not held by any of the playlist's teams"),
-            )
-            .because("content_group_not_held")
-            .with("content_group", t));
-        }
-    }
-    let defaults = input.defaults.take().unwrap_or_default();
-    validate(
-        &s,
-        &teams,
-        &HashSet::new(),
-        &defaults,
-        &mut input.items,
-        &mut input.beds,
+    crate::limits::quota_for_space(
+        s,
+        p,
+        "SELECT COUNT(*) FROM playlists WHERE space_id = ?",
+        space_id,
+        s.cfg.max_playlists_per_space,
+        "playlists",
     )
-    .await?;
-    check_folder(&s, &teams, input.folder_id.as_deref()).await?;
+    .await
+}
+
+struct NewPlaylist<'a> {
+    space_id: &'a str,
+    folder_id: Option<&'a str>,
+    name: &'a str,
+    looping: bool,
+    defaults: &'a PlaylistDefaults,
+    items: &'a [PlaylistItem],
+    beds: &'a [Bed],
+}
+
+async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<String> {
     let id = new_id();
     let mut tx = s.db.begin().await?;
     sqlx::query(
-        "INSERT INTO playlists (id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by)
          VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&teams[0])
-    .bind(&input.folder_id)
-    .bind(input.name.trim())
-    .bind(input.looping.unwrap_or(true))
-    .bind(serde_json::to_string(&defaults)?)
-    .bind(serde_json::to_string(&input.items)?)
-    .bind(serde_json::to_string(&input.beds)?)
+    .bind(n.space_id)
+    .bind(n.folder_id)
+    .bind(n.name)
+    .bind(n.looping)
+    .bind(serde_json::to_string(n.defaults)?)
+    .bind(serde_json::to_string(n.items)?)
+    .bind(serde_json::to_string(n.beds)?)
     .bind(now())
     .bind(&p.subject)
     .execute(&mut *tx)
     .await?;
-    for team in &teams {
-        sqlx::query("INSERT INTO playlist_teams (playlist_id, team_id) VALUES (?, ?)")
-            .bind(&id)
-            .bind(team)
-            .execute(&mut *tx)
-            .await?;
-    }
-    for content_group in &content_groups {
-        sqlx::query(
-            "INSERT INTO playlist_content_groups (playlist_id, content_group_id) VALUES (?, ?)",
-        )
-        .bind(&id)
-        .bind(content_group)
-        .execute(&mut *tx)
-        .await?;
-    }
-    for m in referenced_media(&input.items, &input.beds) {
+    for m in referenced_media(n.items, n.beds) {
         sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
             .bind(&id)
             .bind(m)
@@ -599,7 +367,239 @@ pub async fn create(
             .await?;
     }
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(fetch(&s, &id).await?)))
+    Ok(id)
+}
+
+pub async fn create(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(mut input): ApiJson<PlaylistInput>,
+) -> ApiResult<(StatusCode, Json<Playlist>)> {
+    super::assignments::require_user(&p)?;
+    access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
+    library::space(&s, &input.space_id).await?;
+    check_caps(&s, &p, &input.space_id).await?;
+    if input.name.trim().is_empty() {
+        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
+    }
+    let defaults = input.defaults.take().unwrap_or_default();
+    check_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
+    // Held so media can't change space between the check and the save.
+    let gate = s.media_gate.lock().await;
+    validate(
+        &s,
+        &input.space_id,
+        &HashSet::new(),
+        &defaults,
+        &mut input.items,
+        &mut input.beds,
+    )
+    .await?;
+    let id = insert(
+        &s,
+        &p,
+        NewPlaylist {
+            space_id: &input.space_id,
+            folder_id: input.folder_id.as_deref(),
+            name: input.name.trim(),
+            looping: input.looping.unwrap_or(true),
+            defaults: &defaults,
+            items: &input.items,
+            beds: &input.beds,
+        },
+    )
+    .await?;
+    drop(gate);
+    schedule::notify_screens(&s).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(for_caller(&p, fetch(&s, &id).await?)),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CopyInput {
+    space_id: String,
+    folder_id: Option<String>,
+}
+
+/// A folder name made from a playlist's name.
+fn folder_name(name: &str) -> String {
+    let mut n: String = name
+        .replace(['/', '\\', '\0'], "-")
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
+    let mut cut = n.len().min(200);
+    while !n.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    n.truncate(cut);
+    if library::check_name(&n).is_err() {
+        return "Copied".into();
+    }
+    n.trim().to_string()
+}
+
+/// The top-level media folder of a space with this name, made if it is not there.
+async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<String> {
+    let found: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM media_folders WHERE space_id = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
+    )
+    .bind(space_id)
+    .bind(name)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some((id,)) = found {
+        return Ok(id);
+    }
+    crate::limits::quota(
+        s,
+        "SELECT COUNT(*) FROM media_folders",
+        crate::limits::MAX_MEDIA_FOLDERS,
+        "media folders",
+    )
+    .await?;
+    let id = new_id();
+    sqlx::query("INSERT INTO media_folders (id, space_id, name, created_at) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(space_id)
+        .bind(name)
+        .bind(now())
+        .execute(&s.db)
+        .await?;
+    Ok(id)
+}
+
+/// Copies a playlist and the media it needs into a space. Files the space already holds (the same object) are
+/// reused; the rest become new rows sharing the object, in a folder named after the playlist. Deleted files are
+/// left out.
+pub async fn copy(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<CopyInput>,
+) -> ApiResult<(StatusCode, Json<Playlist>)> {
+    visible(&s, &p, &id).await?;
+    access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
+    let space = library::space(&s, &input.space_id).await?;
+    check_caps(&s, &p, &space.id).await?;
+    check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
+    let gate = s.media_gate.lock().await;
+    let mut source = visible(&s, &p, &id).await?;
+    let used: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id IN (SELECT media_id FROM playlist_media WHERE playlist_id = ?)
+         ORDER BY path"
+    )))
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await?;
+    let missing: HashSet<String> = used
+        .iter()
+        .filter(|m| m.missing_at.is_some())
+        .map(|m| m.id.clone())
+        .collect();
+    super::device::prune_missing(&mut source, &missing);
+
+    // Old media id to the one the copy uses. Decide everything that can refuse before writing anything.
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut to_copy: Vec<&Media> = vec![];
+    let mut new_bytes: HashMap<&str, i64> = HashMap::new();
+    for m in used.iter().filter(|m| m.missing_at.is_none()) {
+        let held: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL
+             ORDER BY id != ?, created_at LIMIT 1",
+        )
+        .bind(&space.id)
+        .bind(&m.object_key)
+        .bind(&m.id)
+        .fetch_optional(&s.db)
+        .await?;
+        match held {
+            Some((held,)) => {
+                map.insert(m.id.clone(), held);
+            }
+            None => {
+                new_bytes.insert(&m.object_key, m.size);
+                to_copy.push(m);
+            }
+        }
+    }
+    if !to_copy.is_empty() {
+        library::ensure_space(&s, &space, new_bytes.values().sum()).await?;
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media")
+            .fetch_one(&s.db)
+            .await?;
+        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media WHERE created_by = ?")
+            .bind(p.person())
+            .fetch_one(&s.db)
+            .await?;
+        let adding = to_copy.len() as i64;
+        let over = [
+            (count, crate::limits::MAX_MEDIA),
+            (mine, s.cfg.max_media_per_person),
+        ]
+        .into_iter()
+        .find(|(held, max)| held + adding > *max);
+        if let Some((_, max)) = over {
+            return Err(ApiError::unprocessable(
+                "quota_exceeded",
+                "the copy would make too many media files",
+            )
+            .with("what", "media files")
+            .with("max", max));
+        }
+        crate::limits::charge_rows(&s, &p, to_copy.len())?;
+        let folder = landing_folder(&s, &space.id, &folder_name(&source.name)).await?;
+        let tree = Tree::load(&s).await?;
+        let path = tree.path(&folder);
+        // Rows that share an object share the copy too.
+        let mut by_key: HashMap<&str, String> = HashMap::new();
+        for m in to_copy {
+            let new = match by_key.get(m.object_key.as_str()) {
+                Some(new) => new.clone(),
+                None => super::media::copy_row(&s, &p, m, &space.id, &folder, &path).await?,
+            };
+            by_key.insert(&m.object_key, new.clone());
+            map.insert(m.id.clone(), new);
+        }
+        library::changed(&s, &space.id, Some(&folder));
+    }
+    let swap = |id: &mut Uuid| {
+        if let Some(new) = map
+            .get(&id.to_string())
+            .and_then(|n| Uuid::parse_str(n).ok())
+        {
+            *id = new;
+        }
+    };
+    for item in &mut source.items {
+        item.media_id.iter_mut().for_each(swap);
+        item.pages.iter_mut().flatten().for_each(swap);
+    }
+    for bed in &mut source.beds {
+        bed.tracks.iter_mut().for_each(swap);
+    }
+    let new = insert(
+        &s,
+        &p,
+        NewPlaylist {
+            space_id: &space.id,
+            folder_id: input.folder_id.as_deref(),
+            name: &source.name,
+            looping: source.looping,
+            defaults: &source.defaults,
+            items: &source.items,
+            beds: &source.beds,
+        },
+    )
+    .await?;
+    drop(gate);
+    schedule::notify_screens(&s).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(for_caller(&p, fetch(&s, &new).await?)),
+    ))
 }
 
 pub async fn update(
@@ -608,8 +608,7 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(mut input): ApiJson<PlaylistUpdate>,
 ) -> ApiResult<Json<Playlist>> {
-    let current = fetch(&s, &id).await?;
-    access::require_edit_playlist_teams(&p, &current.team_ids, Some(&id))?;
+    let current = editable(&s, &p, &id).await?;
     let conflict = |cur: &Playlist| -> ApiError {
         let mut e = ApiError::conflict(
             "version_conflict",
@@ -625,6 +624,7 @@ pub async fn update(
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
+    let gate = s.media_gate.lock().await;
     let existing: Vec<(String,)> =
         sqlx::query_as("SELECT media_id FROM playlist_media WHERE playlist_id = ?")
             .bind(&id)
@@ -633,7 +633,7 @@ pub async fn update(
     let existing: HashSet<String> = existing.into_iter().map(|(m,)| m).collect();
     validate(
         &s,
-        &current.team_ids,
+        &current.space_id,
         &existing,
         &input.defaults,
         &mut input.items,
@@ -659,7 +659,7 @@ pub async fn update(
     .await?;
     if res.rows_affected() == 0 {
         drop(tx);
-        return Err(conflict(&fetch(&s, &id).await?));
+        return Err(conflict(&for_caller(&p, fetch(&s, &id).await?)));
     }
     sqlx::query("DELETE FROM playlist_media WHERE playlist_id = ?")
         .bind(&id)
@@ -673,8 +673,9 @@ pub async fn update(
             .await?;
     }
     tx.commit().await?;
-    crate::library::sweep_missing(&s).await?;
-    let updated = fetch(&s, &id).await?;
+    drop(gate);
+    library::sweep_missing(&s).await?;
+    let updated = for_caller(&p, fetch(&s, &id).await?);
     s.notify_screens_for_playlist(&updated.id, updated.version)
         .await;
     Ok(Json(updated))
@@ -685,10 +686,8 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let current = fetch(&s, &id).await?;
-    access::require_edit_playlist_teams(&p, &current.team_ids, Some(&id))?;
-    let w = World::load(&s).await?;
-    let affected = w.playlist_screens(&id);
+    editable(&s, &p, &id).await?;
+    let affected = World::load(&s).await?.playlist_screens(&id);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE screens SET {} WHERE override_playlist_id = ?",
         schedule::CLEAR_OVERRIDE
@@ -700,12 +699,10 @@ pub async fn delete(
         .bind(&id)
         .execute(&s.db)
         .await?;
-    crate::library::sweep_missing(&s).await?;
+    library::sweep_missing(&s).await?;
     schedule::refresh_clashes(&s, Some(&p)).await?;
     schedule::notify_screens(&s).await;
-    for team in &current.team_ids {
-        schedule::broadcast_changed(&s, team);
-    }
+    schedule::broadcast_changed(&s);
     for screen in affected {
         super::screens::broadcast_updated(&s, &screen).await;
     }

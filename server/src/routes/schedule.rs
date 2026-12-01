@@ -1,5 +1,5 @@
 use crate::error::ApiQuery;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     extract::{Path, State},
@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    auth::{Principal, Role},
+    access,
+    auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     reach::World,
     schedule::{self, invalid, Clash, Entry, EntryKind, EntryRow, Segment, ENTRY_COLUMNS},
@@ -21,14 +22,12 @@ use crate::{
 
 #[derive(Deserialize)]
 pub struct EntryInput {
-    team_id: String,
     playlist_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    /// At least one screen.
     #[serde(default)]
     screen_ids: Vec<String>,
-    #[serde(default)]
-    content_group_ids: Vec<String>,
     kind: EntryKind,
     #[serde(default = "yes")]
     enabled: bool,
@@ -50,8 +49,7 @@ fn yes() -> bool {
 
 #[derive(Deserialize)]
 pub struct ListQuery {
-    team_id: Option<String>,
-    scope: Option<String>,
+    space_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -60,38 +58,56 @@ pub struct ScheduleList {
     entries: Vec<Entry>,
 }
 
+async fn playlist_names(s: &AppState) -> ApiResult<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM playlists")
+        .fetch_all(&s.db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Adds what responses carry beyond the stored entry.
+fn present(p: &Principal, w: &World, names: &HashMap<String, String>, mut e: Entry) -> Entry {
+    e.access = Some(if access::can_edit_entry(p, w, &e.screen_ids) {
+        "edit"
+    } else {
+        "view"
+    });
+    e.playlist_name = e.playlist_id.as_ref().and_then(|id| names.get(id).cloned());
+    e
+}
+
+async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
+    let w = World::load(s).await?;
+    Ok(present(
+        p,
+        &w,
+        &playlist_names(s).await?,
+        fetch(s, id).await?,
+    ))
+}
+
+/// Entries naming any screen the caller can see (with `space_id`, any screen of that space).
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> ApiResult<Json<ScheduleList>> {
-    if let Some(t) = &q.team_id {
-        s.require_team(&p, t, Role::Viewer).await?;
+    super::assignments::require_user(&p)?;
+    if let Some(space) = &q.space_id {
+        access::require_space(&p, space, SpaceRole::Operator)?;
     }
-    let wide = match q.scope.as_deref() {
-        None | Some("mine") => false,
-        Some("visible") => true,
-        Some(_) => {
-            return Err(
-                ApiError::bad_request("scope must be mine or visible").because("scope_invalid")
-            )
-        }
-    };
     let all = schedule::all_entries(&s).await?;
     let w = World::load(&s).await?;
-    let mine = |e: &Entry| match &q.team_id {
-        Some(t) => &e.team_id == t,
-        None => p.can_view(&e.team_id),
-    };
+    let names = playlist_names(&s).await?;
     let entries = all
         .into_iter()
+        .filter(|e| access::can_see_entry(&p, &w, &e.screen_ids))
         .filter(|e| {
-            mine(e)
-                || (wide
-                    && w.screen_content_groups
-                        .keys()
-                        .any(|sc| p.sees_screen(&w, sc) && w.applies(e, sc).is_some()))
+            q.space_id
+                .as_ref()
+                .is_none_or(|space| e.screen_ids.iter().any(|sc| w.screen_in(sc, space)))
         })
+        .map(|e| present(&p, &w, &names, e))
         .collect();
     Ok(Json(ScheduleList {
         timezone: s.org_tz().name().to_string(),
@@ -109,46 +125,48 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Entry> {
     Ok(row.ok_or_else(ApiError::not_found)?.into_entry())
 }
 
-/// Normalizes the input in place: trims the title, drops fields that don't belong to `kind`.
-async fn validate(s: &AppState, w: &World, input: &mut EntryInput) -> ApiResult<()> {
-    if let Some(pid) = &input.playlist_id {
-        if !w.playlist_in_team(pid, &input.team_id) {
-            return Err(ApiError::unprocessable(
-                "invalid_playlist",
-                "playlist does not exist in the team",
-            )
-            .because("playlist_unknown"));
-        }
-    }
+/// The screens named must all be the caller's to schedule, and the playlist available on every one. `kept` is the
+/// playlist the entry already has, which stays without the caller having to see it.
+fn check_targets(
+    p: &Principal,
+    w: &World,
+    input: &mut EntryInput,
+    kept: Option<&str>,
+) -> ApiResult<()> {
     let mut seen = HashSet::new();
     input.screen_ids.retain(|id| seen.insert(id.clone()));
-    if input
-        .screen_ids
-        .iter()
-        .any(|id| !w.reaches(&input.team_id, id))
-    {
-        return Err(
-            invalid("screen_ids must be screens the team reaches").because("screens_unreachable")
-        );
+    if input.screen_ids.is_empty() {
+        return Err(invalid("screen_ids must name at least one screen").because("screens_required"));
     }
-    let mut seen = HashSet::new();
-    input.content_group_ids.retain(|id| seen.insert(id.clone()));
-    crate::reach::check_content_groups(s, &input.content_group_ids)
-        .await
-        .map_err(|_| {
-            invalid("content_group_ids must be existing content groups")
-                .because("content_groups_unknown")
-        })?;
-    if input
-        .content_group_ids
-        .iter()
-        .any(|t| !w.team_holds(&input.team_id, t))
-    {
-        return Err(
-            invalid("content_group_ids must be content groups the team holds")
-                .because("content_groups_not_held"),
-        );
+    for screen in &input.screen_ids {
+        access::require_screen(p, w, screen, SpaceRole::Editor)?;
     }
+    if let Some(playlist) = &input.playlist_id {
+        let known = w.playlist_space.contains_key(playlist);
+        if !known || (kept != Some(playlist) && !access::can_see_playlist(p, w, playlist)) {
+            return Err(
+                ApiError::unprocessable("invalid_playlist", "playlist does not exist")
+                    .because("playlist_unknown"),
+            );
+        }
+        if let Some(screen) = input
+            .screen_ids
+            .iter()
+            .find(|sc| !access::playlist_available(w, playlist, sc))
+        {
+            return Err(access::playlist_unavailable(
+                w,
+                playlist,
+                screen,
+                "not_on_screen",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes the input in place: trims the title, drops fields that don't belong to `kind`.
+fn validate(input: &mut EntryInput) -> ApiResult<()> {
     input.title = input
         .title
         .take()
@@ -232,11 +250,10 @@ fn kind_name(kind: EntryKind) -> &'static str {
 fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<String>) -> Entry {
     Entry {
         id: id.to_string(),
-        team_id: input.team_id.clone(),
         playlist_id: input.playlist_id.clone(),
+        playlist_name: None,
         title: input.title.clone(),
         screen_ids: input.screen_ids.clone(),
-        content_group_ids: input.content_group_ids.clone(),
         kind: input.kind,
         enabled: input.enabled,
         days: input.days.clone(),
@@ -251,6 +268,7 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
         needs_resolution: false,
         created_at: created_at.to_string(),
         updated_at: created_at.to_string(),
+        access: None,
     }
 }
 
@@ -285,11 +303,46 @@ fn conflict(clashes: Vec<Clash>) -> ApiError {
     e
 }
 
-async fn changed(s: &AppState, p: &Principal, team_id: &str) -> ApiResult<()> {
+async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     schedule::refresh_clashes(s, Some(p)).await?;
     schedule::notify_screens(s).await;
-    schedule::broadcast_changed(s, team_id);
+    schedule::broadcast_changed(s);
     Ok(())
+}
+
+/// The per-space cap on entries, for every space whose screens the new entry names.
+async fn check_caps(s: &AppState, p: &Principal, w: &World, screens: &[String]) -> ApiResult<()> {
+    crate::limits::quota(
+        s,
+        "SELECT COUNT(*) FROM schedule_entries",
+        crate::limits::MAX_SCHEDULE_ENTRIES,
+        "schedule entries",
+    )
+    .await?;
+    let mut spaces: Vec<String> = screens.iter().flat_map(|sc| w.spaces_of(sc)).collect();
+    spaces.sort();
+    spaces.dedup();
+    for space in spaces {
+        crate::limits::quota_for_space(
+            s,
+            p,
+            "SELECT COUNT(*) FROM schedule_entries e WHERE EXISTS (SELECT 1 FROM json_each(e.screen_ids) j \
+             JOIN screen_spaces ss ON ss.screen_id = j.value WHERE ss.space_id = ?)",
+            &space,
+            s.cfg.max_schedule_entries_per_space,
+            "schedule entries",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// An entry the caller may change.
+async fn editable(s: &AppState, p: &Principal, w: &World, id: &str) -> ApiResult<Entry> {
+    super::assignments::require_user(p)?;
+    let entry = fetch(s, id).await?;
+    access::require_edit_entry(p, w, &entry.screen_ids)?;
+    Ok(entry)
 }
 
 pub async fn create(
@@ -297,25 +350,11 @@ pub async fn create(
     p: Principal,
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
-    s.require_team(&p, &input.team_id, Role::Editor).await?;
-    crate::limits::quota(
-        &s,
-        "SELECT COUNT(*) FROM schedule_entries",
-        crate::limits::MAX_SCHEDULE_ENTRIES,
-        "schedule entries",
-    )
-    .await?;
-    crate::limits::quota_for_team(
-        &s,
-        &p,
-        "SELECT COUNT(*) FROM schedule_entries WHERE team_id = ?",
-        &input.team_id,
-        s.cfg.max_schedule_entries_per_team,
-        "schedule entries",
-    )
-    .await?;
+    super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
-    validate(&s, &w, &mut input).await?;
+    check_targets(&p, &w, &mut input, None)?;
+    check_caps(&s, &p, &w, &input.screen_ids).await?;
+    validate(&mut input)?;
     let id = new_id();
     let stamp = now();
     let clashes = clashes_with(&s, &w, &candidate(&input, &id, &stamp, None)).await?;
@@ -323,16 +362,14 @@ pub async fn create(
         return Err(conflict(clashes));
     }
     sqlx::query(
-        "INSERT INTO schedule_entries (id, team_id, playlist_id, title, screen_ids, content_group_ids, kind, enabled, days, start_time, end_time, \
+        "INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, kind, enabled, days, start_time, end_time, \
          starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&input.team_id)
     .bind(&input.playlist_id)
     .bind(&input.title)
     .bind(serde_json::to_string(&input.screen_ids)?)
-    .bind(serde_json::to_string(&input.content_group_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)
@@ -348,8 +385,8 @@ pub async fn create(
     .bind(&stamp)
     .execute(&s.db)
     .await?;
-    changed(&s, &p, &input.team_id).await?;
-    Ok((StatusCode::CREATED, Json(fetch(&s, &id).await?)))
+    changed(&s, &p).await?;
+    Ok((StatusCode::CREATED, Json(presented(&s, &p, &id).await?)))
 }
 
 pub async fn update(
@@ -358,13 +395,10 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<Json<Entry>> {
-    let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
-    if input.team_id != current.team_id {
-        return Err(invalid("team_id cannot change").because("team_locked"));
-    }
     let w = World::load(&s).await?;
-    validate(&s, &w, &mut input).await?;
+    let current = editable(&s, &p, &w, &id).await?;
+    check_targets(&p, &w, &mut input, current.playlist_id.as_deref())?;
+    validate(&mut input)?;
     let clashes = clashes_with(
         &s,
         &w,
@@ -375,13 +409,12 @@ pub async fn update(
         return Err(conflict(clashes));
     }
     sqlx::query(
-        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, content_group_ids = ?, kind = ?, enabled = ?, days = ?, \
+        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, kind = ?, enabled = ?, days = ?, \
          start_time = ?, end_time = ?, starts_on = ?, ends_on = ?, skip_dates = ?, starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&input.playlist_id)
     .bind(&input.title)
     .bind(serde_json::to_string(&input.screen_ids)?)
-    .bind(serde_json::to_string(&input.content_group_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)
@@ -396,8 +429,8 @@ pub async fn update(
     .bind(&id)
     .execute(&s.db)
     .await?;
-    changed(&s, &p, &current.team_id).await?;
-    Ok(Json(fetch(&s, &id).await?))
+    changed(&s, &p).await?;
+    Ok(Json(presented(&s, &p, &id).await?))
 }
 
 #[derive(Deserialize)]
@@ -418,9 +451,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<EntryPatch>,
 ) -> ApiResult<Json<Entry>> {
-    let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
-    let mut entry = current.clone();
+    let w = World::load(&s).await?;
+    let mut entry = editable(&s, &p, &w, &id).await?;
     if let Some(e) = input.enabled {
         entry.enabled = e;
     }
@@ -440,7 +472,6 @@ pub async fn patch(
         entry.skip_dates.sort();
         entry.skip_dates.dedup();
     }
-    let w = World::load(&s).await?;
     let clashes = clashes_with(&s, &w, &entry).await?;
     if !clashes.is_empty() {
         return Err(conflict(clashes));
@@ -454,8 +485,8 @@ pub async fn patch(
     .bind(&id)
     .execute(&s.db)
     .await?;
-    changed(&s, &p, &current.team_id).await?;
-    Ok(Json(fetch(&s, &id).await?))
+    changed(&s, &p).await?;
+    Ok(Json(presented(&s, &p, &id).await?))
 }
 
 pub async fn delete(
@@ -463,14 +494,14 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let current = fetch(&s, &id).await?;
-    p.require(&current.team_id, Role::Editor)?;
+    let w = World::load(&s).await?;
+    editable(&s, &p, &w, &id).await?;
     sqlx::query("DELETE FROM schedule_entries WHERE id = ?")
         .bind(&id)
         .execute(&s.db)
         .await?;
     crate::notices::resolve_entry(&s, &id).await?;
-    changed(&s, &p, &current.team_id).await?;
+    changed(&s, &p).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -492,7 +523,6 @@ struct Range {
 #[derive(Serialize)]
 struct EntryRanges {
     entry_id: String,
-    team_id: String,
     ranges: Vec<Range>,
 }
 
@@ -510,13 +540,9 @@ pub struct Preview {
     screens: Vec<ScreenPreview>,
 }
 
-fn grouped(map: BTreeMap<(String, String), Vec<Range>>) -> Vec<EntryRanges> {
+fn grouped(map: BTreeMap<String, Vec<Range>>) -> Vec<EntryRanges> {
     map.into_iter()
-        .map(|((entry_id, team_id), ranges)| EntryRanges {
-            entry_id,
-            team_id,
-            ranges,
-        })
+        .map(|(entry_id, ranges)| EntryRanges { entry_id, ranges })
         .collect()
 }
 
@@ -530,21 +556,19 @@ pub async fn preview(
         entry: mut input,
         entry_id,
     } = input;
-    s.require_team(&p, &input.team_id, Role::Editor).await?;
+    super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
-    validate(&s, &w, &mut input).await?;
     let existing = match &entry_id {
-        Some(id) => {
-            let e = fetch(&s, id).await?;
-            if e.team_id != input.team_id {
-                return Err(
-                    invalid("entry_id must be an entry of the team").because("entry_unknown")
-                );
-            }
-            Some(e)
-        }
+        Some(id) => Some(editable(&s, &p, &w, id).await?),
         None => None,
     };
+    check_targets(
+        &p,
+        &w,
+        &mut input,
+        existing.as_ref().and_then(|e| e.playlist_id.as_deref()),
+    )?;
+    validate(&mut input)?;
     let id = entry_id.clone().unwrap_or_else(|| "preview".to_string());
     let created = existing
         .as_ref()
@@ -570,7 +594,7 @@ pub async fn preview(
         };
         let mut out = vec![];
         for row in &rows {
-            if w.applies(&cand, &row.id).is_none() {
+            if !w.applies(&cand, &row.id) {
                 continue;
             }
             let tz = schedule::screen_tz(row, &org);
@@ -593,8 +617,8 @@ pub async fn preview(
             let before = schedule::screen_segments(&w, row, &others, &org, false, from, to);
             let occ = schedule::occurrences(&cand, &tz, from, to);
             let mut wins = vec![];
-            let mut covered: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
-            let mut covers: BTreeMap<(String, String), Vec<Range>> = BTreeMap::new();
+            let mut covered: BTreeMap<String, Vec<Range>> = BTreeMap::new();
+            let mut covers: BTreeMap<String, Vec<Range>> = BTreeMap::new();
             for (a, b) in &occ {
                 for seg in after.iter().filter(|g| g.starts_at < *b && g.ends_at > *a) {
                     let r = Range {
@@ -608,10 +632,7 @@ pub async fn preview(
                                     && o.starts_at < r.ends_at
                                     && o.ends_at > r.starts_at
                             }) {
-                                let key = (
-                                    old.entry_id.clone().unwrap_or_default(),
-                                    old.team_id.clone().unwrap_or_default(),
-                                );
+                                let key = old.entry_id.clone().unwrap_or_default();
                                 covers.entry(key).or_default().push(Range {
                                     starts_at: old.starts_at.max(r.starts_at),
                                     ends_at: old.ends_at.min(r.ends_at),
@@ -620,10 +641,7 @@ pub async fn preview(
                             wins.push(r);
                         }
                         Some(e) => {
-                            covered
-                                .entry((e.clone(), seg.team_id.clone().unwrap_or_default()))
-                                .or_default()
-                                .push(r);
+                            covered.entry(e.clone()).or_default().push(r);
                         }
                         None => {}
                     }
@@ -652,7 +670,7 @@ pub async fn preview(
 
 #[derive(Deserialize)]
 pub struct TimelineQuery {
-    team_id: Option<String>,
+    space_id: Option<String>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 }
@@ -675,8 +693,9 @@ pub async fn timeline(
     ApiQuery(q): ApiQuery<TimelineQuery>,
 ) -> ApiResult<Json<Timeline>> {
     let _heavy = crate::limits::heavy(&s, &p).await?;
-    if let Some(t) = &q.team_id {
-        s.require_team(&p, t, Role::Viewer).await?;
+    super::assignments::require_user(&p)?;
+    if let Some(space) = &q.space_id {
+        access::require_space(&p, space, SpaceRole::Operator)?;
     }
     if q.to <= q.from || q.to - q.from > schedule::MAX_RANGE {
         return Err(
@@ -688,17 +707,30 @@ pub async fn timeline(
     let w = World::load(&s).await?;
     let entries = schedule::all_entries(&s).await?;
     let rows = schedule::all_screens(&s).await?;
+    let names = playlist_names(&s).await?;
     let timezone = tz.name().to_string();
     // Segment resolution is CPU-bound; move the owned snapshot onto a blocking thread.
     let screens = tokio::task::spawn_blocking(move || {
         rows.iter()
-            .filter(|row| match &q.team_id {
-                Some(t) => w.reaches(t, &row.id),
-                None => p.sees_screen(&w, &row.id),
+            .filter(|row| access::can_see_screen(&p, &w, &row.id))
+            .filter(|row| {
+                q.space_id
+                    .as_ref()
+                    .is_none_or(|space| w.screen_in(&row.id, space))
             })
-            .map(|row| ScreenTimeline {
-                screen_id: row.id.clone(),
-                segments: schedule::screen_segments(&w, row, &entries, &tz, true, q.from, q.to),
+            .map(|row| {
+                let mut segments =
+                    schedule::screen_segments(&w, row, &entries, &tz, true, q.from, q.to);
+                for seg in &mut segments {
+                    seg.playlist_name = seg
+                        .playlist_id
+                        .as_ref()
+                        .and_then(|id| names.get(id).cloned());
+                }
+                ScreenTimeline {
+                    screen_id: row.id.clone(),
+                    segments,
+                }
             })
             .collect()
     })

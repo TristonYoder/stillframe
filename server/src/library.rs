@@ -1,4 +1,4 @@
-//! Libraries, the media folder tree, who reaches which folder, and missing media.
+//! Spaces' storage: the media folder tree, quota, bucket objects and who may fetch them, and missing media.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,74 +10,32 @@ use crate::{
     error::{ApiError, ApiResult},
     models::{Media, MEDIA_COLUMNS},
     notices,
-    reach::World,
     state::AppState,
-    storage::{S3Settings, S3},
-    util::now,
+    util::{new_id, now},
 };
 
-/// The library that always exists.
-pub const DEFAULT_LIBRARY: &str = "managed";
-
 #[derive(FromRow, Clone)]
-pub struct LibraryRow {
+pub struct SpaceRow {
     pub id: String,
     pub name: String,
-    /// The library's own S3 settings and secret; both absent when it uses default storage.
-    pub s3: Option<String>,
-    pub s3_secret: Option<String>,
+    pub everyone: bool,
+    /// JSON list of sign-in group bindings.
+    pub oidc_bindings: String,
     pub quota_bytes: Option<i64>,
     pub position: i64,
     pub created_at: String,
 }
 
-pub const LIBRARY_COLUMNS: &str = "id, name, s3, s3_secret, quota_bytes, position, created_at";
-
-impl LibraryRow {
-    /// Whether this library's storage comes from configuration.
-    pub fn uses_default_storage(&self) -> bool {
-        self.s3.is_none()
-    }
-
-    /// The library's own S3 settings, as stored.
-    pub fn own_s3(&self) -> Option<S3Settings> {
-        self.s3
-            .as_deref()
-            .and_then(|t| serde_json::from_str(t).ok())
-    }
-
-    /// Settings and secret in effect now; None when the library uses default storage and none is configured.
-    pub fn s3_config(&self, s: &AppState) -> Option<(S3Settings, String)> {
-        if self.uses_default_storage() {
-            s.cfg
-                .default_storage
-                .as_ref()
-                .map(|d| d.for_library(&self.id))
-        } else {
-            Some((self.own_s3()?, self.s3_secret.clone().unwrap_or_default()))
-        }
-    }
-
-    /// The library's bucket, if it has one.
-    pub fn bucket(&self, s: &AppState) -> ApiResult<Option<S3>> {
-        self.s3_config(s)
-            .map(|(cfg, secret)| S3::new(&cfg, &secret))
-            .transpose()
-    }
-
-    /// The library's bucket, or `storage_not_configured`.
-    pub fn storage(&self, s: &AppState) -> ApiResult<S3> {
-        self.bucket(s)?.ok_or_else(storage_not_configured)
-    }
-}
+pub const SPACE_COLUMNS: &str =
+    "id, name, everyone, oidc_bindings, quota_bytes, position, created_at";
 
 pub fn storage_not_configured() -> ApiError {
     ApiError::unprocessable("storage_not_configured", "no storage is configured")
 }
 
-pub async fn library(s: &AppState, id: &str) -> ApiResult<LibraryRow> {
+pub async fn space(s: &AppState, id: &str) -> ApiResult<SpaceRow> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {LIBRARY_COLUMNS} FROM libraries WHERE id = ?"
+        "SELECT {SPACE_COLUMNS} FROM spaces WHERE id = ?"
     )))
     .bind(id)
     .fetch_optional(&s.db)
@@ -85,19 +43,39 @@ pub async fn library(s: &AppState, id: &str) -> ApiResult<LibraryRow> {
     .ok_or_else(ApiError::not_found)
 }
 
-pub async fn used_bytes(s: &AppState, library_id: &str) -> ApiResult<i64> {
-    let (n,): (Option<i64>,) =
-        sqlx::query_as("SELECT SUM(size) FROM media WHERE library_id = ? AND missing_at IS NULL")
-            .bind(library_id)
-            .fetch_one(&s.db)
-            .await?;
+/// A new key for one upload or copy of `name` in a space. Random, so two uploads never write the same object.
+pub fn new_object_key(space_id: &str, name: &str) -> String {
+    format!("spaces/{space_id}/{}/{name}", new_id())
+}
+
+/// Bytes a space's files take. Rows sharing an object count once.
+pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
+    let (n,): (Option<i64>,) = sqlx::query_as(
+        "SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media WHERE space_id = ? AND missing_at IS NULL
+         GROUP BY object_key)",
+    )
+    .bind(space_id)
+    .fetch_one(&s.db)
+    .await?;
     Ok(n.unwrap_or(0))
 }
 
+/// Whether the space already holds a file with this object.
+pub async fn space_holds_object(s: &AppState, space_id: &str, object_key: &str) -> ApiResult<bool> {
+    let (found,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL)",
+    )
+    .bind(space_id)
+    .bind(object_key)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(found)
+}
+
 /// Space left under the quota; None = unlimited.
-pub async fn free_bytes(s: &AppState, lib: &LibraryRow) -> ApiResult<Option<i64>> {
-    Ok(match lib.quota_bytes {
-        Some(q) => Some((q - used_bytes(s, &lib.id).await?).max(0)),
+pub async fn free_bytes(s: &AppState, space: &SpaceRow) -> ApiResult<Option<i64>> {
+    Ok(match space.quota_bytes {
+        Some(q) => Some((q - used_bytes(s, &space.id).await?).max(0)),
         None => None,
     })
 }
@@ -106,59 +84,48 @@ pub fn insufficient(free: i64) -> ApiError {
     let mut e = ApiError::new(
         axum::http::StatusCode::INSUFFICIENT_STORAGE,
         "insufficient_storage",
-        "not enough space in the library",
+        "not enough space left in this space",
     )
     .with("free_bytes", free);
     e.extra = Some(json!({ "free_bytes": free }));
     e
 }
 
-pub async fn ensure_space(s: &AppState, lib: &LibraryRow, size: i64) -> ApiResult<()> {
-    match free_bytes(s, lib).await? {
+pub async fn ensure_space(s: &AppState, space: &SpaceRow, size: i64) -> ApiResult<()> {
+    match free_bytes(s, space).await? {
         Some(free) if free < size => Err(insufficient(free)),
         _ => Ok(()),
     }
 }
 
-/// Bytes signed for but not registered yet, other than a single-PUT target at `exclude_path` that is being reissued.
+/// Bytes signed for but not registered yet, other than the single-PUT target `exclude_key` that is being reissued.
 pub async fn pending_bytes(
     s: &AppState,
-    library_id: &str,
-    exclude_path: Option<&str>,
+    space_id: &str,
+    exclude_key: Option<&str>,
 ) -> ApiResult<i64> {
-    let (n,): (Option<i64>,) = match exclude_path {
-        Some(path) => sqlx::query_as(
-            "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE library_id = ? AND path != ?), 0)
-                  + COALESCE((SELECT SUM(size) FROM media_uploads WHERE library_id = ?), 0)",
-        )
-        .bind(library_id)
-        .bind(path)
-        .bind(library_id)
-        .fetch_one(&s.db)
-        .await?,
-        None => sqlx::query_as(
-            "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE library_id = ?), 0)
-                  + COALESCE((SELECT SUM(size) FROM media_uploads WHERE library_id = ?), 0)",
-        )
-        .bind(library_id)
-        .bind(library_id)
-        .fetch_one(&s.db)
-        .await?,
-    };
-    Ok(n.unwrap_or(0))
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE space_id = ?1 AND object_key IS NOT ?2), 0)
+              + COALESCE((SELECT SUM(size) FROM media_uploads WHERE space_id = ?1), 0)",
+    )
+    .bind(space_id)
+    .bind(exclude_key)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(n)
 }
 
-/// Space left for a new upload, after used bytes and outstanding signed uploads.
+/// Room for a new upload, after used bytes and outstanding signed uploads.
 pub async fn ensure_space_for_upload(
     s: &AppState,
-    lib: &LibraryRow,
+    space: &SpaceRow,
     size: i64,
-    exclude_path: Option<&str>,
+    exclude_key: Option<&str>,
 ) -> ApiResult<()> {
-    match lib.quota_bytes {
+    match space.quota_bytes {
         Some(q) => {
-            let used = used_bytes(s, &lib.id).await?;
-            let pending = pending_bytes(s, &lib.id, exclude_path).await?;
+            let used = used_bytes(s, &space.id).await?;
+            let pending = pending_bytes(s, &space.id, exclude_key).await?;
             let free = (q - used - pending).max(0);
             if free < size {
                 Err(insufficient(free))
@@ -185,7 +152,7 @@ pub fn check_name(name: &str) -> ApiResult<String> {
 #[derive(FromRow, Clone)]
 pub struct FolderRow {
     pub id: String,
-    pub library_id: String,
+    pub space_id: String,
     pub parent_id: Option<String>,
     pub name: String,
     pub created_at: String,
@@ -208,29 +175,21 @@ impl Access {
     }
 }
 
-/// A snapshot of every folder and of which teams each library lists. A team reaches a folder when its library lists it.
+/// A snapshot of every media folder.
 #[derive(Default)]
 pub struct Tree {
     pub folders: HashMap<String, FolderRow>,
-    pub library_teams: HashMap<String, HashSet<String>>,
 }
 
 impl Tree {
     pub async fn load(s: &AppState) -> ApiResult<Tree> {
-        let mut t = Tree::default();
         let rows: Vec<FolderRow> =
-            sqlx::query_as("SELECT id, library_id, parent_id, name, created_at FROM media_folders")
+            sqlx::query_as("SELECT id, space_id, parent_id, name, created_at FROM media_folders")
                 .fetch_all(&s.db)
                 .await?;
-        t.folders = rows.into_iter().map(|f| (f.id.clone(), f)).collect();
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT library_id, team_id FROM library_teams")
-                .fetch_all(&s.db)
-                .await?;
-        for (lib, team) in rows {
-            t.library_teams.entry(lib).or_default().insert(team);
-        }
-        Ok(t)
+        Ok(Tree {
+            folders: rows.into_iter().map(|f| (f.id.clone(), f)).collect(),
+        })
     }
 
     pub fn get(&self, id: &str) -> ApiResult<&FolderRow> {
@@ -280,11 +239,6 @@ impl Tree {
         }
         out
     }
-
-    /// Teams a library lists.
-    pub fn teams_of_library(&self, library: &str) -> HashSet<String> {
-        self.library_teams.get(library).cloned().unwrap_or_default()
-    }
 }
 
 pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
@@ -297,148 +251,110 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
     .ok_or_else(ApiError::not_found)
 }
 
-/// Media ids used by playlists of the given teams.
-pub async fn used_by_teams(s: &AppState, teams: &[String]) -> ApiResult<HashSet<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT pm.media_id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
-         WHERE pl.id IN (SELECT playlist_id FROM playlist_teams WHERE team_id IN (SELECT value FROM json_each(?)))",
-    )
-    .bind(serde_json::to_string(teams)?)
-    .fetch_all(&s.db)
-    .await?;
-    Ok(rows.into_iter().map(|(m,)| m).collect())
-}
-
-/// What `p` may do with `m`, or None if it's not visible to them.
-pub async fn media_access(
-    s: &AppState,
-    p: &Principal,
-    w: &World,
-    tree: &Tree,
-    m: &Media,
-) -> ApiResult<Option<&'static str>> {
-    if let Some(f) = &m.folder_id {
-        match crate::access::folder_access(p, w, tree, f) {
-            Access::Edit => return Ok(Some("edit")),
-            Access::View => return Ok(Some("view")),
-            Access::None => {}
-        }
-    }
-    if p.server_admin {
-        return Ok(Some(if m.missing_at.is_some() {
-            "playlist"
-        } else {
-            "edit"
-        }));
-    }
-    let teams: Vec<String> = p.memberships.iter().map(|m| m.team_id.clone()).collect();
-    Ok(used_by_teams(s, &teams)
-        .await?
-        .contains(&m.id)
-        .then_some("playlist"))
-}
-
-/// Whether `p` may fetch the bytes of `sha`. Written as one query because it runs on every file request.
+/// The bucket key of `sha`, if `p` may fetch those bytes. Written as plain queries because it runs on every file
+/// request.
 ///
-/// People and keys: the file or thumbnail of media `media_access` gives them anything on, or any floor plan
-/// image. Devices: the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
+/// People and keys: the file or thumbnail of media in spaces they have a role in, any floor plan image, and the org
+/// picture. Devices: the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
 /// screen whose manifest they may read: their own, or one they hold a control or confidence job on.
-pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
-    if p.server_admin {
-        return Ok(true);
-    }
-    // One index lookup per column, rather than an OR across both.
-    const MEDIA_WITH_SHA: &str = "SELECT id FROM media WHERE sha256 = ?1
-         UNION ALL SELECT id FROM media WHERE thumbnail_sha256 = ?1";
-    let (sql, who) = if p.is_device() {
-        let sql = format!(
-            "SELECT EXISTS (
-                SELECT 1 FROM playlist_media pm
-                JOIN playlist_content_groups pg ON pg.playlist_id = pm.playlist_id
-                JOIN screen_content_groups sg ON sg.content_group_id = pg.content_group_id
-                WHERE pm.media_id IN ({MEDIA_WITH_SHA})
-                  AND sg.screen_id IN (
+pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
+    // Which media rows the caller may read; ?2 is the device's node id or the person's space ids.
+    let (scope, who) = if p.is_device() {
+        (
+            "m.id IN (
+                SELECT pm.media_id FROM playlist_media pm
+                JOIN playlists pl ON pl.id = pm.playlist_id
+                JOIN spaces sp ON sp.id = pl.space_id
+                JOIN screens sc ON sp.everyone
+                    OR EXISTS (SELECT 1 FROM screen_spaces ss WHERE ss.screen_id = sc.id AND ss.space_id = sp.id)
+                WHERE sc.id IN (
                     SELECT id FROM screens WHERE node_id = ?2
-                    UNION ALL SELECT screen_id FROM assignments WHERE node_id = ?2 AND job IN ('control', 'confidence')))"
-        );
-        (sql, p.node_id.clone().unwrap_or_default())
+                    UNION ALL SELECT screen_id FROM assignments WHERE node_id = ?2 AND job IN ('control', 'confidence')))",
+            p.node_id.clone().unwrap_or_default(),
+        )
+    } else if p.org_role.is_some() {
+        ("?2 IS NOT NULL", String::new())
     } else {
-        // The two EXISTS under `media` are `folder_access` (the library lists a team) and `used_by_teams`.
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
-             OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)
-             OR EXISTS (
-                SELECT 1 FROM media m WHERE m.id IN ({MEDIA_WITH_SHA}) AND (
-                    EXISTS (SELECT 1 FROM media_folders f JOIN library_teams lt ON lt.library_id = f.library_id
-                            WHERE f.id = m.folder_id AND lt.team_id IN (SELECT value FROM json_each(?2)))
-                    OR EXISTS (SELECT 1 FROM playlist_media pm JOIN playlist_teams pt ON pt.playlist_id = pm.playlist_id
-                               WHERE pm.media_id = m.id AND pt.team_id IN (SELECT value FROM json_each(?2)))))"
-        );
-        let teams: Vec<&str> = p.memberships.iter().map(|m| m.team_id.as_str()).collect();
-        (sql, serde_json::to_string(&teams)?)
+        let spaces: Vec<&str> = p.memberships.iter().map(|m| m.space_id.as_str()).collect();
+        (
+            "m.space_id IN (SELECT value FROM json_each(?2))",
+            serde_json::to_string(&spaces)?,
+        )
     };
-    let (found,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(sha)
-        .bind(who)
-        .fetch_one(&s.db)
-        .await?;
-    Ok(found)
+    // The oldest readable row, so the answer is stable and never another space's upload claiming the same hash.
+    let file: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
+         ORDER BY m.created_at, m.rowid LIMIT 1"
+    )))
+    .bind(sha)
+    .bind(&who)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some((key,)) = file {
+        return Ok(Some(key));
+    }
+    if !bucket_blob_known(s, sha).await? {
+        return Ok(None);
+    }
+    // Floor plans and the org picture are for people, not for devices.
+    let org_wide = if p.is_device() {
+        "0"
+    } else {
+        "EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
+         OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)"
+    };
+    let (found,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {org_wide} OR EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = ?1 AND {scope})"
+    )))
+    .bind(sha)
+    .bind(&who)
+    .fetch_one(&s.db)
+    .await?;
+    Ok((found || p.is_org_admin()).then(|| bucket_blob_key(sha)))
 }
 
-/// Key of a thumbnail or floor plan image inside a library's bucket.
+/// Key of a thumbnail, floor plan image or org picture.
 pub fn bucket_blob_key(sha: &str) -> String {
     format!(".stillframe/blobs/{sha}")
 }
 
-/// The bucket-blob rows for `sha`, oldest first.
-pub async fn bucket_blob_rows(s: &AppState, sha: &str) -> ApiResult<Vec<(String, i64)>> {
-    Ok(sqlx::query_as(
-        "SELECT library_id, size FROM bucket_blobs WHERE sha256 = ? ORDER BY created_at, library_id",
-    )
-    .bind(sha)
-    .fetch_all(&s.db)
-    .await?)
+async fn bucket_blob_size(s: &AppState, sha: &str) -> ApiResult<Option<i64>> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT size FROM bucket_blobs WHERE sha256 = ?")
+        .bind(sha)
+        .fetch_optional(&s.db)
+        .await?;
+    Ok(row.map(|(n,)| n))
+}
+
+async fn bucket_blob_known(s: &AppState, sha: &str) -> ApiResult<bool> {
+    Ok(bucket_blob_size(s, sha).await?.is_some())
 }
 
 /// Whether a bucket-blob row has its object in the bucket at the recorded size.
 pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
-    for (lib_id, size) in bucket_blob_rows(s, sha).await? {
-        let Ok(lib) = library(s, &lib_id).await else {
-            continue;
-        };
-        let Some(b) = lib.bucket(s)? else {
-            continue;
-        };
-        if b.head(&bucket_blob_key(sha))
-            .await?
-            .is_some_and(|(actual, _)| actual == size)
-        {
-            return Ok(true);
-        }
+    let Some(size) = bucket_blob_size(s, sha).await? else {
+        return Ok(false);
+    };
+    if s.cfg.default_storage.is_none() {
+        return Ok(false);
     }
-    Ok(false)
+    Ok(s.storage()?
+        .head(&bucket_blob_key(sha))
+        .await?
+        .is_some_and(|(actual, _)| actual == size))
 }
 
-async fn forget_bucket_blob(s: &AppState, sha: &str, library_id: &str) -> ApiResult<()> {
-    sqlx::query("DELETE FROM bucket_blobs WHERE sha256 = ? AND library_id = ?")
+/// Deletes the object and row of a bucket blob. A failure keeps the row for a later try.
+async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
+    let result = async { s.storage()?.delete(&bucket_blob_key(sha)).await }.await;
+    if let Err(e) = result {
+        tracing::warn!("deleting bucket blob {sha}: {}", e.message);
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM bucket_blobs WHERE sha256 = ?")
         .bind(sha)
-        .bind(library_id)
         .execute(&s.db)
         .await?;
-    Ok(())
-}
-
-/// Deletes the bucket object and row for every library holding `sha`.
-async fn delete_bucket_blobs(s: &AppState, sha: &str) -> ApiResult<()> {
-    for (lib_id, _) in bucket_blob_rows(s, sha).await? {
-        let key = bucket_blob_key(sha);
-        let result = async { library(s, &lib_id).await?.storage(s)?.delete(&key).await }.await;
-        if let Err(e) = result {
-            tracing::warn!("deleting bucket blob {sha} from {lib_id}: {}", e.message);
-            continue;
-        }
-        forget_bucket_blob(s, sha, &lib_id).await?;
-    }
     Ok(())
 }
 
@@ -452,18 +368,18 @@ pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     .bind(sha)
     .fetch_one(&s.db)
     .await?;
-    if n == 0 {
-        delete_bucket_blobs(s, sha).await?;
+    if n == 0 && bucket_blob_known(s, sha).await? {
+        delete_bucket_blob(s, sha).await?;
     }
     Ok(())
 }
 
-/// Removes bucket-blob rows older than 24 hours that no thumbnail or floor plan refers to.
+/// Removes bucket-blob rows older than 24 hours that nothing refers to.
 pub async fn sweep_bucket_blobs_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let stale: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT b.sha256, b.library_id FROM bucket_blobs b
+    let stale: Vec<(String,)> = match sqlx::query_as(
+        "SELECT b.sha256 FROM bucket_blobs b
          WHERE b.created_at < ?
            AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
            AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)
@@ -476,28 +392,35 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
         Ok(rows) => rows,
         Err(_) => return,
     };
-    for (sha, lib_id) in stale {
-        let key = bucket_blob_key(&sha);
-        let result = async { library(s, &lib_id).await?.storage(s)?.delete(&key).await }.await;
-        if let Err(e) = result {
-            tracing::warn!(
-                "deleting stale bucket blob {sha} from {lib_id}: {}",
-                e.message
-            );
-            continue;
-        }
-        let _ = forget_bucket_blob(s, &sha, &lib_id).await;
+    for (sha,) in stale {
+        let _ = delete_bucket_blob(s, &sha).await;
     }
 }
 
-/// Removes a file's bytes and then its record, or marks it missing when playlists use it.
-pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<()> {
+/// Deletes a media object unless a file other than `except` still uses it. Call with `media_gate` held.
+pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {
+    let (shared,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND missing_at IS NULL)",
+    )
+    .bind(object_key)
+    .bind(except)
+    .fetch_one(&s.db)
+    .await?;
+    if !shared {
+        s.storage()?.delete(object_key).await?;
+    }
+    Ok(())
+}
+
+/// Removes a file's bytes (unless a copy shares them) and then its record, or marks it missing when playlists use it.
+pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
+    let gate = s.media_gate.lock().await;
+    let m = fetch_media(s, id).await?;
     if m.missing_at.is_none() {
-        let lib = library(s, &m.library_id).await?;
-        lib.storage(s)?.delete(&m.path).await?;
+        release_object(s, &m.object_key, &m.id).await?;
     }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT pl.id, pl.home_team_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
+        "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
     .bind(&m.id)
     .fetch_all(&s.db)
@@ -507,6 +430,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
             .bind(&m.id)
             .execute(&s.db)
             .await?;
+        drop(gate);
         if let Some(t) = &m.thumbnail_sha256 {
             gc_blob(s, t).await?;
         }
@@ -516,6 +440,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
             .bind(&m.id)
             .execute(&s.db)
             .await?;
+        drop(gate);
         let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
         let mut subs: Vec<&str> = users
             .iter()
@@ -536,7 +461,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
             )
             .await?;
         }
-        for (pl, team, _) in &users {
+        for (pl, space, _) in &users {
             let (version,): (i64,) = sqlx::query_as(
                 "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
             )
@@ -544,9 +469,9 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
             .fetch_one(&s.db)
             .await?;
             s.notify_screens_for_playlist(pl, version).await;
-            s.hub.broadcast_team(
-                team,
-                &json!({ "type": "schedule_changed", "team_id": team }),
+            s.hub.broadcast_space(
+                space,
+                &json!({ "type": "schedule_changed", "space_id": space }),
             );
         }
     }
@@ -555,13 +480,14 @@ pub async fn delete_media(s: &AppState, p: &Principal, m: &Media) -> ApiResult<(
 
 /// Bumps every playlist using `media_id` so screens refetch their manifests.
 pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()> {
-    let users: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT pm.playlist_id FROM playlist_media pm WHERE pm.media_id = ?",
+    let users: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT pl.id, pl.space_id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
+         WHERE pm.media_id = ?",
     )
     .bind(media_id)
     .fetch_all(&s.db)
     .await?;
-    for (pl,) in &users {
+    for (pl, space) in &users {
         let (version,): (i64,) = sqlx::query_as(
             "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
         )
@@ -569,17 +495,10 @@ pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()>
         .fetch_one(&s.db)
         .await?;
         s.notify_screens_for_playlist(pl, version).await;
-        let teams: Vec<(String,)> =
-            sqlx::query_as("SELECT team_id FROM playlist_teams WHERE playlist_id = ?")
-                .bind(pl)
-                .fetch_all(&s.db)
-                .await?;
-        for (team,) in &teams {
-            s.hub.broadcast_team(
-                team,
-                &json!({ "type": "schedule_changed", "team_id": team }),
-            );
-        }
+        s.hub.broadcast_space(
+            space,
+            &json!({ "type": "schedule_changed", "space_id": space }),
+        );
     }
     Ok(())
 }
@@ -605,12 +524,13 @@ pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
-pub fn changed(s: &AppState, folder_id: Option<&str>) {
-    let mut msg = json!({ "type": "media_changed" });
+/// Tells the space's people that its files or folders changed.
+pub fn changed(s: &AppState, space_id: &str, folder_id: Option<&str>) {
+    let mut msg = json!({ "type": "media_changed", "space_id": space_id });
     if let Some(f) = folder_id {
         msg["folder_id"] = json!(f);
     }
-    s.hub.broadcast_all(&msg);
+    s.hub.broadcast_space(space_id, &msg);
 }
 
 /// Playlists using any of `media_ids`, for the delete confirmation.
@@ -620,8 +540,8 @@ pub async fn usage(
     media_ids: &[String],
 ) -> ApiResult<serde_json::Value> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT pl.id, pl.name, pl.home_team_id, t.name, pm.media_id FROM playlist_media pm
-         JOIN playlists pl ON pl.id = pm.playlist_id JOIN teams t ON t.id = pl.home_team_id
+        "SELECT pl.id, pl.name, pl.space_id, sp.name, pm.media_id FROM playlist_media pm
+         JOIN playlists pl ON pl.id = pm.playlist_id JOIN spaces sp ON sp.id = pl.space_id
          WHERE pm.media_id IN (SELECT value FROM json_each(?))",
     )
     .bind(serde_json::to_string(media_ids)?)
@@ -630,10 +550,13 @@ pub async fn usage(
     let ids: HashSet<String> = media_ids.iter().cloned().collect();
     let mut by_playlist: HashMap<String, (String, String, String, i64)> = HashMap::new();
     let mut items_json: HashMap<String, String> = HashMap::new();
-    for (id, name, team, team_name, _) in &rows {
-        by_playlist
-            .entry(id.clone())
-            .or_insert((name.clone(), team.clone(), team_name.clone(), 0));
+    for (id, name, space, space_name, _) in &rows {
+        by_playlist.entry(id.clone()).or_insert((
+            name.clone(),
+            space.clone(),
+            space_name.clone(),
+            0,
+        ));
         if !items_json.contains_key(id) {
             let (items, beds): (String, String) =
                 sqlx::query_as("SELECT items, beds FROM playlists WHERE id = ?")
@@ -645,7 +568,7 @@ pub async fn usage(
     }
     let members: HashMap<String, bool> = by_playlist
         .iter()
-        .map(|(id, (_, team, _, _))| (id.clone(), p.can_view(team)))
+        .map(|(id, (_, space, _, _))| (id.clone(), p.role_in(space).is_some()))
         .collect();
     let count = media_ids.len();
     // Counting tokens in every playlist body is CPU-bound; the rows are owned, so run it on a blocking thread.
@@ -658,12 +581,12 @@ pub async fn usage(
         }
         let mut list: Vec<serde_json::Value> = by_playlist
             .into_iter()
-            .map(|(id, (name, team, team_name, items))| {
-                json!({ "id": id, "name": name, "team_id": team, "team_name": team_name, "items": items, "member": members[&id] })
+            .map(|(id, (name, space, space_name, items))| {
+                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": members[&id] })
             })
             .collect();
         list.sort_by(|a, b| {
-            (a["team_name"].as_str(), a["name"].as_str()).cmp(&(b["team_name"].as_str(), b["name"].as_str()))
+            (a["space_name"].as_str(), a["name"].as_str()).cmp(&(b["space_name"].as_str(), b["name"].as_str()))
         });
         json!({ "media_count": count, "playlists": list })
     })

@@ -3,7 +3,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::assignments::Capabilities;
-use crate::auth::Role;
+use crate::auth::SpaceRole;
 
 pub fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -16,7 +16,7 @@ where
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OidcBinding {
     pub claim_value: String,
-    pub role: Role,
+    pub role: SpaceRole,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,11 +64,15 @@ pub struct MediaPatch {
 #[derive(Serialize, FromRow, Clone, Debug)]
 pub struct Media {
     pub id: String,
-    pub library_id: String,
+    pub space_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
     pub name: String,
+    /// Where the file sits in its space's folders, for display.
     pub path: String,
+    /// The bucket key. Never changes for an upload; shared only by copies.
+    #[serde(skip)]
+    pub object_key: String,
     pub kind: String,
     pub sha256: String,
     pub mime: String,
@@ -100,7 +104,7 @@ impl Media {
     }
 }
 
-pub const MEDIA_COLUMNS: &str = "id, library_id, folder_id, name, path, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, missing_at, created_by, created_at";
+pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, missing_at, created_by, created_at";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -257,12 +261,7 @@ pub struct Bed {
 
 #[derive(Deserialize)]
 pub struct PlaylistInput {
-    /// Teams the playlist is shared with: at least one.
-    #[serde(default)]
-    pub team_ids: Vec<String>,
-    /// Content groups it is available on screens through.
-    #[serde(default)]
-    pub content_group_ids: Vec<String>,
+    pub space_id: String,
     pub name: String,
     #[serde(default)]
     pub folder_id: Option<String>,
@@ -289,10 +288,9 @@ pub struct PlaylistUpdate {
 #[derive(Serialize, Clone, Debug)]
 pub struct Playlist {
     pub id: String,
-    pub team_ids: Vec<String>,
+    pub space_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
-    pub content_group_ids: Vec<String>,
     pub name: String,
     pub version: i64,
     #[serde(rename = "loop")]
@@ -303,12 +301,14 @@ pub struct Playlist {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
+    /// What the caller may do: `edit` or `view`.
+    pub access: &'static str,
 }
 
 #[derive(FromRow)]
 pub struct PlaylistRow {
     pub id: String,
-    pub home_team_id: String,
+    pub space_id: String,
     pub folder_id: Option<String>,
     pub name: String,
     pub version: i64,
@@ -322,19 +322,14 @@ pub struct PlaylistRow {
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
+    "id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(
-        self,
-        content_group_ids: Vec<String>,
-        team_ids: Vec<String>,
-    ) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(self) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
-            team_ids,
+            space_id: self.space_id,
             folder_id: self.folder_id,
-            content_group_ids,
             name: self.name,
             version: self.version,
             looping: self.looping,
@@ -343,6 +338,7 @@ impl PlaylistRow {
             beds: serde_json::from_str(&self.beds)?,
             updated_at: self.updated_at,
             updated_by: self.updated_by,
+            access: "view",
         })
     }
 }
@@ -457,8 +453,11 @@ impl ScreenStatus {
 pub struct Screen {
     pub id: String,
     pub name: String,
-    pub content_group_ids: Vec<String>,
-    pub team_ids: Vec<String>,
+    /// Every space the screen is in, Everyone spaces included.
+    pub space_ids: Vec<String>,
+    /// The caller's role on this screen (absent for devices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<SpaceRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_playlist_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -491,7 +490,7 @@ pub struct ScreenRow {
     pub override_set_at: Option<String>,
     pub override_set_by: Option<String>,
     pub override_set_by_name: Option<String>,
-    pub override_team_id: Option<String>,
+    pub override_space_id: Option<String>,
     pub placement_plan_id: Option<String>,
     pub placement_x: Option<f64>,
     pub placement_y: Option<f64>,
@@ -506,7 +505,7 @@ pub struct ScreenPlacement {
 }
 
 pub const SCREEN_COLUMNS: &str = "id, name, fallback_playlist_id, timezone, last_seen_at, created_at, override_set, \
-     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_team_id, \
+     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_space_id, \
      placement_plan_id, placement_x, placement_y, node_id";
 
 #[derive(Serialize, Clone, Debug)]
@@ -520,7 +519,7 @@ pub struct ScreenOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_by_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
+    pub space_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -666,6 +665,8 @@ pub struct Node {
     pub app_version: Option<String>,
     pub outputs: Vec<Output>,
     pub screen_ids: Vec<String>,
+    /// Spaces that screens this device creates later start in.
+    pub space_ids: Vec<String>,
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,

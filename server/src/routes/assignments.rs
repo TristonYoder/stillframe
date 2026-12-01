@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use super::{device::device_node, nodes};
 use crate::{
+    access,
     assignments::{self, Assignment, AssignmentsInput, Job, Mode},
-    auth::Principal,
+    auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     models::{NodeRow, Output, Screen, ScreenCommand},
     reach::World,
@@ -108,12 +109,11 @@ pub async fn node_get(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_user(&p)?;
-    let node = nodes::fetch_row(&s, &id).await?;
+    let node = nodes::visible(&s, &p, &id).await?;
     Ok(Json(assignments::body(&s, &node).await?))
 }
 
-/// Each changed output needs the caller to operate every screen it touches; one touching none is admin only.
+/// Each changed output needs editor on every screen it touches; one touching none is org admin only.
 fn check_changes(
     p: &Principal,
     w: &World,
@@ -125,8 +125,8 @@ fn check_changes(
             p.require_admin()?;
         }
         for screen in &screens {
-            if w.screen_content_groups.contains_key(screen) && !p.operates_screen(w, screen) {
-                return Err(ApiError::forbidden());
+            if w.screen_spaces.contains_key(screen) {
+                access::require_screen(p, w, screen, SpaceRole::Editor)?;
             }
         }
     }
@@ -139,8 +139,7 @@ pub async fn node_put(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
-    require_user(&p)?;
-    let node = nodes::fetch_row(&s, &id).await?;
+    let node = nodes::visible(&s, &p, &id).await?;
     if input.base_version == node.assignments_version {
         let w = World::load(&s).await?;
         let current = assignments::load(&s, &node.id).await?;
@@ -166,10 +165,11 @@ pub async fn move_screen(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<MoveInput>,
 ) -> ApiResult<Json<Screen>> {
+    require_user(&p)?;
     let w = World::load(&s).await?;
     let screen = super::screens::fetch_row(&s, &id).await?;
-    p.require_operate(&w, &id)?;
-    let target = nodes::fetch_row(&s, &input.node_id)
+    access::require_screen(&p, &w, &id, SpaceRole::Editor)?;
+    let target = nodes::visible(&s, &p, &input.node_id)
         .await
         .map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
     if Mode::parse(&target.mode) != Mode::Player {
@@ -197,14 +197,16 @@ pub async fn move_screen(
             .map(|a| a.output_key.as_str())
             .eq([input.output_key.as_str()])
     {
-        return Ok(Json(super::screens::to_screen(&s, screen).await?));
+        return Ok(Json(super::screens::to_screen(&s, Some(&p), screen).await?));
     }
     if let Some(displaced) = target_set
         .iter()
         .find(|a| a.output_key == input.output_key && a.job != Job::Off)
         .and_then(|a| a.screen_id.clone())
     {
-        if displaced != id && !p.operates_screen(&w, &displaced) {
+        if displaced != id
+            && access::screen_role(&p, &w, &displaced).is_none_or(|r| r < SpaceRole::Editor)
+        {
             return Err(ApiError::forbidden());
         }
     }
@@ -330,7 +332,7 @@ pub async fn move_screen(
     }
     assignments::announce(&s, &target, &applied).await;
     Ok(Json(
-        super::screens::to_screen(&s, super::screens::fetch_row(&s, &id).await?).await?,
+        super::screens::to_screen(&s, Some(&p), super::screens::fetch_row(&s, &id).await?).await?,
     ))
 }
 

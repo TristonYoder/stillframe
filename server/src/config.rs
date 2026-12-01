@@ -2,25 +2,11 @@ use std::{collections::HashMap, path::PathBuf};
 
 use crate::{storage::S3Settings, BRAND_DEFAULT_PORT, BRAND_SLUG};
 
-/// S3 storage from settings, used by every library without its own storage.
+/// The server's S3 storage, from settings. Nothing about storage is kept in the database.
 #[derive(Clone)]
 pub struct DefaultStorage {
     pub s3: S3Settings,
     pub secret: String,
-}
-
-impl DefaultStorage {
-    /// The storage for one library: the configured bucket and key prefix, under `libraries/<id>/`.
-    pub fn for_library(&self, id: &str) -> (S3Settings, String) {
-        let mut s3 = self.s3.clone();
-        let base = s3.prefix.trim_matches('/');
-        s3.prefix = if base.is_empty() {
-            format!("libraries/{id}")
-        } else {
-            format!("{base}/libraries/{id}")
-        };
-        (s3, self.secret.clone())
-    }
 }
 
 impl std::fmt::Debug for DefaultStorage {
@@ -43,6 +29,8 @@ pub struct Config {
     pub oidc_audience: Option<String>,
     pub oidc_groups_claim: String,
     pub oidc_admin_groups: Vec<String>,
+    /// Sign-in groups whose members act as editor in every space.
+    pub oidc_editor_groups: Vec<String>,
     pub oidc_token_type: String,
     pub bonjour: bool,
     /// Org display name from `<SLUG>_ORG_NAME`; wins over the stored setting.
@@ -55,13 +43,13 @@ pub struct Config {
     pub listen: Option<String>,
     /// Externally reachable base URL (behind a reverse proxy or gateway).
     pub public_url: Option<String>,
-    /// S3 storage for libraries without their own (`<SLUG>_S3_*`).
+    /// The S3 storage every space uses (`<SLUG>_S3_*`).
     pub default_storage: Option<DefaultStorage>,
-    /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-team and
+    /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-space and
     /// per-person caps without filling thousands of rows.
-    pub max_playlists_per_team: i64,
-    pub max_playlist_folders_per_team: i64,
-    pub max_schedule_entries_per_team: i64,
+    pub max_playlists_per_space: i64,
+    pub max_playlist_folders_per_space: i64,
+    pub max_schedule_entries_per_space: i64,
     pub max_media_per_person: i64,
     pub max_nodes_per_person: i64,
     /// Open user sockets for one person, shared by their sessions and all their API keys. Tests lower it to exercise
@@ -87,6 +75,7 @@ impl Config {
             oidc_audience: None,
             oidc_groups_claim: "groups".into(),
             oidc_admin_groups: vec![],
+            oidc_editor_groups: vec![],
             oidc_token_type: "access_token".into(),
             bonjour: true,
             org_name: None,
@@ -94,9 +83,9 @@ impl Config {
             listen: None,
             default_storage: None,
             public_url: None,
-            max_playlists_per_team: crate::limits::MAX_PLAYLISTS_PER_TEAM,
-            max_playlist_folders_per_team: crate::limits::MAX_PLAYLIST_FOLDERS_PER_TEAM,
-            max_schedule_entries_per_team: crate::limits::MAX_SCHEDULE_ENTRIES_PER_TEAM,
+            max_playlists_per_space: crate::limits::MAX_PLAYLISTS_PER_SPACE,
+            max_playlist_folders_per_space: crate::limits::MAX_PLAYLIST_FOLDERS_PER_SPACE,
+            max_schedule_entries_per_space: crate::limits::MAX_SCHEDULE_ENTRIES_PER_SPACE,
             max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
             max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
             max_user_sockets: crate::limits::MAX_USER_SOCKETS,
@@ -155,12 +144,17 @@ impl Config {
         if let Some(c) = get("oidc_groups_claim") {
             cfg.oidc_groups_claim = c;
         }
-        if let Some(g) = get("oidc_admin_groups") {
-            cfg.oidc_admin_groups = g
-                .split(',')
+        let list = |g: String| -> Vec<String> {
+            g.split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .collect();
+                .collect()
+        };
+        if let Some(g) = get("oidc_admin_groups") {
+            cfg.oidc_admin_groups = list(g);
+        }
+        if let Some(g) = get("oidc_editor_groups") {
+            cfg.oidc_editor_groups = list(g);
         }
         if let Some(t) = get("oidc_token_type") {
             anyhow::ensure!(

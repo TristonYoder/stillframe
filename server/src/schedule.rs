@@ -13,7 +13,7 @@ use crate::{
     auth::Principal,
     error::{ApiError, ApiResult},
     models::{ScreenRow, SCREEN_COLUMNS},
-    reach::{Match, World},
+    reach::World,
     state::AppState,
 };
 
@@ -25,7 +25,7 @@ pub const LOCAL_FORMAT_SECONDS: &str = "%Y-%m-%dT%H:%M:%S";
 pub const DEVICE_HORIZON: Duration = Duration::hours(48);
 pub const MAX_RANGE: Duration = Duration::days(14);
 pub const CLEAR_OVERRIDE: &str = "override_set = 0, override_playlist_id = NULL, override_until = NULL, override_set_at = NULL, \
-     override_set_by = NULL, override_set_by_name = NULL, override_team_id = NULL";
+     override_set_by = NULL, override_set_by_name = NULL, override_space_id = NULL";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -37,12 +37,13 @@ pub enum EntryKind {
 #[derive(Serialize, Clone, Debug)]
 pub struct Entry {
     pub id: String,
-    pub team_id: String,
     pub playlist_id: Option<String>,
+    /// Filled in for responses: someone may see a screen's schedule without seeing the playlist's space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub screen_ids: Vec<String>,
-    pub content_group_ids: Vec<String>,
     pub kind: EntryKind,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -66,16 +67,17 @@ pub struct Entry {
     pub needs_resolution: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// What the caller may do: `edit` or `view` (filled in for responses).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<&'static str>,
 }
 
 #[derive(FromRow)]
 pub struct EntryRow {
     id: String,
-    team_id: String,
     playlist_id: Option<String>,
     title: Option<String>,
     screen_ids: String,
-    content_group_ids: String,
     kind: String,
     enabled: bool,
     days: String,
@@ -92,18 +94,17 @@ pub struct EntryRow {
     updated_at: String,
 }
 
-pub const ENTRY_COLUMNS: &str = "id, team_id, playlist_id, title, screen_ids, content_group_ids, kind, enabled, days, start_time, end_time, \
+pub const ENTRY_COLUMNS: &str = "id, playlist_id, title, screen_ids, kind, enabled, days, start_time, end_time, \
      starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, needs_resolution, created_at, updated_at";
 
 impl EntryRow {
     pub fn into_entry(self) -> Entry {
         Entry {
             id: self.id,
-            team_id: self.team_id,
             playlist_id: self.playlist_id,
+            playlist_name: None,
             title: self.title,
             screen_ids: serde_json::from_str(&self.screen_ids).unwrap_or_default(),
-            content_group_ids: serde_json::from_str(&self.content_group_ids).unwrap_or_default(),
             kind: if self.kind == "once" {
                 EntryKind::Once
             } else {
@@ -122,6 +123,7 @@ impl EntryRow {
             needs_resolution: self.needs_resolution,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            access: None,
         }
     }
 }
@@ -153,15 +155,19 @@ pub struct Segment {
     pub display: Display,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    /// The playlist's space.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
+    pub space_id: Option<String>,
+    /// Filled in for responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Override {
     pub playlist_id: Option<String>,
     pub until: Option<DateTime<Utc>>,
-    pub team_id: Option<String>,
+    pub space_id: Option<String>,
 }
 
 pub fn parse_time(s: &str) -> Option<NaiveTime> {
@@ -277,16 +283,17 @@ pub fn occurrences(
 struct Candidate<'a> {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    rank: (Source, Match, &'a str),
+    /// Layer, then newest.
+    rank: (Source, &'a str),
     playlist_id: Option<String>,
     entry_id: Option<String>,
-    team_id: Option<String>,
+    space_id: Option<String>,
 }
 
-/// Contiguous segments covering `[from, to)` for one screen. `entries` must already apply to the screen,
-/// each with how it matches. `fallback` plays when nothing is scheduled; without one the home menu shows.
+/// Contiguous segments covering `[from, to)` for one screen. `entries` must already apply to the screen; within a
+/// layer the newest wins. `fallback` plays when nothing is scheduled; without one the home menu shows.
 pub fn resolve(
-    entries: &[(&Entry, Match)],
+    entries: &[&Entry],
     fallback: Option<&str>,
     ovr: Option<&Override>,
     tz: &Tz,
@@ -297,7 +304,7 @@ pub fn resolve(
         return vec![];
     }
     let mut cands: Vec<Candidate> = vec![];
-    for (e, m) in entries {
+    for e in entries {
         let tier = match e.kind {
             EntryKind::Once => Source::Once,
             EntryKind::Weekly => Source::Weekly,
@@ -306,10 +313,10 @@ pub fn resolve(
             cands.push(Candidate {
                 start: s.max(from),
                 end: t.min(to),
-                rank: (tier, *m, &e.created_at),
+                rank: (tier, &e.created_at),
                 playlist_id: e.playlist_id.clone(),
                 entry_id: Some(e.id.clone()),
-                team_id: Some(e.team_id.clone()),
+                space_id: None,
             });
         }
     }
@@ -319,10 +326,10 @@ pub fn resolve(
             cands.push(Candidate {
                 start: from,
                 end,
-                rank: (Source::Override, Match::Screen, ""),
+                rank: (Source::Override, ""),
                 playlist_id: o.playlist_id.clone(),
                 entry_id: None,
-                team_id: o.team_id.clone(),
+                space_id: o.space_id.clone(),
             });
         }
     }
@@ -353,7 +360,8 @@ pub fn resolve(
                     Display::Blank
                 },
                 entry_id: c.entry_id.clone(),
-                team_id: c.team_id.clone(),
+                space_id: c.space_id.clone(),
+                playlist_name: None,
             },
             None => Segment {
                 starts_at: a,
@@ -366,7 +374,8 @@ pub fn resolve(
                     Display::Home
                 },
                 entry_id: None,
-                team_id: None,
+                space_id: None,
+                playlist_name: None,
             },
         };
         if let Some(last) = out.last_mut() {
@@ -392,16 +401,6 @@ pub fn next_change(segments: &[Segment]) -> Option<DateTime<Utc>> {
 
 pub fn parse_tz(name: &str) -> Option<Tz> {
     name.parse().ok()
-}
-
-pub async fn team_entries(s: &AppState, team_id: &str) -> ApiResult<Vec<Entry>> {
-    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {ENTRY_COLUMNS} FROM schedule_entries WHERE team_id = ? ORDER BY created_at"
-    )))
-    .bind(team_id)
-    .fetch_all(&s.db)
-    .await?;
-    Ok(rows.into_iter().map(EntryRow::into_entry).collect())
 }
 
 pub async fn all_entries(s: &AppState) -> ApiResult<Vec<Entry>> {
@@ -432,7 +431,7 @@ pub fn screen_override(row: &ScreenRow) -> Option<Override> {
             .as_deref()
             .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
             .map(|d| d.to_utc()),
-        team_id: row.override_team_id.clone(),
+        space_id: row.override_space_id.clone(),
     })
 }
 
@@ -440,7 +439,7 @@ pub fn screen_tz(row: &ScreenRow, org: &Tz) -> Tz {
     row.timezone.as_deref().and_then(parse_tz).unwrap_or(*org)
 }
 
-/// What applies to one screen: entries of teams that reach it whose playlist is available there, the
+/// What applies to one screen: entries naming it whose playlist is available there, the
 /// fallback if available, and the override unless its playlist became unavailable.
 pub fn screen_segments(
     w: &World,
@@ -451,10 +450,7 @@ pub fn screen_segments(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Vec<Segment> {
-    let applying: Vec<(&Entry, Match)> = entries
-        .iter()
-        .filter_map(|e| w.applies(e, &row.id).map(|m| (e, m)))
-        .collect();
+    let applying: Vec<&Entry> = entries.iter().filter(|e| w.applies(e, &row.id)).collect();
     let fallback = row
         .fallback_playlist_id
         .as_deref()
@@ -469,14 +465,24 @@ pub fn screen_segments(
             .as_deref()
             .is_none_or(|p| crate::access::playlist_available(w, p, &row.id))
     });
-    resolve(
+    let mut segments = resolve(
         &applying,
         fallback,
         ovr.as_ref(),
         &screen_tz(row, org),
         from,
         to,
-    )
+    );
+    for seg in &mut segments {
+        if let Some(space) = seg
+            .playlist_id
+            .as_deref()
+            .and_then(|p| w.playlist_space.get(p))
+        {
+            seg.space_id = Some(space.clone());
+        }
+    }
+    segments
 }
 
 pub async fn screen_timeline(
@@ -535,9 +541,8 @@ pub async fn notify_all(s: &AppState) {
     s.hub.broadcast_all(&json!({ "type": "schedule_changed" }));
 }
 
-pub fn broadcast_changed(s: &AppState, team_id: &str) {
-    s.hub
-        .broadcast_all(&json!({ "type": "schedule_changed", "team_id": team_id }));
+pub fn broadcast_changed(s: &AppState) {
+    s.hub.broadcast_all(&json!({ "type": "schedule_changed" }));
 }
 
 // MARK: Clashes
@@ -576,7 +581,7 @@ pub fn find_clashes(
         let tz = screen_tz(row, org);
         let mut spans: Vec<(&Entry, DateTime<Utc>, DateTime<Utc>)> = entries
             .iter()
-            .filter(|e| e.enabled && e.kind == EntryKind::Once && w.applies(e, &row.id).is_some())
+            .filter(|e| e.enabled && e.kind == EntryKind::Once && w.applies(e, &row.id))
             .filter_map(|e| once_span(e, &tz).map(|(a, b)| (e, a, b)))
             .filter(|(_, _, b)| *b > now)
             .collect();
@@ -606,7 +611,7 @@ pub fn find_clashes(
     out
 }
 
-/// Re-flags one-off entries that clash (after a retag, a reach change or a schedule change). Newly
+/// Re-flags one-off entries that clash (after screens change spaces or the schedule changes). Newly
 /// flagged entries notify their creators and `actor`; entries no longer clashing resolve their notices.
 /// Returns the clashes involving a newly flagged entry.
 pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResult<Vec<Clash>> {
@@ -644,7 +649,7 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
             continue;
         };
         let mine: Vec<&Clash> = caused.iter().filter(|c| c.entry_ids.contains(id)).collect();
-        let detail = json!({ "clashes": mine, "title": e.title, "team_id": e.team_id });
+        let detail = json!({ "clashes": mine, "title": e.title });
         let mut to: Vec<String> = e.created_by.iter().cloned().collect();
         if let Some(a) = actor.filter(|a| !a.is_device()) {
             if !to.contains(&a.subject) {
@@ -751,11 +756,10 @@ mod tests {
     fn entry(id: &str, kind: EntryKind, playlist: &str) -> Entry {
         Entry {
             id: id.into(),
-            team_id: "g".into(),
             playlist_id: Some(playlist.into()),
+            playlist_name: None,
             title: None,
             screen_ids: vec![],
-            content_group_ids: vec![],
             kind,
             enabled: true,
             days: vec![],
@@ -770,6 +774,7 @@ mod tests {
             needs_resolution: false,
             created_at: format!("2026-01-01T00:00:00.000Z{id}"),
             updated_at: String::new(),
+            access: None,
         }
     }
 
@@ -786,21 +791,6 @@ mod tests {
         e.starts_at = Some(start.into());
         e.ends_at = Some(end.into());
         e
-    }
-
-    fn m<'a>(es: &[&'a Entry]) -> Vec<(&'a Entry, Match)> {
-        es.iter()
-            .map(|e| {
-                (
-                    *e,
-                    if e.screen_ids.is_empty() {
-                        Match::TeamWide
-                    } else {
-                        Match::Screen
-                    },
-                )
-            })
-            .collect()
     }
 
     fn utc(s: &str) -> DateTime<Utc> {
@@ -826,7 +816,7 @@ mod tests {
         let dinner = weekly("2", "dinner", &[1, 2, 3, 4, 5], "17:00", "22:00");
         let launch = once("3", "launch", "2026-11-20T18:00", "2026-11-20T23:00");
         let segs = resolve(
-            &m(&[&breakfast, &dinner, &launch]),
+            &[&breakfast, &dinner, &launch],
             Some("house"),
             None,
             &Tz::UTC,
@@ -865,7 +855,7 @@ mod tests {
         );
         let cue = weekly("1", "cue", &[5], "09:30:15", "09:31:45");
         let segs = resolve(
-            &m(&[&cue]),
+            &[&cue],
             None,
             None,
             &Tz::UTC,
@@ -876,7 +866,7 @@ mod tests {
         assert_eq!(segs[1].ends_at, utc("2026-11-20T09:31:45Z"));
         let launch = once("2", "launch", "2026-11-20T09:40:30", "2026-11-20T09:41");
         let segs = resolve(
-            &m(&[&launch]),
+            &[&launch],
             None,
             None,
             &Tz::UTC,
@@ -890,7 +880,7 @@ mod tests {
     fn overnight_and_weekday_filter() {
         let late = weekly("1", "late", &[6], "22:00", "02:00");
         let segs = resolve(
-            &m(&[&late]),
+            &[&late],
             None,
             None,
             &Tz::UTC,
@@ -904,13 +894,12 @@ mod tests {
     }
 
     #[test]
-    fn screen_specific_beats_team_wide_then_newest() {
-        let team_wide = weekly("2", "team", &[1, 2, 3, 4, 5, 6, 7], "00:00", "00:00");
-        let mut specific = weekly("1", "specific", &[1, 2, 3, 4, 5, 6, 7], "09:00", "10:00");
-        specific.screen_ids = vec!["s1".into()];
+    fn the_newest_entry_wins_within_a_layer() {
+        let all_day = weekly("2", "all_day", &[1, 2, 3, 4, 5, 6, 7], "00:00", "00:00");
+        let older = weekly("1", "older", &[1, 2, 3, 4, 5, 6, 7], "09:00", "10:00");
         let newer = weekly("3", "newer", &[1, 2, 3, 4, 5, 6, 7], "09:30", "11:00");
         let segs = resolve(
-            &m(&[&team_wide, &specific, &newer]),
+            &[&newer, &older, &all_day],
             None,
             None,
             &Tz::UTC,
@@ -921,7 +910,7 @@ mod tests {
             .iter()
             .map(|g| g.playlist_id.clone().unwrap())
             .collect();
-        assert_eq!(names, vec!["team", "specific", "newer", "team"]);
+        assert_eq!(names, vec!["all_day", "newer", "all_day"]);
     }
 
     #[test]
@@ -930,10 +919,10 @@ mod tests {
         let o = Override {
             playlist_id: Some("manual".into()),
             until: Some(utc("2026-11-18T12:00:00Z")),
-            team_id: None,
+            space_id: None,
         };
         let segs = resolve(
-            &m(&[&lunch]),
+            &[&lunch],
             Some("house"),
             Some(&o),
             &Tz::UTC,
@@ -961,7 +950,7 @@ mod tests {
         e.starts_on = Some("2026-11-20".into());
         e.ends_on = Some("2026-11-21".into());
         let segs = resolve(
-            &m(&[&e]),
+            &[&e],
             None,
             None,
             &tz,
@@ -984,7 +973,7 @@ mod tests {
         let mut e = weekly("1", "breakfast", &[1, 2, 3, 4, 5, 6, 7], "07:00", "11:00");
         e.skip_dates = vec!["2026-11-19".into()];
         let segs = resolve(
-            &m(&[&e]),
+            &[&e],
             None,
             None,
             &Tz::UTC,
@@ -1003,14 +992,10 @@ mod tests {
     }
 
     #[test]
-    fn content_group_match_beats_team_wide_and_home_shows_without_fallback() {
-        let team_wide = weekly("2", "team", &[3], "09:00", "11:00");
-        let grouped = weekly("1", "grouped", &[3], "10:00", "12:00");
+    fn home_shows_without_a_fallback() {
+        let later = weekly("1", "later", &[3], "10:00", "12:00");
         let segs = resolve(
-            &[
-                (&team_wide, Match::TeamWide),
-                (&grouped, Match::ContentGroup),
-            ],
+            &[&later],
             None,
             None,
             &Tz::UTC,
@@ -1025,107 +1010,28 @@ mod tests {
             got,
             vec![
                 (Display::Home, None),
-                (Display::Playlist, Some("team".into())),
-                (Display::Playlist, Some("grouped".into())),
+                (Display::Playlist, Some("later".into())),
                 (Display::Home, None),
             ]
         );
     }
 
-    fn world() -> World {
+    #[test]
+    fn entries_apply_only_to_named_screens_in_a_space_where_the_playlist_is_available() {
         let mut w = World::default();
-        let set = |xs: &[&str]| {
-            xs.iter()
-                .map(|x| x.to_string())
-                .collect::<HashSet<String>>()
-        };
-        w.teams.insert(
-            "lobby".into(),
-            crate::reach::TeamInfo {
-                name: "Lobby".into(),
-                all: false,
-                content_groups: set(&["front"]),
-            },
-        );
-        w.teams.insert(
-            "ops".into(),
-            crate::reach::TeamInfo {
-                name: "Ops".into(),
-                all: true,
-                content_groups: set(&[]),
-            },
-        );
-        w.screen_content_groups
-            .insert("s_front".into(), set(&["front"]));
-        w.screen_content_groups
-            .insert("s_back".into(), set(&["back"]));
-        w.screen_content_groups.insert("s_none".into(), set(&[]));
-        w.playlist_content_groups
-            .insert("p_front".into(), set(&["front"]));
-        w.playlist_content_groups
-            .insert("p_ungrouped".into(), set(&[]));
-        w.playlist_teams.insert("p_front".into(), set(&["lobby"]));
-        w.playlist_teams
-            .insert("p_ungrouped".into(), set(&["lobby"]));
-        w
-    }
-
-    #[test]
-    fn reach_follows_content_groups_and_ungrouped_screens_are_reached_by_none() {
-        let w = world();
-        assert!(w.reaches("lobby", "s_front"));
-        assert!(!w.reaches("lobby", "s_back"));
-        assert!(w.reaches("ops", "s_back"));
-        assert!(!w.reaches("ops", "s_none"));
-        assert!(!w.reaches("lobby", "s_none"));
-        assert_eq!(
-            w.screen_teams("s_front"),
-            vec!["lobby".to_string(), "ops".to_string()]
-        );
-        assert!(w.team_holds("ops", "anything"));
-        assert!(!w.team_holds("lobby", "back"));
-    }
-
-    #[test]
-    fn availability_needs_a_shared_content_group() {
-        let w = world();
-        assert!(crate::access::playlist_available(&w, "p_front", "s_front"));
-        assert!(!crate::access::playlist_available(&w, "p_front", "s_back"));
-        assert!(!crate::access::playlist_available(
-            &w,
-            "p_ungrouped",
-            "s_front"
-        ));
-        assert_eq!(w.available_on("s_front"), vec!["p_front".to_string()]);
-    }
-
-    #[test]
-    fn entries_apply_only_where_reached_available_and_targeted() {
-        let w = world();
-        let wide = entry("1", EntryKind::Weekly, "p_front");
-        let mut wide_lobby = wide.clone();
-        wide_lobby.team_id = "lobby".into();
-        assert_eq!(w.applies(&wide_lobby, "s_front"), Some(Match::TeamWide));
-        assert_eq!(w.applies(&wide_lobby, "s_back"), None, "team doesn't reach");
-        let mut ops = wide_lobby.clone();
-        ops.team_id = "ops".into();
-        assert_eq!(w.applies(&ops, "s_back"), None, "playlist not available");
-        assert_eq!(
-            w.applies(&ops, "s_none"),
-            None,
-            "ungrouped screens play nothing"
-        );
-        let mut blank = ops.clone();
-        blank.playlist_id = None;
-        blank.content_group_ids = vec!["back".into()];
-        assert_eq!(w.applies(&blank, "s_back"), Some(Match::ContentGroup));
-        assert_eq!(
-            w.applies(&blank, "s_front"),
-            None,
-            "content group doesn't match"
-        );
-        blank.screen_ids = vec!["s_front".into()];
-        assert_eq!(w.applies(&blank, "s_front"), Some(Match::Screen));
+        w.add_screen("front", ["lobby"]);
+        w.add_screen("back", ["kitchen"]);
+        w.add_screen("none", []);
+        w.playlist_space.insert("p".into(), "lobby".into());
+        let mut e = entry("1", EntryKind::Weekly, "p");
+        e.screen_ids = vec!["front".into(), "back".into(), "none".into()];
+        assert!(w.applies(&e, "front"));
+        assert!(!w.applies(&e, "back"), "playlist not available");
+        e.playlist_id = None;
+        assert!(w.applies(&e, "back"), "a blank entry needs no playlist");
+        assert!(!w.applies(&e, "none"), "a screen in no space plays nothing");
+        e.screen_ids = vec!["front".into()];
+        assert!(!w.applies(&e, "back"), "not named");
     }
 
     #[test]

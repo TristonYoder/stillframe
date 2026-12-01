@@ -1,5 +1,4 @@
 use crate::error::ApiQuery;
-use std::collections::HashSet;
 
 use axum::{
     extract::{Path, State},
@@ -11,11 +10,10 @@ use serde_json::{json, Value};
 
 use crate::{
     access,
-    auth::{Principal, Role},
+    auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
-    library::{self, Access, Tree},
+    library::{self, Access, SpaceRow, Tree},
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
-    reach::World,
     state::AppState,
     storage::{S3, S3_MAX_OBJECT},
     util::{is_sha256, new_id, now},
@@ -24,7 +22,7 @@ use crate::{
 #[derive(Deserialize)]
 pub struct ListQuery {
     folder_id: Option<String>,
-    team_id: Option<String>,
+    space_id: Option<String>,
     kind: Option<String>,
     source_sha256: Option<String>,
 }
@@ -38,62 +36,39 @@ pub async fn list(
     if let Some(h) = &q.source_sha256 {
         check_sha(h)?;
     }
-    let (w, tree) = (World::load(&s).await?, Tree::load(&s).await?);
-    if let Some(t) = &q.team_id {
-        s.require_team(&p, t, Role::Viewer).await?;
+    if let Some(space) = &q.space_id {
+        access::require_space(&p, space, SpaceRole::Operator)?;
     }
     if let Some(f) = &q.folder_id {
+        let tree = Tree::load(&s).await?;
         tree.get(f)?;
-        access::require_folder(&p, &w, &tree, f, Access::View)?;
+        access::require_folder(&p, &tree, f, Access::View)?;
     }
-    let teams: Vec<String> = match &q.team_id {
-        Some(t) => vec![t.clone()],
-        None => p.memberships.iter().map(|m| m.team_id.clone()).collect(),
-    };
-    let used = library::used_by_teams(&s, &teams).await?;
     let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media WHERE (?1 IS NULL OR folder_id = ?1) AND (?2 IS NULL OR kind = ?2)
-           AND (?3 IS NULL OR source_sha256 = ?3)
+           AND (?3 IS NULL OR source_sha256 = ?3) AND (?4 IS NULL OR space_id = ?4)
          ORDER BY path COLLATE NOCASE"
     )))
     .bind(&q.folder_id)
     .bind(&q.kind)
     .bind(&q.source_sha256)
+    .bind(&q.space_id)
     .fetch_all(&s.db)
     .await?;
-    let mut out = vec![];
-    for m in rows {
-        let folder_access = match (&m.folder_id, &q.team_id) {
-            (Some(f), Some(t)) if access::team_reaches_folder(&w, &tree, t, f) => {
-                if p.role_in(t).is_some_and(|r| r >= Role::Editor) {
-                    Access::Edit
-                } else {
-                    Access::View
-                }
-            }
-            (Some(_), Some(_)) | (None, _) => Access::None,
-            (Some(f), None) => access::folder_access(&p, &w, &tree, f),
-        };
-        let access = match folder_access {
-            Access::Edit => "edit",
-            Access::View => "view",
-            Access::None if used.contains(&m.id) => "playlist",
-            Access::None if q.team_id.is_none() && p.server_admin && q.folder_id.is_none() => {
-                "playlist"
-            }
-            Access::None => continue,
-        };
-        out.push(m.with_access(access));
-    }
-    Ok(Json(out))
+    Ok(Json(
+        rows.into_iter()
+            .filter_map(|m| {
+                let a = access::media_access(&p, &m.space_id, m.missing_at.is_some())?;
+                Some(m.with_access(a))
+            })
+            .collect(),
+    ))
 }
 
 async fn visible(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, &'static str)> {
     super::assignments::require_user(p)?;
     let m = library::fetch_media(s, id).await?;
-    let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
-    let access = library::media_access(s, p, &w, &tree, &m)
-        .await?
+    let access = access::media_access(p, &m.space_id, m.missing_at.is_some())
         .ok_or_else(ApiError::not_found)?;
     Ok((m, access))
 }
@@ -151,21 +126,21 @@ fn check_sha(sha: &str) -> ApiResult<()> {
     }
 }
 
-/// The folder (with Edit access) and the file's path in its library.
+/// The space of a folder the caller may add files to, and the cleaned name and display path of one there.
 async fn target(
     s: &AppState,
     p: &Principal,
     folder_id: &str,
     name: &str,
-) -> ApiResult<(library::LibraryRow, String, String)> {
+) -> ApiResult<(SpaceRow, String, String)> {
     super::assignments::require_user(p)?;
     let name = library::check_name(name)?;
-    let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
+    let tree = Tree::load(s).await?;
     let folder = tree.get(folder_id)?;
-    access::require_folder(p, &w, &tree, folder_id, Access::Edit)?;
-    let lib = library::library(s, &folder.library_id).await?;
+    access::require_folder(p, &tree, folder_id, Access::Edit)?;
+    let space = library::space(s, &folder.space_id).await?;
     let path = format!("{}/{name}", tree.path(folder_id));
-    Ok((lib, name, path))
+    Ok((space, name, path))
 }
 
 #[derive(Deserialize)]
@@ -179,60 +154,113 @@ pub struct UploadInput {
     replaces: Option<String>,
 }
 
-/// Where the bytes for a replace wait until `replace` swaps them in.
-fn staging_path(folder_path: &str, media_id: &str, sha: &str) -> String {
-    format!("{folder_path}/.replacing-{media_id}-{}", &sha[..16])
-}
-
-/// The size recorded when this single PUT was issued, if it is still for `sha`.
-async fn target_size(
-    s: &AppState,
-    library_id: &str,
-    path: &str,
-    sha: &str,
-) -> ApiResult<Option<i64>> {
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT sha256, size FROM media_upload_targets WHERE library_id = ? AND path = ?",
-    )
-    .bind(library_id)
-    .bind(path)
-    .fetch_optional(&s.db)
-    .await?;
-    Ok(row.filter(|(h, _)| h == sha).map(|(_, size)| size))
-}
-
-async fn remember_target(
-    s: &AppState,
-    library_id: &str,
-    path: &str,
-    sha: &str,
+/// An object that was signed, or joined from parts, and is waiting to be registered. Only its uploader may use it.
+#[derive(sqlx::FromRow)]
+struct TargetRow {
+    object_key: String,
+    sha256: String,
     size: i64,
+}
+
+/// This person's waiting uploads of these bytes: for a new file called `name` in the folder, or (any name) to
+/// replace `replaces`.
+async fn own_targets(
+    s: &AppState,
     by: &str,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO media_upload_targets (library_id, path, sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (library_id, path) DO UPDATE SET
-            sha256 = excluded.sha256, size = excluded.size, created_by = excluded.created_by, created_at = excluded.created_at",
+    folder_id: &str,
+    name: Option<&str>,
+    replaces: Option<&str>,
+    sha: &str,
+) -> ApiResult<Vec<TargetRow>> {
+    Ok(sqlx::query_as(
+        "SELECT object_key, sha256, size FROM media_upload_targets
+         WHERE created_by = ?1 AND folder_id = ?2 AND (?3 IS NULL OR name = ?3) AND replaces IS ?4 AND sha256 = ?5
+         ORDER BY created_at DESC, rowid DESC",
     )
-    .bind(library_id)
-    .bind(path)
-    .bind(sha)
-    .bind(size)
     .bind(by)
+    .bind(folder_id)
+    .bind(name)
+    .bind(replaces)
+    .bind(sha)
+    .fetch_all(&s.db)
+    .await?)
+}
+
+struct NewTarget<'a> {
+    object_key: &'a str,
+    space_id: &'a str,
+    folder_id: &'a str,
+    name: &'a str,
+    replaces: Option<&'a str>,
+    sha256: &'a str,
+    size: i64,
+    by: &'a str,
+}
+
+async fn remember_target(s: &AppState, t: NewTarget<'_>) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(t.object_key)
+    .bind(t.space_id)
+    .bind(t.folder_id)
+    .bind(t.name)
+    .bind(t.replaces)
+    .bind(t.sha256)
+    .bind(t.size)
+    .bind(t.by)
     .bind(now())
     .execute(&s.db)
     .await?;
     Ok(())
 }
 
-async fn forget_target(s: &AppState, library_id: &str, path: &str) -> ApiResult<()> {
-    sqlx::query("DELETE FROM media_upload_targets WHERE library_id = ? AND path = ?")
-        .bind(library_id)
-        .bind(path)
+async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
+    sqlx::query("DELETE FROM media_upload_targets WHERE object_key = ?")
+        .bind(object_key)
         .execute(&s.db)
         .await?;
     Ok(())
+}
+
+/// The target is still waiting: nothing registered or swept it since it was looked up.
+async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
+    let (waiting,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)")
+            .bind(object_key)
+            .fetch_one(&s.db)
+            .await?;
+    if waiting {
+        Ok(())
+    } else {
+        Err(
+            ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+                .because("file"),
+        )
+    }
+}
+
+/// The uploaded object among this person's targets that is what was signed.
+async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64)> {
+    let mut found_wrong = false;
+    for t in targets {
+        match b.head_info(&t.object_key).await? {
+            Some(info) if info.matches_single(&t.sha256, Some(t.size)) => {
+                return Ok((t.object_key.clone(), info.size))
+            }
+            Some(_) => found_wrong = true,
+            None => {}
+        }
+    }
+    Err(if found_wrong {
+        ApiError::unprocessable("hash_mismatch", "the object in S3 does not match sha256")
+            .because("object")
+    } else {
+        ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
+            .because("file")
+    })
 }
 
 pub async fn upload(
@@ -241,10 +269,11 @@ pub async fn upload(
     ApiJson(input): ApiJson<UploadInput>,
 ) -> ApiResult<Json<Value>> {
     check_sha(&input.sha256)?;
-    let (lib, name, mut path) = target(&s, &p, &input.folder_id, &input.name).await?;
+    let (space, name, _) = target(&s, &p, &input.folder_id, &input.name).await?;
     name_free(&s, &input.folder_id, &name, input.replaces.as_deref()).await?;
-    if let Some(id) = &input.replaces {
-        let (m, tree, _) = editable(&s, &p, id).await?;
+    let replaces = input.replaces.as_deref();
+    if let Some(id) = replaces {
+        let (m, _) = editable(&s, &p, id).await?;
         if m.folder_id.as_deref() != Some(input.folder_id.as_str()) {
             return Err(
                 ApiError::bad_request("folder_id must be the replaced file's folder")
@@ -254,12 +283,11 @@ pub async fn upload(
         if m.sha256 == input.sha256 {
             return Ok(Json(json!({ "already_present": true })));
         }
-        path = staging_path(&tree.path(&input.folder_id), id, &input.sha256);
     }
     if input.size < 0 {
         return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
     }
-    let b = lib.storage(&s)?;
+    let b = s.storage()?;
     if input.size > S3_MAX_OBJECT {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -267,25 +295,46 @@ pub async fn upload(
             "S3 objects are limited to 5 TiB",
         ));
     }
-    let present = b
-        .head(&path)
-        .await?
-        .is_some_and(|(_, sha)| sha.as_deref() == Some(input.sha256.as_str()));
+    // Asking again for the same file gets the same key (and so the same signed bytes); anything else gets its own.
+    let earlier = own_targets(
+        &s,
+        &p.subject,
+        &input.folder_id,
+        Some(&name),
+        replaces,
+        &input.sha256,
+    )
+    .await?
+    .into_iter()
+    .find(|t| t.size == input.size);
+    let present = match &earlier {
+        Some(t) => b
+            .head(&t.object_key)
+            .await?
+            .is_some_and(|(_, sha)| sha.as_deref() == Some(input.sha256.as_str())),
+        None => false,
+    };
     if let Some((part_size, part_count)) = b.plan(input.size) {
         if present {
             return Ok(Json(json!({ "already_present": true })));
         }
-        library::ensure_space_for_upload(&s, &lib, input.size, None).await?;
-        let s3_upload_id = b.create_multipart(&path, &input.sha256).await?;
+        library::ensure_space_for_upload(&s, &space, input.size, None).await?;
+        // A fresh key for every multipart upload: parts carry no checksum, so two uploads must never share one.
+        let key = library::new_object_key(&space.id, &name);
+        let s3_upload_id = b.create_multipart(&key, &input.sha256).await?;
         let id = new_id();
         sqlx::query(
-            "INSERT INTO media_uploads (id, s3_upload_id, library_id, path, sha256, size, part_size, part_count, created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
+                part_size, part_count, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&s3_upload_id)
-        .bind(&lib.id)
-        .bind(&path)
+        .bind(&space.id)
+        .bind(&input.folder_id)
+        .bind(&name)
+        .bind(replaces)
+        .bind(&key)
         .bind(&input.sha256)
         .bind(input.size)
         .bind(part_size)
@@ -299,9 +348,24 @@ pub async fn upload(
             "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
         })));
     }
-    library::ensure_space_for_upload(&s, &lib, input.size, Some(&path)).await?;
-    let (url, headers) = b.put_url(&path, &input.sha256, input.size)?;
-    remember_target(&s, &lib.id, &path, &input.sha256, input.size, &p.subject).await?;
+    let reissued = earlier.map(|t| t.object_key);
+    library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
+    let key = reissued.unwrap_or_else(|| library::new_object_key(&space.id, &name));
+    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
+    remember_target(
+        &s,
+        NewTarget {
+            object_key: &key,
+            space_id: &space.id,
+            folder_id: &input.folder_id,
+            name: &name,
+            replaces,
+            sha256: &input.sha256,
+            size: input.size,
+            by: &p.subject,
+        },
+    )
+    .await?;
     let headers: serde_json::Map<String, Value> =
         headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
     let expires = chrono::Utc::now() + chrono::Duration::hours(1);
@@ -315,29 +379,46 @@ pub async fn upload(
 struct UploadRow {
     id: String,
     s3_upload_id: String,
-    library_id: String,
-    path: String,
+    space_id: String,
+    folder_id: String,
+    name: String,
+    replaces: Option<String>,
+    object_key: String,
+    sha256: String,
     size: i64,
     part_size: i64,
     part_count: i64,
     created_by: String,
 }
 
-/// The caller's multipart upload and its library's bucket.
-async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
-    super::assignments::require_user(p)?;
-    let row: UploadRow = sqlx::query_as(
-        "SELECT id, s3_upload_id, library_id, path, size, part_size, part_count, created_by FROM media_uploads WHERE id = ?",
-    )
+const UPLOAD_COLUMNS: &str = "id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size, part_size, part_count, created_by";
+
+async fn upload_row(s: &AppState, id: &str) -> ApiResult<Option<UploadRow>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {UPLOAD_COLUMNS} FROM media_uploads WHERE id = ?"
+    )))
     .bind(id)
     .fetch_optional(&s.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    .await?)
+}
+
+/// The caller's multipart upload, while they may still add files to its space, and the bucket.
+async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
+    super::assignments::require_user(p)?;
+    let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
     if row.created_by != p.subject {
         return Err(ApiError::forbidden());
     }
-    let b = library::library(s, &row.library_id).await?.storage(s)?;
-    Ok((row, b))
+    access::require_space(p, &row.space_id, SpaceRole::Editor)?;
+    Ok((row, s.storage()?))
+}
+
+async fn forget_upload(s: &AppState, id: &str) -> ApiResult<()> {
+    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
+        .bind(id)
+        .execute(&s.db)
+        .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -383,7 +464,12 @@ pub async fn upload_parts(
         } else {
             row.part_size
         };
-        let url = b.part_url(&row.path, &row.s3_upload_id, part.number as u16, length);
+        let url = b.part_url(
+            &row.object_key,
+            &row.s3_upload_id,
+            part.number as u16,
+            length,
+        );
         sqlx::query("INSERT INTO media_upload_parts (upload_id, number, sha256) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET sha256 = excluded.sha256")
             .bind(&row.id)
             .bind(part.number)
@@ -435,28 +521,36 @@ pub async fn complete_upload(
         };
         parts.push((n as u16, etag.to_string()));
     }
-    b.complete_multipart(&row.path, &row.s3_upload_id, &parts)
+    b.complete_multipart(&row.object_key, &row.s3_upload_id, &parts)
         .await?;
-    let info = b.head_info(&row.path).await?.ok_or_else(|| {
+    let info = b.head_info(&row.object_key).await?.ok_or_else(|| {
         ApiError::unprocessable("upload_incomplete", "the joined file is not in S3")
             .because("not_joined")
     })?;
     if info.size != row.size {
-        b.delete(&row.path).await?;
-        sqlx::query("DELETE FROM media_uploads WHERE id = ?")
-            .bind(&row.id)
-            .execute(&s.db)
-            .await?;
+        b.delete(&row.object_key).await?;
+        forget_upload(&s, &row.id).await?;
         return Err(ApiError::unprocessable(
             "hash_mismatch",
             "the joined file does not match the declared size",
         )
         .because("joined"));
     }
-    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
-        .bind(&row.id)
-        .execute(&s.db)
-        .await?;
+    remember_target(
+        &s,
+        NewTarget {
+            object_key: &row.object_key,
+            space_id: &row.space_id,
+            folder_id: &row.folder_id,
+            name: &row.name,
+            replaces: row.replaces.as_deref(),
+            sha256: &row.sha256,
+            size: row.size,
+            by: &row.created_by,
+        },
+    )
+    .await?;
+    forget_upload(&s, &row.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -466,28 +560,18 @@ pub async fn abort_upload(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = own_upload(&s, &p, &id).await?;
-    b.abort_multipart(&row.path, &row.s3_upload_id).await?;
-    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
-        .bind(&row.id)
-        .execute(&s.db)
+    b.abort_multipart(&row.object_key, &row.s3_upload_id)
         .await?;
+    forget_upload(&s, &row.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Aborts stale multipart uploads and removes abandoned single-PUT targets, hourly.
+/// Aborts stale multipart uploads and removes abandoned objects, hourly.
 pub async fn sweep_uploads(s: AppState) {
     loop {
         sweep_uploads_once(&s).await;
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
-}
-
-#[derive(sqlx::FromRow)]
-struct TargetRow {
-    library_id: String,
-    path: String,
-    sha256: String,
-    size: i64,
 }
 
 /// One cleanup pass, also used by tests.
@@ -501,45 +585,33 @@ pub async fn sweep_uploads_once(s: &AppState) {
         .await
         .unwrap_or_default();
     for (id,) in stale {
-        let row: Option<UploadRow> = sqlx::query_as(
-            "SELECT id, s3_upload_id, library_id, path, size, part_size, part_count, created_by FROM media_uploads WHERE id = ?",
-        )
-        .bind(&id)
-        .fetch_optional(&s.db)
-        .await
-        .ok()
-        .flatten();
-        let Some(row) = row else { continue };
-        if let Ok(lib) = library::library(&s, &row.library_id).await {
-            if let Ok(b) = lib.storage(s) {
-                if let Err(e) = b.abort_multipart(&row.path, &row.s3_upload_id).await {
-                    tracing::warn!("aborting stale upload {id}: {}", e.message);
-                    continue;
-                }
+        let Ok(Some(row)) = upload_row(s, &id).await else {
+            continue;
+        };
+        if let Ok(b) = s.storage() {
+            if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
+                tracing::warn!("aborting stale upload {id}: {}", e.message);
+                continue;
             }
         }
-        let _ = sqlx::query("DELETE FROM media_uploads WHERE id = ?")
-            .bind(&id)
-            .execute(&s.db)
-            .await;
+        let _ = forget_upload(s, &id).await;
     }
 
-    let stale: Vec<TargetRow> = match sqlx::query_as(
-        "SELECT library_id, path, sha256, size FROM media_upload_targets WHERE created_at < ?",
-    )
-    .bind(&cutoff)
-    .fetch_all(&s.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return,
-    };
-    for row in stale {
-        // A media row (even a missing one) still owns the path, so never touch its object.
+    let stale: Vec<(String,)> =
+        match sqlx::query_as("SELECT object_key FROM media_upload_targets WHERE created_at < ?")
+            .bind(&cutoff)
+            .fetch_all(&s.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+    for (key,) in stale {
+        let _gate = s.media_gate.lock().await;
+        // A media row owns its object, so never touch it.
         let used: Option<(String,)> =
-            match sqlx::query_as("SELECT id FROM media WHERE library_id = ? AND path = ? LIMIT 1")
-                .bind(&row.library_id)
-                .bind(&row.path)
+            match sqlx::query_as("SELECT id FROM media WHERE object_key = ? LIMIT 1")
+                .bind(&key)
                 .fetch_optional(&s.db)
                 .await
             {
@@ -547,35 +619,58 @@ pub async fn sweep_uploads_once(s: &AppState) {
                 Err(_) => continue,
             };
         if used.is_none() {
-            let bucket = match library::library(s, &row.library_id).await {
-                Ok(lib) => lib.storage(s).ok(),
-                Err(_) => None,
-            };
-            let Some(b) = bucket else { continue };
-            let info = match b.head_info(&row.path).await {
-                Ok(info) => info,
-                Err(e) => {
-                    tracing::warn!("checking stale target {}: {}", row.path, e.message);
-                    continue;
-                }
-            };
-            if let Some(info) = info {
-                if info.size == row.size && info.sha().as_deref() == Some(row.sha256.as_str()) {
-                    if let Err(e) = b.delete(&row.path).await {
-                        tracing::warn!("deleting stale target {}: {}", row.path, e.message);
-                        continue;
-                    }
-                }
+            let Ok(b) = s.storage() else { continue };
+            // The key was issued for this upload alone, so whatever is there is abandoned.
+            if let Err(e) = b.delete(&key).await {
+                tracing::warn!("deleting stale target {key}: {}", e.message);
+                continue;
             }
         }
-        let _ = sqlx::query("DELETE FROM media_upload_targets WHERE library_id = ? AND path = ?")
-            .bind(&row.library_id)
-            .bind(&row.path)
-            .execute(&s.db)
-            .await;
+        let _ = forget_target(s, &key).await;
     }
 
     library::sweep_bucket_blobs_once(s).await;
+}
+
+async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()> {
+    let Some(t) = thumbnail else { return Ok(()) };
+    check_sha(t)?;
+    if !library::bucket_blob_valid(s, t).await? {
+        return Err(ApiError::unprocessable(
+            "blob_missing",
+            "thumbnail blob has not been uploaded",
+        )
+        .because("thumbnail"));
+    }
+    Ok(())
+}
+
+fn taken_or(e: sqlx::Error) -> ApiError {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            ApiError::conflict("name_taken", "the folder already has a file with that name")
+                .because("file")
+        }
+        _ => e.into(),
+    }
+}
+
+async fn check_media_caps(s: &AppState, p: &Principal) -> ApiResult<()> {
+    crate::limits::quota(
+        s,
+        "SELECT COUNT(*) FROM media",
+        crate::limits::MAX_MEDIA,
+        "media files",
+    )
+    .await?;
+    crate::limits::quota_for_person(
+        s,
+        p,
+        "SELECT COUNT(*) FROM media WHERE created_by = ?",
+        s.cfg.max_media_per_person,
+        "media files",
+    )
+    .await
 }
 
 pub async fn create(
@@ -584,63 +679,42 @@ pub async fn create(
     ApiJson(input): ApiJson<MediaInput>,
 ) -> ApiResult<(StatusCode, Json<Media>)> {
     check_sha(&input.sha256)?;
-    crate::limits::quota(
-        &s,
-        "SELECT COUNT(*) FROM media",
-        crate::limits::MAX_MEDIA,
-        "media files",
-    )
-    .await?;
-    crate::limits::quota_for_person(
-        &s,
-        &p,
-        "SELECT COUNT(*) FROM media WHERE created_by = ?",
-        s.cfg.max_media_per_person,
-        "media files",
-    )
-    .await?;
+    check_media_caps(&s, &p).await?;
     if input.mime.trim().is_empty() {
         return Err(ApiError::bad_request("mime is required").because("mime_required"));
     }
-    let (lib, name, path) = target(&s, &p, &input.folder_id, &input.name).await?;
+    let (space, name, path) = target(&s, &p, &input.folder_id, &input.name).await?;
     name_free(&s, &input.folder_id, &name, None).await?;
     if let Some(h) = &input.source_sha256 {
         check_sha(h)?;
     }
-    if let Some(t) = &input.thumbnail_sha256 {
-        check_sha(t)?;
-        if !library::bucket_blob_valid(&s, t).await? {
-            return Err(ApiError::unprocessable(
-                "blob_missing",
-                "thumbnail blob has not been uploaded",
-            )
-            .because("thumbnail"));
-        }
-    }
-    let info = lib.storage(&s)?.head_info(&path).await?.ok_or_else(|| {
-        ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-            .because("file")
-    })?;
-    let expected = target_size(&s, &lib.id, &path, &input.sha256).await?;
-    if !info.matches_single(&input.sha256, expected) {
-        return Err(ApiError::unprocessable(
-            "hash_mismatch",
-            "the object in S3 does not match sha256",
-        )
-        .because("object"));
-    }
-    let size = info.size;
+    check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
+    let b = s.storage()?;
+    let targets = own_targets(
+        &s,
+        &p.subject,
+        &input.folder_id,
+        Some(&name),
+        None,
+        &input.sha256,
+    )
+    .await?;
+    let (key, size) = uploaded(&b, &targets).await?;
+    // Held so one upload is registered once, and not while the sweep removes it. The bucket is not asked under it.
+    let gate = s.media_gate.lock().await;
+    require_target(&s, &key).await?;
     let id = new_id();
-    let res = sqlx::query(
-        "INSERT INTO media (id, library_id, folder_id, name, path, kind, sha256, mime, width, height, duration_ms, codec, hdr,
-            frame_rate, source_filename, source_sha256, thumbnail_sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    sqlx::query(
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
+            codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&lib.id)
+    .bind(&space.id)
     .bind(&input.folder_id)
     .bind(&name)
     .bind(&path)
+    .bind(&key)
     .bind(input.kind.as_str())
     .bind(&input.sha256)
     .bind(input.mime.trim())
@@ -655,53 +729,48 @@ pub async fn create(
     .bind(&input.thumbnail_sha256)
     .bind(size)
     // An API key's media belongs to its person, so all of their keys share one cap.
-    .bind(p.owner.as_deref().unwrap_or(&p.subject))
+    .bind(p.person())
     .bind(now())
     .execute(&s.db)
-    .await;
-    if let Err(e) = res {
-        return Err(match &e {
-            sqlx::Error::Database(d) if d.is_unique_violation() => {
-                ApiError::conflict("name_taken", "the folder already has a file with that name")
-                    .because("file")
-            }
-            _ => e.into(),
-        });
-    }
-    forget_target(&s, &lib.id, &path).await?;
-    library::changed(&s, Some(&input.folder_id));
+    .await
+    .map_err(taken_or)?;
+    forget_target(&s, &key).await?;
+    drop(gate);
+    library::changed(&s, &space.id, Some(&input.folder_id));
     Ok((
         StatusCode::CREATED,
         Json(library::fetch_media(&s, &id).await?.with_access("edit")),
     ))
 }
 
-async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tree, World)> {
+/// A file the caller may change.
+async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tree)> {
     super::assignments::require_user(p)?;
     let m = library::fetch_media(s, id).await?;
-    let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
+    let tree = Tree::load(s).await?;
     match &m.folder_id {
-        Some(f) => access::require_folder(p, &w, &tree, f, Access::Edit)?,
+        Some(f) => access::require_folder(p, &tree, f, Access::Edit)?,
         None => {
-            library::media_access(s, p, &w, &tree, &m)
-                .await?
-                .ok_or_else(ApiError::not_found)?;
+            access::require_space(p, &m.space_id, SpaceRole::Editor)?;
             return Err(ApiError::unprocessable(
                 "media_missing",
                 "the file was deleted",
             ));
         }
     }
-    Ok((m, tree, w))
+    Ok((m, tree))
 }
 
+/// Renames or moves a file. Only the database changes. A folder in another space moves the file there.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
     ApiJson(input): ApiJson<MediaPatch>,
 ) -> ApiResult<Json<Media>> {
-    let (m, tree, w) = editable(&s, &p, &id).await?;
+    // Held so no playlist can start using the file while it changes space.
+    let _gate = s.media_gate.lock().await;
+    let (m, tree) = editable(&s, &p, &id).await?;
     let old_folder = m.folder_id.clone().unwrap_or_default();
     let folder = input
         .folder_id
@@ -715,33 +784,151 @@ pub async fn patch(
         return Ok(Json(m.with_access("edit")));
     }
     let dest = tree.get(&folder)?;
-    access::require_folder(&p, &w, &tree, &folder, Access::Edit)?;
+    access::require_folder(&p, &tree, &folder, Access::Edit)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
-    let path = format!("{}/{name}", tree.path(&folder));
-    let src_lib = library::library(&s, &m.library_id).await?;
-    if dest.library_id == m.library_id {
-        src_lib.storage(&s)?.rename(&m.path, &path).await?;
-    } else {
-        let dst_lib = library::library(&s, &dest.library_id).await?;
-        let (src, dst) = (src_lib.storage(&s)?, dst_lib.storage(&s)?);
-        library::ensure_space(&s, &dst_lib, m.size).await?;
-        dst.move_from(&src, &m.path, &path, &m.sha256, &s.tmp_dir())
-            .await?;
+    if dest.space_id != m.space_id {
+        let users: Vec<(String,)> = sqlx::query_as(
+            "SELECT pl.id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
+             WHERE pm.media_id = ? AND pl.space_id = ? ORDER BY pl.id",
+        )
+        .bind(&m.id)
+        .bind(&m.space_id)
+        .fetch_all(&s.db)
+        .await?;
+        if !users.is_empty() {
+            return Err(ApiError::conflict(
+                "media_in_use",
+                "playlists in this space use the file; copy it instead",
+            )
+            .with(
+                "playlist_ids",
+                users.into_iter().map(|(i,)| i).collect::<Vec<_>>(),
+            ));
+        }
+        if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
+            let space = library::space(&s, &dest.space_id).await?;
+            library::ensure_space(&s, &space, m.size).await?;
+        }
     }
-    sqlx::query("UPDATE media SET library_id = ?, folder_id = ?, name = ?, path = ? WHERE id = ?")
-        .bind(&dest.library_id)
+    let path = format!("{}/{name}", tree.path(&folder));
+    sqlx::query("UPDATE media SET space_id = ?, folder_id = ?, name = ?, path = ? WHERE id = ?")
+        .bind(&dest.space_id)
         .bind(&folder)
         .bind(&name)
         .bind(&path)
         .bind(&m.id)
         .execute(&s.db)
-        .await?;
-    library::changed(&s, Some(&old_folder));
+        .await
+        .map_err(taken_or)?;
+    library::changed(&s, &m.space_id, Some(&old_folder));
     if folder != old_folder {
-        library::changed(&s, Some(&folder));
+        library::changed(&s, &dest.space_id, Some(&folder));
     }
     Ok(Json(
         library::fetch_media(&s, &id).await?.with_access("edit"),
+    ))
+}
+
+/// `name`, or with a number before its extension, whichever the folder does not have yet.
+async fn unused_name(s: &AppState, folder_id: &str, name: &str) -> ApiResult<String> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut candidate = name.to_string();
+    for n in 2..1000 {
+        if name_free(s, folder_id, &candidate, None).await.is_ok() {
+            return Ok(candidate);
+        }
+        let suffix = format!(" {n}{ext}");
+        let mut cut = stem.len().min(255usize.saturating_sub(suffix.len()));
+        while !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        candidate = format!("{}{suffix}", &stem[..cut]);
+    }
+    name_free(s, folder_id, &candidate, None).await?;
+    Ok(candidate)
+}
+
+/// A second row for the same object, in `folder_id`. Call with `media_gate` held. Returns the new id.
+pub(super) async fn copy_row(
+    s: &AppState,
+    p: &Principal,
+    source: &Media,
+    space_id: &str,
+    folder_id: &str,
+    folder_path: &str,
+) -> ApiResult<String> {
+    let name = unused_name(s, folder_id, &source.name).await?;
+    let id = new_id();
+    let done = sqlx::query(
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
+            codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, created_by, created_at)
+         SELECT ?, ?, ?, ?, ?, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate,
+            source_filename, source_sha256, thumbnail_sha256, size, ?, ?
+         FROM media WHERE id = ? AND missing_at IS NULL",
+    )
+    .bind(&id)
+    .bind(space_id)
+    .bind(folder_id)
+    .bind(&name)
+    .bind(format!("{folder_path}/{name}"))
+    .bind(p.person())
+    .bind(now())
+    .bind(&source.id)
+    .execute(&s.db)
+    .await
+    .map_err(taken_or)?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::not_found());
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+pub struct CopyInput {
+    folder_id: String,
+}
+
+/// Copies a file into a folder of any space the caller edits. No bytes are copied.
+pub async fn copy(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<CopyInput>,
+) -> ApiResult<(StatusCode, Json<Media>)> {
+    let (_, _) = visible(&s, &p, &id).await?;
+    let tree = Tree::load(&s).await?;
+    let dest = tree.get(&input.folder_id)?;
+    access::require_folder(&p, &tree, &input.folder_id, Access::Edit)?;
+    check_media_caps(&s, &p).await?;
+    let gate = s.media_gate.lock().await;
+    let (source, _) = visible(&s, &p, &id).await?;
+    if source.missing_at.is_some() {
+        return Err(ApiError::unprocessable(
+            "media_missing",
+            "the file was deleted",
+        ));
+    }
+    if !library::space_holds_object(&s, &dest.space_id, &source.object_key).await? {
+        let space = library::space(&s, &dest.space_id).await?;
+        library::ensure_space(&s, &space, source.size).await?;
+    }
+    let new = copy_row(
+        &s,
+        &p,
+        &source,
+        &dest.space_id,
+        &input.folder_id,
+        &tree.path(&input.folder_id),
+    )
+    .await?;
+    drop(gate);
+    library::changed(&s, &dest.space_id, Some(&input.folder_id));
+    Ok((
+        StatusCode::CREATED,
+        Json(library::fetch_media(&s, &new).await?.with_access("edit")),
     ))
 }
 
@@ -750,9 +937,9 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let (m, _, _) = editable(&s, &p, &id).await?;
-    library::delete_media(&s, &p, &m).await?;
-    library::changed(&s, m.folder_id.as_deref());
+    let (m, _) = editable(&s, &p, &id).await?;
+    library::delete_media(&s, &p, &m.id).await?;
+    library::changed(&s, &m.space_id, m.folder_id.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -786,7 +973,32 @@ pub async fn replace(
     if input.mime.trim().is_empty() {
         return Err(ApiError::bad_request("mime is required").because("mime_required"));
     }
-    let (m, tree, _) = editable(&s, &p, &id).await?;
+    check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
+    let (m, _) = editable(&s, &p, &id).await?;
+    // What was uploaded for these bytes, checked before taking the lock: the bucket may be slow.
+    let incoming = if input.sha256 == m.sha256 {
+        None
+    } else {
+        let b = s.storage()?;
+        let folder = m.folder_id.clone().unwrap_or_default();
+        let targets =
+            own_targets(&s, &p.subject, &folder, None, Some(&m.id), &input.sha256).await?;
+        match uploaded(&b, &targets).await {
+            Ok(found) => Some(found),
+            Err(e) => {
+                // What was uploaded for this replace is not what it claimed: throw it away.
+                if e.code == "hash_mismatch" {
+                    for t in &targets {
+                        b.delete(&t.object_key).await?;
+                        forget_target(&s, &t.object_key).await?;
+                    }
+                }
+                return Err(e);
+            }
+        }
+    };
+    let gate = s.media_gate.lock().await;
+    let (m, tree) = editable(&s, &p, &id).await?;
     if input.kind.as_str() != m.kind {
         return Err(ApiError::unprocessable(
             "kind_mismatch",
@@ -797,54 +1009,29 @@ pub async fn replace(
     let folder = m.folder_id.clone().unwrap_or_default();
     let name = library::check_name(&input.name)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
-    if let Some(t) = &input.thumbnail_sha256 {
-        check_sha(t)?;
-        if !library::bucket_blob_valid(&s, t).await? {
-            return Err(ApiError::unprocessable(
-                "blob_missing",
-                "thumbnail blob has not been uploaded",
-            )
-            .because("thumbnail"));
+    let path = format!("{}/{name}", tree.path(&folder));
+    let (key, size) = match incoming {
+        Some((key, size)) => {
+            require_target(&s, &key).await?;
+            (key, size)
         }
-    }
-    let folder_path = tree.path(&folder);
-    let path = format!("{folder_path}/{name}");
-    let lib = library::library(&s, &m.library_id).await?;
-    let b = lib.storage(&s)?;
-    let same_bytes = input.sha256 == m.sha256;
-    let staging = staging_path(&folder_path, &m.id, &input.sha256);
-    let size = if same_bytes {
-        if path != m.path {
-            b.rename(&m.path, &path).await?;
+        // The same bytes as before: only what describes them changes.
+        None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size),
+        None => {
+            return Err(ApiError::conflict(
+                "media_changed",
+                "the file was replaced while this replace ran",
+            ))
         }
-        m.size
-    } else {
-        let info = b.head_info(&staging).await?.ok_or_else(|| {
-            ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-                .because("file")
-        })?;
-        let expected = target_size(&s, &lib.id, &staging, &input.sha256).await?;
-        if !info.matches_single(&input.sha256, expected) {
-            b.delete(&staging).await?;
-            return Err(ApiError::unprocessable(
-                "hash_mismatch",
-                "the object in S3 does not match sha256",
-            )
-            .because("object"));
-        }
-        b.copy(&staging, &path).await?;
-        b.delete(&staging).await?;
-        if path != m.path {
-            b.delete(&m.path).await?;
-        }
-        info.size
     };
     sqlx::query(
-        "UPDATE media SET name = ?, path = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?, duration_ms = ?, codec = ?,
-            hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?, thumbnail_sha256 = ?, size = ? WHERE id = ?",
+        "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
+            duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,
+            thumbnail_sha256 = ?, size = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&path)
+    .bind(&key)
     .bind(input.kind.as_str())
     .bind(&input.sha256)
     .bind(input.mime.trim())
@@ -860,9 +1047,15 @@ pub async fn replace(
     .bind(size)
     .bind(&m.id)
     .execute(&s.db)
-    .await?;
-    forget_target(&s, &lib.id, &staging).await?;
-    forget_target(&s, &lib.id, &path).await?;
+    .await
+    .map_err(taken_or)?;
+    if key != m.object_key {
+        forget_target(&s, &key).await?;
+        if let Err(e) = library::release_object(&s, &m.object_key, &m.id).await {
+            tracing::warn!("deleting replaced object {}: {}", m.object_key, e.message);
+        }
+    }
+    drop(gate);
     if let Some(t) = m
         .thumbnail_sha256
         .as_deref()
@@ -871,18 +1064,8 @@ pub async fn replace(
         library::gc_blob(&s, t).await?;
     }
     library::bump_playlists_using(&s, &m.id).await?;
-    library::changed(&s, Some(&folder));
+    library::changed(&s, &m.space_id, Some(&folder));
     Ok(Json(
         library::fetch_media(&s, &id).await?.with_access("edit"),
     ))
-}
-
-/// Media ids a team may add to its playlists: files in folders it reaches.
-pub async fn usable_by_team(s: &AppState, team: &str) -> ApiResult<HashSet<String>> {
-    let (w, tree) = (World::load(s).await?, Tree::load(s).await?);
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, folder_id FROM media WHERE folder_id IS NOT NULL")
-            .fetch_all(&s.db)
-            .await?;
-    Ok(access::usable_media_ids(&w, &tree, team, &rows))
 }

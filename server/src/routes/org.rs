@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    auth::{Principal, Unscoped},
+    auth::{OrgRole, Principal, Unscoped},
     error::{ApiError, ApiJson, ApiResult},
     library, schedule,
     state::AppState,
@@ -19,8 +19,8 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
     if p.is_device() {
         return Err(ApiError::forbidden());
     }
-    let team_count = if p.server_admin {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM teams")
+    let space_count = if p.org_role.is_some() {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM spaces")
             .fetch_one(&s.db)
             .await?;
         n as usize
@@ -30,8 +30,12 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
     let mut organization = json!({
         "id": s.org_id(),
         "name": s.org_name(),
-        "team_count": team_count,
-        "role": if p.server_admin { "admin" } else { "member" },
+        "space_count": space_count,
+        "role": match p.org_role {
+            Some(OrgRole::Admin) => "admin",
+            Some(OrgRole::Editor) => "editor",
+            None => "member",
+        },
     });
     if let Some(sha) = s.org_image() {
         organization["image_sha256"] = json!(sha);
@@ -66,6 +70,7 @@ fn settings_json(s: &AppState) -> Value {
         "timezone": s.org_tz().name(),
         "locked": locked,
         "configured": s.org_configured(),
+        "storage_configured": s.cfg.default_storage.is_some(),
     });
     if let Some(sha) = s.org_image() {
         settings["image_sha256"] = json!(sha);
@@ -94,9 +99,7 @@ pub async fn patch_settings(
     p: Principal,
     ApiJson(input): ApiJson<SettingsPatch>,
 ) -> ApiResult<Json<Value>> {
-    if !p.server_admin {
-        return Err(ApiError::forbidden());
-    }
+    p.require_admin()?;
     let name = input.org_name.map(|n| n.trim().to_string());
     let timezone = input.timezone.map(|t| t.trim().to_string());
     if name.as_deref() == Some("") {

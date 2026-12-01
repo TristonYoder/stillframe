@@ -8,11 +8,12 @@ use sqlx::{
 use tokio::sync::{watch, Notify};
 
 use crate::{
-    auth::{DeviceInfo, Oidc, Principal, Role},
+    auth::{DeviceInfo, Oidc},
     config::Config,
-    error::ApiError,
+    error::ApiResult,
     hub::Hub,
     models::{NodeStatus, ScreenStatus},
+    storage::S3,
     util::{new_id, random_token},
 };
 
@@ -45,6 +46,9 @@ pub struct Inner {
     pub shutdown: watch::Sender<bool>,
     pub schedule_wake: Notify,
     pub org: Mutex<StoredOrg>,
+    /// Serialises what decides whether a bucket object is still referenced: deleting, copying, moving and replacing
+    /// media, and saving playlists.
+    pub media_gate: tokio::sync::Mutex<()>,
     /// Serializes `PATCH /v1/settings` across the read, the write, and the in-memory update.
     pub settings_write: tokio::sync::Mutex<()>,
 }
@@ -73,18 +77,14 @@ impl AppState {
         self.cfg.data_dir.join("tmp")
     }
 
-    pub async fn require_team(
-        &self,
-        p: &Principal,
-        team_id: &str,
-        min: Role,
-    ) -> Result<(), ApiError> {
-        p.require(team_id, min)?;
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM teams WHERE id = ?")
-            .bind(team_id)
-            .fetch_optional(&self.db)
-            .await?;
-        found.map(|_| ()).ok_or_else(ApiError::not_found)
+    /// The configured bucket, or `storage_not_configured`. All files live under its key prefix.
+    pub fn storage(&self) -> ApiResult<S3> {
+        let d = self
+            .cfg
+            .default_storage
+            .as_ref()
+            .ok_or_else(crate::library::storage_not_configured)?;
+        S3::new(&d.s3, &d.secret)
     }
 
     /// The org's id: this installation's `server_id`.
@@ -126,8 +126,8 @@ impl AppState {
     /// Notifies every screen the playlist is available on; devices refetch with If-None-Match.
     pub async fn notify_screens_for_playlist(&self, playlist_id: &str, version: i64) {
         let ids: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT s.id, s.node_id FROM screens s JOIN screen_content_groups st ON st.screen_id = s.id \
-             JOIN playlist_content_groups pt ON pt.content_group_id = st.content_group_id WHERE pt.playlist_id = ?",
+            "SELECT s.id, s.node_id FROM screens s JOIN playlists p ON p.id = ?1 JOIN spaces sp ON sp.id = p.space_id \
+             WHERE sp.everyone OR EXISTS (SELECT 1 FROM screen_spaces ss WHERE ss.screen_id = s.id AND ss.space_id = sp.id)",
         )
         .bind(playlist_id)
         .fetch_all(&self.db)
@@ -138,12 +138,36 @@ impl AppState {
         }
     }
 
-    /// Sends to admins and every team that reaches the screen.
+    /// Sends to org admins and everyone with a role in one of the screen's spaces.
     pub async fn broadcast_screen(&self, screen_id: &str, msg: &serde_json::Value) {
-        match crate::reach::screen_team_ids(self, screen_id).await {
-            Ok(teams) => self.hub.broadcast_teams(&teams, msg),
-            Err(_) => self.hub.broadcast_teams(&[], msg),
+        match crate::reach::screen_space_ids(self, screen_id).await {
+            Ok(spaces) => self.hub.broadcast_spaces(&spaces, msg),
+            Err(_) => self.hub.broadcast_spaces(&[], msg),
         }
+    }
+
+    /// The spaces through which people see a device: those it was paired into, and those of the screens it plays,
+    /// controls or watches.
+    pub async fn node_spaces(&self, node_id: &str) -> Vec<String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "WITH seen(id) AS (
+                SELECT id FROM screens WHERE node_id = ?1
+                UNION SELECT screen_id FROM assignments WHERE node_id = ?1 AND job != 'off' AND screen_id IS NOT NULL)
+             SELECT space_id FROM node_spaces WHERE node_id = ?1
+             UNION SELECT space_id FROM screen_spaces WHERE screen_id IN (SELECT id FROM seen)
+             UNION SELECT id FROM spaces WHERE everyone AND EXISTS (SELECT 1 FROM seen)",
+        )
+        .bind(node_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+        rows.into_iter().map(|(id,)| id).collect()
+    }
+
+    /// Sends to org admins and everyone who can see the device.
+    pub async fn broadcast_node(&self, node_id: &str, msg: &serde_json::Value) {
+        self.hub
+            .broadcast_spaces(&self.node_spaces(node_id).await, msg);
     }
 
     /// Tells the node that plays `screen_id` to refetch that screen's manifest.
@@ -224,6 +248,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
                 cfg.oidc_audience.clone(),
                 cfg.oidc_groups_claim.clone(),
                 cfg.oidc_admin_groups.clone(),
+                cfg.oidc_editor_groups.clone(),
             )
         })
         .transpose()?;
@@ -260,6 +285,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         shutdown,
         schedule_wake: Notify::new(),
         org: Mutex::new(org),
+        media_gate: tokio::sync::Mutex::new(()),
         settings_write: tokio::sync::Mutex::new(()),
     })))
 }
@@ -306,6 +332,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_bucket_blobs.sql"),
     include_str!("../migrations/0020_s3_only.sql"),
     include_str!("../migrations/0021_thumbnail_index.sql"),
+    include_str!("../migrations/0022_spaces.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a
@@ -369,7 +396,7 @@ async fn snapshot(
     Ok(())
 }
 
-/// The database holds token hashes and library credentials: owner-only, whatever the umask was.
+/// The database holds token hashes: owner-only, whatever the umask was.
 fn restrict_db_files(data_dir: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     for name in ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm"] {

@@ -32,7 +32,7 @@ pub async fn list(
          AND (?3 OR (resolved_at IS NULL AND dismissed_at IS NULL)) ORDER BY created_at DESC, id"
     )))
     .bind(&p.subject)
-    .bind(p.server_admin)
+    .bind(p.is_org_admin())
     .bind(q.all)
     .fetch_all(&s.db)
     .await?;
@@ -51,7 +51,7 @@ pub async fn dismiss(
     .bind(now())
     .bind(&id)
     .bind(&p.subject)
-    .bind(p.server_admin)
+    .bind(p.is_org_admin())
     .execute(&s.db)
     .await?;
     if res.rows_affected() == 0 {

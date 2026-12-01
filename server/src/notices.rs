@@ -111,15 +111,11 @@ pub async fn resolve_entry(s: &AppState, entry_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Keeps the admins' `ungrouped_screen` notice in step with the screen's content groups.
-pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
-    let (content_groups,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM screen_content_groups WHERE screen_id = ?")
-            .bind(screen_id)
-            .fetch_one(&s.db)
-            .await?;
+/// Keeps the org admins' `spaceless_screen` notice in step with the screen's spaces.
+pub async fn sync_spaceless(s: &AppState, screen_id: &str) -> ApiResult<()> {
+    let spaces = crate::reach::screen_space_ids(s, screen_id).await?.len();
     let open: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM notices WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
+        "SELECT id FROM notices WHERE kind = 'spaceless_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
     )
     .bind(screen_id)
     .fetch_optional(&s.db)
@@ -128,12 +124,12 @@ pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
         .bind(screen_id)
         .fetch_optional(&s.db)
         .await?;
-    match (exists, content_groups, open) {
+    match (exists, spaces, open) {
         (Some((name,)), 0, None) => {
             create(
                 s,
                 None,
-                "ungrouped_screen",
+                "spaceless_screen",
                 Some(screen_id),
                 None,
                 json!({ "screen_name": name }),
@@ -141,7 +137,7 @@ pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
             .await?
         }
         (None, _, Some(_)) | (Some(_), 1.., Some(_)) => {
-            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'ungrouped_screen' AND screen_id = ? AND resolved_at IS NULL")
+            sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'spaceless_screen' AND screen_id = ? AND resolved_at IS NULL")
                 .bind(now())
                 .bind(screen_id)
                 .execute(&s.db)
@@ -152,10 +148,21 @@ pub async fn sync_ungrouped(s: &AppState, screen_id: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// `sync_spaceless` for every screen, after a space changed under them.
+pub async fn sync_all_spaceless(s: &AppState) -> ApiResult<()> {
+    let screens: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens")
+        .fetch_all(&s.db)
+        .await?;
+    for (id,) in screens {
+        sync_spaceless(s, &id).await?;
+    }
+    Ok(())
+}
+
 pub struct Actor {
     pub sub: String,
     pub name: Option<String>,
-    pub team_id: Option<String>,
+    pub space_id: Option<String>,
 }
 
 impl Actor {
@@ -163,24 +170,24 @@ impl Actor {
         Actor {
             sub: p.subject.clone(),
             name: p.display_name.clone(),
-            team_id: p.acting_team(w, screen_id),
+            space_id: p.acting_space(w, screen_id),
         }
     }
 }
 
-/// Writes one activity log entry and sends `screen_activity` to everyone who reaches the screen.
+/// Writes one activity log entry and sends `screen_activity` to everyone who can see the screen.
 pub async fn log(s: &AppState, screen_id: &str, kind: &str, actor: &Actor, detail: Value) {
     let id = new_id();
     let stamp = now();
     let res = sqlx::query(
-        "INSERT INTO screen_events (id, screen_id, kind, user_sub, user_name, team_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO screen_events (id, screen_id, kind, user_sub, user_name, space_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(screen_id)
     .bind(kind)
     .bind(&actor.sub)
     .bind(&actor.name)
-    .bind(&actor.team_id)
+    .bind(&actor.space_id)
     .bind(detail.to_string())
     .bind(&stamp)
     .execute(&s.db)
@@ -193,8 +200,8 @@ pub async fn log(s: &AppState, screen_id: &str, kind: &str, actor: &Actor, detai
     if let Some(n) = &actor.name {
         event["user_name"] = json!(n);
     }
-    if let Some(t) = &actor.team_id {
-        event["team_id"] = json!(t);
+    if let Some(t) = &actor.space_id {
+        event["space_id"] = json!(t);
     }
     s.broadcast_screen(
         screen_id,

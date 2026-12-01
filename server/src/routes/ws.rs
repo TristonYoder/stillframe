@@ -134,8 +134,11 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     touch_last_seen(&s, &node_id).await;
     let mut screens = node_screens(&s, &node_id).await.unwrap_or_default();
     crate::assignments::refresh_subscriptions(&s, &node_id).await;
-    s.hub
-        .broadcast_all(&json!({ "type": "node_online", "node_id": node_id }));
+    s.broadcast_node(
+        &node_id,
+        &json!({ "type": "node_online", "node_id": node_id }),
+    )
+    .await;
     for id in &screens {
         s.hub.send_subscribers(
             id,
@@ -228,10 +231,11 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                             outputs.iter_mut().for_each(|o| o.clip());
                             let status = NodeStatus { outputs, updated_at: now() };
                             s.node_statuses.lock().insert(node_id.clone(), status.clone());
-                            s.hub.broadcast_all(&json!({
+                            let msg = json!({
                                 "type": "node_status", "node_id": node_id,
                                 "outputs": status.outputs, "updated_at": status.updated_at,
-                            }));
+                            });
+                            s.broadcast_node(&node_id, &msg).await;
                         }
                         _ => {}
                     }
@@ -269,8 +273,11 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 &json!({ "type": "screen_offline", "screen_id": id }),
             );
         }
-        s.hub
-            .broadcast_all(&json!({ "type": "node_offline", "node_id": node_id }));
+        s.broadcast_node(
+            &node_id,
+            &json!({ "type": "node_offline", "node_id": node_id }),
+        )
+        .await;
     }
 }
 
@@ -282,8 +289,11 @@ async fn record_applied_version(s: &AppState, node_id: &str, version: i64) {
         .execute(&s.db)
         .await;
     if res.is_ok_and(|r| r.rows_affected() > 0) {
-        s.hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        s.broadcast_node(
+            node_id,
+            &json!({ "type": "node_updated", "node_id": node_id }),
+        )
+        .await;
     }
 }
 
@@ -329,13 +339,18 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         if !alive {
             continue;
         }
-        let mut msgs = vec![json!({ "type": "node_online", "node_id": node_id })];
-        let node_status = s.node_statuses.lock().get(&node_id).cloned();
-        if let Some(st) = node_status {
-            msgs.push(json!({ "type": "node_status", "node_id": node_id, "outputs": st.outputs, "updated_at": st.updated_at }));
+        let screens = node_screens(&s, &node_id).await.unwrap_or_default();
+        let mut msgs = vec![];
+        let spaces = s.node_spaces(&node_id).await;
+        if crate::access::can_see_node(&p, &w, &screens, &spaces) {
+            msgs.push(json!({ "type": "node_online", "node_id": node_id }));
+            let node_status = s.node_statuses.lock().get(&node_id).cloned();
+            if let Some(st) = node_status {
+                msgs.push(json!({ "type": "node_status", "node_id": node_id, "outputs": st.outputs, "updated_at": st.updated_at }));
+            }
         }
-        for screen_id in node_screens(&s, &node_id).await.unwrap_or_default() {
-            if !p.sees_screen(&w, &screen_id) {
+        for screen_id in screens {
+            if !crate::access::can_see_screen(&p, &w, &screen_id) {
                 continue;
             }
             msgs.push(json!({ "type": "screen_online", "screen_id": screen_id }));
