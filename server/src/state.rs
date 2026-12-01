@@ -49,6 +49,8 @@ pub struct Inner {
     /// Serialises what decides whether a bucket object is still referenced: deleting, copying, moving and replacing
     /// media, and saving playlists.
     pub media_gate: tokio::sync::Mutex<()>,
+    /// Serialises "look for conflicts, then write" for schedule entries and group backgrounds.
+    pub schedule_gate: tokio::sync::Mutex<()>,
     /// Serializes `PATCH /v1/settings` across the read, the write, and the in-memory update.
     pub settings_write: tokio::sync::Mutex<()>,
 }
@@ -123,17 +125,13 @@ impl AppState {
         self.devices.lock().retain(|_, d| d.node_id != node_id);
     }
 
-    /// Notifies every screen the playlist is available on; devices refetch with If-None-Match.
+    /// Notifies every screen that has the playlist, whether through its spaces or a group; devices refetch with
+    /// If-None-Match.
     pub async fn notify_screens_for_playlist(&self, playlist_id: &str, version: i64) {
-        let ids: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT s.id, s.node_id FROM screens s JOIN playlists p ON p.id = ?1 JOIN spaces sp ON sp.id = p.space_id \
-             WHERE sp.everyone OR EXISTS (SELECT 1 FROM screen_spaces ss WHERE ss.screen_id = s.id AND ss.space_id = sp.id)",
-        )
-        .bind(playlist_id)
-        .fetch_all(&self.db)
-        .await
-        .unwrap_or_default();
-        for (id, node_id) in ids {
+        for (id, node_id) in crate::schedule::screens_playing(self, playlist_id)
+            .await
+            .unwrap_or_default()
+        {
             self.notify_manifest(node_id.as_deref(), &id, version);
         }
     }
@@ -286,6 +284,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         schedule_wake: Notify::new(),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
+        schedule_gate: tokio::sync::Mutex::new(()),
         settings_write: tokio::sync::Mutex::new(()),
     })))
 }
@@ -333,6 +332,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_s3_only.sql"),
     include_str!("../migrations/0021_thumbnail_index.sql"),
     include_str!("../migrations/0022_spaces.sql"),
+    include_str!("../migrations/0023_screen_groups.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

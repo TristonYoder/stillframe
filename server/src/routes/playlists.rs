@@ -18,7 +18,6 @@ use crate::{
         Bed, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem, PlaylistRow,
         PlaylistUpdate, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
-    reach::World,
     schedule,
     state::AppState,
     util::{new_id, now},
@@ -687,7 +686,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     editable(&s, &p, &id).await?;
-    let affected = World::load(&s).await?.playlist_screens(&id);
+    let affected = schedule::screens_playing(&s, &id).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE screens SET {} WHERE override_playlist_id = ?",
         schedule::CLEAR_OVERRIDE
@@ -703,7 +702,7 @@ pub async fn delete(
     schedule::refresh_clashes(&s, Some(&p)).await?;
     schedule::notify_screens(&s).await;
     schedule::broadcast_changed(&s);
-    for screen in affected {
+    for (screen, _) in affected {
         super::screens::broadcast_updated(&s, &screen).await;
     }
     Ok(StatusCode::NO_CONTENT)

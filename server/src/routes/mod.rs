@@ -15,6 +15,7 @@ mod org;
 mod pairing;
 mod playlists;
 mod schedule;
+mod screen_groups;
 mod screens;
 mod system;
 mod ws;
@@ -77,6 +78,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/nodes/{id}", get(nodes::get).patch(nodes::patch).delete(nodes::delete))
         .route("/v1/nodes/{id}/assignments", get(assignments::node_get).put(assignments::node_put))
         .route("/v1/screens/{id}/move", post(assignments::move_screen))
+        .route("/v1/screen-groups", get(screen_groups::list).post(screen_groups::create))
+        .route(
+            "/v1/screen-groups/{id}",
+            get(screen_groups::get).patch(screen_groups::patch).delete(screen_groups::delete),
+        )
         .route("/v1/screens", get(screens::list))
         .route("/v1/screens/overrides", post(screens::bulk_override))
         .route("/v1/screens/commands", post(screens::bulk_command))

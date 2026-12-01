@@ -1,4 +1,4 @@
-//! A snapshot of spaces and what is in them: which screens are in which, and which playlists show where.
+//! A snapshot of spaces, screen groups and what is in them: which screens are where, and what plays there.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,12 +16,42 @@ pub struct SpaceInfo {
     pub position: i64,
 }
 
+/// The group of every screen.
+pub const ALL_GROUP: &str = "all";
+/// Prefix of the group of every screen in one space.
+pub const SPACE_GROUP: &str = "space:";
+
+/// A stored group: id, name, background, its skipped screens, when it was set.
+type GroupRow = (String, String, Option<String>, String, Option<String>);
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupInfo {
+    pub name: String,
+    pub spaces: HashSet<String>,
+    pub screens: HashSet<String>,
+    /// `all` or `space:<id>`: its members follow from spaces and can't be edited.
+    pub automatic: bool,
+    pub fallback: Option<String>,
+    /// Members the background leaves alone.
+    pub fallback_skip: HashSet<String>,
+    pub fallback_set_at: String,
+}
+
+/// How an entry gets to a screen. Naming the screen beats naming a group it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    Group,
+    Screen,
+}
+
 #[derive(Default)]
 pub struct World {
     pub spaces: HashMap<String, SpaceInfo>,
     /// Every screen, with every space it is in (Everyone spaces included).
     pub screen_spaces: HashMap<String, HashSet<String>>,
     pub playlist_space: HashMap<String, String>,
+    /// Stored and automatic screen groups.
+    pub groups: HashMap<String, GroupInfo>,
 }
 
 impl World {
@@ -58,6 +88,44 @@ impl World {
             .fetch_all(&s.db)
             .await?;
         w.playlist_space = rows.into_iter().collect();
+
+        let custom: Vec<GroupRow> = sqlx::query_as(
+            "SELECT id, name, fallback_playlist_id, fallback_skip_screen_ids, fallback_set_at FROM screen_groups",
+        )
+        .fetch_all(&s.db)
+        .await?;
+        w.add_automatic_groups();
+        for (id, name, fallback, skip, set_at) in custom {
+            let automatic = id == ALL_GROUP || id.starts_with(SPACE_GROUP);
+            if automatic && !w.groups.contains_key(&id) {
+                continue;
+            }
+            let g = w.groups.entry(id).or_default();
+            if !automatic {
+                g.name = name;
+            }
+            g.fallback = fallback;
+            g.fallback_skip = serde_json::from_str(&skip).unwrap_or_default();
+            g.fallback_set_at = set_at.unwrap_or_default();
+        }
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT group_id, space_id FROM screen_group_spaces")
+                .fetch_all(&s.db)
+                .await?;
+        for (group, space) in rows {
+            if let Some(g) = w.groups.get_mut(&group) {
+                g.spaces.insert(space);
+            }
+        }
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT group_id, screen_id FROM screen_group_screens")
+                .fetch_all(&s.db)
+                .await?;
+        for (group, screen) in rows {
+            if let Some(g) = w.groups.get_mut(&group) {
+                g.screens.insert(screen);
+            }
+        }
         Ok(w)
     }
 
@@ -71,6 +139,33 @@ impl World {
                 .map(|(id, _)| id.clone()),
         );
         self.screen_spaces.insert(screen.to_string(), set);
+    }
+
+    /// `all` and one group per space, from the spaces and screens recorded so far.
+    pub fn add_automatic_groups(&mut self) {
+        let all = GroupInfo {
+            name: "All screens".into(),
+            spaces: self.spaces.keys().cloned().collect(),
+            screens: self.screen_spaces.keys().cloned().collect(),
+            automatic: true,
+            ..GroupInfo::default()
+        };
+        self.groups.insert(ALL_GROUP.into(), all);
+        let per_space: Vec<(String, GroupInfo)> = self
+            .spaces
+            .iter()
+            .map(|(id, space)| {
+                let group = GroupInfo {
+                    name: format!("All screens in {}", space.name),
+                    spaces: [id.clone()].into(),
+                    screens: self.space_screens(id).into_iter().collect(),
+                    automatic: true,
+                    ..GroupInfo::default()
+                };
+                (format!("{SPACE_GROUP}{id}"), group)
+            })
+            .collect();
+        self.groups.extend(per_space);
     }
 
     pub fn spaceless(&self, screen: &str) -> bool {
@@ -126,14 +221,98 @@ impl World {
             .collect()
     }
 
-    /// Whether an entry plays on a screen: it names it, the screen is in a space, and its playlist (if any) is
-    /// available there.
-    pub fn applies(&self, e: &Entry, screen: &str) -> bool {
-        e.screen_ids.iter().any(|s| s == screen)
-            && !self.spaceless(screen)
-            && e.playlist_id
-                .as_deref()
-                .is_none_or(|p| crate::access::playlist_available(self, p, screen))
+    pub fn in_group(&self, screen: &str, group: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|g| g.screens.contains(screen))
+    }
+
+    /// Every screen an entry names, by itself or through a group, whether or not it plays there.
+    pub fn named_screens(&self, e: &Entry) -> HashSet<String> {
+        let mut out: HashSet<String> = e
+            .screen_ids
+            .iter()
+            .filter(|s| self.screen_spaces.contains_key(*s))
+            .cloned()
+            .collect();
+        for g in e.group_ids.iter().filter_map(|g| self.groups.get(g)) {
+            out.extend(g.screens.iter().cloned());
+        }
+        out
+    }
+
+    /// Whether an entry plays on a screen, and how it got there. The screen must be in a space and not skipped.
+    /// Named by itself it needs the playlist available on the screen; through a group, available on the group.
+    pub fn applies(&self, e: &Entry, screen: &str) -> Option<Reach> {
+        if self.spaceless(screen) || e.skip_screen_ids.iter().any(|s| s == screen) {
+            return None;
+        }
+        let playlist = e.playlist_id.as_deref();
+        if e.screen_ids.iter().any(|s| s == screen)
+            && playlist.is_none_or(|p| crate::access::playlist_available(self, p, screen))
+        {
+            return Some(Reach::Screen);
+        }
+        e.group_ids
+            .iter()
+            .any(|g| {
+                self.in_group(screen, g)
+                    && playlist.is_none_or(|p| crate::access::playlist_on_group(self, p, g))
+            })
+            .then_some(Reach::Group)
+    }
+
+    /// Whether a group's background is meant for this member.
+    pub fn background_applies(&self, group: &str, screen: &str) -> bool {
+        self.groups.get(group).is_some_and(|g| {
+            g.screens.contains(screen)
+                && !g.fallback_skip.contains(screen)
+                && !self.spaceless(screen)
+                && g.fallback
+                    .as_deref()
+                    .is_some_and(|p| crate::access::playlist_on_group(self, p, group))
+        })
+    }
+
+    /// The groups offering a screen a background, the newest first.
+    pub fn background_groups(&self, screen: &str) -> Vec<&str> {
+        let mut ids: Vec<(&str, &str)> = self
+            .groups
+            .iter()
+            .filter(|(id, _)| self.background_applies(id, screen))
+            .map(|(id, g)| (g.fallback_set_at.as_str(), id.as_str()))
+            .collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// What plays on a screen when nothing is scheduled: its own background, else a group's.
+    pub fn background(&self, screen: &str, own: Option<&str>) -> Option<String> {
+        own.filter(|p| crate::access::playlist_available(self, p, screen))
+            .map(String::from)
+            .or_else(|| {
+                let group = self.background_groups(screen).into_iter().next()?;
+                self.groups.get(group)?.fallback.clone()
+            })
+    }
+
+    /// Whether a screen's override still holds. One made through a group holds only while the screen is in the
+    /// group and the playlist is available there.
+    pub fn override_holds(
+        &self,
+        screen: &str,
+        playlist: Option<&str>,
+        group: Option<&str>,
+    ) -> bool {
+        match group {
+            None => playlist.is_none_or(|p| crate::access::playlist_available(self, p, screen)),
+            Some(g) => {
+                self.in_group(screen, g)
+                    && playlist.is_none_or(|p| {
+                        !self.spaceless(screen) && crate::access::playlist_on_group(self, p, g)
+                    })
+            }
+        }
     }
 }
 

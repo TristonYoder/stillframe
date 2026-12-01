@@ -8,14 +8,16 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::{
     access,
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     reach::World,
-    schedule::{self, invalid, Clash, Entry, EntryKind, EntryRow, Segment, ENTRY_COLUMNS},
+    schedule::{
+        self, invalid, playlist_names, Clash, Conflict, Entry, EntryKind, EntryRow, Resolution,
+        Segment, ENTRY_COLUMNS,
+    },
     state::AppState,
     util::{new_id, now},
 };
@@ -25,9 +27,16 @@ pub struct EntryInput {
     playlist_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
-    /// At least one screen.
+    /// At least one screen or group.
     #[serde(default)]
     screen_ids: Vec<String>,
+    #[serde(default)]
+    group_ids: Vec<String>,
+    /// Screens named through a target that the entry leaves alone.
+    #[serde(default)]
+    skip_screen_ids: Vec<String>,
+    /// What to do about what is already on some of those screens then.
+    resolution: Option<Resolution>,
     kind: EntryKind,
     #[serde(default = "yes")]
     enabled: bool,
@@ -58,20 +67,15 @@ pub struct ScheduleList {
     entries: Vec<Entry>,
 }
 
-async fn playlist_names(s: &AppState) -> ApiResult<HashMap<String, String>> {
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM playlists")
-        .fetch_all(&s.db)
-        .await?;
-    Ok(rows.into_iter().collect())
-}
-
 /// Adds what responses carry beyond the stored entry.
 fn present(p: &Principal, w: &World, names: &HashMap<String, String>, mut e: Entry) -> Entry {
-    e.access = Some(if access::can_edit_entry(p, w, &e.screen_ids) {
-        "edit"
-    } else {
-        "view"
-    });
+    e.access = Some(
+        if access::can_edit_entry(p, w, &e.screen_ids, &e.group_ids) {
+            "edit"
+        } else {
+            "view"
+        },
+    );
     e.playlist_name = e.playlist_id.as_ref().and_then(|id| names.get(id).cloned());
     e
 }
@@ -86,7 +90,7 @@ async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
     ))
 }
 
-/// Entries naming any screen the caller can see (with `space_id`, any screen of that space).
+/// Entries the caller can see; with `space_id`, those that name a screen or group of that space.
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
@@ -99,14 +103,16 @@ pub async fn list(
     let all = schedule::all_entries(&s).await?;
     let w = World::load(&s).await?;
     let names = playlist_names(&s).await?;
+    let in_space = |e: &Entry, space: &str| {
+        w.named_screens(e).iter().any(|sc| w.screen_in(sc, space))
+            || e.group_ids
+                .iter()
+                .any(|g| w.groups.get(g).is_some_and(|g| g.spaces.contains(space)))
+    };
     let entries = all
         .into_iter()
-        .filter(|e| access::can_see_entry(&p, &w, &e.screen_ids))
-        .filter(|e| {
-            q.space_id
-                .as_ref()
-                .is_none_or(|space| e.screen_ids.iter().any(|sc| w.screen_in(sc, space)))
-        })
+        .filter(|e| access::can_see_entry(&p, &w, &e.screen_ids, &e.group_ids))
+        .filter(|e| q.space_id.as_ref().is_none_or(|space| in_space(e, space)))
         .map(|e| present(&p, &w, &names, e))
         .collect();
     Ok(Json(ScheduleList {
@@ -125,21 +131,33 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Entry> {
     Ok(row.ok_or_else(ApiError::not_found)?.into_entry())
 }
 
-/// The screens named must all be the caller's to schedule, and the playlist available on every one. `kept` is the
-/// playlist the entry already has, which stays without the caller having to see it.
+fn dedup(ids: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+}
+
+/// Everything named must be the caller's to schedule, and the playlist available on every screen and group named.
+/// `kept` is the playlist the entry already has, which stays without the caller having to see it.
 fn check_targets(
     p: &Principal,
     w: &World,
     input: &mut EntryInput,
     kept: Option<&str>,
 ) -> ApiResult<()> {
-    let mut seen = HashSet::new();
-    input.screen_ids.retain(|id| seen.insert(id.clone()));
-    if input.screen_ids.is_empty() {
-        return Err(invalid("screen_ids must name at least one screen").because("screens_required"));
+    dedup(&mut input.screen_ids);
+    dedup(&mut input.group_ids);
+    dedup(&mut input.skip_screen_ids);
+    input
+        .skip_screen_ids
+        .retain(|id| w.screen_spaces.contains_key(id));
+    if input.screen_ids.is_empty() && input.group_ids.is_empty() {
+        return Err(invalid("name at least one screen or group").because("targets_required"));
     }
     for screen in &input.screen_ids {
         access::require_screen(p, w, screen, SpaceRole::Editor)?;
+    }
+    for group in &input.group_ids {
+        access::require_group(p, w, group, SpaceRole::Editor)?;
     }
     if let Some(playlist) = &input.playlist_id {
         let known = w.playlist_space.contains_key(playlist);
@@ -160,6 +178,13 @@ fn check_targets(
                 screen,
                 "not_on_screen",
             ));
+        }
+        if let Some(group) = input
+            .group_ids
+            .iter()
+            .find(|g| !access::playlist_on_group(w, playlist, g))
+        {
+            return Err(access::playlist_not_on_group(w, playlist, group));
         }
     }
     Ok(())
@@ -254,6 +279,8 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
         playlist_name: None,
         title: input.title.clone(),
         screen_ids: input.screen_ids.clone(),
+        group_ids: input.group_ids.clone(),
+        skip_screen_ids: input.skip_screen_ids.clone(),
         kind: input.kind,
         enabled: input.enabled,
         days: input.days.clone(),
@@ -272,35 +299,120 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
     }
 }
 
-/// The one-off clashes `cand` would cause, with every other saved entry.
-async fn clashes_with(s: &AppState, w: &World, cand: &Entry) -> ApiResult<Vec<Clash>> {
-    if cand.kind != EntryKind::Once || !cand.enabled {
+/// What saving `cand` would meet.
+async fn conflicts_with(s: &AppState, w: &World, cand: &Entry) -> ApiResult<Vec<Conflict>> {
+    if !cand.enabled {
         return Ok(vec![]);
     }
-    let mut entries: Vec<Entry> = schedule::all_entries(s)
-        .await?
-        .into_iter()
-        .filter(|e| e.id != cand.id)
-        .collect();
-    entries.push(cand.clone());
-    let screens = schedule::all_screens(s).await?;
-    Ok(schedule::find_clashes(
+    Ok(schedule::entry_conflicts(
         w,
-        &screens,
-        &entries,
+        &schedule::all_screens(s).await?,
+        &schedule::all_entries(s).await?,
+        cand,
+        &playlist_names(s).await?,
         &s.org_tz(),
         Utc::now(),
-        Some(&cand.id),
     ))
 }
 
-fn conflict(clashes: Vec<Clash>) -> ApiError {
-    let mut e = ApiError::conflict(
-        "schedule_conflict",
-        "a one-off entry already plays on that screen at that time",
-    );
-    e.conflicts = Some(json!(clashes));
-    e
+/// What happens to an older entry when a newer one replaces it on some screens.
+struct Replaced {
+    entry: Entry,
+    gone: bool,
+}
+
+/// Deals with what is in the way of `cand` as asked: refuse, leave those screens out of `cand`, or take them from
+/// the older entries. Only the conflicting screens change; what an older entry does elsewhere stays.
+async fn settle(
+    s: &AppState,
+    w: &World,
+    cand: &mut Entry,
+    resolution: Option<Resolution>,
+) -> ApiResult<Vec<Replaced>> {
+    let conflicts = conflicts_with(s, w, cand).await?;
+    if conflicts.is_empty() {
+        return Ok(vec![]);
+    }
+    match resolution {
+        None => Err(schedule::conflict_error(&conflicts)),
+        Some(Resolution::Skip) => {
+            cand.skip_screen_ids
+                .extend(conflicts.into_iter().flat_map(|c| c.screen_ids));
+            cand.skip_screen_ids.sort();
+            cand.skip_screen_ids.dedup();
+            if cand.group_ids.is_empty()
+                && cand
+                    .screen_ids
+                    .iter()
+                    .all(|sc| cand.skip_screen_ids.contains(sc))
+            {
+                return Err(invalid("every screen is taken, so nothing would be left")
+                    .because("nothing_left"));
+            }
+            Ok(vec![])
+        }
+        Some(Resolution::Replace) => {
+            let all = schedule::all_entries(s).await?;
+            let mut out = vec![];
+            for c in conflicts {
+                let Some(mut entry) = all
+                    .iter()
+                    .find(|e| Some(&e.id) == c.entry_id.as_ref())
+                    .cloned()
+                else {
+                    continue;
+                };
+                for screen in &c.screen_ids {
+                    entry.screen_ids.retain(|id| id != screen);
+                    if entry.group_ids.iter().any(|g| w.in_group(screen, g))
+                        && !entry.skip_screen_ids.contains(screen)
+                    {
+                        entry.skip_screen_ids.push(screen.clone());
+                    }
+                }
+                // Gone once it names no screen, and no group that could still bring it somewhere `cand` is not.
+                let gone = entry.screen_ids.is_empty()
+                    && entry.group_ids.iter().all(|g| cand.group_ids.contains(g))
+                    && w.named_screens(&entry)
+                        .iter()
+                        .all(|sc| w.applies(&entry, sc).is_none());
+                out.push(Replaced { entry, gone });
+            }
+            Ok(out)
+        }
+    }
+}
+
+async fn apply_replaced(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    replaced: &[Replaced],
+) -> ApiResult<()> {
+    for r in replaced {
+        if r.gone {
+            sqlx::query("DELETE FROM schedule_entries WHERE id = ?")
+                .bind(&r.entry.id)
+                .execute(&mut **tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "UPDATE schedule_entries SET screen_ids = ?, skip_screen_ids = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(serde_json::to_string(&r.entry.screen_ids)?)
+            .bind(serde_json::to_string(&r.entry.skip_screen_ids)?)
+            .bind(now())
+            .bind(&r.entry.id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_gone(s: &AppState, replaced: &[Replaced]) -> ApiResult<()> {
+    for r in replaced.iter().filter(|r| r.gone) {
+        crate::notices::resolve_entry(s, &r.entry.id).await?;
+    }
+    Ok(())
 }
 
 async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
@@ -310,8 +422,14 @@ async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-/// The per-space cap on entries, for every space whose screens the new entry names.
-async fn check_caps(s: &AppState, p: &Principal, w: &World, screens: &[String]) -> ApiResult<()> {
+/// The per-space cap on entries, for every space the new entry's screens and groups are in.
+async fn check_caps(
+    s: &AppState,
+    p: &Principal,
+    w: &World,
+    screens: &[String],
+    groups: &[String],
+) -> ApiResult<()> {
     crate::limits::quota(
         s,
         "SELECT COUNT(*) FROM schedule_entries",
@@ -320,14 +438,24 @@ async fn check_caps(s: &AppState, p: &Principal, w: &World, screens: &[String]) 
     )
     .await?;
     let mut spaces: Vec<String> = screens.iter().flat_map(|sc| w.spaces_of(sc)).collect();
+    spaces.extend(
+        groups
+            .iter()
+            .filter(|g| g.as_str() != crate::reach::ALL_GROUP)
+            .filter_map(|g| w.groups.get(g))
+            .flat_map(|g| g.spaces.iter().cloned()),
+    );
     spaces.sort();
     spaces.dedup();
     for space in spaces {
         crate::limits::quota_for_space(
             s,
             p,
-            "SELECT COUNT(*) FROM schedule_entries e WHERE EXISTS (SELECT 1 FROM json_each(e.screen_ids) j \
-             JOIN screen_spaces ss ON ss.screen_id = j.value WHERE ss.space_id = ?)",
+            "SELECT COUNT(*) FROM schedule_entries e WHERE
+                EXISTS (SELECT 1 FROM json_each(e.screen_ids) j JOIN screen_spaces ss ON ss.screen_id = j.value
+                        WHERE ss.space_id = ?1)
+                OR EXISTS (SELECT 1 FROM json_each(e.group_ids) j WHERE j.value = 'space:' || ?1
+                        OR EXISTS (SELECT 1 FROM screen_group_spaces gs WHERE gs.group_id = j.value AND gs.space_id = ?1))",
             &space,
             s.cfg.max_schedule_entries_per_space,
             "schedule entries",
@@ -341,7 +469,7 @@ async fn check_caps(s: &AppState, p: &Principal, w: &World, screens: &[String]) 
 async fn editable(s: &AppState, p: &Principal, w: &World, id: &str) -> ApiResult<Entry> {
     super::assignments::require_user(p)?;
     let entry = fetch(s, id).await?;
-    access::require_edit_entry(p, w, &entry.screen_ids)?;
+    access::require_edit_entry(p, w, &entry.screen_ids, &entry.group_ids)?;
     Ok(entry)
 }
 
@@ -351,25 +479,29 @@ pub async fn create(
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
     super::assignments::require_user(&p)?;
+    // Held from looking for conflicts to writing, so two saves can't both find a free slot.
+    let gate = s.schedule_gate.lock().await;
     let w = World::load(&s).await?;
     check_targets(&p, &w, &mut input, None)?;
-    check_caps(&s, &p, &w, &input.screen_ids).await?;
+    check_caps(&s, &p, &w, &input.screen_ids, &input.group_ids).await?;
     validate(&mut input)?;
     let id = new_id();
     let stamp = now();
-    let clashes = clashes_with(&s, &w, &candidate(&input, &id, &stamp, None)).await?;
-    if !clashes.is_empty() {
-        return Err(conflict(clashes));
-    }
+    let mut cand = candidate(&input, &id, &stamp, Some(p.subject.clone()));
+    let replaced = settle(&s, &w, &mut cand, input.resolution).await?;
+    let mut tx = s.db.begin().await?;
+    apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
-        "INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, kind, enabled, days, start_time, end_time, \
-         starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, group_ids, skip_screen_ids, kind, enabled, days, \
+         start_time, end_time, starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&input.playlist_id)
     .bind(&input.title)
-    .bind(serde_json::to_string(&input.screen_ids)?)
+    .bind(serde_json::to_string(&cand.screen_ids)?)
+    .bind(serde_json::to_string(&cand.group_ids)?)
+    .bind(serde_json::to_string(&cand.skip_screen_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)
@@ -383,8 +515,11 @@ pub async fn create(
     .bind(&p.subject)
     .bind(&stamp)
     .bind(&stamp)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    drop(gate);
+    resolve_gone(&s, &replaced).await?;
     changed(&s, &p).await?;
     Ok((StatusCode::CREATED, Json(presented(&s, &p, &id).await?)))
 }
@@ -395,26 +530,25 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<Json<Entry>> {
+    let gate = s.schedule_gate.lock().await;
     let w = World::load(&s).await?;
     let current = editable(&s, &p, &w, &id).await?;
     check_targets(&p, &w, &mut input, current.playlist_id.as_deref())?;
     validate(&mut input)?;
-    let clashes = clashes_with(
-        &s,
-        &w,
-        &candidate(&input, &id, &current.created_at, current.created_by.clone()),
-    )
-    .await?;
-    if !clashes.is_empty() {
-        return Err(conflict(clashes));
-    }
+    let mut cand = candidate(&input, &id, &current.created_at, current.created_by.clone());
+    let replaced = settle(&s, &w, &mut cand, input.resolution).await?;
+    let mut tx = s.db.begin().await?;
+    apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
-        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, kind = ?, enabled = ?, days = ?, \
-         start_time = ?, end_time = ?, starts_on = ?, ends_on = ?, skip_dates = ?, starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, group_ids = ?, skip_screen_ids = ?, \
+         kind = ?, enabled = ?, days = ?, start_time = ?, end_time = ?, starts_on = ?, ends_on = ?, skip_dates = ?, \
+         starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&input.playlist_id)
     .bind(&input.title)
-    .bind(serde_json::to_string(&input.screen_ids)?)
+    .bind(serde_json::to_string(&cand.screen_ids)?)
+    .bind(serde_json::to_string(&cand.group_ids)?)
+    .bind(serde_json::to_string(&cand.skip_screen_ids)?)
     .bind(kind_name(input.kind))
     .bind(input.enabled)
     .bind(serde_json::to_string(&input.days)?)
@@ -427,8 +561,11 @@ pub async fn update(
     .bind(&input.ends_at)
     .bind(now())
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    drop(gate);
+    resolve_gone(&s, &replaced).await?;
     changed(&s, &p).await?;
     Ok(Json(presented(&s, &p, &id).await?))
 }
@@ -442,6 +579,7 @@ pub struct EntryPatch {
     /// Dates to remove from `skip_dates`.
     #[serde(default)]
     skip_remove: Vec<String>,
+    resolution: Option<Resolution>,
 }
 
 /// Quick toggles for control surfaces: enable or disable an entry, skip or unskip single dates.
@@ -451,8 +589,11 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<EntryPatch>,
 ) -> ApiResult<Json<Entry>> {
+    let gate = s.schedule_gate.lock().await;
     let w = World::load(&s).await?;
     let mut entry = editable(&s, &p, &w, &id).await?;
+    // Only switching on, or putting a date back, can make the entry want a slot it did not have.
+    let widens = (!entry.enabled && input.enabled == Some(true)) || !input.skip_remove.is_empty();
     if let Some(e) = input.enabled {
         entry.enabled = e;
     }
@@ -472,19 +613,26 @@ pub async fn patch(
         entry.skip_dates.sort();
         entry.skip_dates.dedup();
     }
-    let clashes = clashes_with(&s, &w, &entry).await?;
-    if !clashes.is_empty() {
-        return Err(conflict(clashes));
-    }
+    let replaced = if widens {
+        settle(&s, &w, &mut entry, input.resolution).await?
+    } else {
+        vec![]
+    };
+    let mut tx = s.db.begin().await?;
+    apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
-        "UPDATE schedule_entries SET enabled = ?, skip_dates = ?, updated_at = ? WHERE id = ?",
+        "UPDATE schedule_entries SET enabled = ?, skip_dates = ?, skip_screen_ids = ?, updated_at = ? WHERE id = ?",
     )
     .bind(entry.enabled)
     .bind(serde_json::to_string(&entry.skip_dates)?)
+    .bind(serde_json::to_string(&entry.skip_screen_ids)?)
     .bind(now())
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    drop(gate);
+    resolve_gone(&s, &replaced).await?;
     changed(&s, &p).await?;
     Ok(Json(presented(&s, &p, &id).await?))
 }
@@ -538,6 +686,8 @@ struct ScreenPreview {
 #[derive(Serialize)]
 pub struct Preview {
     screens: Vec<ScreenPreview>,
+    /// What saving would be refused for without a resolution.
+    conflicts: Vec<Conflict>,
 }
 
 fn grouped(map: BTreeMap<String, Vec<Range>>) -> Vec<EntryRanges> {
@@ -575,6 +725,7 @@ pub async fn preview(
         .map(|e| e.created_at.clone())
         .unwrap_or_else(now);
     let cand = candidate(&input, &id, &created, existing.and_then(|e| e.created_by));
+    let conflicts = conflicts_with(&s, &w, &cand).await?;
     let others: Vec<Entry> = schedule::all_entries(&s)
         .await?
         .into_iter()
@@ -583,18 +734,24 @@ pub async fn preview(
     let mut with = others.clone();
     with.push(cand.clone());
     let rows = schedule::all_screens(&s).await?;
+    // A group reaches screens the caller may not see: their schedules are not previewed.
+    let visible: HashSet<String> = rows
+        .iter()
+        .filter(|r| access::can_see_screen(&p, &w, &r.id))
+        .map(|r| r.id.clone())
+        .collect();
     let org = s.org_tz();
     let start = Utc::now();
     // Resolution is CPU-bound and the inputs are owned: keep it off the async workers while the permit is held.
     let out = tokio::task::spawn_blocking(move || {
-        let clashes = if cand.kind == EntryKind::Once && cand.enabled {
+        let clashes = if cand.enabled {
             schedule::find_clashes(&w, &rows, &with, &org, start, Some(&id))
         } else {
             vec![]
         };
         let mut out = vec![];
         for row in &rows {
-            if !w.applies(&cand, &row.id) {
+            if !visible.contains(&row.id) || w.applies(&cand, &row.id).is_none() {
                 continue;
             }
             let tz = schedule::screen_tz(row, &org);
@@ -663,7 +820,10 @@ pub async fn preview(
     })
     .await
     .map_err(ApiError::internal)?;
-    Ok(Json(Preview { screens: out }))
+    Ok(Json(Preview {
+        screens: out,
+        conflicts,
+    }))
 }
 
 // MARK: Timeline

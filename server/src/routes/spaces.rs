@@ -291,7 +291,20 @@ pub async fn delete(
         ));
     }
     drop_uploads(&s, &id).await?;
+    // The space's own group goes, and any group that has no other space.
+    let groups: Vec<(String,)> = sqlx::query_as(
+        "SELECT 'space:' || ?1 UNION SELECT group_id FROM screen_group_spaces WHERE group_id IN
+            (SELECT group_id FROM screen_group_spaces WHERE space_id = ?1)
+         GROUP BY group_id HAVING COUNT(*) = 1",
+    )
+    .bind(&id)
+    .fetch_all(&s.db)
+    .await?;
     let mut tx = s.db.begin().await?;
+    let mut emptied = vec![];
+    for (group,) in &groups {
+        emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
+    }
     for sql in [
         "DELETE FROM media_folders WHERE space_id = ?",
         "DELETE FROM playlist_folders WHERE space_id = ?",
@@ -300,9 +313,19 @@ pub async fn delete(
         sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    for entry in &emptied {
+        notices::resolve_entry(&s, entry).await?;
+    }
     reach_changed(&s, &p).await?;
     announce(&s);
-    audit::record(&s, Some(&p), "space.deleted", Some(&id), json!({})).await;
+    audit::record(
+        &s,
+        Some(&p),
+        "space.deleted",
+        Some(&id),
+        json!({ "screen_groups": groups.iter().map(|(g,)| g).collect::<Vec<_>>() }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

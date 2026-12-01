@@ -423,6 +423,8 @@ pub const MAX_MEDIA_FOLDERS: i64 = 5000;
 pub const MAX_SCHEDULE_ENTRIES: i64 = 5000;
 pub const MAX_SPACES: i64 = 500;
 pub const MAX_INVITES_PER_SPACE: i64 = 500;
+pub const MAX_SCREEN_GROUPS: i64 = 1000;
+pub const MAX_SCREEN_GROUPS_PER_SPACE: i64 = 200;
 pub const MAX_MEDIA: i64 = 200_000;
 
 // Finer caps alongside the global backstops: a busy space or one person must not fill a global cap for everyone.

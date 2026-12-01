@@ -4645,7 +4645,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
     let r = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(once(&p, &[], 10, 12)))
         .await;
-    assert_eq!(r.json()["reason"], "screens_required", "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "targets_required", "{:?}", r.body);
     // Editor on every named screen, and the playlist available on every one.
     let r = app
         .call_as(
@@ -4735,14 +4735,10 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
     let e = r.json();
     assert_eq!(e["code"], "schedule_conflict");
-    assert_eq!(
-        (
-            e["conflicts"][0]["entry_ids"][0].as_str(),
-            e["conflicts"][0]["screen_id"].as_str()
-        ),
-        (Some(first.as_str()), Some(screen.as_str()))
-    );
-    // Back-to-back is fine, and weekly entries only layer.
+    assert_eq!(e["conflicts"][0]["entry_id"], first.as_str());
+    assert_eq!(e["conflicts"][0]["kind"], "once");
+    assert_eq!(e["conflicts"][0]["screen_ids"], json!([screen]));
+    // Back-to-back is fine, and a weekly entry sits under the one-offs.
     assert_eq!(
         app.call_as(
             &o.ke,
@@ -5642,6 +5638,29 @@ async fn the_spaces_migration_keeps_screens_and_drops_content() {
     assert!(column("SELECT 'bad' FROM pragma_foreign_key_check")
         .await
         .is_empty());
+}
+
+#[tokio::test]
+async fn the_groups_migration_keeps_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 22).await;
+    for sql in [
+        "INSERT INTO screens (id, name, created_at) VALUES ('s', 'Hall', 'now')",
+        "INSERT INTO playlists (id, space_id, name, items, beds, version, loop, defaults, updated_at) VALUES ('p', 'main', 'P', '[]', '[]', 1, 1, '{}', 'now')",
+        "INSERT INTO schedule_entries (id, playlist_id, screen_ids, kind, created_at, updated_at) VALUES ('e', 'p', '[\"s\"]', 'weekly', 'now', 'now')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap();
+    }
+    db.close().await;
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+    let row: (String, String, String) =
+        sqlx::query_as("SELECT screen_ids, group_ids, skip_screen_ids FROM schedule_entries")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("[\"s\"]".into(), "[]".into(), "[]".into()));
 }
 
 /// A database as the server left it at schema `version`.
@@ -8176,7 +8195,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 22",
+        "stillframe_db_schema_version 23",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8304,7 +8323,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v22-"));
+        .starts_with("pre-migrate-v10-to-v23-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8313,7 +8332,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 22);
+    assert_eq!(v, 23);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -9988,7 +10007,10 @@ async fn space_quotas_are_per_space_and_org_admins_keep_the_global_backstop() {
         .call_as(&o.ke, "POST", "/v1/schedule", Some(weekly(&back)))
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let r = app.call("POST", "/v1/schedule", Some(weekly(&front))).await;
+    let mut later = weekly(&front);
+    later["start_time"] = json!("12:00");
+    later["end_time"] = json!("13:00");
+    let r = app.call("POST", "/v1/schedule", Some(later)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
 }
 
@@ -10230,4 +10252,962 @@ async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
             .any(|name| name == "screen_events_screen_created"),
         "{indexes:?}"
     );
+}
+
+// MARK: Screen groups and the layered schedule
+
+/// Lobby screen, Kitchen screen, and a group in Lobby's space holding both (made by the org admin).
+struct Grouped {
+    o: Org,
+    front: String,
+    front_token: String,
+    back: String,
+    back_token: String,
+    group: String,
+}
+
+async fn make_group(app: &App, token: &str, name: &str, spaces: &[&str], screens: &[&str]) -> Resp {
+    app.call_as(
+        token,
+        "POST",
+        "/v1/screen-groups",
+        Some(json!({ "name": name, "space_ids": spaces, "screen_ids": screens })),
+    )
+    .await
+}
+
+async fn grouped() -> Grouped {
+    let o = org().await;
+    let (front, front_token) = pair_into(&o.app, "Front", json!([o.lobby])).await;
+    let (back, back_token) = pair_into(&o.app, "Back", json!([o.kitchen])).await;
+    let r = make_group(&o.app, &o.app.token, "Both", &[&o.lobby], &[&front, &back]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let group = id(&r);
+    Grouped {
+        o,
+        front,
+        front_token,
+        back,
+        back_token,
+        group,
+    }
+}
+
+/// A playlist of one image, and that image's sha.
+async fn one_image(app: &App, token: &str, space: &str, name: &str) -> (String, String) {
+    let (media, sha) = app
+        .media(space, "image", "image/png", name.as_bytes())
+        .await;
+    let playlist = app
+        .playlist(
+            token,
+            space,
+            name,
+            json!([{ "kind": "image", "media_id": media }]),
+        )
+        .await;
+    (playlist, sha)
+}
+
+/// What the device's screen holds, and what it plays now.
+async fn holds(app: &App, token: &str) -> (Vec<String>, Option<String>) {
+    let m = app
+        .call_as(token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    (
+        m["available_playlist_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect(),
+        m["playlist"]["id"].as_str().map(String::from),
+    )
+}
+
+/// A weekly window every day, an hour either side of now (org zone is UTC in `org()`).
+fn around_now() -> (String, String) {
+    let now = chrono::Utc::now();
+    let clock = |d: chrono::DateTime<chrono::Utc>| d.format("%H:%M").to_string();
+    (
+        clock(now - chrono::Duration::hours(1)),
+        clock(now + chrono::Duration::hours(1)),
+    )
+}
+
+fn daily(playlist: &str, screens: &[&str], groups: &[&str], start: &str, end: &str) -> Value {
+    json!({ "playlist_id": playlist, "screen_ids": screens, "group_ids": groups, "kind": "weekly",
+        "days": [1,2,3,4,5,6,7], "start_time": start, "end_time": end })
+}
+
+async fn entry_of(app: &App, id: &str) -> Option<Value> {
+    app.call("GET", "/v1/schedule", None).await.json()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == id)
+        .cloned()
+}
+
+#[tokio::test]
+async fn groups_are_listed_made_and_managed_by_the_rules() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let la = space_admin(o).await;
+    let editor = o.idp.token("u-org-editor", &["editors"]);
+
+    // Automatic groups: `all` for org roles, one per space for its people.
+    let listed = |token: &str| {
+        let token = token.to_string();
+        async move {
+            ids(&app
+                .call_as(&token, "GET", "/v1/screen-groups", None)
+                .await
+                .json())
+        }
+    };
+    let space_group = format!("space:{}", o.lobby);
+    assert_eq!(listed(&o.lo).await, [space_group.clone(), g.group.clone()]);
+    assert_eq!(
+        listed(&editor).await.len(),
+        5,
+        "all, three spaces, one custom"
+    );
+    assert_eq!(listed(&editor).await[0], "all");
+    assert_eq!(listed(&o.ke).await, [format!("space:{}", o.kitchen)]);
+    for (token, group) in [(&o.le, "all"), (&o.ke, g.group.as_str())] {
+        let r = app
+            .call_as(token, "GET", &format!("/v1/screen-groups/{group}"), None)
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{group}");
+        assert_eq!(r.json()["reason"], "group_not_visible");
+    }
+    let r = app
+        .call_as(
+            &o.lo,
+            "GET",
+            &format!("/v1/screen-groups/{}", g.group),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(r["role"], "operator");
+    assert_eq!(r["can_manage"], false);
+    assert_eq!(r["automatic"], false);
+    assert_eq!(r["space_ids"], json!([o.lobby]));
+    assert_eq!(r["screen_ids"].as_array().unwrap().len(), 2);
+    // A member they can't see: id and name, and nothing else.
+    assert!(r["screens"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "id": g.back, "name": "Back" })));
+    assert_eq!(
+        app.call_as(&o.lo, "GET", &format!("/v1/screens/{}", g.back), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let screen = app
+        .call_as(&o.lo, "GET", &format!("/v1/screens/{}", g.front), None)
+        .await
+        .json();
+    let mut want = vec![g.group.clone(), space_group.clone()];
+    want.sort();
+    assert_eq!(screen["group_ids"], json!(want));
+
+    // Who makes groups: org admins, and space admins of every space of the group.
+    for token in [&o.le, &o.lo, &editor] {
+        let r = make_group(app, token, "No", &[&o.lobby], &[]).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let r = make_group(app, &la, "No", &[&o.lobby, &o.kitchen], &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = make_group(app, &la, "No", &[], &[]).await;
+    assert_eq!(
+        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "space_required"
+    );
+    // A space admin adds only screens of their own spaces.
+    let r = make_group(app, &la, "No", &[&o.lobby], &[&g.back]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let r = make_group(app, &la, "Mine", &[&o.lobby], &[&g.front]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["can_manage"], true);
+    let mine = format!("/v1/screen-groups/{}", id(&r));
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &mine,
+            Some(json!({ "screen_ids": [g.front, g.back] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let (shared, _) = pair_into(app, "Shared", json!([o.lobby, o.kitchen])).await;
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &mine,
+            Some(json!({ "screen_ids": [g.front, shared] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // Whoever manages a group may take any screen out of it, ones they couldn't add included.
+    let both = format!("/v1/screen-groups/{}", g.group);
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &both,
+            Some(json!({ "screen_ids": [g.front] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["screen_ids"], json!([g.front]));
+    for token in [&o.le, &o.lo] {
+        for body in [json!({ "name": "No" }), json!({ "screen_ids": [] })] {
+            let r = app.call_as(token, "PATCH", &both, Some(body)).await;
+            assert_eq!(r.json()["reason"], "group_manage_required", "{:?}", r.body);
+        }
+        let r = app.call_as(token, "DELETE", &both, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    // The automatic ones stay as they are.
+    for method in ["PATCH", "DELETE"] {
+        let r = app
+            .call(
+                method,
+                &format!("/v1/screen-groups/{space_group}"),
+                Some(json!({ "name": "No" })),
+            )
+            .await;
+        assert_eq!(
+            code(r, StatusCode::CONFLICT).await,
+            "automatic_group",
+            "{method}"
+        );
+    }
+    let r = app.call_as(&la, "DELETE", &mine, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let log = app
+        .call("GET", "/v1/audit-log?limit=100", None)
+        .await
+        .json()
+        .to_string();
+    for action in [
+        "screen_group.created",
+        "screen_group.updated",
+        "screen_group.deleted",
+    ] {
+        assert!(log.contains(action), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn group_content_reaches_members_only_while_something_brings_it() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let (playlist, sha) = one_image(app, &o.le, &o.lobby, "Poster").await;
+    let (start, end) = around_now();
+    // The back screen is not in Lobby: nothing of Lobby's is there.
+    assert_eq!(holds(app, &g.back_token).await, (vec![], None));
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Named by itself the playlist is refused there; through the group it plays.
+    let r = app
+        .call(
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[&g.back], &[], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.json()["reason"], "not_on_screen", "{:?}", r.body);
+    let r = app
+        .call_as(
+            &o.lo,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[], &[&g.group], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.json()["reason"], "group_editor_required", "{:?}", r.body);
+    let kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen").await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/schedule",
+            Some(daily(&kitchen, &[], &[&g.group], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.json()["reason"], "not_on_group", "{:?}", r.body);
+    // The group gives Lobby's editor control of the group, not of the screen in it.
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[&g.back], &[&g.group], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[], &[&g.group], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let entry = id(&r);
+    assert_eq!(r.json()["group_ids"], json!([g.group]));
+    assert_eq!(r.json()["skip_screen_ids"], json!([]));
+    assert_eq!(r.json()["access"], "edit");
+    for token in [&g.front_token, &g.back_token] {
+        assert_eq!(
+            holds(app, token).await.1.as_deref(),
+            Some(playlist.as_str())
+        );
+        assert_eq!(blob_status(app, token, &sha).await, StatusCode::FOUND);
+    }
+    // It is the screen's schedule too: Kitchen's people see it, and can't change it.
+    let seen = app.call_as(&o.ke, "GET", "/v1/schedule", None).await.json();
+    assert_eq!(seen["entries"][0]["id"], entry.as_str());
+    assert_eq!(seen["entries"][0]["access"], "view");
+    // The picker on the TV offers only the screen's own playlists.
+    let picker = app
+        .call_as(&g.back_token, "GET", "/v1/device/playlists", None)
+        .await
+        .json()
+        .to_string();
+    assert!(!picker.contains(&playlist), "{picker}");
+
+    // Leaving the group ends it, and rejoining brings it back.
+    let both = format!("/v1/screen-groups/{}", g.group);
+    app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
+        .await;
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!holds(app, &g.back_token).await.0.contains(&playlist));
+    app.call(
+        "PATCH",
+        &both,
+        Some(json!({ "screen_ids": [g.front, g.back] })),
+    )
+    .await;
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::FOUND
+    );
+    // So does switching the entry off, or deleting it.
+    app.call(
+        "PATCH",
+        &format!("/v1/schedule/{entry}"),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+    app.call("DELETE", &format!("/v1/schedule/{entry}"), None)
+        .await;
+    assert!(!holds(app, &g.back_token).await.0.contains(&playlist));
+    // A one-off that is over brings nothing.
+    let r = app
+        .call(
+            "POST",
+            "/v1/schedule",
+            Some(
+                json!({ "playlist_id": playlist, "group_ids": [g.group], "kind": "once",
+                "starts_at": at(-3, 10), "ends_at": at(-3, 11) }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A screen added later is covered by what is already there.
+    let (late, late_token) = pair_into(app, "Late", json!([o.kitchen])).await;
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(daily(&playlist, &[], &[&g.group], &start, &end)),
+    )
+    .await;
+    assert_eq!(
+        blob_status(app, &late_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+    let r = app
+        .call(
+            "PATCH",
+            &both,
+            Some(json!({ "screen_ids": [g.front, g.back, late] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        holds(app, &late_token).await.1.as_deref(),
+        Some(playlist.as_str())
+    );
+    assert_eq!(blob_status(app, &late_token, &sha).await, StatusCode::FOUND);
+    // Deleting the group takes the entries that had no other target.
+    app.call("DELETE", &both, None).await;
+    assert_eq!(
+        app.call("GET", "/v1/schedule", None).await.json()["entries"],
+        json!([])
+    );
+    assert_eq!(
+        blob_status(app, &late_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn automatic_groups_cover_screens_added_later() {
+    let o = org().await;
+    let app = &o.app;
+    let playlist = playlist_as(app, &o.le, &o.lobby, "Lobby wide").await;
+    let (start, end) = around_now();
+    let space = format!("space:{}", o.lobby);
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[], &[&space], &start, &end)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let (_, token) = pair_into(app, "New", json!([o.lobby])).await;
+    assert_eq!(
+        holds(app, &token).await.1.as_deref(),
+        Some(playlist.as_str())
+    );
+
+    // `all` is the org's: its editors schedule it, with any space's playlist.
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&playlist, &[], &["all"], "01:00", "02:00")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let (kitchen, sha) = one_image(app, &o.ke, &o.kitchen, "Everywhere").await;
+    let editor = o.idp.token("u-org-editor", &["editors"]);
+    let r = app
+        .call_as(
+            &editor,
+            "PATCH",
+            "/v1/screen-groups/all",
+            Some(json!({ "fallback_playlist_id": kitchen })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["fallback_playlist_id"], kitchen.as_str());
+    assert_eq!(blob_status(app, &token, &sha).await, StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn a_clash_is_refused_until_replaced_or_skipped() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let lobby = playlist_as(app, &o.le, &o.lobby, "Lobby loop").await;
+    let kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen loop").await;
+    let (other, _) = pair_into(app, "Other", json!([o.kitchen])).await;
+    // Kitchen's own schedule on its two screens.
+    let mut theirs = daily(&kitchen, &[&g.back, &other], &[], "09:00", "11:00");
+    theirs["title"] = json!("Breakfast");
+    let r = app
+        .call_as(&o.ke, "POST", "/v1/schedule", Some(theirs))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let theirs = id(&r);
+
+    // The group's save meets it on the back screen: refused, with what is in the way, and nothing changes.
+    let mine = daily(&lobby, &[], &[&g.group], "10:00", "12:00");
+    let preview = app
+        .call_as(&o.le, "POST", "/v1/schedule/preview", Some(mine.clone()))
+        .await
+        .json();
+    let previewed: Vec<&str> = preview["screens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["screen_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(previewed, [g.front.as_str()], "only screens they can see");
+    let r = app
+        .call_as(&o.le, "POST", "/v1/schedule", Some(mine.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    let e = r.json();
+    assert_eq!(e["code"], "schedule_conflict");
+    assert_eq!(preview["conflicts"], e["conflicts"]);
+    let c = &e["conflicts"][0];
+    assert_eq!(c["entry_id"], theirs.as_str());
+    assert_eq!(c["title"], "Breakfast");
+    assert_eq!(c["playlist_name"], "Kitchen loop");
+    assert_eq!(c["kind"], "weekly");
+    assert_eq!(c["screen_ids"], json!([g.back]));
+    assert!(c["starts_at"].is_string() && c["ends_at"].is_string());
+    let all = app.call("GET", "/v1/schedule", None).await.json();
+    assert_eq!(all["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        entry_of(app, &theirs).await.unwrap()["screen_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Skip: the new entry leaves that screen alone.
+    let mut skipping = mine.clone();
+    skipping["resolution"] = json!("skip");
+    let r = app
+        .call_as(&o.le, "POST", "/v1/schedule", Some(skipping))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["skip_screen_ids"], json!([g.back]));
+    assert_eq!(r.json()["needs_resolution"], false);
+    let skipped = id(&r);
+    app.call("DELETE", &format!("/v1/schedule/{skipped}"), None)
+        .await;
+
+    // Replace: only the conflicting screen leaves the older entry.
+    let mut replacing = mine.clone();
+    replacing["resolution"] = json!("replace");
+    let r = app
+        .call_as(&o.le, "POST", "/v1/schedule", Some(replacing))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["skip_screen_ids"], json!([]));
+    let ours = id(&r);
+    assert_eq!(
+        entry_of(app, &theirs).await.unwrap()["screen_ids"],
+        json!([other]),
+        "the screen outside the target keeps it"
+    );
+
+    // Taking the other screen too leaves the older entry with nothing, so it goes.
+    let r = app
+        .call_as(
+            &o.ke,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&kitchen, &[&other], &[], "10:00", "13:00")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    let mut last = daily(&kitchen, &[&other], &[], "09:00", "13:00");
+    last["resolution"] = json!("replace");
+    let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(last)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert!(entry_of(app, &theirs).await.is_none());
+
+    // A group entry replaced on one member keeps its group and skips the member.
+    let mut over = daily(&kitchen, &[&g.back], &[], "11:00", "11:30");
+    let r = app
+        .call_as(&o.ke, "POST", "/v1/schedule", Some(over.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    over["resolution"] = json!("replace");
+    let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(over)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let kept = entry_of(app, &ours).await.unwrap();
+    assert_eq!(kept["group_ids"], json!([g.group]));
+    assert_eq!(kept["skip_screen_ids"], json!([g.back]));
+
+    // Switching on, or moving, an entry into a taken slot is refused the same way.
+    let mut off = daily(&lobby, &[&g.front], &[], "10:00", "10:30");
+    off["enabled"] = json!(false);
+    let r = app.call_as(&o.le, "POST", "/v1/schedule", Some(off)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let off = format!("/v1/schedule/{}", id(&r));
+    let r = app
+        .call_as(&o.le, "PATCH", &off, Some(json!({ "enabled": true })))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.json()["conflicts"][0]["entry_id"], ours.as_str());
+    let r = app
+        .call_as(
+            &o.le,
+            "PUT",
+            &off,
+            Some(daily(&lobby, &[&g.front], &[], "10:15", "10:30")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &o.le,
+            "PATCH",
+            &off,
+            Some(json!({ "enabled": true, "resolution": "replace" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        entry_of(app, &ours).await.unwrap()["skip_screen_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // One-offs sit above weekly entries without clashing with them.
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(
+                json!({ "playlist_id": lobby, "screen_ids": [g.front], "kind": "once",
+                "starts_at": at(1, 10), "ends_at": at(1, 11) }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn backgrounds_are_the_screens_own_then_a_groups() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let own = playlist_as(app, &o.le, &o.lobby, "Own").await;
+    let (shared, sha) = one_image(app, &o.le, &o.lobby, "Group background").await;
+    let (newer, _) = one_image(app, &o.le, &o.lobby, "Second group").await;
+    let both = format!("/v1/screen-groups/{}", g.group);
+    let r = app
+        .call_as(
+            &o.lo,
+            "PATCH",
+            &both,
+            Some(json!({ "fallback_playlist_id": shared })),
+        )
+        .await;
+    assert_eq!(r.json()["reason"], "group_editor_required", "{:?}", r.body);
+    let r = app
+        .call_as(
+            &o.le,
+            "PATCH",
+            &both,
+            Some(json!({ "fallback_playlist_id": shared })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    for token in [&g.front_token, &g.back_token] {
+        assert_eq!(holds(app, token).await.1.as_deref(), Some(shared.as_str()));
+    }
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::FOUND
+    );
+    // The screen's own wins.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/screens/{}", g.front),
+            Some(json!({ "fallback_playlist_id": own })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        holds(app, &g.front_token).await.1.as_deref(),
+        Some(own.as_str())
+    );
+
+    // Another group's background meets it: refused as a whole until resolved.
+    let r = make_group(app, &app.token, "Back only", &[&o.lobby], &[&g.back]).await;
+    let second = format!("/v1/screen-groups/{}", id(&r));
+    let set = json!({ "name": "Renamed", "fallback_playlist_id": newer });
+    let r = app.call("PATCH", &second, Some(set.clone())).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    let c = r.json()["conflicts"][0].clone();
+    assert_eq!(
+        (c["kind"].as_str(), c["group_id"].as_str()),
+        (Some("background"), Some(g.group.as_str()))
+    );
+    assert_eq!(c["playlist_name"], "Group background");
+    assert_eq!(c["screen_ids"], json!([g.back]));
+    let now = app.call("GET", &second, None).await.json();
+    assert_eq!(now["name"], "Back only");
+    assert!(now.get("fallback_playlist_id").is_none());
+
+    let mut skip = set.clone();
+    skip["resolution"] = json!("skip");
+    let r = app.call("PATCH", &second, Some(skip)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["fallback_skip_screen_ids"], json!([g.back]));
+    assert_eq!(
+        holds(app, &g.back_token).await.1.as_deref(),
+        Some(shared.as_str())
+    );
+    let mut replace = set;
+    replace["resolution"] = json!("replace");
+    let r = app.call("PATCH", &second, Some(replace)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["fallback_skip_screen_ids"], json!([]));
+    assert_eq!(
+        holds(app, &g.back_token).await.1.as_deref(),
+        Some(newer.as_str())
+    );
+    let first = app.call("GET", &both, None).await.json();
+    assert_eq!(first["fallback_skip_screen_ids"], json!([g.back]));
+    assert_eq!(first["fallback_playlist_id"], shared.as_str());
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A screen joining a second group never fails; it is flagged, and the newest background plays.
+    app.call("PATCH", &second, Some(json!({ "screen_ids": [] })))
+        .await;
+    let (late, late_token) = pair_into(app, "Late", json!([o.kitchen])).await;
+    app.call(
+        "PATCH",
+        &both,
+        Some(json!({ "screen_ids": [g.front, late] })),
+    )
+    .await;
+    let r = app
+        .call("PATCH", &second, Some(json!({ "screen_ids": [late] })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        holds(app, &late_token).await.1.as_deref(),
+        Some(newer.as_str())
+    );
+    let flagged = |n: Value| {
+        n.as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["kind"] == "background_conflict")
+            .count()
+    };
+    assert_eq!(
+        flagged(app.call("GET", "/v1/notices", None).await.json()),
+        1
+    );
+    app.call(
+        "PATCH",
+        &second,
+        Some(json!({ "fallback_playlist_id": null })),
+    )
+    .await;
+    assert_eq!(
+        flagged(app.call("GET", "/v1/notices", None).await.json()),
+        0
+    );
+    assert_eq!(
+        holds(app, &late_token).await.1.as_deref(),
+        Some(shared.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_screen_joining_a_group_flags_clashes_and_the_screens_own_entry_wins() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let both = format!("/v1/screen-groups/{}", g.group);
+    app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
+        .await;
+    let lobby = playlist_as(app, &o.le, &o.lobby, "Group").await;
+    let kitchen = playlist_as(app, &o.ke, &o.kitchen, "Own").await;
+    let (start, end) = around_now();
+    let own = id(&app
+        .call_as(
+            &o.ke,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&kitchen, &[&g.back], &[], &start, &end)),
+        )
+        .await);
+    // The group's entry is newer, and does not clash while the screen is outside the group.
+    let group = id(&app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(daily(&lobby, &[], &[&g.group], &start, &end)),
+        )
+        .await);
+    let r = app
+        .call(
+            "PATCH",
+            &both,
+            Some(json!({ "screen_ids": [g.front, g.back] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "membership changes never fail");
+    for entry in [&own, &group] {
+        assert_eq!(
+            entry_of(app, entry).await.unwrap()["needs_resolution"],
+            true
+        );
+    }
+    assert!(app
+        .call_as(&o.ke, "GET", "/v1/notices", None)
+        .await
+        .json()
+        .to_string()
+        .contains("schedule_conflict"));
+    assert_eq!(
+        holds(app, &g.back_token).await.1.as_deref(),
+        Some(kitchen.as_str()),
+        "naming the screen beats naming a group"
+    );
+    app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
+        .await;
+    for entry in [&own, &group] {
+        assert_eq!(
+            entry_of(app, entry).await.unwrap()["needs_resolution"],
+            false
+        );
+    }
+}
+
+#[tokio::test]
+async fn operators_override_and_command_through_a_group() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let (playlist, sha) = one_image(app, &o.le, &o.lobby, "Urgent").await;
+    let body = json!({ "group_ids": [g.group], "playlist_id": playlist });
+    // The screen outside Lobby can't be named by a Lobby operator, only reached as part of the group.
+    let r = app
+        .call_as(
+            &o.lo,
+            "POST",
+            "/v1/screens/overrides",
+            Some(json!({ "screen_ids": [g.back], "playlist_id": playlist })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = app
+        .call_as(&o.ke, "POST", "/v1/screens/overrides", Some(body.clone()))
+        .await;
+    assert_eq!(r.json()["reason"], "group_not_visible", "{:?}", r.body);
+    let r = app
+        .call_as(&o.lo, "POST", "/v1/screens/overrides", Some(body))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["warnings"], json!([]));
+    assert_eq!(r.json()["screen_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ids(&r.json()["screens"]),
+        std::slice::from_ref(&g.front),
+        "only the screens they can see come back in full"
+    );
+    for token in [&g.front_token, &g.back_token] {
+        assert_eq!(
+            holds(app, token).await.1.as_deref(),
+            Some(playlist.as_str())
+        );
+    }
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::FOUND
+    );
+    let back = app
+        .call("GET", &format!("/v1/screens/{}", g.back), None)
+        .await
+        .json();
+    assert_eq!(back["override"]["group_id"], g.group.as_str());
+
+    // Commands go to the members too; the group doesn't make its screens the operator's.
+    let r = app
+        .call_as(
+            &o.lo,
+            "POST",
+            "/v1/screens/commands",
+            Some(json!({ "group_ids": [g.group], "command": { "name": "next" } })),
+        )
+        .await;
+    assert_eq!(
+        r.json()["offline"].as_array().unwrap().len(),
+        2,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(
+            &o.lo,
+            "POST",
+            &format!("/v1/screens/{}/command", g.back),
+            Some(json!({ "name": "next" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Leaving the group ends the override made through it.
+    let both = format!("/v1/screen-groups/{}", g.group);
+    app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
+        .await;
+    assert_eq!(
+        blob_status(app, &g.back_token, &sha).await,
+        StatusCode::NOT_FOUND
+    );
+    let back = app
+        .call("GET", &format!("/v1/screens/{}", g.back), None)
+        .await
+        .json();
+    assert!(back.get("override").is_none(), "{back}");
+    let r = app
+        .call_as(
+            &o.lo,
+            "POST",
+            "/v1/screens/overrides",
+            Some(json!({ "group_ids": [g.group], "clear": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(holds(app, &g.front_token).await.1.is_none());
+}
+
+#[tokio::test]
+async fn deleted_screens_and_spaces_leave_groups_tidy() {
+    let g = grouped().await;
+    let (o, app) = (&g.o, &g.o.app);
+    let playlist = playlist_as(app, &o.le, &o.lobby, "P").await;
+    let mut body = daily(&playlist, &[&g.front], &[&g.group], "09:00", "10:00");
+    body["skip_screen_ids"] = json!([g.back]);
+    let entry = id(&app.call("POST", "/v1/schedule", Some(body)).await);
+    app.call("DELETE", &format!("/v1/screens/{}", g.back), None)
+        .await;
+    assert_eq!(
+        entry_of(app, &entry).await.unwrap()["skip_screen_ids"],
+        json!([])
+    );
+    app.call("DELETE", &format!("/v1/screens/{}", g.front), None)
+        .await;
+    let left = entry_of(app, &entry).await.unwrap();
+    assert_eq!(left["screen_ids"], json!([]), "the group is still a target");
+
+    // A space going takes its own group and the groups that had no other space.
+    app.call("DELETE", &format!("/v1/playlists/{playlist}"), None)
+        .await;
+    let extra = app.new_space(json!({ "name": "Extra" })).await;
+    let group = id(&make_group(app, &app.token, "Only extra", &[&extra], &[]).await);
+    let r = app
+        .call("DELETE", &format!("/v1/spaces/{extra}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    for id in [group, format!("space:{extra}")] {
+        let r = app
+            .call("GET", &format!("/v1/screen-groups/{id}"), None)
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
 }

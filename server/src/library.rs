@@ -256,7 +256,8 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
 ///
 /// People and keys: the file or thumbnail of media in spaces they have a role in, any floor plan image, and the org
 /// picture. Devices: the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
-/// screen whose manifest they may read: their own, or one they hold a control or confidence job on.
+/// screen whose manifest they may read (their own, or one they hold a control or confidence job on), or one a
+/// group is bringing to such a screen (`schedule::group_playlists`).
 pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
     // Which media rows the caller may read; ?2 is the device's node id or the person's space ids.
     let (scope, who) = if p.is_device() {
@@ -281,13 +282,35 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
             serde_json::to_string(&spaces)?,
         )
     };
+    if let Some(key) = blob_in_scope(s, p, sha, scope, &who).await? {
+        return Ok(Some(key));
+    }
+    // What only a group brings is worked out when the quick answer is no.
+    if let Some(node) = p.node_id.as_deref().filter(|_| p.is_device()) {
+        let brought = crate::schedule::group_brought(s, node).await?;
+        if !brought.is_empty() {
+            let scope = "m.id IN (SELECT media_id FROM playlist_media WHERE playlist_id IN (SELECT value FROM json_each(?2)))";
+            return blob_in_scope(s, p, sha, scope, &serde_json::to_string(&brought)?).await;
+        }
+    }
+    Ok(None)
+}
+
+/// The key of `sha` among the media rows `scope` admits (`?2` is bound to `who`).
+async fn blob_in_scope(
+    s: &AppState,
+    p: &Principal,
+    sha: &str,
+    scope: &str,
+    who: &str,
+) -> ApiResult<Option<String>> {
     // The oldest readable row, so the answer is stable and never another space's upload claiming the same hash.
     let file: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
          ORDER BY m.created_at, m.rowid LIMIT 1"
     )))
     .bind(sha)
-    .bind(&who)
+    .bind(who)
     .fetch_optional(&s.db)
     .await?;
     if let Some((key,)) = file {
@@ -307,7 +330,7 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
         "SELECT {org_wide} OR EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = ?1 AND {scope})"
     )))
     .bind(sha)
-    .bind(&who)
+    .bind(who)
     .fetch_one(&s.db)
     .await?;
     Ok((found || p.is_org_admin()).then(|| bucket_blob_key(sha)))

@@ -327,6 +327,8 @@ pub async fn claim(
             )
             .await;
             notices::sync_spaceless(&s, &sid).await?;
+            // The new screen is a member of the automatic groups, and may meet their schedules.
+            crate::schedule::refresh_clashes(&s, Some(&p)).await?;
             let row = super::screens::fetch_row(&s, &sid).await?;
             serde_json::to_value(super::screens::to_screen(&s, Some(&p), row).await?)?
         }

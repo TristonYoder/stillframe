@@ -455,6 +455,8 @@ pub struct Screen {
     pub name: String,
     /// Every space the screen is in, Everyone spaces included.
     pub space_ids: Vec<String>,
+    /// Screen groups the caller can see that hold this screen.
+    pub group_ids: Vec<String>,
     /// The caller's role on this screen (absent for devices).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<SpaceRole>,
@@ -491,6 +493,7 @@ pub struct ScreenRow {
     pub override_set_by: Option<String>,
     pub override_set_by_name: Option<String>,
     pub override_space_id: Option<String>,
+    pub override_group_id: Option<String>,
     pub placement_plan_id: Option<String>,
     pub placement_x: Option<f64>,
     pub placement_y: Option<f64>,
@@ -505,7 +508,7 @@ pub struct ScreenPlacement {
 }
 
 pub const SCREEN_COLUMNS: &str = "id, name, fallback_playlist_id, timezone, last_seen_at, created_at, override_set, \
-     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_space_id, \
+     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_space_id, override_group_id, \
      placement_plan_id, placement_x, placement_y, node_id";
 
 #[derive(Serialize, Clone, Debug)]
@@ -520,6 +523,9 @@ pub struct ScreenOverride {
     pub set_by_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
+    /// The group it was set through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[derive(Deserialize)]

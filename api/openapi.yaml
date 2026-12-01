@@ -25,6 +25,14 @@ info:
       the screen's. See a screen: any role in one of its spaces; override and commands: operator there; schedule,
       background playlist, rename, placement, assignments: editor there. A screen's spaces are changed by org
       admins; a screen in no space plays nothing and only org admins see it.
+    - A **screen group** is a target like a screen. It belongs to one or more spaces, and a person's role on it is
+      their highest in those (Everyone rule included): editor to schedule it or set its background, operator to
+      override or command it. That gives no rights on its member screens one by one. A playlist is available on a
+      group when its space is one of the group's, and then plays on every member. `all` and `space:<spaceId>` are
+      automatic groups.
+    - What plays, strongest first: override, one-off, weekly, background (the screen's own, else a group's).
+      A physical screen holds one item per layer at a time: saving a second is `409 schedule_conflict` until the
+      request says `resolution`.
     - What you can't see is `404`; what you can see but not change is `403`. Responses carry the caller's `role` or
       `access` so apps can hide controls.
     - Nodes are hardware. A node is seen through the screens it plays, controls or watches, or the spaces it was
@@ -62,6 +70,7 @@ tags:
   - name: playlists
   - name: nodes
   - name: screens
+  - name: screen-groups
   - name: pairing
   - name: api-keys
   - name: device
@@ -300,7 +309,8 @@ paths:
       tags: [spaces]
       description: |
         Org admin. 409 `space_not_empty` while it has media or playlists; 409 `last_space` for the only one.
-        Empty folders, members, invites and unfinished uploads go with it.
+        Empty folders, members, invites and unfinished uploads go with it, as do its `space:<id>` group and groups
+        that had no other space.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1332,9 +1342,11 @@ paths:
       operationId: sendScreenCommands
       tags: [screens]
       description: |
-        One command to many screens: those in `screen_ids`, those in any of `space_ids`, and with `all: true` every
-        screen the caller operates. Every named screen must be one the caller operates (404 otherwise); screens matched
-        by space or `all` that the caller can't operate are left out. Offline screens are listed in `offline`.
+        One command to many screens: those in `screen_ids`, those in any of `space_ids`, the current members of
+        `group_ids`, and with `all: true` every screen the caller operates. Every named screen and group must be one the
+        caller operates (404 if unseen, 403 otherwise); screens matched by space or `all` that the caller can't operate are
+        left out. A group reaches its members even if the caller can't operate them one by one. Offline screens are listed
+        in `offline`.
       requestBody:
         required: true
         content:
@@ -1345,6 +1357,7 @@ paths:
               properties:
                 screen_ids: { type: array, items: { type: string, format: uuid } }
                 space_ids: { type: array, items: { type: string } }
+                group_ids: { type: array, items: { type: string } }
                 all: { type: boolean, default: false }
                 command: { $ref: '#/components/schemas/ScreenCommand' }
       responses:
@@ -1458,9 +1471,11 @@ paths:
       operationId: setScreenOverrides
       tags: [screens]
       description: |
-        Operator role. `screen_ids` (each must be operable, 404 otherwise) plus the screens of any of `space_ids` or
-        `all` that the caller operates. The playlist must be one the caller can see; screens it isn't available on are
-        skipped with an `override_unavailable` warning.
+        Operator role. `screen_ids` (each must be operable) plus the current members of `group_ids` (operator on the group)
+        and the screens of any of `space_ids` or `all` that the caller operates. The playlist must be one the caller can see;
+        screens it isn't available on, directly or through a named group, are skipped with an `override_unavailable`
+        warning. An override made through a group holds only while the screen is a member and the playlist is available on
+        the group. `clear` with `group_ids` clears every member's override.
       requestBody:
         required: true
         content:
@@ -1475,6 +1490,103 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/screen-groups:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listScreenGroups
+      tags: [screen-groups]
+      description: |
+        The groups the caller has a role on: `all` (org roles only), then space groups in space order, then the rest by
+        name. Users only.
+      responses:
+        '200':
+          description: Groups
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ScreenGroup' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createScreenGroup
+      tags: [screen-groups]
+      description: |
+        Org admins (any spaces and screens), or a space admin for a group whose spaces they all administer, holding
+        screens of spaces they administer (403 `screen_not_yours`, 404 if unseen). At least one space (422
+        `space_required`). Written to the activity log; user sockets get `screen_groups_changed`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScreenGroupInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/screen-groups/{screenGroupId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/ScreenGroupId' }
+    get:
+      operationId: getScreenGroup
+      tags: [screen-groups]
+      description: |
+        Any role on the group.
+      responses:
+        '200':
+          description: The group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateScreenGroup
+      tags: [screen-groups]
+      description: |
+        Name, spaces and members: whoever manages the group (403 `group_manage_required`); automatic groups refuse
+        with 409 `automatic_group`. Adding a space re-checks every member as if newly added. Membership changes never
+        fail on clashes; those are flagged in notices. `fallback_playlist_id` (null clears) needs editor on the group
+        and a playlist available on it (422 `playlist_unavailable`, `not_on_group`). If a member already gets a
+        background from another group: 409 `schedule_conflict` and nothing changes, unless `resolution` is `skip`
+        (this group leaves those screens alone) or `replace` (the other groups do). Setting a background resets this
+        group's skip list. A screen's own background still wins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScreenGroupPatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteScreenGroup
+      tags: [screen-groups]
+      description: |
+        Whoever manages the group. It is dropped from schedule entries (entries left with no target are deleted) and
+        overrides made through it end. Automatic groups: 409 `automatic_group`.
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/schedule:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1482,8 +1594,9 @@ paths:
       operationId: listSchedule
       tags: [schedule]
       description: |
-        Entries naming any screen the caller can see, plus the org timezone. `space_id` keeps entries naming a screen of
-        that space. Each entry carries the caller's `access` (`edit` needs editor on every named screen).
+        Entries naming any screen or group the caller can see (or a group holding such a screen), plus the org timezone.
+        `space_id` keeps entries naming a screen of that space or a group in it. Each entry carries the caller's `access`
+        (`edit` needs editor on every named screen and group).
       parameters:
         - name: space_id
           in: query
@@ -1501,12 +1614,14 @@ paths:
       operationId: createScheduleEntry
       tags: [schedule]
       description: |
-        Editor on every screen in `screen_ids`, which must name at least one (422 `invalid_schedule`, reason
-        `screens_required`). `playlist_id` must be one the caller can see, available on every named screen (422
-        `playlist_unavailable`). A one-off entry that would play at the same time as another enabled one-off on some
-        screen is refused with 409 `schedule_conflict`. Devices get `manifest_changed`; user sockets `schedule_changed`.
-        422 `quota_exceeded` when a space's or the server's entry cap is reached; org admins are subject only to the
-        server-wide cap.
+        Editor on every screen in `screen_ids` and every group in `group_ids`; at least one target (422 `invalid_schedule`,
+        reason `targets_required`). `playlist_id` must be one the caller can see, available on every named screen and group
+        (422 `playlist_unavailable`). If an enabled entry of the same kind plays at the same time on some screen: 409
+        `schedule_conflict` and nothing changes, unless `resolution` is given. `skip` lists those screens in the new entry's
+        `skip_screen_ids` (422 `nothing_left` if that leaves nothing). `replace` takes them from the older entries only
+        there, deleting an older entry only when it then applies nowhere. Weekly entries are compared exactly, however far
+        ahead they first meet. Devices get `manifest_changed`; user sockets `schedule_changed`. 422 `quota_exceeded` when a
+        space's or the server's entry cap is reached; org admins are subject only to the server-wide cap.
       requestBody:
         required: true
         content:
@@ -1529,7 +1644,9 @@ paths:
       operationId: previewScheduleEntry
       tags: [schedule]
       description: |
-        Same permissions and validation as `createScheduleEntry` (and, with `entry_id`, as editing that entry) without saving.
+        Same permissions and validation as `createScheduleEntry` (and, with `entry_id`, as editing that entry) without
+        saving. `conflicts` is what saving would be refused for without a `resolution`. Only screens the caller can see are
+        listed under `screens`.
       requestBody:
         required: true
         content:
@@ -1552,8 +1669,8 @@ paths:
       operationId: updateScheduleEntry
       tags: [schedule]
       description: |
-        Editor on every screen the entry names now and will name. Replaces the entry. Same rules and 409 as
-        `createScheduleEntry`; saving a flagged entry without a clash clears `needs_resolution`.
+        Editor on every screen and group the entry names now and will name. Replaces the entry. Same rules, 409 and
+        `resolution` as `createScheduleEntry`; saving a flagged entry without a clash clears `needs_resolution`.
       requestBody:
         required: true
         content:
@@ -1573,8 +1690,9 @@ paths:
       operationId: patchScheduleEntry
       tags: [schedule]
       description: |
-        Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates
-        of a weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Same 409 `schedule_conflict` as an update.
+        Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates of a
+        weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Enabling, or removing skip dates, checks for
+        clashes like an update (409 `schedule_conflict`, `resolution`).
       requestBody:
         required: true
         content:
@@ -1585,6 +1703,7 @@ paths:
                 enabled: { type: boolean }
                 skip_add: { type: array, items: { type: string, format: date } }
                 skip_remove: { type: array, items: { type: string, format: date } }
+                resolution: { $ref: '#/components/schemas/Resolution' }
       responses:
         '200':
           description: Updated
@@ -1610,9 +1729,10 @@ paths:
       operationId: getScheduleTimeline
       tags: [schedule]
       description: |
-        What each screen the caller can see (of `space_id`, when given) plays between `from` and `to` (at most 14
-        days): override > once > weekly > nothing-scheduled (the background playlist, else the home menu). Within a
-        layer the newest entry wins. Entries whose playlist isn't available on the screen are skipped there.
+        What each screen the caller can see (of `space_id`, when given) plays between `from` and `to` (at most 14 days):
+        override > once > weekly > nothing-scheduled (the screen's background, else a group's, else the home menu). Within a
+        layer an entry naming the screen beats one reaching it through a group, then the newest wins. Entries whose playlist
+        isn't available on the screen or the group that brings it are skipped there.
       parameters:
         - name: space_id
           in: query
@@ -2495,6 +2615,12 @@ components:
       required: false
       description: Which of the node's screens. Optional when the node has exactly one screen.
       schema: { type: string, format: uuid }
+    ScreenGroupId:
+      name: screenGroupId
+      in: path
+      required: true
+      description: A group id, `all`, or `space:<spaceId>`.
+      schema: { type: string }
     ScreenId:
       name: screenId
       in: path
@@ -2570,12 +2696,13 @@ components:
             Stable machine code. Clients word their own messages from `code`, `reason` and `params`;
             `message` is English for logs and API users. Codes and the reasons each can carry:
             - `audio_conflict`: `one_output`, `other_device`
+            - `automatic_group`: an automatic group can't be edited or deleted
             - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`
             - `blob_missing`: `file`, `image`, `thumbnail`
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503)
             - `control_needs_input`
             - `file_too_large`
-            - `forbidden`: `admin_required`, `folder_edit_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_operator_required`, `space_admin_required`, `space_editor_required`
+            - `forbidden`: `admin_required`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_yours`, `screen_operator_required`, `space_admin_required`, `space_editor_required`
             - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
@@ -2586,7 +2713,7 @@ components:
             - `invalid_outputs`: `output_empty`, `output_repeated`
             - `invalid_override`
             - `invalid_playlist`: `bed_end_unknown`, `bed_needs_track`, `bed_reversed`, `bed_start_unknown`, `bed_volume`, `beds_overlap`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `transition_too_long`
-            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `range_reversed`, `screens_required`, `skip_not_weekly`, `time_invalid`
+            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`
             - `invalid_space`: `space_unknown`
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
@@ -2597,14 +2724,14 @@ components:
             - `media_missing`
             - `name_taken`: `file`, `folder`
             - `no_screens`
-            - `not_found`: `folder_unknown`, `playlist_not_visible`, `space_not_visible`
+            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `space_not_visible`
             - `not_supported`: `single_organization`
             - `organization_not_found`
             - `output_has_screen`
             - `pairing_not_found`
             - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per space (org admins are exempt), or per person (media files and pairing claims)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
-            - `playlist_unavailable`: `not_on_screen`, `playlist_unknown`
+            - `playlist_unavailable`: `not_on_group`, `not_on_screen`, `playlist_unknown`
             - `schedule_conflict`
             - `screen_id_required`
             - `screen_must_be_local`
@@ -2635,7 +2762,7 @@ components:
           description: |
             Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
             `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `screen`,
-            `screen_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
+            `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
             `claim_value`, `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
             on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
@@ -2649,8 +2776,8 @@ components:
             - { $ref: '#/components/schemas/Assignments' }
         conflicts:
           type: array
-          description: Present on `schedule_conflict`. The one-off entries the saved entry would clash with.
-          items: { $ref: '#/components/schemas/ScheduleClash' }
+          description: Present on `schedule_conflict`. What already has some of the screens then.
+          items: { $ref: '#/components/schemas/ScheduleConflict' }
 
     ServerInfo:
       type: object
@@ -2885,7 +3012,7 @@ components:
 
     ScheduleClash:
       type: object
-      description: Two one-off entries that would both play on a screen over the same time.
+      description: Two entries of the same kind that would both play on a screen over the same time.
       required: [entry_ids, screen_id, starts_at, ends_at]
       properties:
         entry_ids:
@@ -2897,6 +3024,72 @@ components:
         screen_id: { type: string, format: uuid }
         starts_at: { type: string, format: date-time }
         ends_at: { type: string, format: date-time }
+
+    Resolution:
+      type: string
+      enum: [replace, skip]
+      description: 'What to do about a `schedule_conflict`: take the screens from the older item, or leave them out of the new one'
+
+    ScheduleConflict:
+      type: object
+      required: [kind, screen_ids]
+      properties:
+        entry_id: { type: string, format: uuid, description: The older entry (once and weekly) }
+        group_id: { type: string, description: The other group (background) }
+        title: { type: string, description: 'The entry''s title; for a background, the group''s name' }
+        playlist_name: { type: string }
+        kind: { type: string, enum: [once, weekly, background] }
+        screen_ids:
+          type: array
+          description: The screens both want
+          items: { type: string, format: uuid }
+        starts_at: { type: string, format: date-time, description: The first time they meet; absent for a background }
+        ends_at: { type: string, format: date-time }
+
+    ScreenGroup:
+      type: object
+      required: [id, name, space_ids, screen_ids, screens, automatic, can_manage, fallback_skip_screen_ids]
+      properties:
+        id: { type: string, description: 'A UUID, `all`, or `space:<spaceId>`' }
+        name: { type: string }
+        space_ids: { type: array, items: { type: string } }
+        screen_ids: { type: array, items: { type: string, format: uuid } }
+        screens:
+          type: array
+          description: Id and name of each member, including ones the caller can't otherwise see
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+        automatic: { type: boolean }
+        role:
+          $ref: '#/components/schemas/SpaceRole'
+          description: The caller's role on the group
+        can_manage: { type: boolean, description: May rename, change members and delete }
+        fallback_playlist_id: { type: string, format: uuid, description: The group's background }
+        fallback_skip_screen_ids:
+          type: array
+          description: Members the group's background leaves alone
+          items: { type: string, format: uuid }
+
+    ScreenGroupInput:
+      type: object
+      required: [name, space_ids]
+      properties:
+        name: { type: string }
+        space_ids: { type: array, minItems: 1, items: { type: string } }
+        screen_ids: { type: array, items: { type: string, format: uuid } }
+
+    ScreenGroupPatch:
+      type: object
+      properties:
+        name: { type: string }
+        space_ids: { type: array, minItems: 1, items: { type: string } }
+        screen_ids: { type: array, description: The whole membership, items: { type: string, format: uuid } }
+        fallback_playlist_id: { type: [string, 'null'], format: uuid }
+        resolution: { $ref: '#/components/schemas/Resolution' }
 
     ChangeWarningCode:
       type: string
@@ -3399,10 +3592,14 @@ components:
           type: array
           description: Every space the screen is in, Everyone spaces included. Empty = plays nothing, flagged in notices.
           items: { type: string }
+        group_ids:
+          type: array
+          description: The groups the screen is in that the caller has a role on, automatic ones included
+          items: { type: string }
         role:
           $ref: '#/components/schemas/SpaceRole'
           description: The caller's role on this screen (the highest of its spaces); absent in device responses
-        fallback_playlist_id: { type: string, format: uuid, description: 'Plays when nothing is scheduled; absent = the home menu' }
+        fallback_playlist_id: { type: string, format: uuid, description: 'The screen''s own background, which beats any group''s; absent = a group''s, else the home menu' }
         timezone: { type: string, description: 'IANA zone for this screen''s schedule; absent = the org zone' }
         override: { $ref: '#/components/schemas/ScreenOverride' }
         placement: { $ref: '#/components/schemas/ScreenPlacement' }
@@ -3471,6 +3668,9 @@ components:
         space_ids:
           type: array
           items: { type: string }
+        group_ids:
+          type: array
+          items: { type: string }
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
         until: { type: [string, 'null'], format: date-time }
         until_next_change: { type: boolean, default: false, description: Each screen's override ends at its own next schedule change (ignored when `until` is set) }
@@ -3479,11 +3679,16 @@ components:
 
     BulkOverrideResult:
       type: object
-      required: [screens, warnings]
+      required: [screens, screen_ids, warnings]
       properties:
         screens:
           type: array
+          description: The changed screens the caller can see
           items: { $ref: '#/components/schemas/Screen' }
+        screen_ids:
+          type: array
+          description: Every screen changed, group members the caller can't see included
+          items: { type: string, format: uuid }
         warnings:
           type: array
           items: { $ref: '#/components/schemas/ChangeWarning' }
@@ -3729,6 +3934,7 @@ components:
         set_by: { type: string, description: 'Subject of whoever set it (a node id when set on the device)' }
         set_by_name: { type: string }
         space_id: { type: string, description: 'The playlist''s space, or the one the person acted through' }
+        group_id: { type: string, description: The group the override was made through }
 
     ScreenOverrideInput:
       type: object
@@ -3746,21 +3952,32 @@ components:
 
     ScheduleEntryInput:
       type: object
-      required: [screen_ids, playlist_id, kind]
+      required: [playlist_id, kind]
       description: |
+        At least one of `screen_ids` and `group_ids`.
         `weekly`: `days` + `start_time`/`end_time`; an end at or before the start runs past midnight
         (equal = 24 h). Optional `starts_on`/`ends_on` (inclusive) bound the recurrence, and
         `skip_dates` lists occurrence start dates that don't run (one-off edits pair a skip with a `once` entry).
         `once`: `starts_at`/`ends_at`, end after start. Times are wall clock in each screen's zone.
-        Precedence: override > once > weekly > nothing-scheduled. Within a layer the newest entry wins. An entry
-        is skipped on a screen its playlist isn't available on. A null playlist plays black (`display: blank`).
+        Precedence: override > once > weekly > nothing-scheduled. Within a layer an entry naming the screen beats one
+        through a group, then the newest wins. An entry is skipped on a screen its playlist isn't available on, by
+        itself or through a named group. A null playlist plays black (`display: blank`).
       properties:
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
         title: { type: string }
         screen_ids:
           type: array
-          minItems: 1
           items: { type: string, format: uuid }
+        group_ids:
+          type: array
+          items: { type: string }
+        skip_screen_ids:
+          type: array
+          description: Screens named through a target that the entry leaves alone
+          items: { type: string, format: uuid }
+        resolution:
+          $ref: '#/components/schemas/Resolution'
+          description: Requests only; never returned
         kind: { $ref: '#/components/schemas/ScheduleEntryKind' }
         enabled: { type: boolean, default: true }
         days:
@@ -3782,11 +3999,11 @@ components:
       allOf:
         - $ref: '#/components/schemas/ScheduleEntryInput'
         - type: object
-          required: [id, screen_ids, enabled, needs_resolution, created_at, updated_at]
+          required: [id, screen_ids, group_ids, skip_screen_ids, enabled, needs_resolution, created_at, updated_at]
           properties:
             id: { type: string, format: uuid }
             created_by: { type: string, description: Subject of the creator }
-            needs_resolution: { type: boolean, description: 'A one-off that clashes with another after screens changed spaces; the newer one plays' }
+            needs_resolution: { type: boolean, description: 'Clashes with another entry of its kind after screens changed spaces or groups; a direct one beats a group one, then the newer plays' }
             access: { $ref: '#/components/schemas/FolderAccess' }
             playlist_name: { type: string, description: 'Given even when the caller cannot see the playlist''s space' }
             created_at: { type: string, format: date-time }
@@ -3804,7 +4021,7 @@ components:
     SegmentSource:
       type: string
       enum: [override, once, weekly, default]
-      description: '`default` = nothing scheduled (the fallback playlist, or the home menu)'
+      description: '`default` = nothing scheduled (the screen''s or a group''s background, or the home menu)'
 
     SegmentDisplay:
       type: string
@@ -3849,8 +4066,11 @@ components:
 
     SchedulePreview:
       type: object
-      required: [screens]
+      required: [screens, conflicts]
       properties:
+        conflicts:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleConflict' }
         screens:
           type: array
           items:
@@ -3872,7 +4092,7 @@ components:
                 items: { $ref: '#/components/schemas/EntryRanges' }
               clashes:
                 type: array
-                description: Blocking one-off clashes (saving would be 409)
+                description: Blocking clashes with entries of the same kind (saving would be 409)
                 items: { $ref: '#/components/schemas/ScheduleClash' }
 
     ScreenTimeline:
@@ -4059,7 +4279,7 @@ components:
 
     WsServerMessageType:
       type: string
-      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, media_changed, notice, assignments_changed, unpaired]
+      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, unpaired]
 
     WsServerMessage:
       type: object
@@ -4085,13 +4305,15 @@ components:
 
     NoticeKind:
       type: string
-      enum: [schedule_conflict, spaceless_screen, media_missing]
+      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing]
 
     Notice:
       type: object
       required: [id, kind, created_at]
       description: |
-        `schedule_conflict`: `entry_id` needs resolution (it clashes with another one-off; `detail.clashes`).
+        `schedule_conflict`: `entry_id` needs resolution (it clashes with another entry of its kind; `detail.clashes`).
+        `background_conflict`: `screen_id` is in two groups that both give it a background; the newest plays
+        (addressed to org admins).
         `spaceless_screen`: `screen_id` is in no space and plays nothing (addressed to org admins).
         `media_missing`: a file a playlist uses was deleted (`detail.media_id`, `detail.name`,
         `detail.path`, `detail.playlist_ids`); addressed to each playlist's last editor. It resolves when

@@ -13,7 +13,7 @@ use crate::{
     auth::Principal,
     error::{ApiError, ApiResult},
     models::{ScreenRow, SCREEN_COLUMNS},
-    reach::World,
+    reach::{Reach, World},
     state::AppState,
 };
 
@@ -25,7 +25,7 @@ pub const LOCAL_FORMAT_SECONDS: &str = "%Y-%m-%dT%H:%M:%S";
 pub const DEVICE_HORIZON: Duration = Duration::hours(48);
 pub const MAX_RANGE: Duration = Duration::days(14);
 pub const CLEAR_OVERRIDE: &str = "override_set = 0, override_playlist_id = NULL, override_until = NULL, override_set_at = NULL, \
-     override_set_by = NULL, override_set_by_name = NULL, override_space_id = NULL";
+     override_set_by = NULL, override_set_by_name = NULL, override_space_id = NULL, override_group_id = NULL";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +33,9 @@ pub enum EntryKind {
     Weekly,
     Once,
 }
+
+/// A stretch of time two items share.
+type Span = (DateTime<Utc>, DateTime<Utc>);
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Entry {
@@ -44,6 +47,9 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub screen_ids: Vec<String>,
+    pub group_ids: Vec<String>,
+    /// Screens the entry names (itself or through a group) but leaves alone.
+    pub skip_screen_ids: Vec<String>,
     pub kind: EntryKind,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -78,6 +84,8 @@ pub struct EntryRow {
     playlist_id: Option<String>,
     title: Option<String>,
     screen_ids: String,
+    group_ids: String,
+    skip_screen_ids: String,
     kind: String,
     enabled: bool,
     days: String,
@@ -94,7 +102,7 @@ pub struct EntryRow {
     updated_at: String,
 }
 
-pub const ENTRY_COLUMNS: &str = "id, playlist_id, title, screen_ids, kind, enabled, days, start_time, end_time, \
+pub const ENTRY_COLUMNS: &str = "id, playlist_id, title, screen_ids, group_ids, skip_screen_ids, kind, enabled, days, start_time, end_time, \
      starts_on, ends_on, skip_dates, starts_at, ends_at, created_by, needs_resolution, created_at, updated_at";
 
 impl EntryRow {
@@ -105,6 +113,8 @@ impl EntryRow {
             playlist_name: None,
             title: self.title,
             screen_ids: serde_json::from_str(&self.screen_ids).unwrap_or_default(),
+            group_ids: serde_json::from_str(&self.group_ids).unwrap_or_default(),
+            skip_screen_ids: serde_json::from_str(&self.skip_screen_ids).unwrap_or_default(),
             kind: if self.kind == "once" {
                 EntryKind::Once
             } else {
@@ -168,6 +178,7 @@ pub struct Override {
     pub playlist_id: Option<String>,
     pub until: Option<DateTime<Utc>>,
     pub space_id: Option<String>,
+    pub group_id: Option<String>,
 }
 
 pub fn parse_time(s: &str) -> Option<NaiveTime> {
@@ -283,17 +294,17 @@ pub fn occurrences(
 struct Candidate<'a> {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    /// Layer, then newest.
-    rank: (Source, &'a str),
+    /// Layer, then screen over group, then newest.
+    rank: (Source, Reach, &'a str),
     playlist_id: Option<String>,
     entry_id: Option<String>,
     space_id: Option<String>,
 }
 
-/// Contiguous segments covering `[from, to)` for one screen. `entries` must already apply to the screen; within a
-/// layer the newest wins. `fallback` plays when nothing is scheduled; without one the home menu shows.
+/// Contiguous segments covering `[from, to)` for one screen. `entries` must already apply to the screen, each with
+/// how it gets there; within a layer an entry naming the screen beats one naming a group, then the newest wins. `fallback` plays when nothing is scheduled; without one the home menu shows.
 pub fn resolve(
-    entries: &[&Entry],
+    entries: &[(&Entry, Reach)],
     fallback: Option<&str>,
     ovr: Option<&Override>,
     tz: &Tz,
@@ -304,7 +315,7 @@ pub fn resolve(
         return vec![];
     }
     let mut cands: Vec<Candidate> = vec![];
-    for e in entries {
+    for (e, reach) in entries {
         let tier = match e.kind {
             EntryKind::Once => Source::Once,
             EntryKind::Weekly => Source::Weekly,
@@ -313,7 +324,7 @@ pub fn resolve(
             cands.push(Candidate {
                 start: s.max(from),
                 end: t.min(to),
-                rank: (tier, &e.created_at),
+                rank: (tier, *reach, &e.created_at),
                 playlist_id: e.playlist_id.clone(),
                 entry_id: Some(e.id.clone()),
                 space_id: None,
@@ -326,7 +337,7 @@ pub fn resolve(
             cands.push(Candidate {
                 start: from,
                 end,
-                rank: (Source::Override, ""),
+                rank: (Source::Override, Reach::Screen, ""),
                 playlist_id: o.playlist_id.clone(),
                 entry_id: None,
                 space_id: o.space_id.clone(),
@@ -432,6 +443,7 @@ pub fn screen_override(row: &ScreenRow) -> Option<Override> {
             .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
             .map(|d| d.to_utc()),
         space_id: row.override_space_id.clone(),
+        group_id: row.override_group_id.clone(),
     })
 }
 
@@ -439,8 +451,8 @@ pub fn screen_tz(row: &ScreenRow, org: &Tz) -> Tz {
     row.timezone.as_deref().and_then(parse_tz).unwrap_or(*org)
 }
 
-/// What applies to one screen: entries naming it whose playlist is available there, the
-/// fallback if available, and the override unless its playlist became unavailable.
+/// What applies to one screen: entries that reach it, its background (own, else a group's), and its override while
+/// that holds.
 pub fn screen_segments(
     w: &World,
     row: &ScreenRow,
@@ -450,24 +462,20 @@ pub fn screen_segments(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Vec<Segment> {
-    let applying: Vec<&Entry> = entries.iter().filter(|e| w.applies(e, &row.id)).collect();
-    let fallback = row
-        .fallback_playlist_id
-        .as_deref()
-        .filter(|p| crate::access::playlist_available(w, p, &row.id));
+    let applying: Vec<(&Entry, Reach)> = entries
+        .iter()
+        .filter_map(|e| w.applies(e, &row.id).map(|r| (e, r)))
+        .collect();
+    let fallback = w.background(&row.id, row.fallback_playlist_id.as_deref());
     let ovr = if with_override {
         screen_override(row)
     } else {
         None
     }
-    .filter(|o| {
-        o.playlist_id
-            .as_deref()
-            .is_none_or(|p| crate::access::playlist_available(w, p, &row.id))
-    });
+    .filter(|o| w.override_holds(&row.id, o.playlist_id.as_deref(), o.group_id.as_deref()));
     let mut segments = resolve(
         &applying,
-        fallback,
+        fallback.as_deref(),
         ovr.as_ref(),
         &screen_tz(row, org),
         from,
@@ -483,6 +491,112 @@ pub fn screen_segments(
         }
     }
     segments
+}
+
+/// Whether an entry still has an occurrence to come.
+fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
+    if !e.enabled {
+        return false;
+    }
+    match e.kind {
+        EntryKind::Once => once_span(e, tz).is_some_and(|(_, end)| end > now),
+        EntryKind::Weekly => {
+            let Some(ends_on) = e.ends_on.as_deref().and_then(parse_date) else {
+                return true;
+            };
+            let today = now.with_timezone(tz).date_naive();
+            // Far enough off that skipped dates can't cover every week left.
+            let spare = 7 * (e.skip_dates.len() as i64 + 2);
+            if (ends_on - today).num_days() > spare {
+                return true;
+            }
+            let last = local_to_utc(tz, ends_on.and_time(NaiveTime::MIN)) + Duration::days(3);
+            occurrences(e, tz, now, last.max(now))
+                .iter()
+                .any(|(_, end)| *end > now)
+        }
+    }
+}
+
+/// The playlists a screen gets only through groups: group entries still to come, the group background it would play,
+/// and an override made through a group while it holds. Never wider than what brings them.
+pub fn group_playlists(
+    w: &World,
+    row: &ScreenRow,
+    entries: &[Entry],
+    org: &Tz,
+    now: DateTime<Utc>,
+) -> HashSet<String> {
+    let tz = screen_tz(row, org);
+    let mut out: HashSet<String> = entries
+        .iter()
+        .filter(|e| w.applies(e, &row.id) == Some(Reach::Group) && has_future(e, &tz, now))
+        .filter_map(|e| e.playlist_id.clone())
+        .collect();
+    if let Some(playlist) = w.background(&row.id, row.fallback_playlist_id.as_deref()) {
+        out.insert(playlist);
+    }
+    if let Some(o) = screen_override(row) {
+        if o.until.is_none_or(|u| u > now)
+            && w.override_holds(&row.id, o.playlist_id.as_deref(), o.group_id.as_deref())
+        {
+            out.extend(o.playlist_id);
+        }
+    }
+    out.retain(|p| !crate::access::playlist_available(w, p, &row.id));
+    out
+}
+
+/// Every playlist a screen is to hold: those of its spaces, and those groups bring.
+pub fn playable(
+    w: &World,
+    row: &ScreenRow,
+    entries: &[Entry],
+    org: &Tz,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut ids = w.available_on(&row.id);
+    ids.extend(group_playlists(w, row, entries, org, now));
+    ids.sort();
+    ids
+}
+
+/// The playlists groups are bringing to the screens a node may read: those it plays, controls or watches.
+pub async fn group_brought(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
+    let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?1 OR id IN
+            (SELECT screen_id FROM assignments WHERE node_id = ?1 AND job IN ('control', 'confidence'))"
+    )))
+    .bind(node_id)
+    .fetch_all(&s.db)
+    .await?;
+    let w = World::load(s).await?;
+    let entries = all_entries(s).await?;
+    let (org, now) = (s.org_tz(), Utc::now());
+    let found: HashSet<String> = rows
+        .iter()
+        .flat_map(|row| group_playlists(&w, row, &entries, &org, now))
+        .collect();
+    Ok(found.into_iter().collect())
+}
+
+/// The screens (with their nodes) that hold a playlist.
+pub async fn screens_playing(
+    s: &AppState,
+    playlist: &str,
+) -> ApiResult<Vec<(String, Option<String>)>> {
+    let w = World::load(s).await?;
+    let entries = all_entries(s).await?;
+    let (org, now) = (s.org_tz(), Utc::now());
+    Ok(all_screens(s)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            crate::access::playlist_available(&w, playlist, &row.id)
+                || group_playlists(&w, row, &entries, &org, now).contains(playlist)
+        })
+        .map(|row| (row.id, row.node_id))
+        .collect())
 }
 
 pub async fn screen_timeline(
@@ -566,7 +680,69 @@ fn once_span(e: &Entry, tz: &Tz) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     Some((local_to_utc(tz, a), local_to_utc(tz, b)))
 }
 
-/// One-off entries that play on the same screen at the same time and haven't ended. With `only`, just
+/// The first time two entries of one layer would both want a screen in `tz`, from `now` on. Weekly entries are
+/// compared however far ahead they first meet: after their last skipped date the weeks repeat.
+pub fn overlap(
+    a: &Entry,
+    b: &Entry,
+    tz: &Tz,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    if !a.enabled || !b.enabled || a.kind != b.kind {
+        return None;
+    }
+    let meet = |x: &[(DateTime<Utc>, DateTime<Utc>)], y: &[(DateTime<Utc>, DateTime<Utc>)]| {
+        x.iter()
+            .flat_map(|a| y.iter().map(move |b| (a.0.max(b.0), a.1.min(b.1))))
+            .filter(|(start, end)| start < end && *end > now)
+            .min()
+    };
+    if a.kind == EntryKind::Once {
+        let x = once_span(a, tz)?;
+        let y = once_span(b, tz)?;
+        return meet(&[x], &[y]);
+    }
+    // Only the same weekday or a neighbouring one (past midnight) can meet.
+    let near = |d: &u8| {
+        b.days
+            .iter()
+            .any(|e| e == d || *e == d % 7 + 1 || *d == e % 7 + 1)
+    };
+    if !a.days.iter().any(near) {
+        return None;
+    }
+    let date = |d: &Option<String>| d.as_deref().and_then(parse_date);
+    let first = [date(&a.starts_on), date(&b.starts_on)]
+        .into_iter()
+        .flatten()
+        .fold(now.with_timezone(tz).date_naive(), NaiveDate::max);
+    let mut anchors: Vec<NaiveDate> = a
+        .skip_dates
+        .iter()
+        .chain(&b.skip_dates)
+        .filter_map(|d| parse_date(d))
+        .filter(|d| *d >= first)
+        .collect();
+    anchors.push(first);
+    anchors.sort();
+    anchors.dedup();
+    // Windows run from two days before each anchor (an occurrence may spill past midnight) to ten after.
+    let mut done: Option<NaiveDate> = None;
+    for anchor in anchors {
+        if done.is_some_and(|d| anchor + Duration::days(8) <= d) {
+            continue;
+        }
+        let from = local_to_utc(tz, (anchor - Duration::days(2)).and_time(NaiveTime::MIN));
+        let to = local_to_utc(tz, (anchor + Duration::days(10)).and_time(NaiveTime::MIN));
+        if let Some(found) = meet(&occurrences(a, tz, from, to), &occurrences(b, tz, from, to)) {
+            return Some(found);
+        }
+        done = Some(anchor + Duration::days(9));
+    }
+    None
+}
+
+/// Entries of one layer that play on the same screen at the same time and haven't ended. With `only`, just
 /// the clashes involving that entry.
 pub fn find_clashes(
     w: &World,
@@ -576,33 +752,30 @@ pub fn find_clashes(
     now: DateTime<Utc>,
     only: Option<&str>,
 ) -> Vec<Clash> {
+    let mut sorted: Vec<&Entry> = entries.iter().filter(|e| e.enabled).collect();
+    sorted.sort_by(|x, y| x.created_at.cmp(&y.created_at).then(x.id.cmp(&y.id)));
+    let mut known: HashMap<(usize, usize, Tz), Option<Span>> = HashMap::new();
     let mut out = vec![];
     for row in screens {
         let tz = screen_tz(row, org);
-        let mut spans: Vec<(&Entry, DateTime<Utc>, DateTime<Utc>)> = entries
-            .iter()
-            .filter(|e| e.enabled && e.kind == EntryKind::Once && w.applies(e, &row.id))
-            .filter_map(|e| once_span(e, &tz).map(|(a, b)| (e, a, b)))
-            .filter(|(_, _, b)| *b > now)
+        let here: Vec<usize> = (0..sorted.len())
+            .filter(|i| w.applies(sorted[*i], &row.id).is_some())
             .collect();
-        spans.sort_by(|x, y| {
-            x.0.created_at
-                .cmp(&y.0.created_at)
-                .then(x.0.id.cmp(&y.0.id))
-        });
-        for i in 0..spans.len() {
-            for j in i + 1..spans.len() {
-                let (a, b) = (&spans[i], &spans[j]);
-                if only.is_some_and(|id| a.0.id != id && b.0.id != id) {
+        for (n, &i) in here.iter().enumerate() {
+            for &j in &here[n + 1..] {
+                let (a, b) = (sorted[i], sorted[j]);
+                if only.is_some_and(|id| a.id != id && b.id != id) {
                     continue;
                 }
-                let (start, end) = (a.1.max(b.1), a.2.min(b.2));
-                if start < end {
+                let found = *known
+                    .entry((i, j, tz))
+                    .or_insert_with(|| overlap(a, b, &tz, now));
+                if let Some((starts_at, ends_at)) = found {
                     out.push(Clash {
-                        entry_ids: [a.0.id.clone(), b.0.id.clone()],
+                        entry_ids: [a.id.clone(), b.id.clone()],
                         screen_id: row.id.clone(),
-                        starts_at: start,
-                        ends_at: end,
+                        starts_at,
+                        ends_at,
                     });
                 }
             }
@@ -611,13 +784,188 @@ pub fn find_clashes(
     out
 }
 
-/// Re-flags one-off entries that clash (after screens change spaces or the schedule changes). Newly
+/// Something in the way of a save: an older entry, or another group's background.
+#[derive(Serialize, Clone, Debug)]
+pub struct Conflict {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_name: Option<String>,
+    /// `once`, `weekly` or `background`.
+    pub kind: &'static str,
+    /// The screens both want.
+    pub screen_ids: Vec<String>,
+    /// The first time they meet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+/// What `cand` would meet on the screens it plays on, one item per older entry.
+pub fn entry_conflicts(
+    w: &World,
+    screens: &[ScreenRow],
+    entries: &[Entry],
+    cand: &Entry,
+    names: &HashMap<String, String>,
+    org: &Tz,
+    now: DateTime<Utc>,
+) -> Vec<Conflict> {
+    if !cand.enabled {
+        return vec![];
+    }
+    let mine: Vec<&ScreenRow> = screens
+        .iter()
+        .filter(|row| w.applies(cand, &row.id).is_some())
+        .collect();
+    let mut out = vec![];
+    for other in entries
+        .iter()
+        .filter(|e| e.id != cand.id && e.enabled && e.kind == cand.kind)
+    {
+        let mut known: HashMap<Tz, Option<Span>> = HashMap::new();
+        let mut met = vec![];
+        let mut first: Option<Span> = None;
+        for row in mine.iter().filter(|r| w.applies(other, &r.id).is_some()) {
+            let tz = screen_tz(row, org);
+            if let Some(at) = *known
+                .entry(tz)
+                .or_insert_with(|| overlap(cand, other, &tz, now))
+            {
+                met.push(row.id.clone());
+                first = Some(first.map_or(at, |f| f.min(at)));
+            }
+        }
+        if let Some((starts_at, ends_at)) = first {
+            met.sort();
+            out.push(Conflict {
+                entry_id: Some(other.id.clone()),
+                group_id: None,
+                title: other.title.clone(),
+                playlist_name: other
+                    .playlist_id
+                    .as_ref()
+                    .and_then(|p| names.get(p).cloned()),
+                kind: match other.kind {
+                    EntryKind::Once => "once",
+                    EntryKind::Weekly => "weekly",
+                },
+                screen_ids: met,
+                starts_at: Some(starts_at),
+                ends_at: Some(ends_at),
+            });
+        }
+    }
+    out
+}
+
+/// Other groups' backgrounds on the members `group` would give its background to.
+pub fn background_conflicts(
+    w: &World,
+    group: &str,
+    names: &HashMap<String, String>,
+) -> Vec<Conflict> {
+    let mut others: Vec<&String> = w.groups.keys().filter(|g| *g != group).collect();
+    others.sort();
+    others
+        .into_iter()
+        .filter_map(|other| {
+            let g = &w.groups[other];
+            let mut screens: Vec<String> = g
+                .screens
+                .iter()
+                .filter(|s| w.background_applies(group, s) && w.background_applies(other, s))
+                .cloned()
+                .collect();
+            screens.sort();
+            (!screens.is_empty()).then(|| Conflict {
+                entry_id: None,
+                group_id: Some(other.clone()),
+                title: Some(g.name.clone()),
+                playlist_name: g.fallback.as_ref().and_then(|p| names.get(p).cloned()),
+                kind: "background",
+                screen_ids: screens,
+                starts_at: None,
+                ends_at: None,
+            })
+        })
+        .collect()
+}
+
+/// How a save deals with what is in the way.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    /// Take those screens away from the older item.
+    Replace,
+    /// Leave those screens out of this one.
+    Skip,
+}
+
+pub async fn playlist_names(s: &AppState) -> ApiResult<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM playlists")
+        .fetch_all(&s.db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub fn conflict_error(conflicts: &[Conflict]) -> ApiError {
+    let mut e = ApiError::conflict(
+        "schedule_conflict",
+        "something else already has some of those screens then; repeat with a resolution",
+    );
+    e.conflicts = Some(json!(conflicts));
+    e
+}
+
+/// Tells org admins about screens two groups give a background to (a screen joined a group, say). The newest plays.
+async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow]) -> ApiResult<()> {
+    let open: Vec<(String,)> = sqlx::query_as(
+        "SELECT screen_id FROM notices WHERE kind = 'background_conflict' AND resolved_at IS NULL",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut open: HashSet<String> = open.into_iter().map(|(id,)| id).collect();
+    for row in screens {
+        let groups = w.background_groups(&row.id);
+        if groups.len() < 2 {
+            continue;
+        }
+        if !open.remove(&row.id) {
+            crate::notices::create(
+                s,
+                None,
+                "background_conflict",
+                Some(&row.id),
+                None,
+                json!({ "screen_name": row.name, "group_ids": groups }),
+            )
+            .await?;
+        }
+    }
+    for screen in open {
+        sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'background_conflict' AND screen_id = ? AND resolved_at IS NULL")
+            .bind(crate::util::now())
+            .bind(screen)
+            .execute(&s.db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Re-flags entries that clash (after screens change spaces or groups, or the schedule changes). Newly
 /// flagged entries notify their creators and `actor`; entries no longer clashing resolve their notices.
 /// Returns the clashes involving a newly flagged entry.
 pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResult<Vec<Clash>> {
     let w = World::load(s).await?;
     let screens = all_screens(s).await?;
     let entries = all_entries(s).await?;
+    sync_background_notices(s, &w, &screens).await?;
     let clashes = find_clashes(&w, &screens, &entries, &s.org_tz(), Utc::now(), None);
     let flagged: HashSet<&str> = clashes
         .iter()
@@ -760,6 +1108,8 @@ mod tests {
             playlist_name: None,
             title: None,
             screen_ids: vec![],
+            group_ids: vec![],
+            skip_screen_ids: vec![],
             kind,
             enabled: true,
             days: vec![],
@@ -793,6 +1143,10 @@ mod tests {
         e
     }
 
+    fn at<'a>(es: &[&'a Entry]) -> Vec<(&'a Entry, Reach)> {
+        es.iter().map(|e| (*e, Reach::Screen)).collect()
+    }
+
     fn utc(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().to_utc()
     }
@@ -816,7 +1170,7 @@ mod tests {
         let dinner = weekly("2", "dinner", &[1, 2, 3, 4, 5], "17:00", "22:00");
         let launch = once("3", "launch", "2026-11-20T18:00", "2026-11-20T23:00");
         let segs = resolve(
-            &[&breakfast, &dinner, &launch],
+            &at(&[&breakfast, &dinner, &launch]),
             Some("house"),
             None,
             &Tz::UTC,
@@ -855,7 +1209,7 @@ mod tests {
         );
         let cue = weekly("1", "cue", &[5], "09:30:15", "09:31:45");
         let segs = resolve(
-            &[&cue],
+            &at(&[&cue]),
             None,
             None,
             &Tz::UTC,
@@ -866,7 +1220,7 @@ mod tests {
         assert_eq!(segs[1].ends_at, utc("2026-11-20T09:31:45Z"));
         let launch = once("2", "launch", "2026-11-20T09:40:30", "2026-11-20T09:41");
         let segs = resolve(
-            &[&launch],
+            &at(&[&launch]),
             None,
             None,
             &Tz::UTC,
@@ -880,7 +1234,7 @@ mod tests {
     fn overnight_and_weekday_filter() {
         let late = weekly("1", "late", &[6], "22:00", "02:00");
         let segs = resolve(
-            &[&late],
+            &at(&[&late]),
             None,
             None,
             &Tz::UTC,
@@ -899,7 +1253,7 @@ mod tests {
         let older = weekly("1", "older", &[1, 2, 3, 4, 5, 6, 7], "09:00", "10:00");
         let newer = weekly("3", "newer", &[1, 2, 3, 4, 5, 6, 7], "09:30", "11:00");
         let segs = resolve(
-            &[&newer, &older, &all_day],
+            &at(&[&newer, &older, &all_day]),
             None,
             None,
             &Tz::UTC,
@@ -920,9 +1274,10 @@ mod tests {
             playlist_id: Some("manual".into()),
             until: Some(utc("2026-11-18T12:00:00Z")),
             space_id: None,
+            group_id: None,
         };
         let segs = resolve(
-            &[&lunch],
+            &at(&[&lunch]),
             Some("house"),
             Some(&o),
             &Tz::UTC,
@@ -950,7 +1305,7 @@ mod tests {
         e.starts_on = Some("2026-11-20".into());
         e.ends_on = Some("2026-11-21".into());
         let segs = resolve(
-            &[&e],
+            &at(&[&e]),
             None,
             None,
             &tz,
@@ -973,7 +1328,7 @@ mod tests {
         let mut e = weekly("1", "breakfast", &[1, 2, 3, 4, 5, 6, 7], "07:00", "11:00");
         e.skip_dates = vec!["2026-11-19".into()];
         let segs = resolve(
-            &[&e],
+            &at(&[&e]),
             None,
             None,
             &Tz::UTC,
@@ -995,7 +1350,7 @@ mod tests {
     fn home_shows_without_a_fallback() {
         let later = weekly("1", "later", &[3], "10:00", "12:00");
         let segs = resolve(
-            &[&later],
+            &at(&[&later]),
             None,
             None,
             &Tz::UTC,
@@ -1025,13 +1380,76 @@ mod tests {
         w.playlist_space.insert("p".into(), "lobby".into());
         let mut e = entry("1", EntryKind::Weekly, "p");
         e.screen_ids = vec!["front".into(), "back".into(), "none".into()];
-        assert!(w.applies(&e, "front"));
-        assert!(!w.applies(&e, "back"), "playlist not available");
+        assert_eq!(w.applies(&e, "front"), Some(Reach::Screen));
+        assert_eq!(w.applies(&e, "back"), None, "playlist not available");
         e.playlist_id = None;
-        assert!(w.applies(&e, "back"), "a blank entry needs no playlist");
-        assert!(!w.applies(&e, "none"), "a screen in no space plays nothing");
+        assert!(
+            w.applies(&e, "back").is_some(),
+            "a blank entry needs no playlist"
+        );
+        assert!(
+            w.applies(&e, "none").is_none(),
+            "a screen in no space plays nothing"
+        );
         e.screen_ids = vec!["front".into()];
-        assert!(!w.applies(&e, "back"), "not named");
+        assert!(w.applies(&e, "back").is_none(), "not named");
+    }
+
+    #[test]
+    fn naming_the_screen_beats_naming_a_group_whatever_the_age() {
+        let direct = weekly("1", "direct", &[3], "09:00", "11:00");
+        let group = weekly("2", "group", &[3], "10:00", "12:00");
+        let segs = resolve(
+            &[(&direct, Reach::Screen), (&group, Reach::Group)],
+            None,
+            None,
+            &Tz::UTC,
+            utc("2026-11-18T09:00:00Z"),
+            utc("2026-11-18T12:00:00Z"),
+        );
+        let names: Vec<_> = segs
+            .iter()
+            .map(|g| g.playlist_id.clone().unwrap())
+            .collect();
+        assert_eq!(names, vec!["direct", "group"]);
+    }
+
+    #[test]
+    fn weekly_overlaps_are_found_however_far_off() {
+        let now = utc("2026-11-18T00:00:00Z");
+        let all = [1, 2, 3, 4, 5, 6, 7];
+        let a = weekly("1", "a", &all, "09:00", "11:00");
+        let mut b = weekly("2", "b", &all, "10:00", "12:00");
+        assert!(overlap(&a, &b, &Tz::UTC, now).is_some());
+        b.starts_on = Some("2031-03-01".into());
+        assert_eq!(
+            overlap(&a, &b, &Tz::UTC, now),
+            Some((utc("2031-03-01T10:00:00Z"), utc("2031-03-01T11:00:00Z")))
+        );
+        let mut ended = a.clone();
+        ended.ends_on = Some("2030-01-01".into());
+        assert_eq!(overlap(&ended, &b, &Tz::UTC, now), None);
+        // Every day of the first weeks skipped: the next one still meets.
+        let mut skipping = a.clone();
+        skipping.skip_dates = (1..=20).map(|d| format!("2031-03-{d:02}")).collect();
+        assert_eq!(
+            overlap(&skipping, &b, &Tz::UTC, now).unwrap().0,
+            utc("2031-03-21T10:00:00Z")
+        );
+        // Back to back is not a clash; running past midnight is.
+        let next = weekly("3", "c", &all, "11:00", "12:00");
+        assert_eq!(overlap(&a, &next, &Tz::UTC, now), None);
+        let night = weekly("4", "d", &[6], "23:00", "02:00");
+        let early = weekly("5", "e", &[7], "01:00", "03:00");
+        assert!(overlap(&night, &early, &Tz::UTC, now).is_some());
+        let mut last_night = night.clone();
+        last_night.ends_on = Some("2026-11-21".into());
+        let mut from_sunday = early.clone();
+        from_sunday.starts_on = Some("2026-11-22".into());
+        assert!(overlap(&last_night, &from_sunday, &Tz::UTC, now).is_some());
+        // Layers don't clash with each other.
+        let one = once("6", "f", "2026-11-18T09:00", "2026-11-18T10:00");
+        assert_eq!(overlap(&a, &one, &Tz::UTC, now), None);
     }
 
     #[test]

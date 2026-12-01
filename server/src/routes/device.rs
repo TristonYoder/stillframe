@@ -246,6 +246,7 @@ pub async fn select_playlist(
             &screen,
             selection.playlist_id.as_deref(),
             schedule::next_change(&base),
+            None,
         )
         .await?;
     } else {
@@ -297,7 +298,8 @@ pub async fn manifest(
         now,
         now + schedule::DEVICE_HORIZON,
     );
-    let available = w.available_on(&screen.id);
+    // The screen's own playlists, plus whatever a group is bringing it.
+    let available = schedule::playable(&w, &screen, &entries, &org, now);
 
     let mut playlists: Vec<Playlist> = vec![];
     for id in &available {
@@ -753,6 +755,8 @@ pub async fn create_screen(
     )
     .await;
     crate::notices::sync_spaceless(&s, &id).await?;
+    // The new screen is a member of the automatic groups, and may meet their schedules.
+    schedule::refresh_clashes(&s, None).await?;
     super::screens::broadcast_updated(&s, &id).await;
     s.broadcast_node(
         &node_id,

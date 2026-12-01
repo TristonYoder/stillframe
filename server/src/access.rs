@@ -7,7 +7,7 @@ use crate::{
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiResult},
     library::{Access, Tree},
-    reach::World,
+    reach::{World, ALL_GROUP},
 };
 
 /// The caller has a role in the space.
@@ -75,35 +75,141 @@ pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) ->
     }
 }
 
-/// A schedule entry is seen by whoever sees any of its screens.
-pub fn can_see_entry(p: &Principal, w: &World, screens: &[String]) -> bool {
-    p.is_org_admin() || screens.iter().any(|s| can_see_screen(p, w, s))
+/// The caller's role on a screen group: the highest in any of its spaces. The group of every screen is for org
+/// roles. A role on a group is a role on the group, not on its members one by one.
+pub fn group_role(p: &Principal, w: &World, group: &str) -> Option<SpaceRole> {
+    let g = w.groups.get(group)?;
+    if p.is_org_admin() {
+        return Some(SpaceRole::Admin);
+    }
+    if group == ALL_GROUP {
+        return p.org_role.map(|_| SpaceRole::Editor);
+    }
+    g.spaces.iter().filter_map(|s| p.role_in(s)).max()
 }
 
-/// Editing or deleting an entry needs editor on every screen it names.
-pub fn can_edit_entry(p: &Principal, w: &World, screens: &[String]) -> bool {
+/// At least `min` on the group: 404 without any role, 403 with a lower one.
+pub fn require_group(p: &Principal, w: &World, group: &str, min: SpaceRole) -> ApiResult<()> {
+    match group_role(p, w, group) {
+        None => Err(ApiError::not_found()
+            .because("group_not_visible")
+            .with("group", group)),
+        Some(r) if r >= min => Ok(()),
+        Some(_) => Err(ApiError::forbidden()
+            .because(match min {
+                SpaceRole::Operator => "group_operator_required",
+                SpaceRole::Editor => "group_editor_required",
+                SpaceRole::Admin => "group_admin_required",
+            })
+            .with("group", group)
+            .with("role", min)),
+    }
+}
+
+/// Renaming, members, spaces and deleting: an org admin, or an admin of every one of the group's spaces. The
+/// automatic groups are nobody's to manage.
+pub fn can_manage_group<'a>(
+    p: &Principal,
+    automatic: bool,
+    spaces: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    if automatic {
+        return false;
+    }
+    let mut spaces = spaces.into_iter().peekable();
     p.is_org_admin()
-        || (!screens.is_empty()
-            && screens
-                .iter()
-                .all(|s| screen_role(p, w, s).is_some_and(|r| r >= SpaceRole::Editor)))
+        || (spaces.peek().is_some() && spaces.all(|s| p.role_in(s) == Some(SpaceRole::Admin)))
 }
 
-/// 404 for an entry on screens the caller can't see, 403 when they can't edit every one.
-pub fn require_edit_entry(p: &Principal, w: &World, screens: &[String]) -> ApiResult<()> {
-    if can_edit_entry(p, w, screens) {
+/// Whether the caller may put a screen into a group of `group_spaces`: an org admin any screen; a space admin a
+/// screen of a space they administer, so a group can't be used to take control of someone else's. Every screen is in
+/// an Everyone space, so that membership counts only for a group made of Everyone spaces.
+pub fn may_group_screen<'a>(
+    p: &Principal,
+    w: &World,
+    group_spaces: impl IntoIterator<Item = &'a String>,
+    screen: &str,
+) -> bool {
+    if p.is_org_admin() {
+        return w.screen_spaces.contains_key(screen);
+    }
+    let everyone = |s: &str| w.spaces.get(s).is_some_and(|i| i.everyone);
+    let shared = group_spaces.into_iter().all(|s| everyone(s));
+    w.screen_spaces.get(screen).is_some_and(|spaces| {
+        spaces
+            .iter()
+            .any(|s| p.role_in(s) == Some(SpaceRole::Admin) && (shared || !everyone(s)))
+    })
+}
+
+/// A playlist is usable on a group when its space is one of the group's; it then plays on every member.
+pub fn playlist_on_group(w: &World, playlist: &str, group: &str) -> bool {
+    match (w.playlist_space.get(playlist), w.groups.get(group)) {
+        (Some(space), Some(g)) => g.spaces.contains(space),
+        _ => false,
+    }
+}
+
+/// Denial for a playlist that cannot be used on this group.
+pub fn playlist_not_on_group(w: &World, playlist: &str, group: &str) -> ApiError {
+    let mut spaces: Vec<&String> = w.groups.get(group).iter().flat_map(|g| &g.spaces).collect();
+    spaces.sort();
+    ApiError::unprocessable(
+        "playlist_unavailable",
+        "playlist is not available on this group",
+    )
+    .because("not_on_group")
+    .with("playlist", playlist)
+    .with("group", group)
+    .with("group_space_ids", spaces)
+}
+
+/// A schedule entry is seen by whoever sees any screen or group it names, or any member of those groups: a screen's
+/// schedule is all of it.
+pub fn can_see_entry(p: &Principal, w: &World, screens: &[String], groups: &[String]) -> bool {
+    p.is_org_admin()
+        || screens.iter().any(|s| can_see_screen(p, w, s))
+        || groups.iter().any(|g| {
+            group_role(p, w, g).is_some()
+                || w.groups
+                    .get(g)
+                    .is_some_and(|g| g.screens.iter().any(|s| can_see_screen(p, w, s)))
+        })
+}
+
+/// Editing or deleting an entry needs editor on every screen and group it names.
+pub fn can_edit_entry(p: &Principal, w: &World, screens: &[String], groups: &[String]) -> bool {
+    let editor = |r: Option<SpaceRole>| r.is_some_and(|r| r >= SpaceRole::Editor);
+    p.is_org_admin()
+        || ((!screens.is_empty() || !groups.is_empty())
+            && screens.iter().all(|s| editor(screen_role(p, w, s)))
+            && groups.iter().all(|g| editor(group_role(p, w, g))))
+}
+
+/// 404 for an entry the caller can't see, 403 when they can't edit everything it names.
+pub fn require_edit_entry(
+    p: &Principal,
+    w: &World,
+    screens: &[String],
+    groups: &[String],
+) -> ApiResult<()> {
+    if can_edit_entry(p, w, screens, groups) {
         return Ok(());
     }
-    if !can_see_entry(p, w, screens) {
+    if !can_see_entry(p, w, screens, groups) {
         return Err(ApiError::not_found());
     }
+    let short = |r: Option<SpaceRole>| r.is_none_or(|r| r < SpaceRole::Editor);
     let mut e = ApiError::forbidden()
         .because("screen_editor_required")
         .with("role", SpaceRole::Editor);
-    if let Some(screen) = screens.iter().find(|s| {
-        screen_role(p, w, s).is_none_or(|r| r < SpaceRole::Editor) && can_see_screen(p, w, s)
-    }) {
+    if let Some(screen) = screens
+        .iter()
+        .find(|s| short(screen_role(p, w, s)) && can_see_screen(p, w, s))
+    {
         e = e.with("screen", screen);
+    } else if let Some(group) = groups.iter().find(|g| short(group_role(p, w, g))) {
+        e = e.because("group_editor_required").with("group", group);
     }
     Err(e)
 }
@@ -414,20 +520,76 @@ mod tests {
         let w = world();
         let editor = user("a", SpaceRole::Editor);
         let mixed = ["sa".to_string(), "sb".to_string()];
-        assert!(can_see_entry(&editor, &w, &mixed));
-        assert!(!can_edit_entry(&editor, &w, &mixed));
+        assert!(can_see_entry(&editor, &w, &mixed, &[]));
+        assert!(!can_edit_entry(&editor, &w, &mixed, &[]));
         assert_eq!(
-            require_edit_entry(&editor, &w, &mixed).unwrap_err().status,
+            require_edit_entry(&editor, &w, &mixed, &[])
+                .unwrap_err()
+                .status,
             StatusCode::FORBIDDEN
         );
-        assert!(require_edit_entry(&editor, &w, &["sa".into(), "both".into()]).is_ok());
+        assert!(require_edit_entry(&editor, &w, &["sa".into(), "both".into()], &[]).is_ok());
         assert_eq!(
-            require_edit_entry(&editor, &w, &["sb".into()])
+            require_edit_entry(&editor, &w, &["sb".into()], &[])
                 .unwrap_err()
                 .status,
             StatusCode::NOT_FOUND
         );
-        assert!(!can_edit_entry(&editor, &w, &[]));
+        assert!(!can_edit_entry(&editor, &w, &[], &[]));
+    }
+
+    #[test]
+    fn groups_give_a_role_on_the_group_only() {
+        let mut w = world();
+        w.add_automatic_groups();
+        w.groups.insert(
+            "g".into(),
+            crate::reach::GroupInfo {
+                spaces: ["a".to_string()].into(),
+                screens: ["sb".to_string()].into(),
+                ..Default::default()
+            },
+        );
+        let editor = user("a", SpaceRole::Editor);
+        assert!(require_group(&editor, &w, "g", SpaceRole::Editor).is_ok());
+        assert!(!can_see_screen(&editor, &w, "sb"));
+        assert!(playlist_on_group(&w, "pa", "g"));
+        assert!(!playlist_on_group(&w, "pb", "g"));
+        assert_eq!(playlist_not_on_group(&w, "pb", "g").params["group"], "g");
+        let op = user("a", SpaceRole::Operator);
+        assert_eq!(
+            require_group(&op, &w, "g", SpaceRole::Editor)
+                .unwrap_err()
+                .reason,
+            Some("group_editor_required")
+        );
+        let other = user("b", SpaceRole::Admin);
+        assert_eq!(
+            require_group(&other, &w, "g", SpaceRole::Operator)
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(group_role(&editor, &w, "all"), None);
+        assert_eq!(
+            group_role(&org(OrgRole::Editor), &w, "all"),
+            Some(SpaceRole::Editor)
+        );
+        assert_eq!(group_role(&editor, &w, "space:a"), Some(SpaceRole::Editor));
+        let admin = user("a", SpaceRole::Admin);
+        let spaces = ["a".to_string()];
+        assert!(can_manage_group(&admin, false, &spaces));
+        assert!(!can_manage_group(&admin, true, &spaces));
+        assert!(!can_manage_group(&admin, false, &["a".into(), "b".into()]));
+        assert!(!can_manage_group(&editor, false, &spaces));
+        assert!(!can_manage_group(&admin, false, &[]));
+        assert!(may_group_screen(&admin, &w, &spaces, "sa"));
+        assert!(!may_group_screen(&admin, &w, &spaces, "sb"));
+        // Being admin of an Everyone space doesn't make every screen theirs to group with other content.
+        w.spaces.get_mut("b").unwrap().everyone = true;
+        w.add_screen("sa", ["a"]);
+        assert!(!may_group_screen(&other, &w, &["a".into()], "sa"));
+        assert!(may_group_screen(&other, &w, &["b".into()], "sa"));
     }
 
     #[test]

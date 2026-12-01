@@ -62,6 +62,12 @@ Space roles come from a space's sign-in group bindings (the IdP groups claim), f
 
 Upgrading to this release replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
 
+### Screen groups and what plays
+
+A **screen group** is a target like a screen: it can be scheduled, overridden, sent commands and given a background playlist. It belongs to one or more spaces, and its playlists come from them; a group can show a space's content on a screen that is not otherwise in that space. `All screens` and one group per space exist automatically. Org admins manage any group, a space admin those of their own spaces and screens.
+
+What a screen plays, strongest first: manual override, one-off, weekly, background (the screen's own, else a group's). A screen holds one item per layer at a time, so saving a second is refused until you choose to replace the older one or skip those screens. Clashes that appear because a screen joined a group or space are flagged in notices instead.
+
 ### Media storage
 
 Files are in one S3 bucket (AWS or any S3-compatible store), set by the `STILLFRAME_S3_*` variables; nothing about storage is kept in the database, so the endpoint, bucket, credentials and prefix can be changed in configuration. Media bytes go directly between the apps and the bucket, not through the server. Without storage, uploads are refused (`storage_not_configured`).
