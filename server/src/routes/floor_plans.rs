@@ -173,7 +173,7 @@ pub async fn delete(
     p.require_admin()?;
     let existing = fetch(&s, &id).await?;
     let mut tx = s.db.begin().await?;
-    sqlx::query("UPDATE screens SET placement_plan_id = NULL, placement_x = NULL, placement_y = NULL WHERE placement_plan_id = ?")
+    sqlx::query("UPDATE screens SET placement_plan_id = NULL, placement_x = NULL, placement_y = NULL, placement_width = NULL, placement_style = NULL WHERE placement_plan_id = ?")
         .bind(&id)
         .execute(&mut *tx)
         .await?;

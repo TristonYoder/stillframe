@@ -497,6 +497,8 @@ pub struct ScreenRow {
     pub placement_plan_id: Option<String>,
     pub placement_x: Option<f64>,
     pub placement_y: Option<f64>,
+    pub placement_width: Option<f64>,
+    pub placement_style: Option<String>,
     pub node_id: Option<String>,
 }
 
@@ -505,11 +507,40 @@ pub struct ScreenPlacement {
     pub floor_plan_id: String,
     pub x: f64,
     pub y: f64,
+    /// The preview's width as a fraction of the plan's width. Kept while shown as an icon.
+    #[serde(default = "default_placement_width")]
+    pub width: f64,
+    #[serde(default)]
+    pub style: PlacementStyle,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementStyle {
+    #[default]
+    Preview,
+    Icon,
+}
+
+impl PlacementStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlacementStyle::Preview => "preview",
+            PlacementStyle::Icon => "icon",
+        }
+    }
+}
+
+pub const MIN_PLACEMENT_WIDTH: f64 = 0.04;
+pub const MAX_PLACEMENT_WIDTH: f64 = 0.6;
+
+pub fn default_placement_width() -> f64 {
+    0.16
 }
 
 pub const SCREEN_COLUMNS: &str = "id, name, fallback_playlist_id, timezone, last_seen_at, created_at, override_set, \
      override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_space_id, override_group_id, \
-     placement_plan_id, placement_x, placement_y, node_id";
+     placement_plan_id, placement_x, placement_y, placement_width, placement_style, node_id";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ScreenOverride {

@@ -3628,7 +3628,7 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ScreenPlacement'
             - type: 'null'
-          description: null removes the screen from its floor plan
+          description: Org admins only. null removes the screen from its floor plan
 
     ScreenChange:
       type: object
@@ -3700,6 +3700,15 @@ components:
         floor_plan_id: { type: string, format: uuid }
         x: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's width from the left }
         y: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's height from the top }
+        width:
+          type: number
+          minimum: 0.04
+          maximum: 0.6
+          description: The preview's width as a fraction of the plan's width (default 0.16)
+        style:
+          type: string
+          enum: [preview, icon]
+          description: A picture of what the screen plays (default), or a small icon
 
     FloorPlanInput:
       type: object

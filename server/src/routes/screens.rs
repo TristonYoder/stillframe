@@ -14,8 +14,9 @@ use crate::{
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     models::{
-        CommandName, Screen, ScreenCommand, ScreenOverride, ScreenOverrideInput, ScreenPatch,
-        ScreenPlacement, ScreenRow, ScreenState, ScreenStatus, SCREEN_COLUMNS,
+        default_placement_width, CommandName, PlacementStyle, Screen, ScreenCommand,
+        ScreenOverride, ScreenOverrideInput, ScreenPatch, ScreenPlacement, ScreenRow, ScreenState,
+        ScreenStatus, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH, SCREEN_COLUMNS,
     },
     notices::{self, Actor},
     reach::{self, World},
@@ -65,6 +66,11 @@ fn view(
             floor_plan_id,
             x,
             y,
+            width: row.placement_width.unwrap_or_else(default_placement_width),
+            style: match row.placement_style.as_deref() {
+                Some("icon") => PlacementStyle::Icon,
+                _ => PlacementStyle::Preview,
+            },
         }),
         _ => None,
     };
@@ -223,6 +229,10 @@ pub async fn patch(
     ApiJson(patch): ApiJson<ScreenPatch>,
 ) -> ApiResult<Json<Screen>> {
     let (row, w) = held(&s, &p, &id, SpaceRole::Editor).await?;
+    // Arranging floor plans is the org admin's; everyone else looks.
+    if patch.placement.is_some() {
+        p.require_admin()?;
+    }
     let actor = Actor::of(&p, &w, &id);
     let name = match &patch.name {
         Some(n) if n.trim().is_empty() => {
@@ -252,6 +262,12 @@ pub async fn patch(
                     .because("placement_invalid"),
             );
         }
+        if !(MIN_PLACEMENT_WIDTH..=MAX_PLACEMENT_WIDTH).contains(&pl.width) {
+            return Err(
+                ApiError::bad_request("placement width must be between 0.04 and 0.6")
+                    .because("placement_invalid"),
+            );
+        }
         let found: Option<(String,)> = sqlx::query_as("SELECT id FROM floor_plans WHERE id = ?")
             .bind(&pl.floor_plan_id)
             .fetch_optional(&s.db)
@@ -274,10 +290,12 @@ pub async fn patch(
     }
     if let Some(placement) = &patch.placement {
         let pl = placement.as_ref();
-        sqlx::query("UPDATE screens SET placement_plan_id = ?, placement_x = ?, placement_y = ? WHERE id = ?")
+        sqlx::query("UPDATE screens SET placement_plan_id = ?, placement_x = ?, placement_y = ?, placement_width = ?, placement_style = ? WHERE id = ?")
             .bind(pl.map(|p| &p.floor_plan_id))
             .bind(pl.map(|p| p.x))
             .bind(pl.map(|p| p.y))
+            .bind(pl.map(|p| p.width))
+            .bind(pl.map(|p| p.style.as_str()))
             .bind(&id)
             .execute(&s.db)
             .await?;

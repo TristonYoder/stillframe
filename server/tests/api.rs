@@ -1567,6 +1567,30 @@ async fn floor_plans_and_placement() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["placement"]["x"], 0.25);
+    assert_eq!(r.json()["placement"]["width"], 0.16);
+    assert_eq!(r.json()["placement"]["style"], "preview");
+    let sized =
+        json!({ "floor_plan_id": plan_id, "x": 0.25, "y": 0.75, "width": 0.3, "style": "icon" });
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/screens/{screen}"),
+            Some(json!({ "placement": sized })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["placement"]["width"], 0.3);
+    assert_eq!(r.json()["placement"]["style"], "icon");
+    for width in [0.0, 0.9] {
+        let r = app
+            .call(
+                "PATCH",
+                &format!("/v1/screens/{screen}"),
+                Some(json!({ "placement": { "floor_plan_id": plan_id, "x": 0.2, "y": 0.2, "width": width } })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
 
     let r = app
         .call(
@@ -3873,6 +3897,20 @@ async fn screens_belong_to_spaces() {
             .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(r.json()["reason"], "screen_editor_required");
+    }
+    // Arranging floor plans is the org admin's alone, even for an editor of the screen.
+    let placed = json!({ "placement": { "floor_plan_id": "any", "x": 0.5, "y": 0.5 } });
+    for body in [placed, json!({ "placement": null })] {
+        let r = app
+            .call_as(
+                &o.le,
+                "PATCH",
+                &format!("/v1/screens/{s_front}"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        assert_eq!(r.json()["reason"], "admin_required");
     }
     let entry = json!({ "playlist_id": menu, "screen_ids": [s_front], "kind": "weekly", "days": [1], "start_time": "09:00", "end_time": "10:00" });
     let r = app
@@ -8195,7 +8233,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 23",
+        "stillframe_db_schema_version 24",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8323,7 +8361,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v23-"));
+        .starts_with("pre-migrate-v10-to-v24-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8332,7 +8370,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 23);
+    assert_eq!(v, 24);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
