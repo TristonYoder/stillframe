@@ -42,6 +42,9 @@ let
   // lib.optionalAttrs (cfg.oidc.adminGroups != [ ]) {
     "${prefix}_OIDC_ADMIN_GROUPS" = lib.concatStringsSep "," cfg.oidc.adminGroups;
   }
+  // lib.optionalAttrs (cfg.oidc.editorGroups != [ ]) {
+    "${prefix}_OIDC_EDITOR_GROUPS" = lib.concatStringsSep "," cfg.oidc.editorGroups;
+  }
   // lib.optionalAttrs hasStorage ({
     "${prefix}_S3_BUCKET" = s3.bucket;
     "${prefix}_S3_REGION" = s3.region;
@@ -189,6 +192,11 @@ in
       audience = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
       groupsClaim = lib.mkOption { type = lib.types.str; default = "groups"; };
       adminGroups = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+      editorGroups = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Sign-in groups whose members add and edit content and schedules in every space, without managing people or settings.";
+      };
       tokenType = lib.mkOption {
         type = lib.types.enum [ "access_token" "id_token" ];
         default = "access_token";
