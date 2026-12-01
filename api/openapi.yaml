@@ -3603,6 +3603,8 @@ components:
         timezone: { type: string, description: 'IANA zone for this screen''s schedule; absent = the org zone' }
         override: { $ref: '#/components/schemas/ScreenOverride' }
         placement: { $ref: '#/components/schemas/ScreenPlacement' }
+        monitoring:
+          $ref: '#/components/schemas/ScreenMonitoring'
         node_id: { type: string, format: uuid, description: The node whose program outputs play this screen; absent = unplaced }
         output_keys:
           type: array
@@ -3692,6 +3694,16 @@ components:
         warnings:
           type: array
           items: { $ref: '#/components/schemas/ChangeWarning' }
+
+    ScreenMonitoring:
+      type: object
+      description: Set while the screen's own single-output device is doing another job, so nothing plays the screen
+      required: [node_id, job, online]
+      properties:
+        node_id: { type: string, format: uuid }
+        job: { type: string, enum: [confidence, control] }
+        screen_id: { type: string, format: uuid, description: The screen it watches, when the caller can see it }
+        online: { type: boolean }
 
     ScreenPlacement:
       type: object

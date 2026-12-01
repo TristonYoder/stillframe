@@ -569,7 +569,7 @@ pub async fn apply_set(
         .bind(&node.id)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?")
+    sqlx::query("UPDATE screens SET last_node_id = node_id, node_id = NULL WHERE node_id = ?")
         .bind(&node.id)
         .execute(&mut **tx)
         .await?;

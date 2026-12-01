@@ -15,8 +15,9 @@ use crate::{
     error::{ApiError, ApiJson, ApiResult},
     models::{
         default_placement_width, CommandName, PlacementStyle, Screen, ScreenCommand,
-        ScreenOverride, ScreenOverrideInput, ScreenPatch, ScreenPlacement, ScreenRow, ScreenState,
-        ScreenStatus, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH, SCREEN_COLUMNS,
+        ScreenMonitoring, ScreenOverride, ScreenOverrideInput, ScreenPatch, ScreenPlacement,
+        ScreenRow, ScreenState, ScreenStatus, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,
+        SCREEN_COLUMNS,
     },
     notices::{self, Actor},
     reach::{self, World},
@@ -41,6 +42,7 @@ fn view(
     p: Option<&Principal>,
     row: ScreenRow,
     outputs: &HashMap<String, Vec<String>>,
+    monitors: &HashMap<String, (String, String, Option<String>)>,
 ) -> Screen {
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     let status = if online {
@@ -83,7 +85,18 @@ fn view(
         .map(|(id, _)| id.clone())
         .collect();
     group_ids.sort();
+    let monitoring = monitors
+        .get(&row.id)
+        .map(|(node_id, job, watched)| ScreenMonitoring {
+            online: s.hub.is_online(node_id),
+            node_id: node_id.clone(),
+            job: job.clone(),
+            screen_id: watched
+                .clone()
+                .filter(|id| p.is_some_and(|p| access::screen_role(p, w, id).is_some())),
+        });
     Screen {
+        monitoring,
         group_ids,
         space_ids: w.spaces_of(&row.id),
         role: p.and_then(|p| access::screen_role(p, w, &row.id)),
@@ -119,9 +132,23 @@ pub async fn views(
     for (screen, key) in pairs {
         outputs.entry(screen).or_default().push(key);
     }
+    // Unplayed screens whose single-output device now only watches or controls.
+    let repurposed: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, n.id, a.job, a.screen_id FROM screens s
+         JOIN nodes n ON n.id = s.last_node_id AND n.single
+         JOIN assignments a ON a.node_id = n.id AND a.job IN ('confidence', 'control')
+         WHERE s.node_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM assignments x WHERE x.node_id = n.id AND x.job = 'program')",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let monitors: HashMap<_, _> = repurposed
+        .into_iter()
+        .map(|(screen, node, job, watched)| (screen, (node, job, watched)))
+        .collect();
     Ok(rows
         .into_iter()
-        .map(|r| view(s, w, p, r, &outputs))
+        .map(|r| view(s, w, p, r, &outputs, &monitors))
         .collect())
 }
 

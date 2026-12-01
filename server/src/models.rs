@@ -451,6 +451,9 @@ impl ScreenStatus {
 
 #[derive(Serialize)]
 pub struct Screen {
+    /// Set while the screen's own single-output device is doing another job, so nothing plays the screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<ScreenMonitoring>,
     pub id: String,
     pub name: String,
     /// Every space the screen is in, Everyone spaces included.
@@ -500,6 +503,17 @@ pub struct ScreenRow {
     pub placement_width: Option<f64>,
     pub placement_style: Option<String>,
     pub node_id: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ScreenMonitoring {
+    pub node_id: String,
+    /// `confidence` or `control`.
+    pub job: String,
+    /// The screen it is watching, when the caller can see that screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_id: Option<String>,
+    pub online: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

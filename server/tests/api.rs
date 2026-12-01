@@ -1629,6 +1629,50 @@ async fn floor_plans_and_placement() {
 
 // MARK: Nodes
 
+#[tokio::test]
+async fn a_screen_whose_device_turns_monitor_says_so() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (stage, _) = pair(&app, &g, "Stage", None).await;
+    let (foh, _) = pair(&app, &g, "Booth", None).await;
+    let screen = |id: &str| format!("/v1/screens/{id}");
+    let node = app.call("GET", &screen(&foh), None).await.json()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let assign = |version: i64, job: &str, target: &str| {
+        let body = json!({ "base_version": version, "assignments": [{ "output_key": "main", "job": job, "screen_id": target }] });
+        let uri = format!("/v1/nodes/{node}/assignments");
+        let app = &app;
+        async move {
+            let r = app.call("PUT", &uri, Some(body)).await;
+            assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            r.json()["version"].as_i64().unwrap()
+        }
+    };
+    let current = app
+        .call("GET", &format!("/v1/nodes/{node}/assignments"), None)
+        .await
+        .json()["version"]
+        .as_i64()
+        .unwrap();
+
+    let version = assign(current, "confidence", &stage).await;
+    let r = app.call("GET", &screen(&foh), None).await.json();
+    assert!(r.get("node_id").is_none());
+    assert_eq!(r["monitoring"]["node_id"], node.as_str());
+    assert_eq!(r["monitoring"]["job"], "confidence");
+    assert_eq!(r["monitoring"]["screen_id"], stage.as_str());
+    assert_eq!(r["monitoring"]["online"], false);
+    let r = app.call("GET", &screen(&stage), None).await.json();
+    assert!(r.get("monitoring").is_none());
+
+    assign(version, "program", &foh).await;
+    let r = app.call("GET", &screen(&foh), None).await.json();
+    assert_eq!(r["node_id"], node.as_str());
+    assert!(r.get("monitoring").is_none());
+}
+
 async fn pair_node(app: &App, _team: &str, name: &str) -> (String, String) {
     let r = app
         .send(
@@ -8233,7 +8277,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 24",
+        "stillframe_db_schema_version 25",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8361,7 +8405,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v24-"));
+        .starts_with("pre-migrate-v10-to-v25-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8370,7 +8414,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 24);
+    assert_eq!(v, 25);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
