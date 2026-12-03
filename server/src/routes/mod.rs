@@ -1,5 +1,6 @@
 mod api_keys;
 mod blobs;
+mod claim;
 mod device;
 mod device_auth;
 mod floor_plans;
@@ -12,6 +13,7 @@ mod assignments;
 mod media_folders;
 pub mod nodes;
 mod org;
+pub use org::{DEFAULT_THEME, THEMES};
 mod pairing;
 mod playlists;
 mod schedule;
@@ -107,6 +109,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/device_authorization", post(device_auth::authorize))
         .route("/v1/auth/token", post(device_auth::token))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))
+        .route("/claim", get(claim::page_for))
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))
         .route("/v1/pairing/{id}", get(pairing::poll))
@@ -120,6 +123,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/assignments", get(assignments::device_get).put(assignments::device_put))
         .route("/v1/device/mode", put(assignments::device_mode))
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))
+        .route("/v1/device/screens/{id}/status", get(assignments::device_screen_status))
         .route("/v1/ws", get(ws::upgrade))
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::middleware::from_fn_with_state(state.clone(), system::count_requests))

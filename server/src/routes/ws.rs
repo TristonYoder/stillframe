@@ -265,13 +265,10 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
         for id in ids {
             s.statuses.lock().remove(&id);
-            s.broadcast_screen(&id, &json!({ "type": "screen_offline", "screen_id": id }))
-                .await;
-            s.hub.send_subscribers(
-                &id,
-                Some(&node_id),
-                &json!({ "type": "screen_offline", "screen_id": id }),
-            );
+            // `last_seen_at` is when the screen's device was last heard from: a confidence monitor says "last seen ...".
+            let msg = super::screens::offline_message(&s, &id).await;
+            s.broadcast_screen(&id, &msg).await;
+            s.hub.send_subscribers(&id, Some(&node_id), &msg);
         }
         s.broadcast_node(
             &node_id,

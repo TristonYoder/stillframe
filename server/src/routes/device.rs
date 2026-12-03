@@ -88,6 +88,47 @@ async fn controlled_screen(
     device_screen(s, p, None).await
 }
 
+/// A logo pair as the apps read it: only the sides that are set.
+fn logo_pair(light: Option<&String>, dark: Option<&String>) -> Option<serde_json::Value> {
+    if light.is_none() && dark.is_none() {
+        return None;
+    }
+    let mut v = serde_json::Map::new();
+    if let Some(sha) = light {
+        v.insert("light".into(), json!(sha));
+    }
+    if let Some(sha) = dark {
+        v.insert("dark".into(), json!(sha));
+    }
+    Some(serde_json::Value::Object(v))
+}
+
+/// `{ "org": { "light": sha, "dark": sha }, "spaces": { "<space id>": { ... } } }`: the org's logo pair (absent when
+/// it has none) and the pairs of the given spaces (only spaces with a logo). Each sha is a bucket blob the device may
+/// fetch from `/v1/blobs/{sha}`. The Player decides which one to show.
+pub async fn logos_json(s: &AppState, space_ids: &[String]) -> ApiResult<serde_json::Value> {
+    let (light, dark) = s.org_logos();
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, logo_light_sha256, logo_dark_sha256 FROM spaces
+         WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+    )
+    .bind(serde_json::to_string(space_ids)?)
+    .fetch_all(&s.db)
+    .await?;
+    let mut spaces = serde_json::Map::new();
+    for (id, light, dark) in &rows {
+        if let Some(pair) = logo_pair(light.as_ref(), dark.as_ref()) {
+            spaces.insert(id.clone(), pair);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(pair) = logo_pair(light.as_ref(), dark.as_ref()) {
+        out.insert("org".into(), pair);
+    }
+    out.insert("spaces".into(), serde_json::Value::Object(spaces));
+    Ok(serde_json::Value::Object(out))
+}
+
 #[derive(Deserialize)]
 pub struct ScreenQuery {
     screen_id: Option<String>,
@@ -358,7 +399,15 @@ pub async fn manifest(
     let tz = schedule::screen_tz(&screen, &org);
 
     let org_name = s.org_name();
+    let theme = s.org_theme();
+    let space_ids: Vec<String> = spaces
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(String::from))
+        .collect();
+    let logos = logos_json(&s, &space_ids).await?;
     let fingerprint = json!({
+        "theme": theme,
+        "logos": logos,
         "segments": timeline.iter().enumerate().map(|(i, g)| json!([
             g.playlist_id, g.source, g.display, g.entry_id, (i + 1 < timeline.len()).then_some(g.ends_at),
         ])).collect::<Vec<_>>(),
@@ -451,6 +500,8 @@ pub async fn manifest(
         "screen_name": screen.name,
         "organization_id": s.org_id(),
         "organization_name": org_name,
+        "theme": theme,
+        "logos": logos,
         "timezone": tz.name(),
         "spaces": spaces,
         "available_playlist_ids": available,

@@ -62,6 +62,11 @@ pub struct StoredOrg {
     pub timezone: Option<String>,
     /// SHA-256 of the org's picture, a bucket blob.
     pub image: Option<String>,
+    /// One of `org::THEMES`; unset means the default.
+    pub theme: Option<String>,
+    /// SHA-256 of the org logo files (bucket blobs): `light` is shown on dark themes, `dark` on light themes.
+    pub logo_light: Option<String>,
+    pub logo_dark: Option<String>,
 }
 
 #[derive(Clone)]
@@ -104,6 +109,21 @@ impl AppState {
 
     pub fn org_image(&self) -> Option<String> {
         self.org.lock().image.clone()
+    }
+
+    /// The org's theme id (`crate::routes::DEFAULT_THEME` until an admin picks another).
+    pub fn org_theme(&self) -> String {
+        self.org
+            .lock()
+            .theme
+            .clone()
+            .unwrap_or_else(|| crate::routes::DEFAULT_THEME.to_string())
+    }
+
+    /// The org's logo pair, `(light, dark)`.
+    pub fn org_logos(&self) -> (Option<String>, Option<String>) {
+        let org = self.org.lock();
+        (org.logo_light.clone(), org.logo_dark.clone())
     }
 
     /// Whether the org name has been set by env or setup.
@@ -223,7 +243,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
     };
 
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_image')",
+        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_image', 'org_theme', 'org_logo_light', 'org_logo_dark')",
     )
     .fetch_all(&db)
     .await?;
@@ -232,6 +252,11 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         match k.as_str() {
             "org_name" => org.name = Some(v),
             "org_image" => org.image = Some(v),
+            "org_theme" => {
+                org.theme = Some(v).filter(|t| crate::routes::THEMES.contains(&t.as_str()))
+            }
+            "org_logo_light" => org.logo_light = Some(v),
+            "org_logo_dark" => org.logo_dark = Some(v),
             _ => org.timezone = Some(v),
         }
     }
@@ -335,6 +360,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0023_screen_groups.sql"),
     include_str!("../migrations/0024_placement_look.sql"),
     include_str!("../migrations/0025_screen_last_node.sql"),
+    include_str!("../migrations/0026_logos.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

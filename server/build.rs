@@ -16,6 +16,10 @@ fn main() {
     println!("cargo:rustc-env=BRAND_NAME={}", get("product", "name"));
     println!("cargo:rustc-env=BRAND_SLUG={}", get("product", "slug"));
     println!(
+        "cargo:rustc-env=BRAND_EDITOR_NAME={}",
+        get("apple", "editor_name")
+    );
+    println!(
         "cargo:rustc-env=BRAND_BONJOUR_TYPE={}",
         get("network", "bonjour_type")
     );

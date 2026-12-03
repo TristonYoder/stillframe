@@ -396,6 +396,18 @@ pub struct ScreenStatus {
     pub duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackout: Option<bool>,
+    /// For the confidence monitor, all reported by the player and left out when it does not know: the current step is
+    /// a video; the next one is, and how long it plays; the current step is the last of the show; the next step's title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_is_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_video_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_last: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -421,6 +433,7 @@ impl ScreenStatus {
             &mut self.os_version,
             &mut self.model,
             &mut self.message,
+            &mut self.next_title,
         ] {
             clip(f);
         }
@@ -444,6 +457,11 @@ impl ScreenStatus {
             position_ms: None,
             duration_ms: None,
             blackout: None,
+            is_video: None,
+            next_is_video: None,
+            next_video_ms: None,
+            is_last: None,
+            next_title: None,
             updated_at: None,
         }
     }
@@ -760,5 +778,42 @@ mod tests {
         o.clip();
         assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
+    }
+
+    #[test]
+    fn confidence_monitor_fields_pass_through_and_are_clipped() {
+        let raw = serde_json::json!({
+            "state": "playing", "position_ms": 1200, "duration_ms": 90000,
+            "is_video": true, "next_is_video": true, "next_video_ms": 45000, "is_last": false,
+            "next_title": "t".repeat(10_000),
+        });
+        let mut st: ScreenStatus = serde_json::from_value(raw).unwrap();
+        st.clip();
+        let out = serde_json::to_value(&st).unwrap();
+        assert_eq!(out["is_video"], true);
+        assert_eq!(out["next_is_video"], true);
+        assert_eq!(out["next_video_ms"], 45000);
+        assert_eq!(out["is_last"], false);
+        assert_eq!(
+            out["position_ms"], 1200,
+            "existing fields are not duplicated"
+        );
+        assert_eq!(
+            out["next_title"].as_str().unwrap().chars().count(),
+            MAX_DEVICE_TEXT
+        );
+        // A player that does not report them leaves them out.
+        let old: ScreenStatus =
+            serde_json::from_value(serde_json::json!({ "state": "idle" })).unwrap();
+        let out = serde_json::to_value(&old).unwrap();
+        for k in [
+            "is_video",
+            "next_is_video",
+            "next_video_ms",
+            "is_last",
+            "next_title",
+        ] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
     }
 }

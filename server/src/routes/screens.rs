@@ -807,6 +807,27 @@ pub async fn bulk_override(
     ))
 }
 
+/// `{ "type": "screen_offline", "screen_id", "last_seen_at"? }`: `last_seen_at` is the time the screen's device was
+/// last heard from, left out when never.
+pub async fn offline_message(s: &AppState, screen_id: &str) -> serde_json::Value {
+    let seen: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT last_seen_at FROM screens WHERE id = ?")
+            .bind(screen_id)
+            .fetch_optional(&s.db)
+            .await
+            .ok()
+            .flatten();
+    offline_message_at(screen_id, seen.and_then(|(t,)| t))
+}
+
+fn offline_message_at(screen_id: &str, last_seen_at: Option<String>) -> serde_json::Value {
+    let mut msg = json!({ "type": "screen_offline", "screen_id": screen_id });
+    if let Some(t) = last_seen_at {
+        msg["last_seen_at"] = json!(t);
+    }
+    msg
+}
+
 pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
     s.broadcast_screen(
         screen_id,
@@ -832,6 +853,10 @@ pub async fn delete_rows(
 ) -> ApiResult<DeletedScreens> {
     // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
     let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
+    let seen: HashMap<String, Option<String>> = rows
+        .iter()
+        .map(|r| (r.id.clone(), r.last_seen_at.clone()))
+        .collect();
     for row in &rows {
         deleted.push((
             row.id.clone(),
@@ -965,7 +990,7 @@ pub async fn delete_rows(
 
     for (screen_id, owner, spaces) in &deleted {
         s.statuses.lock().remove(screen_id);
-        let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
+        let offline = offline_message_at(screen_id, seen.get(screen_id).cloned().flatten());
         s.hub.broadcast_spaces(spaces, &offline);
         s.hub
             .send_subscribers(screen_id, owner.as_deref(), &offline);
@@ -973,7 +998,8 @@ pub async fn delete_rows(
     if let Some(node_id) = &removed_node {
         s.forget_device_tokens(node_id);
         s.node_statuses.lock().remove(node_id);
-        s.hub.send_node(node_id, &json!({ "type": "unpaired" }));
+        s.hub
+            .send_node(node_id, &json!({ "type": "unpaired", "reason": "removed" }));
         s.hub.close_node(node_id);
         if remove_node.is_some() {
             // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a

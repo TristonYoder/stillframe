@@ -14,7 +14,7 @@ use crate::{
     assignments::{self, Assignment, AssignmentsInput, Job, Mode},
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
-    models::{NodeRow, Output, Screen, ScreenCommand},
+    models::{CommandName, NodeRow, Output, Screen, ScreenCommand},
     reach::World,
     state::AppState,
 };
@@ -87,7 +87,9 @@ pub async fn device_mode(
     Ok(Json(assignments::body(&s, &fresh).await?))
 }
 
-/// Remote control: a node may command a screen only if it has a control assignment for it.
+/// Remote control. A node holding a `control` assignment on a screen may send it any command. A node holding only a
+/// `confidence` assignment (a presenter's confidence monitor) may send `next`, `prev` and `blackout`, so the
+/// presenter can move the show; every other command is refused, and so is any screen the node has no job on.
 pub async fn device_command(
     State(s): State<AppState>,
     p: Principal,
@@ -96,10 +98,53 @@ pub async fn device_command(
 ) -> ApiResult<StatusCode> {
     let node_id = device_node(&p)?;
     if !assignments::targets(&s, node_id, &id, false).await? {
-        return Err(ApiError::forbidden());
+        if !assignments::targets(&s, node_id, &id, true).await? {
+            return Err(ApiError::forbidden().because("screen_not_controlled"));
+        }
+        if !matches!(
+            cmd.name,
+            CommandName::Next | CommandName::Prev | CommandName::Blackout
+        ) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "a confidence screen may only send next, prev and blackout",
+            )
+            .because("confidence_command_not_allowed")
+            .with("command", cmd.name)
+            .with("allowed", ["next", "prev", "blackout"]));
+        }
     }
     let row = super::screens::fetch_row(&s, &id).await?;
     super::screens::send_command(&s, &row, &cmd)
+}
+
+/// What a confidence monitor needs about the screen it watches, when it (re)connects: whether the screen is online,
+/// when its device was last heard from, and the last reported status. A node may read its own screens and the screens
+/// it holds a control or confidence job on; any other screen is 404.
+pub async fn device_screen_status(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let node_id = device_node(&p)?;
+    let row = super::screens::fetch_row(&s, &id).await?;
+    if row.node_id.as_deref() != Some(node_id)
+        && !assignments::targets(&s, node_id, &id, true).await?
+    {
+        return Err(ApiError::not_found());
+    }
+    let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
+    let mut body = serde_json::json!({ "screen_id": row.id, "name": row.name, "online": online });
+    if let Some(t) = &row.last_seen_at {
+        body["last_seen_at"] = serde_json::json!(t);
+    }
+    if online {
+        if let Some(status) = s.statuses.lock().get(&row.id) {
+            body["status"] = serde_json::to_value(status)?;
+        }
+    }
+    Ok(Json(body))
 }
 
 // MARK: Editor

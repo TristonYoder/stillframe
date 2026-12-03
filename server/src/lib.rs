@@ -19,6 +19,8 @@ pub mod util;
 
 pub const BRAND_NAME: &str = env!("BRAND_NAME");
 pub const BRAND_SLUG: &str = env!("BRAND_SLUG");
+/// The name of the editing app (`apple.editor_name` in branding.toml).
+pub const BRAND_EDITOR_NAME: &str = env!("BRAND_EDITOR_NAME");
 pub const BRAND_BONJOUR_TYPE: &str = env!("BRAND_BONJOUR_TYPE");
 pub const BRAND_DEFAULT_PORT: &str = env!("BRAND_DEFAULT_PORT");
 

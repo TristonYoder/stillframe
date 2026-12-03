@@ -24,10 +24,13 @@ pub struct SpaceRow {
     pub quota_bytes: Option<i64>,
     pub position: i64,
     pub created_at: String,
+    /// Bucket blobs: a transparent PNG for dark themes and one for light themes.
+    pub logo_light_sha256: Option<String>,
+    pub logo_dark_sha256: Option<String>,
 }
 
 pub const SPACE_COLUMNS: &str =
-    "id, name, everyone, oidc_bindings, quota_bytes, position, created_at";
+    "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256";
 
 pub fn storage_not_configured() -> ApiError {
     ApiError::unprocessable("storage_not_configured", "no storage is configured")
@@ -254,8 +257,9 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
 /// The bucket key of `sha`, if `p` may fetch those bytes. Written as plain queries because it runs on every file
 /// request.
 ///
-/// People and keys: the file or thumbnail of media in spaces they have a role in, any floor plan image, and the org
-/// picture. Devices: the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
+/// People and keys: the file or thumbnail of media in spaces they have a role in, any floor plan image, the org
+/// picture, and every logo (the org's and any space's). Devices (logos too: the org's, and those of the spaces of a
+/// screen whose manifest they may read; nothing else that is not media): the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
 /// screen whose manifest they may read (their own, or one they hold a control or confidence job on), or one a
 /// group is bringing to such a screen (`schedule::group_playlists`).
 pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
@@ -284,6 +288,9 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
     };
     if let Some(key) = blob_in_scope(s, p, sha, scope, &who).await? {
         return Ok(Some(key));
+    }
+    if logo_readable(s, p, sha).await? {
+        return Ok(Some(bucket_blob_key(sha)));
     }
     // What only a group brings is worked out when the quick answer is no.
     if let Some(node) = p.node_id.as_deref().filter(|_| p.is_device()) {
@@ -319,7 +326,7 @@ async fn blob_in_scope(
     if !bucket_blob_known(s, sha).await? {
         return Ok(None);
     }
-    // Floor plans and the org picture are for people, not for devices.
+    // Floor plans and the org picture are for people, not for devices (logos are read in `logo_readable`).
     let org_wide = if p.is_device() {
         "0"
     } else {
@@ -336,7 +343,75 @@ async fn blob_in_scope(
     Ok((found || p.is_org_admin()).then(|| bucket_blob_key(sha)))
 }
 
-/// Key of a thumbnail, floor plan image or org picture.
+/// Whether `p` may read `sha` because it is a logo. People read any logo. A device reads the org's, and the logos of
+/// the spaces of the screens it plays, or holds a control or confidence job on (the screens whose manifest it may
+/// read): a space's logo is not for a device that plays in no such space.
+async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
+    if !bucket_blob_known(s, sha).await? {
+        return Ok(false);
+    }
+    let org = "EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark') AND value = ?1)";
+    let (found,): (bool,) = if p.is_device() {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH mine(id) AS (
+                 SELECT id FROM screens WHERE node_id = ?2
+                 UNION SELECT screen_id FROM assignments
+                     WHERE node_id = ?2 AND job IN ('control', 'confidence') AND screen_id IS NOT NULL)
+             SELECT {org} OR EXISTS (
+                 SELECT 1 FROM spaces sp
+                 WHERE (sp.logo_light_sha256 = ?1 OR sp.logo_dark_sha256 = ?1)
+                   AND ((sp.everyone AND EXISTS (SELECT 1 FROM mine))
+                        OR EXISTS (SELECT 1 FROM screen_spaces ss JOIN mine ON mine.id = ss.screen_id WHERE ss.space_id = sp.id)))"
+        )))
+        .bind(sha)
+        .bind(p.node_id.clone().unwrap_or_default())
+        .fetch_one(&s.db)
+        .await?
+    } else {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {org} OR EXISTS (SELECT 1 FROM spaces WHERE logo_light_sha256 = ?1 OR logo_dark_sha256 = ?1)"
+        )))
+        .bind(sha)
+        .fetch_one(&s.db)
+        .await?
+    };
+    Ok(found)
+}
+
+/// Largest logo file a space or the org may set, in bytes. Clients check that it is a PNG of at most 512 px.
+pub const LOGO_MAX_BYTES: i64 = 1024 * 1024;
+
+/// A logo must be a bucket blob that is really in the bucket, and small. The server cannot look inside the file, so
+/// the format (transparent PNG) and the pixel size (at most 512) are the uploading client's to check.
+pub async fn check_logo(s: &AppState, sha: &str, field: &'static str) -> ApiResult<()> {
+    if !crate::util::is_sha256(sha) {
+        return Err(
+            ApiError::bad_request(format!("{field} must be 64 lowercase hex characters"))
+                .because("sha256_invalid")
+                .with("field", field),
+        );
+    }
+    if !bucket_blob_valid(s, sha).await? {
+        return Err(
+            ApiError::unprocessable("blob_missing", "upload the logo blob first")
+                .because("logo")
+                .with("field", field),
+        );
+    }
+    if bucket_blob_size(s, sha)
+        .await?
+        .is_some_and(|n| n > LOGO_MAX_BYTES)
+    {
+        return Err(
+            ApiError::unprocessable("logo_too_large", "a logo is limited to 1 MiB")
+                .with("field", field)
+                .with("max_bytes", LOGO_MAX_BYTES),
+        );
+    }
+    Ok(())
+}
+
+/// Key of a thumbnail, floor plan image, org picture or logo.
 pub fn bucket_blob_key(sha: &str) -> String {
     format!(".stillframe/blobs/{sha}")
 }
@@ -381,12 +456,13 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Deletes a thumbnail, floor plan image or org picture once nothing refers to its sha any more.
+/// Deletes a thumbnail, floor plan image, org picture or logo once nothing refers to its sha any more.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
               + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)
-              + (SELECT COUNT(*) FROM settings WHERE key = 'org_image' AND value = ?1)",
+              + (SELECT COUNT(*) FROM settings WHERE key IN ('org_image', 'org_logo_light', 'org_logo_dark') AND value = ?1)
+              + (SELECT COUNT(*) FROM spaces WHERE logo_light_sha256 = ?1 OR logo_dark_sha256 = ?1)",
     )
     .bind(sha)
     .fetch_one(&s.db)
@@ -406,7 +482,8 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
          WHERE b.created_at < ?
            AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
            AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = b.sha256)",
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key IN ('org_image', 'org_logo_light', 'org_logo_dark') AND value = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.logo_light_sha256 = b.sha256 OR sp.logo_dark_sha256 = b.sha256)",
     )
     .bind(&cutoff)
     .fetch_all(&s.db)

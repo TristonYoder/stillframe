@@ -14,6 +14,23 @@ use crate::{
     state::AppState,
 };
 
+/// The themes an org may pick, by id. Every space shows the org's theme.
+pub const THEMES: [&str; 10] = [
+    "aurora",
+    "contour",
+    "contour-bands",
+    "daylight-paper",
+    "daylight-sun",
+    "playful-pastel",
+    "paper-light",
+    "cool-white",
+    "charcoal",
+    "warm-dark",
+];
+
+/// The theme of an org that has not picked one.
+pub const DEFAULT_THEME: &str = "aurora";
+
 /// The unscoped org list. It ignores `X-Organization` because this server has one org.
 pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult<Json<Value>> {
     if p.is_device() {
@@ -71,9 +88,17 @@ fn settings_json(s: &AppState) -> Value {
         "locked": locked,
         "configured": s.org_configured(),
         "storage_configured": s.cfg.default_storage.is_some(),
+        "theme": s.org_theme(),
     });
     if let Some(sha) = s.org_image() {
         settings["image_sha256"] = json!(sha);
+    }
+    let (light, dark) = s.org_logos();
+    if let Some(sha) = light {
+        settings["logo_light_sha256"] = json!(sha);
+    }
+    if let Some(sha) = dark {
+        settings["logo_dark_sha256"] = json!(sha);
     }
     settings
 }
@@ -92,6 +117,12 @@ pub struct SettingsPatch {
     timezone: Option<String>,
     /// A bucket blob to show as the org's picture; empty removes it.
     image_sha256: Option<String>,
+    /// One of `THEMES`.
+    theme: Option<String>,
+    /// Bucket blobs: a transparent PNG shown on dark themes and one shown on light themes (at most 512 px and 1 MiB;
+    /// clients check the PNG and its size). Empty removes that side.
+    logo_light_sha256: Option<String>,
+    logo_dark_sha256: Option<String>,
 }
 
 pub async fn patch_settings(
@@ -144,12 +175,42 @@ pub async fn patch_settings(
         }
     }
 
+    let theme = input.theme.map(|t| t.trim().to_string());
+    if let Some(t) = &theme {
+        if !THEMES.contains(&t.as_str()) {
+            return Err(ApiError::unprocessable(
+                "invalid_theme",
+                format!("theme must be one of {}", THEMES.join(", ")),
+            )
+            .with("themes", THEMES));
+        }
+    }
+    let logos = [
+        (
+            "org_logo_light",
+            "logo_light_sha256",
+            input.logo_light_sha256,
+        ),
+        ("org_logo_dark", "logo_dark_sha256", input.logo_dark_sha256),
+    ];
+    for (_, field, sha) in &logos {
+        if let Some(sha) = sha.as_deref().filter(|sha| !sha.is_empty()) {
+            library::check_logo(&s, sha, field).await?;
+        }
+    }
+
     let _settings = s.settings_write.lock().await;
     let before_image = s.org_image();
+    let before_logos = s.org_logos();
+    let before_theme = s.org_theme();
     let before_tz = s.org_tz();
     let before_name = s.org_name();
     let mut tx = s.db.begin().await?;
-    for (key, value) in [("org_name", &name), ("org_timezone", &timezone)] {
+    for (key, value) in [
+        ("org_name", &name),
+        ("org_timezone", &timezone),
+        ("org_theme", &theme),
+    ] {
         if let Some(v) = value {
             sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
                 .bind(key)
@@ -170,9 +231,38 @@ pub async fn patch_settings(
                 .await?;
         }
     }
+    for (key, _, sha) in &logos {
+        match sha.as_deref() {
+            None => {}
+            Some("") => {
+                sqlx::query("DELETE FROM settings WHERE key = ?")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Some(sha) => {
+                sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
+                    .bind(key)
+                    .bind(sha)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
     tx.commit().await?;
     {
         let mut org = s.org.lock();
+        if theme.is_some() {
+            org.theme = theme;
+        }
+        for (key, _, sha) in &logos {
+            let Some(sha) = sha else { continue };
+            let sha = Some(sha.clone()).filter(|sha| !sha.is_empty());
+            match *key {
+                "org_logo_light" => org.logo_light = sha,
+                _ => org.logo_dark = sha,
+            }
+        }
         if name.is_some() {
             org.name = name;
         }
@@ -186,7 +276,21 @@ pub async fn patch_settings(
     if let Some(old) = before_image.filter(|old| s.org_image().as_ref() != Some(old)) {
         library::gc_blob(&s, &old).await?;
     }
-    if s.org_tz() != before_tz || s.org_name() != before_name {
+    let after_logos = s.org_logos();
+    for old in [before_logos.0.clone(), before_logos.1.clone()]
+        .into_iter()
+        .flatten()
+    {
+        if after_logos.0.as_ref() != Some(&old) && after_logos.1.as_ref() != Some(&old) {
+            library::gc_blob(&s, &old).await?;
+        }
+    }
+    if s.org_tz() != before_tz
+        || s.org_name() != before_name
+        || s.org_theme() != before_theme
+        || after_logos != before_logos
+    {
+        // Devices read the name, theme and logos from the manifest.
         schedule::notify_all(&s).await;
     }
     Ok(Json(settings_json(&s)))

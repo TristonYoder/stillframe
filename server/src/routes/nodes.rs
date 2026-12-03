@@ -224,7 +224,8 @@ pub async fn delete(
     if !removed_by_helper {
         s.forget_device_tokens(&id);
         s.node_statuses.lock().remove(&id);
-        s.hub.send_node(&id, &json!({ "type": "unpaired" }));
+        s.hub
+            .send_node(&id, &json!({ "type": "unpaired", "reason": "removed" }));
         s.hub.close_node(&id);
         s.hub.broadcast_spaces(
             &audience,
@@ -234,7 +235,7 @@ pub async fn delete(
     if keep {
         for screen_id in &screen_ids {
             s.statuses.lock().remove(screen_id);
-            let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
+            let offline = crate::routes::screens::offline_message(&s, screen_id).await;
             s.broadcast_screen(screen_id, &offline).await;
             s.hub.send_subscribers(screen_id, Some(&id), &offline);
             s.broadcast_screen(

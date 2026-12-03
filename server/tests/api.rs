@@ -3307,13 +3307,14 @@ async fn remote_command_manifest_and_blob_access() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    // Confidence alone never allows commands; unrelated screens and plain devices are refused.
+    // Confidence alone allows only next, prev and blackout (see the confidence test); the rest, and unrelated screens
+    // and plain devices, are refused.
     let r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{other}/command"),
-            Some(cmd.clone()),
+            Some(json!({ "name": "jump", "item_index": 1 })),
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -8277,7 +8278,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 25",
+        "stillframe_db_schema_version 26",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8405,7 +8406,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v25-"));
+        .starts_with("pre-migrate-v10-to-v26-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8414,7 +8415,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 25);
+    assert_eq!(v, 26);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -11292,4 +11293,1023 @@ async fn deleted_screens_and_spaces_leave_groups_tidy() {
             .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND);
     }
+}
+
+// ---- Apple TV menus -----------------------------------------------------------------------------------------------
+
+async fn start_pairing(app: &App, body: Option<Value>) -> Value {
+    let r = match body {
+        Some(b) => {
+            app.send(
+                "POST",
+                "/v1/pairing",
+                None,
+                &[],
+                Body::from(b.to_string()),
+                true,
+            )
+            .await
+        }
+        None => {
+            app.send("POST", "/v1/pairing", None, &[], Body::empty(), false)
+                .await
+        }
+    };
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    r.json()
+}
+
+/// The page with the per-response nonce taken out, so two pages can be compared.
+fn page_text(r: &Resp) -> String {
+    let text = String::from_utf8(r.body.to_vec()).unwrap();
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("nonce=\"") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 7..];
+        rest = &tail[tail.find('"').unwrap() + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn get_page(app: &App, uri: &str) -> Resp {
+    app.send("GET", uri, None, &[], Body::empty(), false).await
+}
+
+#[tokio::test]
+async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let mut all = String::new();
+    for _ in 0..120 {
+        let s = start_pairing(&app, None).await;
+        let code = s["code"].as_str().unwrap();
+        assert_eq!(code.len(), 6);
+        all.push_str(code);
+    }
+    for bad in ['0', 'O', '1', 'I', 'L', 'Q'] {
+        assert!(!all.contains(bad), "{bad} in {all}");
+    }
+    assert!(all
+        .chars()
+        .all(|c| "23456789ABCDEFGHJKMNPRSTUVWXYZ".contains(c)));
+
+    // Shown as 3 + 3 by the apps: typed back with a space, a dash, or in lower case, it still claims.
+    let claim = |code: String, name: &str| {
+        app.call(
+            "POST",
+            "/v1/pairing/claim",
+            Some(json!({ "code": code, "name": name, "space_ids": [space] })),
+        )
+    };
+    let s = start_pairing(&app, None).await;
+    let c = s["code"].as_str().unwrap();
+    let spaced = format!("{} {}", c[..3].to_lowercase(), &c[3..]);
+    let r = claim(spaced, "Spaced").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let s = start_pairing(&app, None).await;
+    let c = s["code"].as_str().unwrap();
+    let r = claim(format!(" {}-{} ", &c[..3], &c[3..]), "Dashed").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    // A code with a look-alike in it is simply unknown, and still counts as a wrong guess.
+    let r = claim("H7K4P0".into(), "Nope").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pairing_offers_a_claim_link_only_with_a_public_url() {
+    let app = App::new().await;
+    let s = start_pairing(&app, None).await;
+    assert!(s.get("claim_url").is_none(), "no public URL, no link: {s}");
+    let n = start_pairing(&app, Some(json!({ "kind": "node" }))).await;
+    assert!(n.get("claim_url").is_none());
+
+    let app = App::with(|c| c.public_url = Some("https://tv.example".into())).await;
+    let s = start_pairing(&app, None).await;
+    let code = s["code"].as_str().unwrap();
+    assert_eq!(
+        s["claim_url"],
+        json!(format!("https://tv.example/claim?code={code}"))
+    );
+    assert!(!code.contains(' '), "stored and returned without the space");
+    let n = start_pairing(&app, Some(json!({ "kind": "node" }))).await;
+    let code = n["code"].as_str().unwrap();
+    assert_eq!(
+        n["claim_url"],
+        json!(format!("https://tv.example/claim?code={code}"))
+    );
+}
+
+#[tokio::test]
+async fn the_claim_page_shows_only_a_well_formed_code() {
+    let app = App::new().await;
+    let editor = screen_server::BRAND_EDITOR_NAME;
+    let slug = screen_server::BRAND_SLUG;
+
+    let r = get_page(&app, "/claim?code=H7K4PW").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let html = String::from_utf8(r.body.to_vec()).unwrap();
+    assert!(html.contains("<span>H7K</span><span>4PW</span>"), "{html}");
+    assert!(html.contains(&format!("Enter this code in {editor} to add the screen")));
+    assert!(html.contains(&format!("href=\"{slug}://claim?code=H7K4PW\"")));
+    assert!(
+        html.contains("prefers-color-scheme:light"),
+        "dark and light"
+    );
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "no external requests"
+    );
+    assert!(r.headers[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"));
+    assert!(
+        !csp.contains("unsafe-inline") && !csp.contains('*'),
+        "{csp}"
+    );
+    let nonce = csp
+        .split("'nonce-")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap();
+    assert!(html.contains(&format!("nonce=\"{nonce}\"")));
+    assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(r.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+    // Lower case, a space and a dash are tidied.
+    for q in ["h7k4pw", "h7k+4pw", "H7K-4PW", "%20h7k%204pw"] {
+        let r = get_page(&app, &format!("/claim?code={q}")).await;
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("<span>H7K</span><span>4PW</span>"),
+            "{q}"
+        );
+    }
+
+    // Anything else gets one calm message, and nothing typed is repeated.
+    let generic = page_text(&get_page(&app, "/claim").await);
+    assert!(generic.contains("doesn't carry a screen code"));
+    for q in [
+        "code=",
+        "code=H7K4P",
+        "code=H7K4PWX",
+        "code=H7K4P0",
+        "code=H7K4PL",
+        "code=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+        "code=%22%3E%3Cimg%20src%3Dx%3E",
+        "code=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "other=H7K4PW",
+        "code=%ff%fe",
+    ] {
+        let r = get_page(&app, &format!("/claim?{q}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{q}");
+        assert_eq!(page_text(&r), generic, "{q}");
+        assert!(r.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    }
+
+    // The page does not say whether a code exists: a pending code and one nobody made look the same.
+    let s = start_pairing(&app, None).await;
+    let real = s["code"].as_str().unwrap().to_string();
+    let other = if real == "H7K4PW" { "H7K4PX" } else { "H7K4PW" };
+    let a = page_text(&get_page(&app, &format!("/claim?code={real}")).await);
+    let b = page_text(&get_page(&app, &format!("/claim?code={other}")).await);
+    assert_eq!(
+        a.replace(&real[..3], "AAA").replace(&real[3..], "BBB"),
+        b.replace(&other[..3], "AAA").replace(&other[3..], "BBB")
+    );
+    // It signs nobody in and claims nothing.
+    let r = app
+        .send(
+            "GET",
+            &format!(
+                "/v1/pairing/{}?secret={}",
+                s["pairing_id"].as_str().unwrap(),
+                s["secret"].as_str().unwrap()
+            ),
+            None,
+            &[],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.json()["status"], "pending");
+}
+
+#[tokio::test]
+async fn the_claim_page_is_rate_limited() {
+    let app = App::new().await;
+    let mut limited = None;
+    for _ in 0..40 {
+        let r = get_page(&app, "/claim?code=H7K4PW").await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(r);
+            break;
+        }
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let r = limited.expect("a flood is slowed down");
+    assert!(r.headers.contains_key(header::RETRY_AFTER));
+    assert!(r.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    assert!(!String::from_utf8_lossy(&r.body).contains("H7K"));
+}
+
+#[tokio::test]
+async fn the_org_picks_one_of_ten_themes() {
+    let o = org().await;
+    let app = &o.app;
+    let r = app.call("GET", "/v1/settings", None).await;
+    assert_eq!(r.json()["theme"], "aurora", "the default");
+    let ids = [
+        "aurora",
+        "contour",
+        "contour-bands",
+        "daylight-paper",
+        "daylight-sun",
+        "playful-pastel",
+        "paper-light",
+        "cool-white",
+        "charcoal",
+        "warm-dark",
+    ];
+    for id in ids {
+        let r = app
+            .call("PATCH", "/v1/settings", Some(json!({ "theme": id })))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{id}: {:?}", r.body);
+        assert_eq!(r.json()["theme"], id);
+    }
+    for bad in ["", "Aurora", "neon", "contour_bands", "../x"] {
+        let r = app
+            .call("PATCH", "/v1/settings", Some(json!({ "theme": bad })))
+            .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(r.json()["code"], "invalid_theme");
+    }
+    let r = app
+        .call_as(
+            &o.le,
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "theme": "charcoal" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "admins only");
+    assert_eq!(
+        app.call_as(&o.le, "GET", "/v1/settings", None).await.json()["theme"],
+        "warm-dark"
+    );
+
+    // Devices read it in the manifest, and a changed theme changes the manifest's ETag.
+    let (_screen, token) = pair_into(app, "Front", json!([o.lobby])).await;
+    let m = app
+        .call_as(&token, "GET", "/v1/device/manifest", None)
+        .await;
+    assert_eq!(m.status, StatusCode::OK);
+    assert_eq!(m.json()["theme"], "warm-dark");
+    assert_eq!(m.json()["organization_name"], app.state.org_name());
+    let etag = m.headers[header::ETAG].to_str().unwrap().to_string();
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "theme": "cool-white" })),
+    )
+    .await;
+    let r = app
+        .send(
+            "GET",
+            "/v1/device/manifest",
+            Some(&token),
+            &[("if-none-match", &etag)],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "a new theme is a new manifest");
+    assert_eq!(r.json()["theme"], "cool-white");
+}
+
+#[tokio::test]
+async fn the_theme_survives_a_restart() {
+    let app = App::new().await;
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "theme": "cool-white" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let endpoint = app.endpoint.clone();
+    let app = app.restart(default_storage(&endpoint)).await;
+    assert_eq!(
+        app.call("GET", "/v1/settings", None).await.json()["theme"],
+        "cool-white"
+    );
+    // A stored value that is not a theme falls back to the default.
+    sqlx::query("UPDATE settings SET value = 'neon' WHERE key = 'org_theme'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let app = app.restart(default_storage(&endpoint)).await;
+    assert_eq!(
+        app.call("GET", "/v1/settings", None).await.json()["theme"],
+        "aurora"
+    );
+}
+
+#[tokio::test]
+async fn the_pairing_poll_carries_the_hand_off_details() {
+    let o = org().await;
+    let app = &o.app;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "org_name": "Grace Church", "theme": "charcoal" })),
+    )
+    .await;
+    let light = app.upload_bucket(b"org light").await;
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "logo_light_sha256": light })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    let s = start_pairing(app, None).await;
+    let poll = format!(
+        "/v1/pairing/{}?secret={}",
+        s["pairing_id"].as_str().unwrap(),
+        s["secret"].as_str().unwrap()
+    );
+    let v = get_page(app, &poll).await.json();
+    assert_eq!(v, json!({ "status": "pending" }));
+    let r = app
+        .call(
+            "POST",
+            "/v1/pairing/claim",
+            Some(json!({ "code": s["code"], "name": "Lobby TV", "space_ids": [o.lobby] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let v = get_page(app, &poll).await.json();
+    assert_eq!(v["status"], "claimed");
+    assert_eq!(v["screen_name"], "Lobby TV");
+    assert_eq!(v["node_name"], "Lobby TV");
+    assert_eq!(v["org_name"], "Grace Church");
+    assert_eq!(v["theme"], "charcoal");
+    assert_eq!(
+        v["logos"],
+        json!({ "org": { "light": light }, "spaces": {} })
+    );
+    assert!(v["device_token"].is_string());
+    // Still there on the next poll, without a second token.
+    let v = get_page(app, &poll).await.json();
+    assert_eq!(v["screen_name"], "Lobby TV");
+    assert!(v.get("device_token").is_none());
+
+    // A control surface has no screen name.
+    let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
+    let poll = format!(
+        "/v1/pairing/{}?secret={}",
+        s["pairing_id"].as_str().unwrap(),
+        s["secret"].as_str().unwrap()
+    );
+    app.call(
+        "POST",
+        "/v1/pairing/claim",
+        Some(json!({ "code": s["code"], "name": "iPad" })),
+    )
+    .await;
+    let v = get_page(app, &poll).await.json();
+    assert_eq!(v["node_name"], "iPad");
+    assert!(v.get("screen_name").is_none());
+}
+
+/// Signs a blob of `len` bytes (any content) and uploads it, as `token`.
+async fn logo_blob(app: &App, token: &str, seed: &str, len: usize) -> String {
+    let mut data = seed.as_bytes().to_vec();
+    data.resize(len.max(data.len()), 0);
+    app.upload_bucket_in(token, None, &data).await
+}
+
+async fn blob_rows(app: &App) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    n
+}
+
+#[tokio::test]
+async fn the_org_logo_is_a_pair_that_devices_may_read() {
+    let o = org().await;
+    let app = &o.app;
+    let (front, front_token) = pair_into(app, "Front", json!([o.lobby])).await;
+    let (_n, plain) = pair_node(app, "", "Mini").await;
+    let _ = front;
+    let light = logo_blob(app, &app.token, "light", 64).await;
+    let dark = logo_blob(app, &app.token, "dark", 64).await;
+    let set = |v: Value| app.call("PATCH", "/v1/settings", Some(v));
+
+    // Unreadable until set, for a device; people may read any blob here only as the rules allow.
+    assert_eq!(
+        blob_status(app, &front_token, &light).await,
+        StatusCode::NOT_FOUND
+    );
+    let r = set(json!({ "logo_light_sha256": light, "logo_dark_sha256": dark })).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["logo_light_sha256"], json!(light));
+    assert_eq!(r.json()["logo_dark_sha256"], json!(dark));
+    assert_eq!(
+        app.call("GET", "/v1/settings", None).await.json()["logo_dark_sha256"],
+        json!(dark)
+    );
+    let r = app
+        .call_as(
+            &o.le,
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "logo_light_sha256": "" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "org admins only");
+
+    for sha in [&light, &dark] {
+        assert_eq!(
+            blob_status(app, &front_token, sha).await,
+            StatusCode::FOUND,
+            "a device"
+        );
+        assert_eq!(
+            blob_status(app, &plain, sha).await,
+            StatusCode::FOUND,
+            "even one with no screen"
+        );
+        assert_eq!(
+            blob_status(app, &o.le, sha).await,
+            StatusCode::FOUND,
+            "a person"
+        );
+        assert_eq!(
+            blob_status(app, &o.ke, sha).await,
+            StatusCode::FOUND,
+            "a person elsewhere"
+        );
+    }
+    let m = app
+        .call_as(&front_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(
+        m["logos"],
+        json!({ "org": { "light": light, "dark": dark }, "spaces": {} })
+    );
+
+    // Checks: not a sha, not uploaded, too big, and a PATCH that changes nothing else leaves the rest alone.
+    for (bad, status) in [
+        ("nope", StatusCode::BAD_REQUEST),
+        (&"a".repeat(64), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let r = set(json!({ "logo_dark_sha256": bad })).await;
+        assert_eq!(r.status, status, "{bad}");
+    }
+    let big = logo_blob(app, &app.token, "big", 1024 * 1024 + 1).await;
+    let r = set(json!({ "logo_dark_sha256": big })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "logo_too_large");
+    assert_eq!(r.json()["params"]["max_bytes"], 1024 * 1024);
+    let exact = logo_blob(app, &app.token, "exact", 1024 * 1024).await;
+    let r = set(json!({ "logo_dark_sha256": exact })).await;
+    assert_eq!(r.status, StatusCode::OK, "1 MiB is allowed: {:?}", r.body);
+    assert_eq!(
+        r.json()["logo_light_sha256"],
+        json!(light),
+        "the other side stays"
+    );
+
+    // Clearing one side deletes its blob once nothing refers to it; the oversize upload is swept as unreferenced.
+    let before = blob_rows(app).await;
+    let r = set(json!({ "logo_dark_sha256": "" })).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json().get("logo_dark_sha256").is_none());
+    assert_eq!(
+        blob_rows(app).await,
+        before - 1,
+        "the exact-size logo was collected"
+    );
+    assert_eq!(
+        blob_status(app, &front_token, &light).await,
+        StatusCode::FOUND
+    );
+    // Replacing collects the old file, and the whole pair can go.
+    let newer = logo_blob(app, &app.token, "newer", 64).await;
+    set(json!({ "logo_light_sha256": newer })).await;
+    assert_eq!(blob_status(app, &o.le, &light).await, StatusCode::NOT_FOUND);
+    set(json!({ "logo_light_sha256": "" })).await;
+    let m = app
+        .call_as(&front_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(m["logos"], json!({ "spaces": {} }));
+    assert_eq!(
+        blob_status(app, &front_token, &newer).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
+    let o = org().await;
+    let app = &o.app;
+    let studio = app
+        .new_space(json!({ "name": "Studio", "oidc_bindings": [{ "claim_value": "studio-admin", "role": "admin" }] }))
+        .await;
+    let sa = o.idp.token("u-studio", &["studio-admin"]);
+    let (screen, studio_token) = pair_into(app, "Studio TV", json!([studio])).await;
+    let (_lobby_screen, lobby_token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let (_x, bare) = pair_into(app, "Loose", json!([])).await;
+    let (node, watcher) = pair_mode(app, &o.lobby, "iPad", "controller").await;
+    outputs(app, &watcher).await;
+
+    let light = logo_blob(app, &sa, "studio light", 64).await;
+    let dark = logo_blob(app, &sa, "studio dark", 64).await;
+    let patch = |token: &str, id: &str, v: Value| {
+        let token = token.to_string();
+        let id = id.to_string();
+        async move {
+            app.call_as(&token, "PATCH", &format!("/v1/spaces/{id}"), Some(v))
+                .await
+        }
+    };
+    let both = json!({ "logo_light_sha256": light, "logo_dark_sha256": dark });
+
+    // An editor of the space, a space admin elsewhere, and a device may not; the space's own admin may.
+    assert_eq!(
+        patch(&o.le, &o.lobby, both.clone()).await.status,
+        StatusCode::FORBIDDEN,
+        "editor"
+    );
+    assert_eq!(
+        patch(&sa, &o.lobby, both.clone()).await.status,
+        StatusCode::NOT_FOUND,
+        "no role in that space"
+    );
+    assert_eq!(
+        patch(&studio_token, &studio, both.clone()).await.status,
+        StatusCode::FORBIDDEN,
+        "device"
+    );
+    let r = patch(&sa, &studio, json!({ "name": "Renamed" })).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "everything but the logo is the org admin's"
+    );
+    let r = patch(
+        &sa,
+        &studio,
+        json!({ "name": "Renamed", "logo_light_sha256": light }),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "a logo does not smuggle other changes in"
+    );
+    let r = patch(&sa, &studio, json!({})).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "an empty patch stays the org admin's"
+    );
+    let r = patch(&sa, &studio, json!({ "logo_light_sha256": "a".repeat(64) })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "not uploaded");
+    let big = logo_blob(app, &sa, "too big", 1024 * 1024 + 1).await;
+    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": big })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "logo_too_large");
+
+    // Nobody but people and the space's own devices can read it before and after.
+    assert_eq!(
+        blob_status(app, &studio_token, &light).await,
+        StatusCode::NOT_FOUND,
+        "not set yet"
+    );
+    let r = patch(&sa, &studio, both.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["logo_light_sha256"], json!(light));
+    assert_eq!(r.json()["logo_dark_sha256"], json!(dark));
+    assert_eq!(
+        app.call_as(&sa, "GET", &format!("/v1/spaces/{studio}"), None)
+            .await
+            .json()["logo_dark_sha256"],
+        json!(dark)
+    );
+
+    for sha in [&light, &dark] {
+        assert_eq!(
+            blob_status(app, &studio_token, sha).await,
+            StatusCode::FOUND,
+            "plays in the space"
+        );
+        assert_eq!(
+            blob_status(app, &lobby_token, sha).await,
+            StatusCode::NOT_FOUND,
+            "plays in another space"
+        );
+        assert_eq!(
+            blob_status(app, &bare, sha).await,
+            StatusCode::NOT_FOUND,
+            "plays in no space"
+        );
+        assert_eq!(
+            blob_status(app, &watcher, sha).await,
+            StatusCode::NOT_FOUND,
+            "no job on the screen yet"
+        );
+        assert_eq!(
+            blob_status(app, &o.le, sha).await,
+            StatusCode::FOUND,
+            "people may read logos"
+        );
+    }
+    let m = app
+        .call_as(&studio_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(
+        m["logos"]["spaces"],
+        json!({ studio.clone(): { "light": light, "dark": dark } })
+    );
+    let m = app
+        .call_as(&lobby_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(
+        m["logos"]["spaces"],
+        json!({}),
+        "only the screen's own spaces"
+    );
+
+    // Following the screen as a confidence monitor opens the logo; stopping closes it.
+    let r = put_n(
+        app,
+        &node,
+        0,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(blob_status(app, &watcher, &light).await, StatusCode::FOUND);
+    let m = app
+        .call_as(
+            &watcher,
+            "GET",
+            &format!("/v1/device/manifest?screen_id={screen}"),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(m["logos"]["spaces"][&studio]["light"], json!(light));
+    put_n(app, &node, r.json()["version"].as_i64().unwrap(), json!([])).await;
+    assert_eq!(
+        blob_status(app, &watcher, &light).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Either side or the pair can be cleared, by null or an empty string; the org admin may too.
+    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": null })).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json().get("logo_dark_sha256").is_none());
+    assert_eq!(r.json()["logo_light_sha256"], json!(light));
+    assert_eq!(
+        blob_status(app, &o.le, &dark).await,
+        StatusCode::NOT_FOUND,
+        "its blob is collected"
+    );
+    let m = app
+        .call_as(&studio_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(
+        m["logos"]["spaces"],
+        json!({ studio.clone(): { "light": light } })
+    );
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{studio}"),
+            Some(json!({ "logo_light_sha256": "", "name": "Studio B" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.json().get("logo_light_sha256").is_none());
+    assert_eq!(r.json()["name"], "Studio B");
+    assert_eq!(
+        blob_status(app, &studio_token, &light).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A deleted space takes its logos with it.
+    let again = logo_blob(app, &app.token, "again", 64).await;
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{studio}"),
+            Some(json!({ "logo_light_sha256": again })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let before = blob_rows(app).await;
+    let r = app
+        .call("DELETE", &format!("/v1/spaces/{studio}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    assert_eq!(blob_rows(app).await, before - 1);
+}
+
+#[tokio::test]
+async fn blob_cleanup_keeps_logos() {
+    let o = org().await;
+    let app = &o.app;
+    let org_logo = logo_blob(app, &app.token, "org", 32).await;
+    let space_logo = logo_blob(app, &app.token, "space", 32).await;
+    let loose = logo_blob(app, &app.token, "loose", 32).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "logo_dark_sha256": org_logo })),
+    )
+    .await;
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({ "logo_light_sha256": space_logo })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    sqlx::query("UPDATE bucket_blobs SET created_at = '2020-01-01T00:00:00.000Z'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::library::sweep_bucket_blobs_once(&app.state).await;
+    let shas: Vec<(String,)> = sqlx::query_as("SELECT sha256 FROM bucket_blobs ORDER BY sha256")
+        .fetch_all(&app.state.db)
+        .await
+        .unwrap();
+    let mut want = vec![org_logo, space_logo];
+    want.sort();
+    assert_eq!(shas.into_iter().map(|(s,)| s).collect::<Vec<_>>(), want);
+    assert!(!want.contains(&loose));
+}
+
+#[tokio::test]
+async fn a_connected_device_is_told_it_was_removed() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen, token) = pair_into(&app, "Front", json!([g])).await;
+    let node = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_c, mut rx) = app.state.hub.register_node(&node);
+    let r = app
+        .call("DELETE", &format!("/v1/screens/{screen}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let m = recv_json(&mut rx).await;
+    assert_eq!(
+        (m["type"].as_str(), m["reason"].as_str()),
+        (Some("unpaired"), Some("removed")),
+        "{m}"
+    );
+    assert!(matches!(rx.recv().await, Some(Out::Close)));
+    assert_eq!(
+        app.call_as(&token, "GET", "/v1/device/node", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The device is deleted rather than its screen.
+    let (screen2, token2) = pair_into(&app, "Back", json!([g])).await;
+    let node2 = app
+        .call("GET", &format!("/v1/screens/{screen2}"), None)
+        .await
+        .json()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_c, mut rx) = app.state.hub.register_node(&node2);
+    let r = app
+        .call("DELETE", &format!("/v1/nodes/{node2}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let m = recv_json(&mut rx).await;
+    assert_eq!(
+        (m["type"].as_str(), m["reason"].as_str()),
+        (Some("unpaired"), Some("removed")),
+        "{m}"
+    );
+
+    // One that was offline simply finds its token dead: a plain 401 with no reason.
+    let (screen3, token3) = pair_into(&app, "Side", json!([g])).await;
+    let r = app
+        .call("DELETE", &format!("/v1/screens/{screen3}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = app
+        .call_as(&token3, "GET", "/v1/device/manifest", None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.json().get("reason").is_none());
+    let _ = token2;
+}
+
+#[tokio::test]
+async fn a_confidence_device_may_only_move_the_show() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen, _t) = pair_into(&app, "Stage", json!([g])).await;
+    let (other, _t2) = pair_into(&app, "Hall", json!([g])).await;
+    let (conf, ct) = pair_mode(&app, &g, "Monitor", "controller").await;
+    outputs(&app, &ct).await;
+    let (ctl, cltoken) = pair_mode(&app, &g, "Remote", "controller").await;
+    outputs(&app, &cltoken).await;
+    let r = put_n(
+        &app,
+        &conf,
+        0,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = put_n(
+        &app,
+        &ctl,
+        0,
+        json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    let owner = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let send = |token: &str, id: &str, cmd: Value| {
+        let token = token.to_string();
+        let uri = format!("/v1/device/screens/{id}/command");
+        let app = &app;
+        async move { app.call_as(&token, "POST", &uri, Some(cmd)).await }
+    };
+
+    // The player is offline: an allowed command gets as far as the offline answer, which is not a refusal.
+    for cmd in [
+        json!({ "name": "next" }),
+        json!({ "name": "prev" }),
+        json!({ "name": "blackout" }),
+    ] {
+        assert_eq!(send(&ct, &screen, cmd).await.status, StatusCode::CONFLICT);
+    }
+    let (_c, mut rx) = app.state.hub.register_node(&owner);
+
+    // Allowed: next, prev and blackout, delivered to the player.
+    for name in ["next", "prev", "blackout"] {
+        let r = send(&ct, &screen, json!({ "name": name })).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{name}: {:?}", r.body);
+        let m = recv_json(&mut rx).await;
+        assert_eq!(m["type"], "command");
+        assert_eq!(m["screen_id"], json!(screen));
+        assert_eq!(m["command"]["name"], name);
+    }
+    let r = send(&ct, &screen, json!({ "name": "blackout", "on": true })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(recv_json(&mut rx).await["command"]["name"], "blackout");
+
+    // Refused: everything else, with the reason.
+    for cmd in [
+        json!({ "name": "jump", "item_index": 2 }),
+        json!({ "name": "go" }),
+        json!({ "name": "reload" }),
+        json!({ "name": "identify" }),
+    ] {
+        let r = send(&ct, &screen, cmd.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{cmd}");
+        let j = r.json();
+        assert_eq!(j["reason"], "confidence_command_not_allowed");
+        assert_eq!(j["params"]["command"], cmd["name"]);
+        assert_eq!(j["params"]["allowed"], json!(["next", "prev", "blackout"]));
+    }
+    assert!(rx.try_recv().is_err(), "nothing refused was sent");
+
+    // Refused: a screen it has no job on, allowed command or not.
+    for name in ["next", "jump"] {
+        let r = send(&ct, &other, json!({ "name": name, "item_index": 1 })).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.json()["reason"], "screen_not_controlled");
+    }
+
+    // A control assignment keeps its larger set.
+    let r = send(
+        &cltoken,
+        &screen,
+        json!({ "name": "jump", "item_index": 2 }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.body);
+    assert_eq!(recv_json(&mut rx).await["command"]["item_index"], 2);
+    let r = send(&cltoken, &screen, json!({ "name": "reload" })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_watcher_learns_when_the_screen_was_last_seen() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen, _t) = pair_into(&app, "Stage", json!([g])).await;
+    let (conf, ct) = pair_mode(&app, &g, "Monitor", "controller").await;
+    outputs(&app, &ct).await;
+    let (_o, other_token) = pair_into(&app, "Hall", json!([g])).await;
+    let r = put_n(
+        &app,
+        &conf,
+        0,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let seen = "2026-03-04T05:06:07.000Z";
+    sqlx::query("UPDATE screens SET last_seen_at = ? WHERE id = ?")
+        .bind(seen)
+        .bind(&screen)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    // On reconnect the watcher reads the watched screen's state.
+    let uri = format!("/v1/device/screens/{screen}/status");
+    let r = app.call_as(&ct, "GET", &uri, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({ "screen_id": screen, "name": "Stage", "online": false, "last_seen_at": seen })
+    );
+    // Not for a device with no job on the screen.
+    assert_eq!(
+        app.call_as(&other_token, "GET", &uri, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Online, it also carries the last status the player reported.
+    let owner = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_c, _rx) = app.state.hub.register_node(&owner);
+    let mut st =
+        screen_server::models::ScreenStatus::simple(screen_server::models::ScreenState::Playing);
+    st.is_video = Some(true);
+    st.next_title = Some("Closing".into());
+    app.state.statuses.lock().insert(screen.clone(), st);
+    let j = app.call_as(&ct, "GET", &uri, None).await.json();
+    assert_eq!(j["online"], true);
+    assert_eq!(j["status"]["is_video"], true);
+    assert_eq!(j["status"]["next_title"], "Closing");
+
+    // The offline message to watchers carries it: here the screen is deleted while the watcher is connected.
+    let (_wc, mut wrx) = app.state.hub.register_node(&conf);
+    screen_server::assignments::refresh_subscriptions(&app.state, &conf).await;
+    while wrx.try_recv().is_ok() {}
+    let r = app
+        .call("DELETE", &format!("/v1/screens/{screen}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let mut offline = None;
+    while let Ok(Out::Msg(m)) = wrx.try_recv() {
+        let m: Value = serde_json::from_str(&m).unwrap();
+        if m["type"] == "screen_offline" {
+            offline = Some(m);
+        }
+    }
+    let m = offline.expect("the watcher is told");
+    assert_eq!(m["screen_id"], json!(screen));
+    assert_eq!(m["last_seen_at"], seen);
 }

@@ -20,7 +20,23 @@ use crate::{
     util::{new_id, now, random_token, sha256_hex},
 };
 
-const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// Pairing code characters: no 0, O, 1, I, L or Q (look-alikes of each other or of digits), 30 in all.
+pub const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPRSTUVWXYZ";
+/// Characters in a pairing code. Clients show it as 3 + 3 (`H7K 4PW`); it is stored and compared without the space.
+pub const CODE_LEN: usize = 6;
+
+/// A code as typed or scanned: upper case, without spaces or dashes. Anything else is left for the lookup to refuse.
+pub fn normalize_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// Whether `code` (already normalised) has the shape of a code this server makes.
+pub fn is_code_shaped(code: &str) -> bool {
+    code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))
+}
 const MAX_PENDING_PAIRINGS: i64 = 200;
 const MAX_PENDING_PER_IP: i64 = 10;
 /// `nodes.token_hash` of a node whose device has not yet collected its token.
@@ -32,6 +48,9 @@ pub struct Session {
     code: String,
     secret: String,
     expires_at: String,
+    /// `<public_url>/claim?code=<CODE>`, only when the server has a public URL. The TV shows it as a QR code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -109,7 +128,7 @@ pub async fn start(
 
     let code = loop {
         let code: String = {
-            (0..6)
+            (0..CODE_LEN)
                 .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
                 .collect()
         };
@@ -138,6 +157,11 @@ pub async fn start(
         .bind(&ip)
         .execute(&s.db)
         .await?;
+    let claim_url = s
+        .cfg
+        .public_url
+        .as_ref()
+        .map(|base| format!("{base}/claim?code={code}"));
     Ok((
         StatusCode::CREATED,
         Json(Session {
@@ -145,6 +169,7 @@ pub async fn start(
             code,
             secret,
             expires_at,
+            claim_url,
         }),
     ))
 }
@@ -196,7 +221,7 @@ pub async fn claim(
     .await?;
     // Wrong codes are counted per person, like key claims (but kept apart from them).
     super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
-    let code = input.code.trim().to_uppercase();
+    let code = normalize_code(&input.code);
     let pairing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
     )
@@ -371,9 +396,27 @@ pub async fn poll(
     }
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });
+        // What the hand-off screen shows ("Screen added", the name, the org), and its theme and logos.
+        let node_name: Option<(String,)> = sqlx::query_as("SELECT name FROM nodes WHERE id = ?")
+            .bind(&node_id)
+            .fetch_optional(&s.db)
+            .await?;
+        v["node_name"] = serde_json::json!(node_name.map(|(n,)| n));
+        v["org_name"] = serde_json::json!(s.org_name());
+        v["theme"] = serde_json::json!(s.org_theme());
+        let mut spaces = vec![];
         if let Some(screen_id) = row.screen_id {
+            let name: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
+                .bind(&screen_id)
+                .fetch_optional(&s.db)
+                .await?;
+            if let Some((name,)) = name {
+                v["screen_name"] = serde_json::json!(name);
+            }
+            spaces = reach::screen_space_ids(&s, &screen_id).await?;
             v["screen_id"] = serde_json::json!(screen_id);
         }
+        v["logos"] = super::device::logos_json(&s, &spaces).await?;
         // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
         // collected one, so two polls racing get one token between them.
         let token = random_token(32);
@@ -407,4 +450,37 @@ pub async fn poll(
         return Ok(Json(serde_json::json!({ "status": "expired" })));
     }
     Ok(Json(serde_json::json!({ "status": "pending" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_alphabet_has_no_lookalikes() {
+        assert_eq!(ALPHABET.len(), 30);
+        for c in "01OILQ".bytes() {
+            assert!(!ALPHABET.contains(&c), "{}", c as char);
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(ALPHABET
+            .iter()
+            .all(|c| seen.insert(*c) && c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn codes_ignore_case_spaces_and_dashes() {
+        assert_eq!(normalize_code(" h7k 4pw "), "H7K4PW");
+        assert_eq!(normalize_code("h7k-4pw"), "H7K4PW");
+        assert_eq!(normalize_code("H7K\t- 4 PW"), "H7K4PW");
+        assert!(is_code_shaped("H7K4PW"));
+        assert!(!is_code_shaped("H7K4P"), "too short");
+        assert!(!is_code_shaped("H7K4PWX"), "too long");
+        assert!(!is_code_shaped("H7K4P0"), "0 is not in the alphabet");
+        assert!(!is_code_shaped("H7K4PL"), "L is not in the alphabet");
+        assert!(
+            !is_code_shaped("H7K 4PW"),
+            "spaces are removed before the check"
+        );
+    }
 }

@@ -33,6 +33,12 @@ async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Val
     if let Some(q) = space.quota_bytes {
         v["quota_bytes"] = json!(q);
     }
+    if let Some(sha) = &space.logo_light_sha256 {
+        v["logo_light_sha256"] = json!(sha);
+    }
+    if let Some(sha) = &space.logo_dark_sha256 {
+        v["logo_dark_sha256"] = json!(sha);
+    }
     if let Some(free) = library::free_bytes(s, space).await? {
         v["free_bytes"] = json!(free);
     }
@@ -190,6 +196,12 @@ pub struct SpacePatch {
     #[serde(default, deserialize_with = "double_option")]
     quota_bytes: Option<Option<i64>>,
     position: Option<i64>,
+    /// Bucket blobs: a transparent PNG for dark themes and one for light themes (at most 512 px and 1 MiB; clients
+    /// check the PNG and its size). `null` or an empty string removes that side. A space admin may set these.
+    #[serde(default, deserialize_with = "double_option")]
+    logo_light_sha256: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    logo_dark_sha256: Option<Option<String>>,
 }
 
 pub async fn patch(
@@ -199,7 +211,35 @@ pub async fn patch(
     ApiJson(mut input): ApiJson<SpacePatch>,
 ) -> ApiResult<Json<Value>> {
     let current = held(&s, &p, &id, SpaceRole::Operator).await?;
-    p.require_admin()?;
+    // The logo is the space admin's to change; everything else about a space is the org admin's.
+    let logo_touched = input.logo_light_sha256.is_some() || input.logo_dark_sha256.is_some();
+    let other_touched = input.name.is_some()
+        || input.everyone.is_some()
+        || input.oidc_bindings.is_some()
+        || input.quota_bytes.is_some()
+        || input.position.is_some();
+    if logo_touched {
+        access::require_space(&p, &id, SpaceRole::Admin)?;
+    }
+    if other_touched || !logo_touched {
+        p.require_admin()?;
+    }
+    let pick = |wanted: &Option<Option<String>>, current: &Option<String>| -> Option<String> {
+        match wanted {
+            None => current.clone(),
+            Some(w) => w.clone().filter(|sha| !sha.is_empty()),
+        }
+    };
+    let logo_light = pick(&input.logo_light_sha256, &current.logo_light_sha256);
+    let logo_dark = pick(&input.logo_dark_sha256, &current.logo_dark_sha256);
+    for (field, wanted, now) in [
+        ("logo_light_sha256", &logo_light, &current.logo_light_sha256),
+        ("logo_dark_sha256", &logo_dark, &current.logo_dark_sha256),
+    ] {
+        if let Some(sha) = wanted.as_deref().filter(|_| wanted != now) {
+            library::check_logo(&s, sha, field).await?;
+        }
+    }
     let name = match &input.name {
         Some(n) => clean_name(n)?,
         None => current.name,
@@ -215,16 +255,25 @@ pub async fn patch(
     check_quota(quota)?;
     let everyone = input.everyone.unwrap_or(current.everyone);
     sqlx::query(
-        "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ? WHERE id = ?",
+        "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
+            logo_light_sha256 = ?, logo_dark_sha256 = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(everyone)
     .bind(&bindings)
     .bind(quota)
     .bind(input.position.unwrap_or(current.position))
+    .bind(&logo_light)
+    .bind(&logo_dark)
     .bind(&id)
     .execute(&s.db)
     .await?;
+    for old in [&current.logo_light_sha256, &current.logo_dark_sha256]
+        .into_iter()
+        .flatten()
+    {
+        library::gc_blob(&s, old).await?;
+    }
     if everyone != current.everyone {
         reach_changed(&s, &p).await?;
     } else {
@@ -266,7 +315,7 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    held(&s, &p, &id, SpaceRole::Operator).await?;
+    let gone = held(&s, &p, &id, SpaceRole::Operator).await?;
     p.require_admin()?;
     library::sweep_missing(&s).await?;
     let (media, playlists, spaces): (i64, i64, i64) = sqlx::query_as(
@@ -315,6 +364,12 @@ pub async fn delete(
     tx.commit().await?;
     for entry in &emptied {
         notices::resolve_entry(&s, entry).await?;
+    }
+    for sha in [&gone.logo_light_sha256, &gone.logo_dark_sha256]
+        .into_iter()
+        .flatten()
+    {
+        library::gc_blob(&s, sha).await?;
     }
     reach_changed(&s, &p).await?;
     announce(&s);
