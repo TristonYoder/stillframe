@@ -139,8 +139,37 @@ pub struct PickerNode {
     kind: &'static str,
     id: String,
     name: String,
+    /// Playlists: the number of items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_count: Option<i64>,
+    /// Folders and spaces: every playlist below, at any depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playlist_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Vec<PickerNode>>,
+}
+
+impl PickerNode {
+    fn branch(kind: &'static str, id: String, name: String, children: Vec<PickerNode>) -> Self {
+        let playlist_count = children
+            .iter()
+            .map(|c| {
+                if c.kind == "playlist" {
+                    1
+                } else {
+                    c.playlist_count.unwrap_or(0)
+                }
+            })
+            .sum();
+        PickerNode {
+            kind,
+            id,
+            name,
+            item_count: None,
+            playlist_count: Some(playlist_count),
+            children: Some(children),
+        }
+    }
 }
 
 /// Space → folder → playlist, holding only branches with a playlist available on the screen. Spaces stay at the
@@ -150,8 +179,9 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
     if available.is_empty() {
         return Ok(vec![]);
     }
-    let playlists: Vec<(String, String, Option<String>, String)> =
-        sqlx::query_as("SELECT id, space_id, folder_id, name FROM playlists ORDER BY name, id")
+    let playlists: Vec<(String, String, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT id, space_id, folder_id, name, json_array_length(items) FROM playlists ORDER BY name, id",
+    )
             .fetch_all(&s.db)
             .await?;
     let playlists: Vec<_> = playlists
@@ -168,7 +198,7 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         space: &str,
         parent: Option<&str>,
         folders: &[(String, String, Option<String>, String)],
-        playlists: &[(String, String, Option<String>, String)],
+        playlists: &[(String, String, Option<String>, String, i64)],
         depth: usize,
     ) -> Vec<PickerNode> {
         let mut out = vec![];
@@ -181,12 +211,12 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
                 match children.len() {
                     0 => {}
                     1 => out.push(children.remove(0)),
-                    _ => out.push(PickerNode {
-                        kind: "folder",
-                        id: f.0.clone(),
-                        name: f.3.clone(),
-                        children: Some(children),
-                    }),
+                    _ => out.push(PickerNode::branch(
+                        "folder",
+                        f.0.clone(),
+                        f.3.clone(),
+                        children,
+                    )),
                 }
             }
         }
@@ -198,6 +228,8 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
                 kind: "playlist",
                 id: p.0.clone(),
                 name: p.3.clone(),
+                item_count: Some(p.4),
+                playlist_count: None,
                 children: None,
             });
         }
@@ -226,15 +258,16 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
                         p.1.clone(),
                         if ok { p.2.clone() } else { None },
                         p.3.clone(),
+                        p.4,
                     )
                 })
                 .collect();
-            PickerNode {
-                kind: "space",
-                id: id.clone(),
-                name: space.name.clone(),
-                children: Some(level(id, None, &folders, &fixed, 0)),
-            }
+            PickerNode::branch(
+                "space",
+                id.clone(),
+                space.name.clone(),
+                level(id, None, &folders, &fixed, 0),
+            )
         })
         .collect())
 }

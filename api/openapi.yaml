@@ -4375,6 +4375,7 @@ components:
         node_name: { type: string, description: 'Claimed only: the name given to the device (for a single pairing, also the screen''s name)' }
         screen_name: { type: string, description: 'Claimed only, single pairings: the screen''s name, for "Screen added"' }
         org_name: { type: string, description: 'Claimed only: the org''s name' }
+        space_ids: { type: array, items: { type: string }, description: 'Claimed only: the spaces the screen was claimed into (Everyone spaces included), or for a node the spaces its future screens start in; sorted. Empty when none. Choose the hand-off logo from these.' }
         theme: { $ref: '#/components/schemas/Theme' }
         logos: { $ref: '#/components/schemas/DeviceLogos' }
 
@@ -4399,6 +4400,8 @@ components:
         kind: { type: string, enum: [space, folder, playlist] }
         id: { type: string }
         name: { type: string }
+        item_count: { type: integer, description: 'Playlists only: the number of items in the playlist' }
+        playlist_count: { type: integer, description: 'Spaces and folders only: every playlist below, at any depth (only playlists available on the screen are counted)' }
         children:
           type: array
           description: Spaces and folders only

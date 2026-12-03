@@ -11668,6 +11668,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
         v["logos"],
         json!({ "org": { "light": light }, "spaces": {} })
     );
+    assert_eq!(v["space_ids"], json!([o.lobby]));
     assert!(v["device_token"].is_string());
     // Still there on the next poll, without a second token.
     let v = get_page(app, &poll).await.json();
@@ -11690,6 +11691,31 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     let v = get_page(app, &poll).await.json();
     assert_eq!(v["node_name"], "iPad");
     assert!(v.get("screen_name").is_none());
+    assert_eq!(v["space_ids"], json!([]), "a node claimed into no space");
+
+    // A node claimed into two spaces, and a screen into the same two.
+    let mut want = vec![o.lobby.clone(), o.kitchen.clone()];
+    want.sort();
+    for kind in [json!({ "kind": "node" }), json!({})] {
+        let s = start_pairing(app, Some(kind)).await;
+        let poll = format!(
+            "/v1/pairing/{}?secret={}",
+            s["pairing_id"].as_str().unwrap(),
+            s["secret"].as_str().unwrap()
+        );
+        let r = app
+            .call(
+                "POST",
+                "/v1/pairing/claim",
+                Some(
+                    json!({ "code": s["code"], "name": "Both", "space_ids": [o.kitchen, o.lobby] }),
+                ),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        let v = get_page(app, &poll).await.json();
+        assert_eq!(v["space_ids"], json!(want));
+    }
 }
 
 /// Signs a blob of `len` bytes (any content) and uploads it, as `token`.
@@ -12312,4 +12338,68 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
     let m = offline.expect("the watcher is told");
     assert_eq!(m["screen_id"], json!(screen));
     assert_eq!(m["last_seen_at"], seen);
+}
+
+#[tokio::test]
+async fn the_picker_counts_items_and_playlists() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (image, _) = app.media(&g, "image", "image/png", b"count-1").await;
+    let item = json!({ "kind": "image", "media_id": image });
+    let r = app
+        .call(
+            "POST",
+            "/v1/playlist-folders",
+            Some(json!({ "space_id": g, "name": "Sermons" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let folder = r.json()["id"].as_str().unwrap().to_string();
+    let mk = |name: &str, folder: Option<&str>, items: Value| {
+        let mut b = json!({ "space_id": g, "name": name, "items": items });
+        if let Some(f) = folder {
+            b["folder_id"] = json!(f);
+        }
+        app.call("POST", "/v1/playlists", Some(b))
+    };
+    let a = mk("A", Some(&folder), json!([item, item])).await;
+    assert_eq!(a.status, StatusCode::CREATED, "{:?}", a.body);
+    assert_eq!(
+        mk("B", Some(&folder), json!([item])).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(mk("C", None, json!([])).await.status, StatusCode::CREATED);
+
+    let (_screen, token) = pair_into(&app, "Front", json!([g])).await;
+    let r = app
+        .call_as(&token, "GET", "/v1/device/playlists", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let tree = r.json();
+    let space = &tree[0];
+    assert_eq!(space["kind"], "space");
+    assert_eq!(space["playlist_count"], 3);
+    assert!(space.get("item_count").is_none());
+    let kids = space["children"].as_array().unwrap();
+    let f = kids.iter().find(|k| k["kind"] == "folder").unwrap();
+    assert_eq!(f["playlist_count"], 2);
+    let count = |n: &Value, name: &str| {
+        n["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == name)
+            .unwrap()["item_count"]
+            .clone()
+    };
+    assert_eq!(count(f, "A"), 2);
+    assert_eq!(count(f, "B"), 1);
+    assert_eq!(count(space, "C"), 0);
+    assert!(f["children"][0].get("playlist_count").is_none());
+    // The manifest's picker carries them too.
+    let m = app
+        .call_as(&token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(m["picker"][0]["playlist_count"], 3);
 }

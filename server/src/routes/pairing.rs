@@ -405,6 +405,8 @@ pub async fn poll(
         v["org_name"] = serde_json::json!(s.org_name());
         v["theme"] = serde_json::json!(s.org_theme());
         let mut spaces = vec![];
+        // The spaces the device was claimed into: the screen's, else (a node) those its future screens start in.
+        let node_spaces = s.node_spaces(&node_id).await;
         if let Some(screen_id) = row.screen_id {
             let name: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
                 .bind(&screen_id)
@@ -416,7 +418,14 @@ pub async fn poll(
             spaces = reach::screen_space_ids(&s, &screen_id).await?;
             v["screen_id"] = serde_json::json!(screen_id);
         }
-        v["logos"] = super::device::logos_json(&s, &spaces).await?;
+        let mut claimed: Vec<String> = if spaces.is_empty() {
+            node_spaces
+        } else {
+            spaces.clone()
+        };
+        claimed.sort();
+        v["space_ids"] = serde_json::json!(claimed);
+        v["logos"] = super::device::logos_json(&s, &claimed).await?;
         // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
         // collected one, so two polls racing get one token between them.
         let token = random_token(32);
