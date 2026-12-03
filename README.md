@@ -33,7 +33,7 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_ORG_NAME` | | organization name shown in the apps and on paired TVs; if unset, set it in Studio's first-run setup |
 | `STILLFRAME_ORG_TIMEZONE` | host zone, else UTC | IANA zone for every schedule; if unset, Studio can set it. `STILLFRAME_TIMEZONE` is refused at startup |
 | `STILLFRAME_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
-| `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info` |
+| `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info`. Setting it turns on the pairing claim link and QR code on the TV (see Pairing and the TV menus) |
 | `STILLFRAME_S3_ENDPOINT` | | file storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
 | `STILLFRAME_S3_BUCKET` | | |
 | `STILLFRAME_S3_ACCESS_KEY_ID` | | |
@@ -45,6 +45,14 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_LISTEN_MODE` | 666 | octal permission bits of the unix socket; use 660 with a shared group to restrict who can connect |
 
 The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
+
+### Pairing and the TV menus
+
+A new TV shows a six character code (no `0 O 1 I L Q`; shown as `H7K 4PW`, typed in any case, with or without the space or a dash). When `STILLFRAME_PUBLIC_URL` is set, the pairing response also carries a claim link, `<public url>/claim?code=<CODE>`, which the TV draws as a QR code. Scanning it opens a small page on the server (`GET /claim`, no sign-in, no external requests) that shows the code and tries to open Stillframe Studio through `stillframe://claim?code=<CODE>`. A self-hosted server without a public URL offers no claim link: the TV shows only the code, to type into Studio.
+
+The org picks one **theme** (ten ids, default `aurora`) in Studio, applying to every space and every TV. The org and each space can have a **logo** as a pair of transparent PNG files, one for dark themes and one for light themes, at most 512 px and 1 MiB (the server enforces the size and that the files are in the bucket; Studio checks the PNG and its pixel size). An org admin sets the org's; a space admin sets their space's. TVs read the theme, the org's logo and the logos of the spaces they play in from their manifest.
+
+A screen or device deleted in Studio tells a connected TV so it can say it was removed; one that was offline simply finds its token no longer works.
 
 ### Spaces and roles
 

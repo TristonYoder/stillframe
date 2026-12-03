@@ -103,7 +103,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "https://screens.example.org";
-      description = "Externally reachable base URL when behind a reverse proxy.";
+      description = "Externally reachable base URL when behind a reverse proxy. Setting it turns on the pairing claim link: new TVs show a QR code for `<publicUrl>/claim?code=...`. Without it a TV shows only the code.";
     };
     bootstrapTokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
