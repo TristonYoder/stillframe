@@ -2783,7 +2783,7 @@ components:
             - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
-            - `invalid_assignments`: `clock_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`
+            - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`
             - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16)
             - `invalid_floor_plan`
             - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`
@@ -3935,6 +3935,8 @@ components:
         clock: { type: integer, enum: [12, 24] }
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
         enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
+        pixel_format: { type: string, enum: [v210, 2vuy, BGRA], description: 'DeckLink pixel format: 10-bit, 8-bit or BGRA. Absent means the node''s default.' }
+        idle: { type: string, enum: [black, hold, off], description: 'DeckLink: what the output shows when no job plays. Absent means black.' }
 
     Assignment:
       type: object

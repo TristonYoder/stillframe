@@ -106,6 +106,12 @@ pub struct AssignmentSettings {
     /// Hardware outputs that are shared with other software (DeckLink): the output is only opened while this is true. Absent means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// DeckLink: `v210` (10-bit), `2vuy` (8-bit) or `BGRA`. Absent means the node's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_format: Option<String>,
+    /// DeckLink, what the output shows when no job plays: `black`, `hold` or `off`. Absent means black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
 }
 
 impl AssignmentSettings {
@@ -381,6 +387,12 @@ async fn check(
         }
         if a.settings.clock.is_some_and(|c| c != 12 && c != 24) {
             return Err(invalid("clock must be 12 or 24").because("clock_invalid"));
+        }
+        if a.settings.pixel_format.as_deref().is_some_and(|f| !matches!(f, "v210" | "2vuy" | "BGRA")) {
+            return Err(invalid("pixel_format must be v210, 2vuy or BGRA").because("pixel_format_invalid"));
+        }
+        if a.settings.idle.as_deref().is_some_and(|i| !matches!(i, "black" | "hold" | "off")) {
+            return Err(invalid("idle must be black, hold or off").because("idle_invalid"));
         }
         if mode != Mode::Player && !matches!(a.job, Job::Control | Job::Confidence | Job::Off) {
             return Err(ApiError::unprocessable(
