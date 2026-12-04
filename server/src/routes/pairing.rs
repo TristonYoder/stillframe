@@ -275,6 +275,7 @@ pub async fn claim(
             screen_id: Some(sid.clone()),
             format: None,
             audio_device: None,
+            supported_formats: None,
         }])?,
         None => "[]".into(),
     };

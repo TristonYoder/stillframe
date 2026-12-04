@@ -1807,13 +1807,33 @@ async fn node_outputs_and_screen_creation() {
     let outputs = json!([
         { "key": "hdmi-1", "kind": "display", "name": "Left", "role": "program" },
         { "key": "hdmi-2", "kind": "external", "name": "Right", "role": "program", "format": "1080p60" },
-        { "key": "dl-1", "kind": "decklink", "name": "DeckLink 1", "role": "none" },
+        { "key": "dl-1", "kind": "decklink", "name": "DeckLink 1", "role": "none", "format": "1920x1080@59.94",
+          "supported_formats": ["1920x1080@50", "1920x1080@59.94", "3840x2160@29.97"] },
         { "key": "v-1", "kind": "virtual", "name": "Virtual", "role": "confidence", "audio_device": "BlackHole" },
     ]);
     let r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(outputs.clone()))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let dl = r.json()["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "dl-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(dl["supported_formats"].as_array().unwrap().len(), 3);
+    let many: Vec<String> = (0..129).map(|i| format!("mode-{i}")).collect();
+    let r = app
+        .call_as(
+            &token,
+            "PUT",
+            "/v1/device/outputs",
+            Some(json!([{ "key": "dl-1", "kind": "decklink", "name": "DL", "supported_formats": many }])),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "too_many_formats");
     let bad = json!([{ "key": "a", "kind": "hdmi", "name": "A", "role": "program" }]);
     assert_eq!(
         app.call_as(&token, "PUT", "/v1/device/outputs", Some(bad))

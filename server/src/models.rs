@@ -670,6 +670,10 @@ pub struct Output {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_device: Option<String>,
+    /// Display modes the hardware can take (e.g. "1920x1080@59.94"); the node's own labels, for a settings screen.
+    /// Absent means the node did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_formats: Option<Vec<String>>,
 }
 
 #[derive(FromRow)]
@@ -704,6 +708,9 @@ pub struct OutputStatus {
     pub dropped_frames: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_frames: Option<i64>,
+    /// The output's last problem in plain words (no signal lock, mode refused, device busy); absent when healthy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl OutputStatus {
@@ -713,6 +720,7 @@ impl OutputStatus {
         }
         clip(&mut self.format);
         clip(&mut self.audio_device);
+        clip(&mut self.error);
     }
 }
 
@@ -774,8 +782,10 @@ mod tests {
             audio_device: None,
             dropped_frames: None,
             late_frames: None,
+            error: Some(long.clone()),
         };
         o.clip();
+        assert_eq!(o.error.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
     }
