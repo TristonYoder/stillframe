@@ -2366,7 +2366,8 @@ paths:
         Never deletes screens: a screen whose output disappears stays in Studio. Output keys must be
         unique and any `screen_id` must be one of the node's screens (422 `invalid_outputs`). A device is
         untrusted input: at most 64 outputs (reason `too_many_outputs`), and no key, name, format or audio
-        device longer than 256 characters (reason `output_too_long`).
+        device longer than 256 characters (reason `output_too_long`), and at most 128 `supported_formats` per
+        output (reason `too_many_formats`).
         People who can see the node get `node_updated`.
       requestBody:
         required: true
@@ -2782,7 +2783,7 @@ components:
             - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
-            - `invalid_assignments`: `clock_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`
+            - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`
             - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16)
             - `invalid_floor_plan`
             - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`
@@ -3932,7 +3933,10 @@ components:
         audio: { $ref: '#/components/schemas/AudioSettings' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
-        format: { type: string, description: Video format }
+        format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
+        enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
+        pixel_format: { type: string, enum: [v210, 2vuy, BGRA], description: 'DeckLink pixel format: 10-bit, 8-bit or BGRA. Absent means the node''s default.' }
+        idle: { type: string, enum: [black, hold, off], description: 'DeckLink: what the output shows when no job plays. Absent means black.' }
 
     Assignment:
       type: object
@@ -3995,6 +3999,14 @@ components:
         screen_id: { type: string, format: uuid, description: The screen this output plays (role=program); server-maintained }
         format: { type: string, description: 'Display mode, e.g. 1920x1080@59.94' }
         audio_device: { type: string }
+        supported_formats:
+          type: array
+          maxItems: 128
+          description: |
+            Display modes the hardware can take, in the node's own labels (like `format`), so a settings screen
+            can offer them. A DeckLink port lists every mode its card supports in the active profile. Absent
+            when the node does not say.
+          items: { type: string }
 
     OutputStatus:
       type: object
@@ -4006,6 +4018,7 @@ components:
         audio_device: { type: string }
         dropped_frames: { type: integer, format: int64 }
         late_frames: { type: integer, format: int64 }
+        error: { type: string, description: 'The output''s last problem in plain words (mode refused, device busy, no lock); absent when healthy' }
 
     NodeStatus:
       type: object

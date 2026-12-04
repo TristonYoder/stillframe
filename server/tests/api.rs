@@ -1807,13 +1807,33 @@ async fn node_outputs_and_screen_creation() {
     let outputs = json!([
         { "key": "hdmi-1", "kind": "display", "name": "Left", "role": "program" },
         { "key": "hdmi-2", "kind": "external", "name": "Right", "role": "program", "format": "1080p60" },
-        { "key": "dl-1", "kind": "decklink", "name": "DeckLink 1", "role": "none" },
+        { "key": "dl-1", "kind": "decklink", "name": "DeckLink 1", "role": "none", "format": "1920x1080@59.94",
+          "supported_formats": ["1920x1080@50", "1920x1080@59.94", "3840x2160@29.97"] },
         { "key": "v-1", "kind": "virtual", "name": "Virtual", "role": "confidence", "audio_device": "BlackHole" },
     ]);
     let r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(outputs.clone()))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let dl = r.json()["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "dl-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(dl["supported_formats"].as_array().unwrap().len(), 3);
+    let many: Vec<String> = (0..129).map(|i| format!("mode-{i}")).collect();
+    let r = app
+        .call_as(
+            &token,
+            "PUT",
+            "/v1/device/outputs",
+            Some(json!([{ "key": "dl-1", "kind": "decklink", "name": "DL", "supported_formats": many }])),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "too_many_formats");
     let bad = json!([{ "key": "a", "kind": "hdmi", "name": "A", "role": "program" }]);
     assert_eq!(
         app.call_as(&token, "PUT", "/v1/device/outputs", Some(bad))
@@ -2610,10 +2630,18 @@ async fn controller_mode_limits_jobs() {
     let r = put_n(&app, &node, 0, json!([
         { "output_key": "a", "job": "control", "screen_id": screen, "settings": { "view": "operator", "clock": 24 } },
         { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12 } },
-        { "output_key": "dl", "job": "off" },
+        { "output_key": "dl", "job": "off", "settings": { "format": "1920x1080@50", "enabled": true, "pixel_format": "2vuy", "idle": "hold" } },
     ])).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
+    // A shared hardware output keeps its chosen mode and its on switch, even with no job.
+    let dl = r.json()["assignments"].as_array().unwrap().iter().find(|a| a["output_key"] == "dl").cloned().unwrap();
+    assert_eq!((dl["settings"]["format"].as_str(), dl["settings"]["enabled"].as_bool()), (Some("1920x1080@50"), Some(true)), "{dl}");
+    assert_eq!((dl["settings"]["pixel_format"].as_str(), dl["settings"]["idle"].as_str()), (Some("2vuy"), Some("hold")), "{dl}");
+    let bad = put_n(&app, &node, 1, json!([{ "output_key": "dl", "job": "off", "settings": { "pixel_format": "rgb" } }])).await;
+    assert_eq!(code(bad, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_assignments");
+    let bad = put_n(&app, &node, 1, json!([{ "output_key": "dl", "job": "off", "settings": { "idle": "dim" } }])).await;
+    assert_eq!(code(bad, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_assignments");
     let bad_clock = put_n(&app, &node, 1, json!([{ "output_key": "a", "job": "control", "screen_id": screen, "settings": { "clock": 5 } }])).await;
     assert_eq!(
         code(bad_clock, StatusCode::UNPROCESSABLE_ENTITY).await,

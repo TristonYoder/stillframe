@@ -612,6 +612,8 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
 
 /// Outputs (and so screens) one device may have.
 const MAX_OUTPUTS: usize = 64;
+/// Display modes one output may list as supported.
+const MAX_OUTPUT_FORMATS: usize = 128;
 
 pub async fn put_outputs(
     State(s): State<AppState>,
@@ -634,11 +636,23 @@ pub async fn put_outputs(
             || long(&o.name)
             || o.format.as_deref().is_some_and(long)
             || o.audio_device.as_deref().is_some_and(long)
+            || o.supported_formats.iter().flatten().any(|f| long(f))
     }) {
         return Err(
             ApiError::unprocessable("invalid_outputs", "an output field is too long")
                 .because("output_too_long")
                 .with("max", crate::models::MAX_DEVICE_TEXT),
+        );
+    }
+    if outputs.iter().any(|o| {
+        o.supported_formats
+            .as_ref()
+            .is_some_and(|f| f.len() > MAX_OUTPUT_FORMATS)
+    }) {
+        return Err(
+            ApiError::unprocessable("invalid_outputs", "too many supported formats")
+                .because("too_many_formats")
+                .with("max", MAX_OUTPUT_FORMATS),
         );
     }
     let mut keys = HashSet::new();
