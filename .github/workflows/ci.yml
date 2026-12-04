@@ -217,3 +217,23 @@ jobs:
           [ "$GITHUB_REF" = refs/heads/main ] && tags+=(-t "$image:latest")
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=(-t "$image:${GITHUB_REF#refs/tags/v}"); fi
           docker buildx imagetools create "${tags[@]}" "$image:$sha-amd64" "$image:$sha-arm64"
+
+  notify-nix-config:
+    # Tells the deployment repository that a new main passed CI, so it can bump the hosted server without waiting for
+    # its own schedule. It needs a fine-grained token limited to that one repository, in the secret
+    # NIX_CONFIG_DISPATCH_TOKEN. Without the secret the job does nothing and the deployment repository finds the new
+    # commit on its own schedule instead. The event carries no data: the receiver reads main itself.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, publish]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Dispatch stillframe-main
+        env:
+          GH_TOKEN: ${{ secrets.NIX_CONFIG_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::NIX_CONFIG_DISPATCH_TOKEN is not set; the deployment repository will pick the change up on its schedule"
+            exit 0
+          fi
+          gh api repos/TristonYoder/nix-config/dispatches -f event_type=stillframe-main
