@@ -8,3 +8,4 @@ CREATE TABLE revoked_tokens (
 ALTER TABLE nodes ADD COLUMN last_ip TEXT;
 ALTER TABLE pairings ADD COLUMN model TEXT;
 ALTER TABLE pairings ADD COLUMN device_name TEXT;
+ALTER TABLE pairings ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;

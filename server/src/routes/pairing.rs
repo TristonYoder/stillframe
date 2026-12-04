@@ -597,7 +597,7 @@ async fn claim_replace(
         .await?;
     }
     let res = sqlx::query(
-        "UPDATE pairings SET node_id = ?, screen_id = ? WHERE id = ? AND node_id IS NULL",
+        "UPDATE pairings SET node_id = ?, screen_id = ?, replaced = 1 WHERE id = ? AND node_id IS NULL",
     )
     .bind(&node_id)
     .bind(&screen_id)
@@ -674,6 +674,7 @@ struct PairingRow {
     expires_at: String,
     node_id: Option<String>,
     screen_id: Option<String>,
+    replaced: bool,
     /// Only set on rows written before tokens were minted at hand-over; delivered once and cleared.
     device_token: Option<String>,
 }
@@ -684,7 +685,7 @@ pub async fn poll(
     ApiQuery(q): ApiQuery<PollQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: PairingRow =
-        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, device_token FROM pairings WHERE id = ?")
+        sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, replaced, device_token FROM pairings WHERE id = ?")
             .bind(&id)
             .fetch_optional(&s.db)
             .await?
@@ -702,6 +703,9 @@ pub async fn poll(
             .await?;
         v["node_name"] = serde_json::json!(node_name.map(|(n,)| n));
         v["org_name"] = serde_json::json!(s.org_name());
+        if row.replaced {
+            v["replaced"] = serde_json::json!(true);
+        }
         v["theme"] = serde_json::json!(s.org_theme());
         let mut spaces = vec![];
         // The spaces the device was claimed into: the screen's, else (a node) those its future screens start in.

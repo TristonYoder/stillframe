@@ -332,3 +332,69 @@ pub async fn delete(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// `DELETE /v1/device`: the device drops itself (the TV's Screen Options). Its screens stay as No device; the token
+/// stops working and is remembered as `disconnected`. A device can only detach, never delete a screen.
+pub async fn device_disconnect(State(s): State<AppState>, p: Principal) -> ApiResult<StatusCode> {
+    let Some(id) = p.node_id.clone().filter(|_| p.is_device()) else {
+        return Err(ApiError::forbidden());
+    };
+    let row = fetch_row(&s, &id).await?;
+    let audience = s.node_spaces(&id).await;
+    let screen_ids = screen_ids(&s, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    tombstone(&mut tx, &id, "disconnected").await?;
+    sqlx::query("DELETE FROM assignments WHERE node_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM nodes WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    s.forget_device_tokens(&id);
+    s.node_statuses.lock().remove(&id);
+    s.hub.close_node(&id);
+    s.hub.broadcast_spaces(
+        &audience,
+        &json!({ "type": "node_updated", "node_id": &id }),
+    );
+    let actor = crate::notices::Actor {
+        sub: id.clone(),
+        name: Some(row.name.clone()),
+        space_id: None,
+    };
+    for screen_id in &screen_ids {
+        s.statuses.lock().remove(screen_id);
+        let offline = crate::routes::screens::offline_message(&s, screen_id).await;
+        s.broadcast_screen(screen_id, &offline).await;
+        s.broadcast_screen(
+            screen_id,
+            &json!({ "type": "screen_updated", "screen_id": screen_id }),
+        )
+        .await;
+        crate::notices::log(
+            &s,
+            screen_id,
+            "device_disconnected",
+            &actor,
+            json!({ "node_id": id, "by": "device" }),
+        )
+        .await;
+    }
+    crate::audit::record_as(
+        &s,
+        Some(&id),
+        Some(&row.name),
+        "node.disconnected",
+        Some(&id),
+        json!({ "screens": "keep", "screen_ids": screen_ids, "by": "device" }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}

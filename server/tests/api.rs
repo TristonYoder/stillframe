@@ -12762,3 +12762,41 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .json();
     assert_eq!(v["screen_id"], json!(screen));
 }
+
+#[tokio::test]
+async fn a_device_can_disconnect_itself_and_nothing_else() {
+    let o = org().await;
+    let app = &o.app;
+    let (screen, token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    // People do not use the device endpoint.
+    assert_eq!(
+        app.call("DELETE", "/v1/device", None).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let r = app.call_as(&token, "DELETE", "/v1/device", None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["params"]["reason"], "disconnected");
+    let s = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json();
+    assert!(s["node_id"].is_null(), "{s}");
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen}/events"), None)
+        .await
+        .json();
+    let e = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "device_disconnected")
+        .expect("logged");
+    assert_eq!(e["detail"]["by"], "device");
+    let log = app
+        .call("GET", "/v1/audit-log?action=node.disconnected", None)
+        .await
+        .json();
+    assert_eq!(log[0]["detail"]["by"], "device");
+}
