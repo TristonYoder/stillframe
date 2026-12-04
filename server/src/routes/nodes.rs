@@ -245,7 +245,7 @@ pub async fn delete(
     fetch_row(&s, &id).await?;
     // An org admin, or an admin of every space the device's screens are in.
     let audience = s.node_spaces(&id).await;
-    access::require_device_admin(&p, &audience)?;
+    access::require_device_admin(&p, &crate::reach::without_everyone(&s, &audience).await?)?;
     let reason = q.reason.as_str();
     let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?"

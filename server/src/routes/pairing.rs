@@ -418,7 +418,7 @@ async fn replace_target(
 ) -> ApiResult<crate::models::ScreenRow> {
     let row = super::screens::fetch_row(s, screen_id).await?;
     let spaces = reach::screen_space_ids(s, screen_id).await?;
-    access::require_device_admin(p, &spaces)?;
+    access::require_device_admin(p, &reach::without_everyone(s, &spaces).await?)?;
     Ok(row)
 }
 

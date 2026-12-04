@@ -317,6 +317,17 @@ impl World {
 }
 
 /// The spaces a screen is in, straight from the database (for broadcasts outside a request).
+/// `ids` without the Everyone spaces, which hold every screen and so say nothing about who looks after one.
+pub async fn without_everyone(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM spaces WHERE NOT everyone AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 pub async fn screen_space_ids(s: &AppState, screen: &str) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT space_id FROM screen_spaces WHERE screen_id = ?1
