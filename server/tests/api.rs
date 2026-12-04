@@ -2635,13 +2635,51 @@ async fn controller_mode_limits_jobs() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
     // A shared hardware output keeps its chosen mode and its on switch, even with no job.
-    let dl = r.json()["assignments"].as_array().unwrap().iter().find(|a| a["output_key"] == "dl").cloned().unwrap();
-    assert_eq!((dl["settings"]["format"].as_str(), dl["settings"]["enabled"].as_bool()), (Some("1920x1080@50"), Some(true)), "{dl}");
-    assert_eq!((dl["settings"]["pixel_format"].as_str(), dl["settings"]["idle"].as_str()), (Some("2vuy"), Some("hold")), "{dl}");
-    let bad = put_n(&app, &node, 1, json!([{ "output_key": "dl", "job": "off", "settings": { "pixel_format": "rgb" } }])).await;
-    assert_eq!(code(bad, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_assignments");
-    let bad = put_n(&app, &node, 1, json!([{ "output_key": "dl", "job": "off", "settings": { "idle": "dim" } }])).await;
-    assert_eq!(code(bad, StatusCode::UNPROCESSABLE_ENTITY).await, "invalid_assignments");
+    let dl = r.json()["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["output_key"] == "dl")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (
+            dl["settings"]["format"].as_str(),
+            dl["settings"]["enabled"].as_bool()
+        ),
+        (Some("1920x1080@50"), Some(true)),
+        "{dl}"
+    );
+    assert_eq!(
+        (
+            dl["settings"]["pixel_format"].as_str(),
+            dl["settings"]["idle"].as_str()
+        ),
+        (Some("2vuy"), Some("hold")),
+        "{dl}"
+    );
+    let bad = put_n(
+        &app,
+        &node,
+        1,
+        json!([{ "output_key": "dl", "job": "off", "settings": { "pixel_format": "rgb" } }]),
+    )
+    .await;
+    assert_eq!(
+        code(bad, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "invalid_assignments"
+    );
+    let bad = put_n(
+        &app,
+        &node,
+        1,
+        json!([{ "output_key": "dl", "job": "off", "settings": { "idle": "dim" } }]),
+    )
+    .await;
+    assert_eq!(
+        code(bad, StatusCode::UNPROCESSABLE_ENTITY).await,
+        "invalid_assignments"
+    );
     let bad_clock = put_n(&app, &node, 1, json!([{ "output_key": "a", "job": "control", "screen_id": screen, "settings": { "clock": 5 } }])).await;
     assert_eq!(
         code(bad_clock, StatusCode::UNPROCESSABLE_ENTITY).await,
@@ -9887,17 +9925,19 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
         keys.push(r.json()["token"].as_str().unwrap().to_string());
     }
     app.state.budgets.clear();
+    // The limiter is called directly, not over HTTP: the allowance refills 40 a second, so a slow machine making slow
+    // requests never reaches the limit and the count would depend on how fast the machine is.
+    let mut principals = vec![];
+    for key in &keys {
+        principals.push(
+            screen_server::auth::authenticate(&app.state, key)
+                .await
+                .unwrap(),
+        );
+    }
     let mut ok = 0;
     for n in 0..600 {
-        let r = app
-            .call_as(
-                &keys[n % 3],
-                "POST",
-                "/v1/playlist-folders",
-                Some(json!({ "space_id": o.lobby, "name": format!("t{n}") })),
-            )
-            .await;
-        if r.status == StatusCode::TOO_MANY_REQUESTS {
+        if screen_server::limits::admit_write(&app.state, &principals[n % 3]).is_err() {
             break;
         }
         ok += 1;
