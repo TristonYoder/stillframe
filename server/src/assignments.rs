@@ -103,6 +103,9 @@ pub struct AssignmentSettings {
     pub clock: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Hardware outputs that are shared with other software (DeckLink): the output is only opened while this is true. Absent means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 impl AssignmentSettings {

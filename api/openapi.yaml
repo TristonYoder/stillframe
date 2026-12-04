@@ -3933,7 +3933,8 @@ components:
         audio: { $ref: '#/components/schemas/AudioSettings' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
-        format: { type: string, description: Video format }
+        format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
+        enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
 
     Assignment:
       type: object

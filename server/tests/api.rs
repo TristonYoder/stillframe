@@ -2630,10 +2630,13 @@ async fn controller_mode_limits_jobs() {
     let r = put_n(&app, &node, 0, json!([
         { "output_key": "a", "job": "control", "screen_id": screen, "settings": { "view": "operator", "clock": 24 } },
         { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12 } },
-        { "output_key": "dl", "job": "off" },
+        { "output_key": "dl", "job": "off", "settings": { "format": "1920x1080@50", "enabled": true } },
     ])).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
+    // A shared hardware output keeps its chosen mode and its on switch, even with no job.
+    let dl = r.json()["assignments"].as_array().unwrap().iter().find(|a| a["output_key"] == "dl").cloned().unwrap();
+    assert_eq!((dl["settings"]["format"].as_str(), dl["settings"]["enabled"].as_bool()), (Some("1920x1080@50"), Some(true)), "{dl}");
     let bad_clock = put_n(&app, &node, 1, json!([{ "output_key": "a", "job": "control", "screen_id": screen, "settings": { "clock": 5 } }])).await;
     assert_eq!(
         code(bad_clock, StatusCode::UNPROCESSABLE_ENTITY).await,
