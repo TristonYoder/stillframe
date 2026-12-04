@@ -3,7 +3,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::assignments::Capabilities;
-use crate::auth::Role;
+use crate::auth::SpaceRole;
 
 pub fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -16,7 +16,7 @@ where
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OidcBinding {
     pub claim_value: String,
-    pub role: Role,
+    pub role: SpaceRole,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,11 +64,15 @@ pub struct MediaPatch {
 #[derive(Serialize, FromRow, Clone, Debug)]
 pub struct Media {
     pub id: String,
-    pub library_id: String,
+    pub space_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
     pub name: String,
+    /// Where the file sits in its space's folders, for display.
     pub path: String,
+    /// The bucket key. Never changes for an upload; shared only by copies.
+    #[serde(skip)]
+    pub object_key: String,
     pub kind: String,
     pub sha256: String,
     pub mime: String,
@@ -100,7 +104,7 @@ impl Media {
     }
 }
 
-pub const MEDIA_COLUMNS: &str = "id, library_id, folder_id, name, path, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, missing_at, created_by, created_at";
+pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, missing_at, created_by, created_at";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -257,12 +261,7 @@ pub struct Bed {
 
 #[derive(Deserialize)]
 pub struct PlaylistInput {
-    /// Teams the playlist is shared with: at least one.
-    #[serde(default)]
-    pub team_ids: Vec<String>,
-    /// Content groups it is available on screens through.
-    #[serde(default)]
-    pub content_group_ids: Vec<String>,
+    pub space_id: String,
     pub name: String,
     #[serde(default)]
     pub folder_id: Option<String>,
@@ -289,10 +288,9 @@ pub struct PlaylistUpdate {
 #[derive(Serialize, Clone, Debug)]
 pub struct Playlist {
     pub id: String,
-    pub team_ids: Vec<String>,
+    pub space_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
-    pub content_group_ids: Vec<String>,
     pub name: String,
     pub version: i64,
     #[serde(rename = "loop")]
@@ -303,12 +301,14 @@ pub struct Playlist {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
+    /// What the caller may do: `edit` or `view`.
+    pub access: &'static str,
 }
 
 #[derive(FromRow)]
 pub struct PlaylistRow {
     pub id: String,
-    pub home_team_id: String,
+    pub space_id: String,
     pub folder_id: Option<String>,
     pub name: String,
     pub version: i64,
@@ -322,19 +322,14 @@ pub struct PlaylistRow {
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, home_team_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
+    "id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
 
 impl PlaylistRow {
-    pub fn into_playlist(
-        self,
-        content_group_ids: Vec<String>,
-        team_ids: Vec<String>,
-    ) -> Result<Playlist, serde_json::Error> {
+    pub fn into_playlist(self) -> Result<Playlist, serde_json::Error> {
         Ok(Playlist {
             id: self.id,
-            team_ids,
+            space_id: self.space_id,
             folder_id: self.folder_id,
-            content_group_ids,
             name: self.name,
             version: self.version,
             looping: self.looping,
@@ -343,6 +338,7 @@ impl PlaylistRow {
             beds: serde_json::from_str(&self.beds)?,
             updated_at: self.updated_at,
             updated_by: self.updated_by,
+            access: "view",
         })
     }
 }
@@ -400,6 +396,18 @@ pub struct ScreenStatus {
     pub duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackout: Option<bool>,
+    /// For the confidence monitor, all reported by the player and left out when it does not know: the current step is
+    /// a video; the next one is, and how long it plays; the current step is the last of the show; the next step's title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_is_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_video_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_last: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -425,6 +433,7 @@ impl ScreenStatus {
             &mut self.os_version,
             &mut self.model,
             &mut self.message,
+            &mut self.next_title,
         ] {
             clip(f);
         }
@@ -448,6 +457,11 @@ impl ScreenStatus {
             position_ms: None,
             duration_ms: None,
             blackout: None,
+            is_video: None,
+            next_is_video: None,
+            next_video_ms: None,
+            is_last: None,
+            next_title: None,
             updated_at: None,
         }
     }
@@ -455,10 +469,18 @@ impl ScreenStatus {
 
 #[derive(Serialize)]
 pub struct Screen {
+    /// Set while the screen's own single-output device is doing another job, so nothing plays the screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<ScreenMonitoring>,
     pub id: String,
     pub name: String,
-    pub content_group_ids: Vec<String>,
-    pub team_ids: Vec<String>,
+    /// Every space the screen is in, Everyone spaces included.
+    pub space_ids: Vec<String>,
+    /// Screen groups the caller can see that hold this screen.
+    pub group_ids: Vec<String>,
+    /// The caller's role on this screen (absent for devices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<SpaceRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_playlist_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -491,11 +513,25 @@ pub struct ScreenRow {
     pub override_set_at: Option<String>,
     pub override_set_by: Option<String>,
     pub override_set_by_name: Option<String>,
-    pub override_team_id: Option<String>,
+    pub override_space_id: Option<String>,
+    pub override_group_id: Option<String>,
     pub placement_plan_id: Option<String>,
     pub placement_x: Option<f64>,
     pub placement_y: Option<f64>,
+    pub placement_width: Option<f64>,
+    pub placement_style: Option<String>,
     pub node_id: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ScreenMonitoring {
+    pub node_id: String,
+    /// `confidence` or `control`.
+    pub job: String,
+    /// The screen it is watching, when the caller can see that screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_id: Option<String>,
+    pub online: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -503,11 +539,40 @@ pub struct ScreenPlacement {
     pub floor_plan_id: String,
     pub x: f64,
     pub y: f64,
+    /// The preview's width as a fraction of the plan's width. Kept while shown as an icon.
+    #[serde(default = "default_placement_width")]
+    pub width: f64,
+    #[serde(default)]
+    pub style: PlacementStyle,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementStyle {
+    #[default]
+    Preview,
+    Icon,
+}
+
+impl PlacementStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlacementStyle::Preview => "preview",
+            PlacementStyle::Icon => "icon",
+        }
+    }
+}
+
+pub const MIN_PLACEMENT_WIDTH: f64 = 0.04;
+pub const MAX_PLACEMENT_WIDTH: f64 = 0.6;
+
+pub fn default_placement_width() -> f64 {
+    0.16
 }
 
 pub const SCREEN_COLUMNS: &str = "id, name, fallback_playlist_id, timezone, last_seen_at, created_at, override_set, \
-     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_team_id, \
-     placement_plan_id, placement_x, placement_y, node_id";
+     override_playlist_id, override_until, override_set_at, override_set_by, override_set_by_name, override_space_id, override_group_id, \
+     placement_plan_id, placement_x, placement_y, placement_width, placement_style, node_id";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ScreenOverride {
@@ -520,7 +585,10 @@ pub struct ScreenOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_by_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
+    pub space_id: Option<String>,
+    /// The group it was set through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -666,6 +734,8 @@ pub struct Node {
     pub app_version: Option<String>,
     pub outputs: Vec<Output>,
     pub screen_ids: Vec<String>,
+    /// Spaces that screens this device creates later start in.
+    pub space_ids: Vec<String>,
     pub mode: String,
     pub assignments_version: i64,
     pub applied_assignments_version: i64,
@@ -708,5 +778,42 @@ mod tests {
         o.clip();
         assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
+    }
+
+    #[test]
+    fn confidence_monitor_fields_pass_through_and_are_clipped() {
+        let raw = serde_json::json!({
+            "state": "playing", "position_ms": 1200, "duration_ms": 90000,
+            "is_video": true, "next_is_video": true, "next_video_ms": 45000, "is_last": false,
+            "next_title": "t".repeat(10_000),
+        });
+        let mut st: ScreenStatus = serde_json::from_value(raw).unwrap();
+        st.clip();
+        let out = serde_json::to_value(&st).unwrap();
+        assert_eq!(out["is_video"], true);
+        assert_eq!(out["next_is_video"], true);
+        assert_eq!(out["next_video_ms"], 45000);
+        assert_eq!(out["is_last"], false);
+        assert_eq!(
+            out["position_ms"], 1200,
+            "existing fields are not duplicated"
+        );
+        assert_eq!(
+            out["next_title"].as_str().unwrap().chars().count(),
+            MAX_DEVICE_TEXT
+        );
+        // A player that does not report them leaves them out.
+        let old: ScreenStatus =
+            serde_json::from_value(serde_json::json!({ "state": "idle" })).unwrap();
+        let out = serde_json::to_value(&old).unwrap();
+        for k in [
+            "is_video",
+            "next_is_video",
+            "next_video_ms",
+            "is_last",
+            "next_title",
+        ] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
     }
 }

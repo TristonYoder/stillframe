@@ -11,11 +11,13 @@ use serde_json::{json, Value};
 
 use crate::{
     access,
-    auth::Principal,
+    auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     models::{
-        CommandName, Screen, ScreenCommand, ScreenOverride, ScreenOverrideInput, ScreenPatch,
-        ScreenPlacement, ScreenRow, ScreenState, ScreenStatus, SCREEN_COLUMNS,
+        default_placement_width, CommandName, PlacementStyle, Screen, ScreenCommand,
+        ScreenMonitoring, ScreenOverride, ScreenOverrideInput, ScreenPatch, ScreenPlacement,
+        ScreenRow, ScreenState, ScreenStatus, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,
+        SCREEN_COLUMNS,
     },
     notices::{self, Actor},
     reach::{self, World},
@@ -34,7 +36,14 @@ pub struct Warning {
     pub playlist_id: Option<String>,
 }
 
-fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<String>>) -> Screen {
+fn view(
+    s: &AppState,
+    w: &World,
+    p: Option<&Principal>,
+    row: ScreenRow,
+    outputs: &HashMap<String, Vec<String>>,
+    monitors: &HashMap<String, (String, String, Option<String>)>,
+) -> Screen {
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     let status = if online {
         s.statuses
@@ -51,28 +60,49 @@ fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<S
         set_at: row.override_set_at.clone().unwrap_or_default(),
         set_by: row.override_set_by.clone(),
         set_by_name: row.override_set_by_name.clone(),
-        team_id: row.override_team_id.clone(),
+        space_id: row.override_space_id.clone(),
+        group_id: row.override_group_id.clone(),
     });
     let placement = match (row.placement_plan_id, row.placement_x, row.placement_y) {
         (Some(floor_plan_id), Some(x), Some(y)) => Some(ScreenPlacement {
             floor_plan_id,
             x,
             y,
+            width: row.placement_width.unwrap_or_else(default_placement_width),
+            style: match row.placement_style.as_deref() {
+                Some("icon") => PlacementStyle::Icon,
+                _ => PlacementStyle::Preview,
+            },
         }),
         _ => None,
     };
-    let mut content_group_ids: Vec<String> = w
-        .screen_content_groups
+    let mut group_ids: Vec<String> = w
+        .groups
+        .iter()
+        .filter(|(id, g)| {
+            g.screens.contains(&row.id) && p.is_some_and(|p| access::group_role(p, w, id).is_some())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    group_ids.sort();
+    let monitoring = monitors
         .get(&row.id)
-        .map(|t| t.iter().cloned().collect())
-        .unwrap_or_default();
-    content_group_ids.sort();
+        .map(|(node_id, job, watched)| ScreenMonitoring {
+            online: s.hub.is_online(node_id),
+            node_id: node_id.clone(),
+            job: job.clone(),
+            screen_id: watched
+                .clone()
+                .filter(|id| p.is_some_and(|p| access::screen_role(p, w, id).is_some())),
+        });
     Screen {
-        team_ids: w.screen_teams(&row.id),
+        monitoring,
+        group_ids,
+        space_ids: w.spaces_of(&row.id),
+        role: p.and_then(|p| access::screen_role(p, w, &row.id)),
         output_keys: outputs.get(&row.id).cloned().unwrap_or_default(),
         id: row.id,
         name: row.name,
-        content_group_ids,
         fallback_playlist_id: row.fallback_playlist_id,
         timezone: row.timezone,
         override_,
@@ -85,7 +115,13 @@ fn view(s: &AppState, w: &World, row: ScreenRow, outputs: &HashMap<String, Vec<S
     }
 }
 
-pub async fn views(s: &AppState, w: &World, rows: Vec<ScreenRow>) -> ApiResult<Vec<Screen>> {
+/// Screens as `p` sees them (`None` for a device, which holds no role).
+pub async fn views(
+    s: &AppState,
+    w: &World,
+    p: Option<&Principal>,
+    rows: Vec<ScreenRow>,
+) -> ApiResult<Vec<Screen>> {
     let pairs: Vec<(String, String)> = sqlx::query_as(
         "SELECT a.screen_id, a.output_key FROM assignments a JOIN screens s ON s.id = a.screen_id AND s.node_id = a.node_id \
          WHERE a.job = 'program' ORDER BY a.output_key",
@@ -96,12 +132,29 @@ pub async fn views(s: &AppState, w: &World, rows: Vec<ScreenRow>) -> ApiResult<V
     for (screen, key) in pairs {
         outputs.entry(screen).or_default().push(key);
     }
-    Ok(rows.into_iter().map(|r| view(s, w, r, &outputs)).collect())
+    // Unplayed screens whose single-output device now only watches or controls.
+    let repurposed: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, n.id, a.job, a.screen_id FROM screens s
+         JOIN nodes n ON n.id = s.last_node_id AND n.single
+         JOIN assignments a ON a.node_id = n.id AND a.job IN ('confidence', 'control')
+         WHERE s.node_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM assignments x WHERE x.node_id = n.id AND x.job = 'program')",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let monitors: HashMap<_, _> = repurposed
+        .into_iter()
+        .map(|(screen, node, job, watched)| (screen, (node, job, watched)))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|r| view(s, w, p, r, &outputs, &monitors))
+        .collect())
 }
 
-pub async fn to_screen(s: &AppState, row: ScreenRow) -> ApiResult<Screen> {
+pub async fn to_screen(s: &AppState, p: Option<&Principal>, row: ScreenRow) -> ApiResult<Screen> {
     let w = World::load(s).await?;
-    Ok(views(s, &w, vec![row]).await?.remove(0))
+    Ok(views(s, &w, p, vec![row]).await?.remove(0))
 }
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
@@ -116,7 +169,7 @@ pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
 
 #[derive(Deserialize)]
 pub struct ListQuery {
-    team_id: Option<String>,
+    space_id: Option<String>,
 }
 
 pub async fn list(
@@ -126,16 +179,34 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<Screen>>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
-    if let Some(t) = &q.team_id {
-        p.require(t, crate::auth::Role::Viewer)?;
+    if let Some(space) = &q.space_id {
+        access::require_space(&p, space, SpaceRole::Operator)?;
     }
     let rows: Vec<ScreenRow> = schedule::all_screens(&s)
         .await?
         .into_iter()
-        .filter(|r| p.sees_screen(&w, &r.id))
-        .filter(|r| q.team_id.as_deref().is_none_or(|t| w.reaches(t, &r.id)))
+        .filter(|r| access::can_see_screen(&p, &w, &r.id))
+        .filter(|r| {
+            q.space_id
+                .as_ref()
+                .is_none_or(|space| w.screen_in(&r.id, space))
+        })
         .collect();
-    Ok(Json(views(&s, &w, rows).await?))
+    Ok(Json(views(&s, &w, Some(&p), rows).await?))
+}
+
+/// The screen and a snapshot, for a caller holding at least `min` on it.
+async fn held(
+    s: &AppState,
+    p: &Principal,
+    id: &str,
+    min: SpaceRole,
+) -> ApiResult<(ScreenRow, World)> {
+    super::assignments::require_user(p)?;
+    let w = World::load(s).await?;
+    let row = fetch_row(s, id).await?;
+    access::require_screen(p, &w, id, min)?;
+    Ok((row, w))
 }
 
 pub async fn get(
@@ -143,34 +214,31 @@ pub async fn get(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Screen>> {
-    let w = World::load(&s).await?;
-    let row = fetch_row(&s, &id).await?;
-    if !p.sees_screen(&w, &id) {
-        return Err(ApiError::not_found());
-    }
-    Ok(Json(views(&s, &w, vec![row]).await?.remove(0)))
+    let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
+    Ok(Json(views(&s, &w, Some(&p), vec![row]).await?.remove(0)))
 }
 
-/// A playlist someone may show on a screen: one of their team's (any team for admins and devices)
-/// that is available there. Returns its version.
+/// A playlist someone may show on a screen: one they can see (any, for a device) that is available there, or, when
+/// shown through `group`, available on that group. Returns its version.
 async fn check_playlist(
     s: &AppState,
     w: &World,
     p: &Principal,
     screen: &str,
     playlist: Option<&str>,
+    group: Option<&str>,
 ) -> ApiResult<i64> {
     let Some(pid) = playlist else { return Ok(0) };
+    if !p.is_device() {
+        access::require_see_playlist(p, w, pid)?;
+    }
     let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?")
         .bind(pid)
         .fetch_optional(&s.db)
         .await?;
     let (version,) =
         found.ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
-    if !(p.is_device() || access::can_edit_playlist(p, w, pid)) {
-        return Err(access::playlist_not_team(w, pid));
-    }
-    if !access::playlist_available(w, pid, screen) {
+    if !w.override_holds(screen, Some(pid), group) {
         return Err(access::playlist_unavailable(
             w,
             pid,
@@ -187,9 +255,11 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(patch): ApiJson<ScreenPatch>,
 ) -> ApiResult<Json<Screen>> {
-    let w = World::load(&s).await?;
-    let row = fetch_row(&s, &id).await?;
-    p.require_operate(&w, &id)?;
+    let (row, w) = held(&s, &p, &id, SpaceRole::Editor).await?;
+    // Arranging floor plans is the org admin's; everyone else looks.
+    if patch.placement.is_some() {
+        p.require_admin()?;
+    }
     let actor = Actor::of(&p, &w, &id);
     let name = match &patch.name {
         Some(n) if n.trim().is_empty() => {
@@ -210,12 +280,18 @@ pub async fn patch(
     };
     let mut version = 0;
     if let Some(fallback) = &patch.fallback_playlist_id {
-        version = check_playlist(&s, &w, &p, &id, fallback.as_deref()).await?;
+        version = check_playlist(&s, &w, &p, &id, fallback.as_deref(), None).await?;
     }
     if let Some(Some(pl)) = &patch.placement {
         if !(0.0..=1.0).contains(&pl.x) || !(0.0..=1.0).contains(&pl.y) {
             return Err(
                 ApiError::bad_request("placement x and y must be between 0 and 1")
+                    .because("placement_invalid"),
+            );
+        }
+        if !(MIN_PLACEMENT_WIDTH..=MAX_PLACEMENT_WIDTH).contains(&pl.width) {
+            return Err(
+                ApiError::bad_request("placement width must be between 0.04 and 0.6")
                     .because("placement_invalid"),
             );
         }
@@ -241,10 +317,12 @@ pub async fn patch(
     }
     if let Some(placement) = &patch.placement {
         let pl = placement.as_ref();
-        sqlx::query("UPDATE screens SET placement_plan_id = ?, placement_x = ?, placement_y = ? WHERE id = ?")
+        sqlx::query("UPDATE screens SET placement_plan_id = ?, placement_x = ?, placement_y = ?, placement_width = ?, placement_style = ? WHERE id = ?")
             .bind(pl.map(|p| &p.floor_plan_id))
             .bind(pl.map(|p| p.x))
             .bind(pl.map(|p| p.y))
+            .bind(pl.map(|p| p.width))
+            .bind(pl.map(|p| p.style.as_str()))
             .bind(&id)
             .execute(&s.db)
             .await?;
@@ -279,12 +357,9 @@ pub async fn patch(
     } else {
         broadcast_updated(&s, &id).await;
     }
-    Ok(Json(to_screen(&s, fetch_row(&s, &id).await?).await?))
-}
-
-#[derive(Deserialize)]
-pub struct ContentGroupIds {
-    pub content_group_ids: Vec<String>,
+    Ok(Json(
+        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+    ))
 }
 
 /// Warnings for a screen whose fallback or override is no longer available.
@@ -305,11 +380,9 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
             playlist_id: Some(pl.to_string()),
         });
     }
-    if let Some(pl) = row
-        .override_playlist_id
-        .as_deref()
-        .filter(|p| row.override_set && !access::playlist_available(w, p, &row.id))
-    {
+    if let Some(pl) = row.override_playlist_id.as_deref().filter(|p| {
+        row.override_set && !w.override_holds(&row.id, Some(p), row.override_group_id.as_deref())
+    }) {
         out.push(Warning {
             code: "override_unavailable",
             message: format!(
@@ -323,27 +396,63 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
     out
 }
 
-pub async fn put_content_groups(
+#[derive(Deserialize)]
+pub struct SpaceIds {
+    space_ids: Vec<String>,
+}
+
+/// Stores a screen's spaces. Everyone spaces hold every screen already, so they are not stored: a screen must not
+/// stay in one that stops being for everyone.
+pub async fn set_spaces(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    screen_id: &str,
+    space_ids: &[String],
+) -> ApiResult<()> {
+    sqlx::query("DELETE FROM screen_spaces WHERE screen_id = ?")
+        .bind(screen_id)
+        .execute(&mut **tx)
+        .await?;
+    for space in space_ids {
+        sqlx::query(
+            "INSERT INTO screen_spaces (screen_id, space_id) SELECT ?, id FROM spaces WHERE id = ? AND NOT everyone",
+        )
+        .bind(screen_id)
+        .bind(space)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn put_spaces(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<ContentGroupIds>,
+    ApiJson(input): ApiJson<SpaceIds>,
 ) -> ApiResult<Json<Value>> {
+    super::assignments::require_user(&p)?;
+    let w = World::load(&s).await?;
+    access::require_screen(&p, &w, &id, SpaceRole::Operator)?;
     p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
-    let content_groups = reach::check_content_groups(&s, &input.content_group_ids).await?;
-    let before = reach::screen_team_ids(&s, &id).await?;
+    let spaces = reach::check_spaces(&s, &input.space_ids).await?;
+    let before = reach::screen_space_ids(&s, &id).await?;
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM screen_content_groups WHERE screen_id = ?")
-        .bind(&id)
+    set_spaces(&mut tx, &id, &spaces).await?;
+    // A single-screen device follows its screen: a screen it makes later starts where this one now is.
+    if let Some(node) = &row.node_id {
+        sqlx::query(
+            "DELETE FROM node_spaces WHERE node_id = ? AND EXISTS (SELECT 1 FROM nodes WHERE id = node_id AND single)",
+        )
+        .bind(node)
         .execute(&mut *tx)
         .await?;
-    for t in &content_groups {
         sqlx::query(
-            "INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO node_spaces (node_id, space_id) SELECT n.id, ss.space_id FROM nodes n
+             JOIN screen_spaces ss ON ss.screen_id = ? WHERE n.id = ? AND n.single",
         )
         .bind(&id)
-        .bind(t)
+        .bind(node)
         .execute(&mut *tx)
         .await?;
     }
@@ -351,21 +460,22 @@ pub async fn put_content_groups(
     let w = World::load(&s).await?;
     let warnings = availability_warnings(&w, &row);
     let clashes = schedule::refresh_clashes(&s, Some(&p)).await?;
-    notices::sync_ungrouped(&s, &id).await?;
+    notices::sync_spaceless(&s, &id).await?;
     notices::log(
         &s,
         &id,
-        "content_groups",
+        "spaces",
         &Actor::of(&p, &w, &id),
-        json!({ "content_group_ids": content_groups }),
+        json!({ "space_ids": w.spaces_of(&id) }),
     )
     .await;
-    s.hub.broadcast_teams(
+    s.hub.broadcast_spaces(
         &before,
         &json!({ "type": "screen_updated", "screen_id": id }),
     );
     changed(&s, &row, 0).await;
-    let screen = views(&s, &w, vec![fetch_row(&s, &id).await?])
+    schedule::broadcast_changed(&s);
+    let screen = views(&s, &w, Some(&p), vec![fetch_row(&s, &id).await?])
         .await?
         .remove(0);
     Ok(Json(
@@ -385,7 +495,7 @@ struct EventRow {
     kind: String,
     user_sub: Option<String>,
     user_name: Option<String>,
-    team_id: Option<String>,
+    space_id: Option<String>,
     detail: String,
     created_at: String,
 }
@@ -396,13 +506,9 @@ pub async fn events(
     Path(id): Path<String>,
     ApiQuery(q): ApiQuery<EventsQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let w = World::load(&s).await?;
-    fetch_row(&s, &id).await?;
-    if !p.sees_screen(&w, &id) {
-        return Err(ApiError::not_found());
-    }
+    held(&s, &p, &id, SpaceRole::Operator).await?;
     let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT id, screen_id, kind, user_sub, user_name, team_id, detail, created_at FROM screen_events WHERE screen_id = ? \
+        "SELECT id, screen_id, kind, user_sub, user_name, space_id, detail, created_at FROM screen_events WHERE screen_id = ? \
          ORDER BY created_at DESC, rowid DESC LIMIT ?",
     )
     .bind(&id)
@@ -414,7 +520,7 @@ pub async fn events(
             .map(|r| {
                 let mut v = json!({ "id": r.id, "screen_id": r.screen_id, "kind": r.kind, "created_at": r.created_at });
                 v["detail"] = serde_json::from_str(&r.detail).unwrap_or_else(|_| json!({}));
-                for (k, val) in [("user_sub", r.user_sub), ("user_name", r.user_name), ("team_id", r.team_id)] {
+                for (k, val) in [("user_sub", r.user_sub), ("user_name", r.user_name), ("space_id", r.space_id)] {
                     if let Some(val) = val {
                         v[k] = json!(val);
                     }
@@ -425,7 +531,8 @@ pub async fn events(
     ))
 }
 
-/// Sets the override after the caller's checks. `p` may be a device (the node is the actor).
+/// Sets the override after the caller's checks. `p` may be a device (the node is the actor); `group` is the group
+/// it is set through, if the caller got to the screen that way.
 pub async fn set_override_row(
     s: &AppState,
     w: &World,
@@ -433,8 +540,9 @@ pub async fn set_override_row(
     row: &ScreenRow,
     playlist: Option<&str>,
     until: Option<chrono::DateTime<chrono::Utc>>,
+    group: Option<&str>,
 ) -> ApiResult<()> {
-    let version = check_playlist(s, w, p, &row.id, playlist).await?;
+    let version = check_playlist(s, w, p, &row.id, playlist, group).await?;
     if until.is_some_and(|u| u <= chrono::Utc::now()) {
         return Err(ApiError::unprocessable(
             "invalid_override",
@@ -442,28 +550,23 @@ pub async fn set_override_row(
         ));
     }
     let actor = Actor::of(p, w, &row.id);
-    let team = match playlist {
-        Some(pl) => {
-            let teams = w.playlist_team_ids(pl);
-            teams
-                .iter()
-                .find(|t| p.edits_team(t))
-                .or(teams.first())
-                .cloned()
-        }
-        None => actor.team_id.clone(),
+    // The space the override is for: the playlist's, else the one the person acts through.
+    let space = match playlist {
+        Some(pl) => w.playlist_space.get(pl).cloned(),
+        None => actor.space_id.clone(),
     };
     let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     sqlx::query(
         "UPDATE screens SET override_set = 1, override_playlist_id = ?, override_until = ?, override_set_at = ?, \
-         override_set_by = ?, override_set_by_name = ?, override_team_id = ? WHERE id = ?",
+         override_set_by = ?, override_set_by_name = ?, override_space_id = ?, override_group_id = ? WHERE id = ?",
     )
     .bind(playlist)
     .bind(&until)
     .bind(now())
     .bind(&actor.sub)
     .bind(&actor.name)
-    .bind(&team)
+    .bind(&space)
+    .bind(group)
     .bind(&row.id)
     .execute(&s.db)
     .await?;
@@ -515,9 +618,7 @@ pub async fn set_override(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<ScreenOverrideInput>,
 ) -> ApiResult<Json<Screen>> {
-    let w = World::load(&s).await?;
-    let row = fetch_row(&s, &id).await?;
-    p.require_operate(&w, &id)?;
+    let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     let until = match (input.until, input.until_next_change) {
         (Some(u), _) => Some(u),
         (None, true) => {
@@ -525,8 +626,10 @@ pub async fn set_override(
         }
         (None, false) => None,
     };
-    set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until).await?;
-    Ok(Json(to_screen(&s, fetch_row(&s, &id).await?).await?))
+    set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until, None).await?;
+    Ok(Json(
+        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+    ))
 }
 
 pub async fn clear_override(
@@ -534,19 +637,23 @@ pub async fn clear_override(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Screen>> {
-    let w = World::load(&s).await?;
-    let row = fetch_row(&s, &id).await?;
-    p.require_operate(&w, &id)?;
+    let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     clear_override_row(&s, &w, &p, &row).await?;
-    Ok(Json(to_screen(&s, fetch_row(&s, &id).await?).await?))
+    Ok(Json(
+        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+    ))
 }
 
 #[derive(Deserialize)]
 pub struct BulkOverride {
     #[serde(default)]
     screen_ids: Vec<String>,
+    /// Every screen of these spaces that the caller operates.
     #[serde(default)]
-    content_group_ids: Vec<String>,
+    space_ids: Vec<String>,
+    /// Every current member of these groups; needs operator on the group, not on each screen.
+    #[serde(default)]
+    group_ids: Vec<String>,
     playlist_id: Option<String>,
     until: Option<chrono::DateTime<chrono::Utc>>,
     /// Each screen's override ends at its own next schedule change (ignored when `until` is set).
@@ -559,38 +666,78 @@ pub struct BulkOverride {
     all: bool,
 }
 
-pub async fn bulk_override(
-    State(s): State<AppState>,
-    p: Principal,
-    ApiJson(input): ApiJson<BulkOverride>,
-) -> ApiResult<Json<Value>> {
-    super::assignments::require_user(&p)?;
-    let w = World::load(&s).await?;
-    let mut targets: Vec<String> = vec![];
-    for id in &input.screen_ids {
-        if !w.screen_content_groups.contains_key(id) || !p.sees_screen(&w, id) {
-            return Err(ApiError::not_found());
-        }
-        if !p.operates_screen(&w, id) {
-            return Err(ApiError::forbidden());
-        }
-        if !targets.contains(id) {
-            targets.push(id.clone());
+/// One screen a bulk call is for, and the group the caller reaches it through when not on its own.
+struct Target {
+    screen: String,
+    group: Option<String>,
+}
+
+/// The screens a bulk call is for: those named (each must be operable), those of `space_ids` (or all) that the
+/// caller operates, and the current members of `group_ids` (each group must be operable). With a `playlist`, a
+/// screen it can't show on its own goes through a named group that has it.
+fn bulk_targets(
+    p: &Principal,
+    w: &World,
+    screen_ids: &[String],
+    space_ids: &[String],
+    group_ids: &[String],
+    all: bool,
+    playlist: Option<&str>,
+) -> ApiResult<Vec<Target>> {
+    let mut direct: Vec<String> = vec![];
+    for id in screen_ids {
+        access::require_screen(p, w, id, SpaceRole::Operator)?;
+        if !direct.contains(id) {
+            direct.push(id.clone());
         }
     }
-    let content_groups: HashSet<&String> = input.content_group_ids.iter().collect();
-    let mut by_content_group: Vec<&String> = w
-        .screen_content_groups
+    let spaces: HashSet<&String> = space_ids.iter().collect();
+    let mut matched: Vec<&String> = w
+        .screen_spaces
         .iter()
-        .filter(|(id, t)| {
-            (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id)
+        .filter(|(id, held)| {
+            (all || held.iter().any(|x| spaces.contains(x))) && access::can_see_screen(p, w, id)
         })
         .map(|(id, _)| id)
         .collect();
-    by_content_group.sort();
-    for id in by_content_group {
-        if !targets.contains(id) {
-            targets.push(id.clone());
+    matched.sort();
+    for id in matched {
+        if !direct.contains(id) {
+            direct.push(id.clone());
+        }
+    }
+    for group in group_ids {
+        access::require_group(p, w, group, SpaceRole::Operator)?;
+    }
+    // The first named group holding the screen, preferring one that has the playlist.
+    let through = |screen: &str| {
+        let holding = || group_ids.iter().filter(|g| w.in_group(screen, g));
+        playlist
+            .and_then(|pl| holding().find(|g| access::playlist_on_group(w, pl, g)))
+            .or_else(|| holding().next())
+            .cloned()
+    };
+    let mut targets: Vec<Target> = direct
+        .into_iter()
+        .map(|screen| {
+            let group = playlist
+                .filter(|pl| !access::playlist_available(w, pl, &screen))
+                .and_then(|_| through(&screen));
+            Target { screen, group }
+        })
+        .collect();
+    let mut members: Vec<&String> = group_ids
+        .iter()
+        .filter_map(|g| w.groups.get(g))
+        .flat_map(|g| &g.screens)
+        .collect();
+    members.sort();
+    for screen in members {
+        if !targets.iter().any(|t| &t.screen == screen) {
+            targets.push(Target {
+                screen: screen.clone(),
+                group: through(screen),
+            });
         }
     }
     if targets.is_empty() {
@@ -599,23 +746,38 @@ pub async fn bulk_override(
             "no screens you operate match",
         ));
     }
+    Ok(targets)
+}
+
+pub async fn bulk_override(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<BulkOverride>,
+) -> ApiResult<Json<Value>> {
+    super::assignments::require_user(&p)?;
+    let w = World::load(&s).await?;
+    let playlist = input.playlist_id.as_deref().filter(|_| !input.clear);
+    let targets = bulk_targets(
+        &p,
+        &w,
+        &input.screen_ids,
+        &input.space_ids,
+        &input.group_ids,
+        input.all,
+        playlist,
+    )?;
     crate::limits::charge_rows(&s, &p, targets.len())?;
-    if let (false, Some(pl)) = (input.clear, &input.playlist_id) {
-        if !access::can_edit_playlist(&p, &w, pl) {
-            return Err(access::playlist_not_team(&w, pl));
-        }
+    if let Some(pl) = playlist {
+        access::require_see_playlist(&p, &w, pl)?;
     }
     let mut warnings = vec![];
     let mut done = vec![];
-    for id in targets {
+    let mut applied = vec![];
+    for Target { screen: id, group } in targets {
         let row = fetch_row(&s, &id).await?;
         if input.clear {
             clear_override_row(&s, &w, &p, &row).await?;
-        } else if input
-            .playlist_id
-            .as_deref()
-            .is_some_and(|pl| !access::playlist_available(&w, pl, &id))
-        {
+        } else if playlist.is_some_and(|pl| !w.override_holds(&id, Some(pl), group.as_deref())) {
             warnings.push(Warning {
                 code: "override_unavailable",
                 message: format!("{}: the playlist is not available on this screen", row.name),
@@ -631,12 +793,39 @@ pub async fn bulk_override(
                 ),
                 (None, false) => None,
             };
-            set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until).await?;
+            set_override_row(&s, &w, &p, &row, playlist, until, group.as_deref()).await?;
         }
-        done.push(fetch_row(&s, &id).await?);
+        applied.push(id.clone());
+        // A group reaches screens the caller may not see: of those only the id comes back.
+        if access::can_see_screen(&p, &w, &id) {
+            done.push(fetch_row(&s, &id).await?);
+        }
     }
-    let screens = views(&s, &w, done).await?;
-    Ok(Json(json!({ "screens": screens, "warnings": warnings })))
+    let screens = views(&s, &w, Some(&p), done).await?;
+    Ok(Json(
+        json!({ "screens": screens, "screen_ids": applied, "warnings": warnings }),
+    ))
+}
+
+/// `{ "type": "screen_offline", "screen_id", "last_seen_at"? }`: `last_seen_at` is the time the screen's device was
+/// last heard from, left out when never.
+pub async fn offline_message(s: &AppState, screen_id: &str) -> serde_json::Value {
+    let seen: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT last_seen_at FROM screens WHERE id = ?")
+            .bind(screen_id)
+            .fetch_optional(&s.db)
+            .await
+            .ok()
+            .flatten();
+    offline_message_at(screen_id, seen.and_then(|(t,)| t))
+}
+
+fn offline_message_at(screen_id: &str, last_seen_at: Option<String>) -> serde_json::Value {
+    let mut msg = json!({ "type": "screen_offline", "screen_id": screen_id });
+    if let Some(t) = last_seen_at {
+        msg["last_seen_at"] = json!(t);
+    }
+    msg
 }
 
 pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
@@ -664,12 +853,32 @@ pub async fn delete_rows(
 ) -> ApiResult<DeletedScreens> {
     // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
     let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
+    let seen: HashMap<String, Option<String>> = rows
+        .iter()
+        .map(|r| (r.id.clone(), r.last_seen_at.clone()))
+        .collect();
     for row in &rows {
         deleted.push((
             row.id.clone(),
             row.node_id.clone(),
-            reach::screen_team_ids(s, &row.id).await?,
+            reach::screen_space_ids(s, &row.id).await?,
         ));
+    }
+
+    // Likewise who can see each device involved.
+    let mut audiences: HashMap<String, Vec<String>> = HashMap::new();
+    let involved: Vec<(String,)> = sqlx::query_as(
+        "SELECT node_id FROM assignments WHERE screen_id IN (SELECT value FROM json_each(?1))
+         UNION SELECT node_id FROM screens WHERE node_id IS NOT NULL AND id IN (SELECT value FROM json_each(?1))
+         UNION SELECT ?2 WHERE ?2 IS NOT NULL",
+    )
+    .bind(serde_json::to_string(&rows.iter().map(|r| &r.id).collect::<Vec<_>>())?)
+    .bind(remove_node)
+    .fetch_all(&s.db)
+    .await?;
+    for (node_id,) in involved {
+        let spaces = s.node_spaces(&node_id).await;
+        audiences.insert(node_id, spaces);
     }
 
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -746,25 +955,59 @@ pub async fn delete_rows(
         .await?;
         versions.push((node_id.clone(), version));
     }
+    // An entry must name something: drop the deleted screens, and entries left with no screen or group.
+    let ids = serde_json::to_string(&rows.iter().map(|r| &r.id).collect::<Vec<_>>())?;
+    sqlx::query(
+        "UPDATE schedule_entries SET screen_ids = (SELECT json_group_array(value) FROM json_each(screen_ids)
+             WHERE value NOT IN (SELECT value FROM json_each(?1)))
+         WHERE EXISTS (SELECT 1 FROM json_each(screen_ids) WHERE value IN (SELECT value FROM json_each(?1)))",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
+    for (table, column) in [
+        ("schedule_entries", "skip_screen_ids"),
+        ("screen_groups", "fallback_skip_screen_ids"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET {column} = (SELECT json_group_array(value) FROM json_each({column})
+                 WHERE value NOT IN (SELECT value FROM json_each(?1)))
+             WHERE EXISTS (SELECT 1 FROM json_each({column}) WHERE value IN (SELECT value FROM json_each(?1)))"
+        )))
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let emptied: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM schedule_entries WHERE json_array_length(screen_ids) = 0 AND json_array_length(group_ids) = 0 RETURNING id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
+    for (entry,) in &emptied {
+        notices::resolve_entry(s, entry).await?;
+    }
 
-    for (screen_id, owner, teams) in &deleted {
+    for (screen_id, owner, spaces) in &deleted {
         s.statuses.lock().remove(screen_id);
-        let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
-        s.hub.broadcast_teams(teams, &offline);
+        let offline = offline_message_at(screen_id, seen.get(screen_id).cloned().flatten());
+        s.hub.broadcast_spaces(spaces, &offline);
         s.hub
             .send_subscribers(screen_id, owner.as_deref(), &offline);
     }
     if let Some(node_id) = &removed_node {
         s.forget_device_tokens(node_id);
         s.node_statuses.lock().remove(node_id);
-        s.hub.send_node(node_id, &json!({ "type": "unpaired" }));
+        s.hub
+            .send_node(node_id, &json!({ "type": "unpaired", "reason": "removed" }));
         s.hub.close_node(node_id);
         if remove_node.is_some() {
             // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a
             // node keeps its existing socket-only unpaired behaviour.
-            s.hub
-                .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+            s.hub.broadcast_spaces(
+                audiences.get(node_id).map_or(&[][..], Vec::as_slice),
+                &json!({ "type": "node_updated", "node_id": node_id }),
+            );
         }
     }
     for (node_id, version) in &versions {
@@ -772,13 +1015,15 @@ pub async fn delete_rows(
             node_id,
             &json!({ "type": "assignments_changed", "version": version }),
         );
-        s.hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": node_id }));
+        s.hub.broadcast_spaces(
+            audiences.get(node_id).map_or(&[][..], Vec::as_slice),
+            &json!({ "type": "node_updated", "node_id": node_id }),
+        );
         crate::assignments::refresh_subscriptions(s, node_id).await;
     }
     let screen_ids: Vec<String> = deleted.into_iter().map(|(id, _, _)| id).collect();
     for id in &screen_ids {
-        notices::sync_ungrouped(s, id).await?;
+        notices::sync_spaceless(s, id).await?;
     }
     let _: Vec<Clash> = schedule::refresh_clashes(s, Some(p)).await?;
     Ok(DeletedScreens { removed_node })
@@ -792,6 +1037,7 @@ pub async fn delete(
     p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
     delete_rows(&s, &p, vec![row], None).await?;
+    schedule::broadcast_changed(&s);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -801,9 +1047,7 @@ pub async fn command(
     Path(id): Path<String>,
     ApiJson(cmd): ApiJson<ScreenCommand>,
 ) -> ApiResult<StatusCode> {
-    let w = World::load(&s).await?;
-    let row = fetch_row(&s, &id).await?;
-    p.require_operate(&w, &id)?;
+    let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     let status = send_command(&s, &row, &cmd)?;
     notices::log(
         &s,
@@ -869,15 +1113,17 @@ pub struct BulkCommand {
     #[serde(default)]
     screen_ids: Vec<String>,
     #[serde(default)]
-    content_group_ids: Vec<String>,
+    space_ids: Vec<String>,
+    #[serde(default)]
+    group_ids: Vec<String>,
     /// Every screen the caller operates.
     #[serde(default)]
     all: bool,
     command: ScreenCommand,
 }
 
-/// Sends one command to many screens: those in `screen_ids`, those carrying any of `content_group_ids`, or (`all`) every
-/// screen the caller operates. Offline screens are reported, not failed.
+/// Sends one command to many screens: those in `screen_ids`, those in any of `space_ids`, the members of
+/// `group_ids`, or (`all`) every screen the caller operates. Offline screens are reported, not failed.
 pub async fn bulk_command(
     State(s): State<AppState>,
     p: Principal,
@@ -885,43 +1131,19 @@ pub async fn bulk_command(
 ) -> ApiResult<Json<Value>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
-    let mut targets: Vec<String> = vec![];
-    for id in &input.screen_ids {
-        if !w.screen_content_groups.contains_key(id) || !p.sees_screen(&w, id) {
-            return Err(ApiError::not_found());
-        }
-        if !p.operates_screen(&w, id) {
-            return Err(ApiError::forbidden());
-        }
-        if !targets.contains(id) {
-            targets.push(id.clone());
-        }
-    }
-    let content_groups: HashSet<&String> = input.content_group_ids.iter().collect();
-    let mut matched: Vec<&String> = w
-        .screen_content_groups
-        .iter()
-        .filter(|(id, t)| {
-            (input.all || t.iter().any(|x| content_groups.contains(x))) && p.operates_screen(&w, id)
-        })
-        .map(|(id, _)| id)
-        .collect();
-    matched.sort();
-    for id in matched {
-        if !targets.contains(id) {
-            targets.push(id.clone());
-        }
-    }
-    if targets.is_empty() {
-        return Err(ApiError::unprocessable(
-            "no_screens",
-            "no screens you operate match",
-        ));
-    }
+    let targets = bulk_targets(
+        &p,
+        &w,
+        &input.screen_ids,
+        &input.space_ids,
+        &input.group_ids,
+        input.all,
+        None,
+    )?;
     crate::limits::charge_rows(&s, &p, targets.len())?;
     let mut delivered = vec![];
     let mut offline = vec![];
-    for id in targets {
+    for Target { screen: id, .. } in targets {
         let row = fetch_row(&s, &id).await?;
         match send_command(&s, &row, &input.command) {
             Ok(_) => {

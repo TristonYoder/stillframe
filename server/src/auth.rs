@@ -12,25 +12,54 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ApiResult},
     models::OidcBinding,
+    reach::World,
     state::AppState,
     util::{now, sha256_hex},
 };
 
+/// A role in one space, lowest first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Role {
-    Viewer,
+pub enum SpaceRole {
+    Operator,
+    Editor,
+    Admin,
+}
+
+impl SpaceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpaceRole::Operator => "operator",
+            SpaceRole::Editor => "editor",
+            SpaceRole::Admin => "admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "operator" => Some(SpaceRole::Operator),
+            "editor" => Some(SpaceRole::Editor),
+            "admin" => Some(SpaceRole::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// A role over the whole org, from sign-in only.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgRole {
     Editor,
     Admin,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Membership {
-    pub team_id: String,
-    pub team_name: String,
-    pub role: Role,
+    pub space_id: String,
+    pub space_name: String,
+    pub role: SpaceRole,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -102,7 +131,8 @@ pub struct Principal {
     pub subject: String,
     pub display_name: Option<String>,
     pub email: Option<String>,
-    pub server_admin: bool,
+    pub org_role: Option<OrgRole>,
+    /// Roles held in particular spaces. An org role adds to these in every space: ask `role_in`.
     pub memberships: Vec<Membership>,
     pub node_id: Option<String>,
     /// A key that may read metrics and nothing else (the `monitor` key role).
@@ -114,30 +144,44 @@ pub struct Principal {
 }
 
 impl Principal {
-    pub fn role_in(&self, team_id: &str) -> Option<Role> {
-        if self.server_admin {
-            return Some(Role::Admin);
-        }
-        self.memberships
+    pub fn is_org_admin(&self) -> bool {
+        self.org_role == Some(OrgRole::Admin)
+    }
+
+    /// The role in a space: the highest of what the org role gives and what was granted there.
+    pub fn role_in(&self, space_id: &str) -> Option<SpaceRole> {
+        let org = match self.org_role {
+            Some(OrgRole::Admin) => return Some(SpaceRole::Admin),
+            Some(OrgRole::Editor) => Some(SpaceRole::Editor),
+            None => None,
+        };
+        let own = self
+            .memberships
             .iter()
-            .find(|m| m.team_id == team_id)
-            .map(|m| m.role)
-    }
-
-    pub fn can_view(&self, team_id: &str) -> bool {
-        self.role_in(team_id).is_some()
-    }
-
-    pub fn require(&self, team_id: &str, min: Role) -> Result<(), ApiError> {
-        match self.role_in(team_id) {
-            None => Err(ApiError::not_found()),
-            Some(r) if r >= min => Ok(()),
-            Some(_) => Err(ApiError::forbidden()),
-        }
+            .find(|m| m.space_id == space_id)
+            .map(|m| m.role);
+        org.max(own)
     }
 
     pub fn is_editor_anywhere(&self) -> bool {
-        self.server_admin || self.memberships.iter().any(|m| m.role >= Role::Editor)
+        self.org_role.is_some() || self.memberships.iter().any(|m| m.role >= SpaceRole::Editor)
+    }
+
+    /// The space someone acts through on a screen (for the activity log): the one they hold the most in.
+    pub fn acting_space(&self, w: &World, screen: &str) -> Option<String> {
+        self.memberships
+            .iter()
+            .filter(|m| w.screen_in(screen, &m.space_id))
+            .max_by_key(|m| m.role)
+            .map(|m| m.space_id.clone())
+    }
+
+    pub fn require_monitor(&self) -> ApiResult<()> {
+        crate::access::require_monitor(self)
+    }
+
+    pub fn require_admin(&self) -> ApiResult<()> {
+        crate::access::require_admin(self)
     }
 
     pub fn is_device(&self) -> bool {
@@ -268,9 +312,9 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             return Ok(Principal {
                 kind: Kind::Bootstrap,
                 subject: "bootstrap".into(),
-                display_name: Some("Bootstrap".into()),
+                display_name: Some("Server Admin".into()),
                 email: None,
-                server_admin: true,
+                org_role: Some(OrgRole::Admin),
                 memberships: vec![],
                 node_id: None,
                 monitor: false,
@@ -309,7 +353,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             subject: d.node_id.clone(),
             display_name: None,
             email: None,
-            server_admin: false,
+            org_role: None,
             memberships: vec![],
             node_id: Some(d.node_id),
             monitor: false,
@@ -327,43 +371,41 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
     Err(ApiError::unauthorized())
 }
 
-/// The principal for an API key: its role on its teams, at the key's own pace (no identity provider involved).
+/// The principal for an API key: its role on its spaces, at the key's own pace (no identity provider involved).
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
     #[allow(clippy::type_complexity)]
     let row: Option<(String, String, String, Option<String>, Option<String>, String)> =
-        sqlx::query_as("SELECT id, name, role, team_ids, expires_at, created_by FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
-    let (id, name, role, team_ids, expires_at, owner) = row.ok_or_else(ApiError::unauthorized)?;
+        sqlx::query_as("SELECT id, name, role, space_ids, expires_at, created_by FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
+    let (id, name, role, space_ids, expires_at, owner) = row.ok_or_else(ApiError::unauthorized)?;
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
     }
     let monitor = role == "monitor";
-    let role = match role.as_str() {
-        "admin" => Role::Admin,
-        "editor" => Role::Editor,
-        _ => Role::Viewer,
-    };
+    let role = SpaceRole::parse(&role);
     let subject = format!("apikey:{id}");
-    let memberships = if role == Role::Admin || monitor {
-        vec![]
-    } else {
-        // NULL means every team. A value that is present but unreadable must not widen into "every team": it means none.
-        let wanted: Option<Vec<String>> = team_ids
+    // An admin key for every space is an org admin.
+    let org_role =
+        (role == Some(SpaceRole::Admin) && space_ids.is_none()).then_some(OrgRole::Admin);
+    let mut memberships = vec![];
+    if let (Some(role), None) = (role, org_role) {
+        // NULL means every space. A value that is present but unreadable must not widen into "every space": it means none.
+        let wanted: Option<Vec<String>> = space_ids
             .as_deref()
             .map(|j| serde_json::from_str(j).unwrap_or_default());
-        let teams: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, name FROM teams ORDER BY name")
+        let spaces: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, name FROM spaces ORDER BY position, name")
                 .fetch_all(&state.db)
                 .await?;
-        teams
+        memberships = spaces
             .into_iter()
-            .filter(|(tid, _)| wanted.as_ref().is_none_or(|w| w.contains(tid)))
-            .map(|(team_id, team_name)| Membership {
-                team_id,
-                team_name,
+            .filter(|(sid, _)| wanted.as_ref().is_none_or(|w| w.contains(sid)))
+            .map(|(space_id, space_name)| Membership {
+                space_id,
+                space_name,
                 role,
             })
-            .collect()
-    };
+            .collect();
+    }
     let due = {
         let mut touched = state.touched.lock();
         let due = touched
@@ -386,7 +428,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         subject,
         display_name: Some(format!("{name} (API key)")),
         email: None,
-        server_admin: role == Role::Admin,
+        org_role,
         memberships,
         node_id: None,
         monitor,
@@ -417,28 +459,21 @@ async fn user_principal(
         Some(Value::String(s)) => vec![s.clone()],
         _ => vec![],
     };
-    let server_admin = idp_groups.iter().any(|g| oidc.admin_groups.contains(g));
+    let org_role = if idp_groups.iter().any(|g| oidc.admin_groups.contains(g)) {
+        Some(OrgRole::Admin)
+    } else if idp_groups.iter().any(|g| oidc.editor_groups.contains(g)) {
+        Some(OrgRole::Editor)
+    } else {
+        None
+    };
 
-    let rows: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT id, name, oidc_bindings FROM teams")
-            .fetch_all(&state.db)
-            .await?;
-    let mut memberships = vec![];
-    for (id, name, bindings) in rows {
-        let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
-        let best = bindings
-            .iter()
-            .filter(|b| idp_groups.contains(&b.claim_value))
-            .map(|b| b.role)
-            .max();
-        if let Some(role) = best {
-            memberships.push(Membership {
-                team_id: id,
-                team_name: name,
-                role,
-            });
+    // An invitation counts only for an address the provider says it has verified.
+    if claims["email_verified"].as_bool() == Some(true) {
+        if let Some(email) = &email {
+            claim_invites(state, &subject, email).await?;
         }
     }
+    let memberships = memberships_of(state, &subject, &idp_groups).await?;
 
     let due = {
         let mut touched = state.touched.lock();
@@ -471,7 +506,7 @@ async fn user_principal(
         subject,
         display_name,
         email,
-        server_admin,
+        org_role,
         memberships,
         node_id: None,
         monitor: false,
@@ -483,6 +518,94 @@ async fn user_principal(
     })
 }
 
+/// Turns every invitation for this address into membership. The higher of the two roles wins.
+async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(), ApiError> {
+    let email = email.trim().to_lowercase();
+    let (waiting,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM space_invites WHERE email = ?")
+        .bind(&email)
+        .fetch_one(&state.db)
+        .await?;
+    if waiting == 0 {
+        return Ok(());
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let invites: Vec<(String, String)> =
+        sqlx::query_as("DELETE FROM space_invites WHERE email = ? RETURNING space_id, role")
+            .bind(&email)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (space_id, role) in invites {
+        let held: Option<(String,)> =
+            sqlx::query_as("SELECT role FROM space_members WHERE space_id = ? AND subject = ?")
+                .bind(&space_id)
+                .bind(subject)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let best = held
+            .and_then(|(r,)| SpaceRole::parse(&r))
+            .max(SpaceRole::parse(&role));
+        let Some(best) = best else { continue };
+        sqlx::query(
+            "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (space_id, subject) DO UPDATE SET role = ?3",
+        )
+        .bind(&space_id)
+        .bind(subject)
+        .bind(best.as_str())
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A person's space roles: sign-in group bindings and membership (the highest wins), then the Everyone rule.
+async fn memberships_of(
+    state: &AppState,
+    subject: &str,
+    idp_groups: &[String],
+) -> Result<Vec<Membership>, ApiError> {
+    let spaces: Vec<(String, String, bool, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, s.name, s.everyone, s.oidc_bindings, m.role FROM spaces s
+         LEFT JOIN space_members m ON m.space_id = s.id AND m.subject = ?
+         ORDER BY s.position, s.name",
+    )
+    .bind(subject)
+    .fetch_all(&state.db)
+    .await?;
+    let granted: Vec<(String, String, bool, Option<SpaceRole>)> = spaces
+        .into_iter()
+        .map(|(id, name, everyone, bindings, member)| {
+            let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
+            let bound = bindings
+                .iter()
+                .filter(|b| idp_groups.contains(&b.claim_value))
+                .map(|b| b.role)
+                .max();
+            let role = bound.max(member.as_deref().and_then(SpaceRole::parse));
+            (id, name, everyone, role)
+        })
+        .collect();
+    // Anyone with a role somewhere has their highest one in an Everyone space, up to editor.
+    let shared = granted
+        .iter()
+        .filter_map(|(.., role)| *role)
+        .max()
+        .map(|r| r.min(SpaceRole::Editor));
+    Ok(granted
+        .into_iter()
+        .filter_map(|(space_id, space_name, everyone, role)| {
+            let role = if everyone { role.max(shared) } else { role };
+            role.map(|role| Membership {
+                space_id,
+                space_name,
+                role,
+            })
+        })
+        .collect())
+}
+
 pub struct Oidc {
     pub issuer: String,
     pub client_id: Option<String>,
@@ -490,6 +613,7 @@ pub struct Oidc {
     expected_aud: String,
     pub groups_claim: String,
     pub admin_groups: Vec<String>,
+    pub editor_groups: Vec<String>,
     http: reqwest::Client,
     cache: parking_lot::Mutex<KeyCache>,
     /// One JWKS fetch at a time. Validations that hit the key cache never wait on it.
@@ -512,6 +636,7 @@ impl Oidc {
         audience: Option<String>,
         groups_claim: String,
         admin_groups: Vec<String>,
+        editor_groups: Vec<String>,
     ) -> anyhow::Result<Self> {
         let expected_aud = audience
             .clone()
@@ -529,6 +654,7 @@ impl Oidc {
             expected_aud,
             groups_claim,
             admin_groups,
+            editor_groups,
             http,
             cache: Default::default(),
             refresh_gate: Mutex::new(()),

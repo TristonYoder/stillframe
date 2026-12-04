@@ -10,25 +10,38 @@ info:
     - IDs are UUID strings. Timestamps are RFC 3339 strings (UTC).
     - The server is exactly one organization. Its `id` is the server's `server_id`; its name and
       IANA timezone are server settings (`GET`/`PATCH /v1/settings`, or env vars, which win).
-      Users belong to Teams; "admin" means a server admin (`admin_groups` or the bootstrap token).
+      People belong to Spaces; an "org admin" is one of `admin_groups` or the bootstrap token.
     - Org-scoped requests (user calls, including `GET /v1/ws`) may send `X-Organization: <id>`.
       If present it must equal this server's org id, else `404 organization_not_found`.
       Absent is accepted. Device tokens and unauthenticated endpoints ignore it.
-    - Screens, nodes, floor plans, content groups and media libraries belong to the org. Teams own content
-      (playlist folders, playlists, schedule entries) and reach media folders through content groups and grants. A team reaches a screen when its `screen_access` is `all`
-      or the screen carries one of the team's content groups. A playlist is available on a screen when they
-      share a content group; an ungrouped playlist shows nowhere, and an ungrouped screen plays nothing and is
-      reached by no team (only admins see it), whatever the team's `screen_access`.
-    - Screen permissions: admins manage content groups, team reach, screen content groups, floor plans, node name and
-      mode, and delete screens. Editors of a team that reaches a screen operate it (rename, place,
-      fallback, timezone, override, commands, assignments that target it). Viewers of a reaching
-      team see it. A screen the caller does not reach is 404.
-    - Nodes are hardware only: they have no team and no content groups, and grant nothing. An assignment
-      (one output's job) is the node's whole grant to its target screen.
+    - A **space** holds folders of media and playlists. A screen is in one or more spaces. Screens, nodes and
+      floor plans belong to the org.
+    - Org roles come from sign-in only: `admin` (admin groups, bootstrap token) and `editor` (editor groups),
+      who acts as space editor everywhere. Space roles are `operator` < `editor` < `admin`, from a space's sign-in
+      group bindings, members added by hand and claimed invites; the highest wins. An `everyone` space holds every
+      screen, and each person with any space role holds their highest one there, up to `editor`.
+    - See a space and its content: any role there. Add or change content: editor there. A playlist uses media of its
+      own space only (items it already holds stay). A playlist is available on a screen when its space is one of
+      the screen's. See a screen: any role in one of its spaces; override and commands: operator there; schedule,
+      background playlist, rename, placement, assignments: editor there. A screen's spaces are changed by org
+      admins; a screen in no space plays nothing and only org admins see it.
+    - A **screen group** is a target like a screen. It belongs to one or more spaces, and a person's role on it is
+      their highest in those (Everyone rule included): editor to schedule it or set its background, operator to
+      override or command it. That gives no rights on its member screens one by one. A playlist is available on a
+      group when its space is one of the group's, and then plays on every member. `all` and `space:<spaceId>` are
+      automatic groups.
+    - What plays, strongest first: override, one-off, weekly, background (the screen's own, else a group's).
+      A physical screen holds one item per layer at a time: saving a second is `409 schedule_conflict` until the
+      request says `resolution`.
+    - What you can't see is `404`; what you can see but not change is `403`. Responses carry the caller's `role` or
+      `access` so apps can hide controls.
+    - Nodes are hardware. A node is seen through the screens it plays, controls or watches, or the spaces it was
+      paired into (org admins see every node).
     - Schedules use wall-clock times in the screen's zone (`Screen.timezone`, else the org's
       `timezone`) (`HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]`). Seconds are optional and come back only
       when non-zero. Resolved segments are UTC timestamps.
-    - Media blobs are content-addressed by lowercase hex SHA-256 and immutable.
+    - Media blobs are content-addressed by lowercase hex SHA-256 and immutable. Every file is in one S3 bucket set
+      by the server configuration.
     - Errors always use the `Error` schema.
     - Auth: `Authorization: Bearer <token>`. Token is an OIDC JWT (users), the
       bootstrap token (server admin), a device token (paired screens), or an API key (`sfk_...`, for
@@ -51,19 +64,18 @@ tags:
   - name: auth
   - name: organizations
   - name: settings
-  - name: teams
-  - name: libraries
+  - name: spaces
   - name: media
   - name: blobs
   - name: playlists
   - name: nodes
   - name: screens
+  - name: screen-groups
   - name: pairing
   - name: api-keys
   - name: device
   - name: schedule
   - name: floor-plans
-  - name: content-groups
   - name: notices
 
 paths:
@@ -183,7 +195,8 @@ paths:
     get:
       operationId: getSettings
       tags: [settings]
-      description: Any signed-in user. The org's name and timezone.
+      description: |
+        Any signed-in user. The org's name, timezone, picture, theme and logo, and whether storage is configured.
       responses:
         '200':
           description: Settings
@@ -196,9 +209,14 @@ paths:
       operationId: updateSettings
       tags: [settings]
       description: |
-        Server admin. First-run setup writes the org name and timezone here. Fields set by env vars
+        Org admin. First-run setup writes the org name and timezone here. Fields set by env vars
         are listed in `locked`; changing one fails with `409 setting_locked`. Changing the timezone
         re-resolves every schedule (devices get `manifest_changed`, user sockets `schedule_changed`).
+        `theme` is one of the ten ids of `Theme` (422 `invalid_theme`, with `params.themes`); it applies to every
+        space. The org logo is a pair of blobs (`logo_light_sha256`, `logo_dark_sha256`; see `SettingsPatch`): 422
+        `blob_missing` when not uploaded, 422 `logo_too_large` over 1 MiB (`params.max_bytes`); an empty string
+        removes that side and its blob is deleted once nothing refers to it. Changing the name, theme or logo
+        sends devices `manifest_changed`.
       requestBody:
         required: true
         content:
@@ -217,213 +235,206 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
-  /v1/teams:
+  /v1/spaces:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
     get:
-      operationId: listTeams
-      tags: [teams]
-      description: Teams the caller can see (all, for server admins).
+      operationId: listSpaces
+      tags: [spaces]
+      description: |
+        The spaces the caller has a role in (every space for org roles), by position.
       responses:
         '200':
-          description: Teams
+          description: Spaces
           content:
             application/json:
               schema:
                 type: array
-                items: { $ref: '#/components/schemas/Team' }
+                items: { $ref: '#/components/schemas/Space' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
-      operationId: createTeam
-      tags: [teams]
+      operationId: createSpace
+      tags: [spaces]
       description: |
-        Server admin only. `oidc_bindings` may be sent with the create, so the first team and its
-        sign-in group → role mapping are set up in one call (Studio's "create first team" screen).
+        Org admin. 422 `quota_exceeded` at the server cap. User sockets get `spaces_changed`.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TeamInput' }
+            schema: { $ref: '#/components/schemas/SpaceInput' }
       responses:
         '201':
           description: Created
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Team' }
+              schema: { $ref: '#/components/schemas/Space' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
-  /v1/teams/{teamId}:
+  /v1/spaces/{spaceId}:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/TeamId' }
+      - { $ref: '#/components/parameters/SpaceId' }
     get:
-      operationId: getTeam
-      tags: [teams]
+      operationId: getSpace
+      tags: [spaces]
+      description: |
+        Any role in the space.
       responses:
         '200':
-          description: Team
+          description: Space
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Team' }
+              schema: { $ref: '#/components/schemas/Space' }
         '404': { $ref: '#/components/responses/NotFound' }
-    put:
-      operationId: updateTeam
-      tags: [teams]
-      description: Server admin or team admin. Renames the team and replaces its sign-in groups; reach is set with `putTeamContentGroups`.
+    patch:
+      operationId: updateSpace
+      tags: [spaces]
+      description: |
+        Name, `everyone`, sign-in bindings, quota and position are the org admin's. The logo (`logo_light_sha256`,
+        `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches anything else needs an org
+        admin, and an empty patch too (403). `null` or an empty string removes a logo side and its blob is deleted
+        once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422 `logo_too_large` over 1 MiB
+        (`params.max_bytes`). Devices get `manifest_changed`.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TeamInput' }
+            schema: { $ref: '#/components/schemas/SpacePatch' }
       responses:
         '200':
           description: Updated
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Team' }
+              schema: { $ref: '#/components/schemas/Space' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     delete:
-      operationId: deleteTeam
-      tags: [teams]
-      description: Server admin only. Fails with 409 if the team still owns playlists.
+      operationId: deleteSpace
+      tags: [spaces]
+      description: |
+        Org admin. 409 `space_not_empty` while it has media or playlists; 409 `last_space` for the only one.
+        Empty folders, members, invites and unfinished uploads go with it, as do its `space:<id>` group and groups
+        that had no other space.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /v1/teams/{teamId}/content-groups:
+  /v1/spaces/{spaceId}/members:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/TeamId' }
-    put:
-      operationId: putTeamContentGroups
-      tags: [teams]
+      - { $ref: '#/components/parameters/SpaceId' }
+    get:
+      operationId: listSpaceMembers
+      tags: [spaces]
       description: |
-        Server admin only. Sets the team's reach: the content groups it holds and, optionally, `screen_access`
-        (`all` reaches every screen). A change that makes two existing one-off entries overlap on a
-        screen still goes through: `clashes` lists them, both entries get `needs_resolution`, and their
-        creators and the caller get a `schedule_conflict` notice. The newer entry plays until fixed.
-        422 `invalid_content_group`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/TeamContentGroupsInput' }
+        Space admin. People added by hand or by a claimed invite (sign-in groups are not listed).
       responses:
         '200':
-          description: The team and any clashes the change caused
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/TeamChange' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-
-  /v1/teams/reach:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-    get:
-      operationId: getTeamReach
-      tags: [teams]
-      description: Server admin only. Which screens each team reaches, for the Teams and Content groups settings.
-      responses:
-        '200':
-          description: Reach matrix
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/TeamReach' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-
-  /v1/content-groups:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-    get:
-      operationId: listContentGroups
-      tags: [content-groups]
-      description: Any signed-in user. Every content group in the org, by name.
-      responses:
-        '200':
-          description: Content groups
+          description: Members
           content:
             application/json:
               schema:
                 type: array
-                items: { $ref: '#/components/schemas/ContentGroup' }
-    post:
-      operationId: createContentGroup
-      tags: [content-groups]
-      description: Server admin only. Names are unique ignoring case (409 `content_group_exists`).
+                items: { $ref: '#/components/schemas/SpaceMember' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/spaces/{spaceId}/members/{subject}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/SpaceId' }
+      - { name: subject, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: setSpaceMember
+      tags: [spaces]
+      description: |
+        Space admin. Adds someone who has signed in before, or changes their role (422 `unknown_user`). Their open
+        sockets are closed so the new role applies.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ContentGroupInput' }
+            schema: { $ref: '#/components/schemas/SpaceRoleInput' }
+      responses:
+        '200':
+          description: Member
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpaceMember' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: removeSpaceMember
+      tags: [spaces]
+      description: |
+        Space admin. Removes the membership; sign-in groups still apply.
+      responses:
+        '204': { description: Removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/spaces/{spaceId}/invites:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/SpaceId' }
+    get:
+      operationId: listSpaceInvites
+      tags: [spaces]
+      description: |
+        Space admin. Invitations not yet claimed.
+      responses:
+        '200':
+          description: Invites
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SpaceInvite' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createSpaceInvite
+      tags: [spaces]
+      description: |
+        Space admin. No mail is sent. The invitation becomes membership at the first sign-in whose token has this
+        `email` (compared ignoring case) and `email_verified: true`. Inviting an address again changes its role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpaceInviteInput' }
       responses:
         '201':
-          description: Created
+          description: Invitation
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ContentGroup' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /v1/content-groups/{contentGroupId}:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/ContentGroupId' }
-    patch:
-      operationId: updateContentGroup
-      tags: [content-groups]
-      description: Server admin only. Rename or recolor.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ContentGroupPatch' }
-      responses:
-        '200':
-          description: Updated
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ContentGroup' }
+              schema: { $ref: '#/components/schemas/SpaceInvite' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/spaces/{spaceId}/invites/{spaceInviteId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/SpaceId' }
+      - { name: spaceInviteId, in: path, required: true, schema: { type: string, format: uuid } }
     delete:
-      operationId: deleteContentGroup
-      tags: [content-groups]
+      operationId: deleteSpaceInvite
+      tags: [spaces]
       description: |
-        Server admin only. Removes the content group from every screen, team, playlist and schedule entry. Like
-        any retag, the change goes through even if it makes one-off entries clash; `clashes` lists them.
+        Space admin. Withdraws an invitation.
       responses:
-        '200':
-          description: Deleted
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ChangeResult' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /v1/content-groups/{contentGroupId}/usage:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/ContentGroupId' }
-    get:
-      operationId: getContentGroupUsage
-      tags: [content-groups]
-      description: Server admin only. What carries the content group.
-      responses:
-        '200':
-          description: Usage
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ContentGroupUsage' }
+        '204': { description: Withdrawn }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -434,15 +445,12 @@ paths:
       operationId: createBlobUpload
       tags: [blobs]
       description: |
-        Editor role in at least one team; with `folder_id`, editor role in a team that reaches that folder.
-        Says where to upload a thumbnail or floor plan image: a presigned S3 `PUT` to
-        `.stillframe/blobs/<sha256>` under the selected library's prefix. Without `folder_id` the
-        default library is used when the server has default storage, else the oldest library with its own
-        storage; 422 `storage_not_configured` when neither exists, or the folder's library has no storage. The URL signs the declared `size` (at most
-        25 MiB) and SHA-256, so it accepts only exactly those bytes; `Content-Length` is not in the
-        returned headers because the client's HTTP stack sends it. Every `PUT` must carry the returned
-        headers, including `x-amz-checksum-sha256` and `x-amz-meta-sha256`. `already_present` means
-        the bytes are already in the bucket and no upload is needed.
+        Editor anywhere; with `folder_id`, editor in that folder's space. Says where to upload a thumbnail, floor
+        plan image, org picture or logo: a presigned S3 `PUT` to `.stillframe/blobs/<sha256>` under the configured
+        prefix. 422 `storage_not_configured`. The URL signs the declared `size` (at most 25 MiB) and SHA-256, so
+        it accepts only exactly those bytes; `Content-Length` is not in the returned headers because the client's
+        HTTP stack sends it. Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
+        `x-amz-meta-sha256`. `already_present` means the bytes are already in the bucket.
       requestBody:
         required: true
         content:
@@ -478,16 +486,17 @@ paths:
       operationId: getBlob
       tags: [blobs]
       description: |
-        `302` to a presigned URL in the library's bucket (or its CDN URL), with `Cache-Control: no-store`;
-        clients must not forward their `Authorization` header to it. The bytes never pass through the server.
-        Media is looked up first, then thumbnails and floor plan images uploaded with `createBlobUpload`.
-
+        `302` to a presigned URL in the bucket, with `Cache-Control: no-store`; clients must not forward their
+        `Authorization` header to it. The bytes never pass through the server. Media is looked up first, then
+        thumbnails and images uploaded with `createBlobUpload`.
+        
         Who may read a blob; everyone else gets the same `404` as for a blob that doesn't exist:
-        - Server admins: any blob, including one no record refers to.
-        - People and API keys: the file or thumbnail of media they have any access to (`edit`, `view`
-          or `playlist`), and every floor plan image.
-        - Devices: the file or thumbnail of media in a playlist available on one of their own screens,
-          or on a screen they hold a `control` or `confidence` assignment on.
+        - Org admins: any blob, including one no record refers to.
+        - People and API keys: the file or thumbnail of media in a space they have a role in (including through an
+          Everyone space), every floor plan image, the org picture, and every logo (the org's and any space's).
+        - Devices: the file or thumbnail of media in a playlist available on one of their own screens, or on a screen
+          they hold a `control` or `confidence` assignment on; the org logo; and the logos of the spaces of those same
+          screens (`Manifest.logos`). Not floor plans, the org picture, or the logo of a space they do not play in.
       responses:
         '302':
           description: Fetch the bytes from `Location`
@@ -495,181 +504,33 @@ paths:
             Location: { schema: { type: string, format: uri } }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /v1/libraries:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-    get:
-      operationId: listLibraries
-      tags: [libraries]
-      description: |
-        Any signed-in user. Every library, by position then name. Storage settings (`s3`) are
-        included for server admins only. The default library (id `managed`) always exists and uses the
-        server's default storage.
-      responses:
-        '200':
-          description: Libraries
-          content:
-            application/json:
-              schema:
-                type: array
-                items: { $ref: '#/components/schemas/Library' }
-    post:
-      operationId: createLibrary
-      tags: [libraries]
-      description: |
-        Server admin only. A library without its own `s3` settings uses the server's default storage, under
-        `<S3_PREFIX>libraries/<library id>/`; the endpoint, bucket, credentials and prefix are read from the
-        server configuration each time and not stored with the library. When the server has no default
-        storage, `s3` settings are required (`bucket`, `region`, `access_key_id` and `secret_access_key`).
-        The server checks it can write to the storage first (422 `storage_unreachable`, with the cause in
-        `params.detail`).
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/LibraryInput' }
-      responses:
-        '201':
-          description: Created
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Library' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-
-  /v1/libraries/{libraryId}/teams:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/LibraryId' }
-    put:
-      operationId: setLibraryTeams
-      tags: [libraries]
-      description: |
-        Server admin only. Replaces the teams the library lists. A listed team may add the library's media to its
-        playlists, and its editors manage files and folders in it. Folders follow the library; there are no per-folder grants.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/TeamIdsInput' }
-      responses:
-        '200':
-          description: Updated
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Library' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-
-  /v1/libraries/{libraryId}:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/LibraryId' }
-    get:
-      operationId: getLibrary
-      tags: [libraries]
-      description: Any signed-in user; storage settings for server admins only.
-      responses:
-        '200':
-          description: Library
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Library' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    patch:
-      operationId: updateLibrary
-      tags: [libraries]
-      description: |
-        Server admin only. Rename, reorder, set the quota, or change S3 settings (credentials, endpoint,
-        CDN URL). The bucket and prefix can't change once the library has folders (409
-        `library_not_empty`). Omitting `secret_access_key` keeps the stored one. A library on the server's
-        default storage has its storage locked (409 `storage_locked`); its name and quota can still change.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/LibraryPatch' }
-      responses:
-        '200':
-          description: Updated
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Library' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-    delete:
-      operationId: deleteLibrary
-      tags: [libraries]
-      description: Server admin only. Only an empty library (no folders) can be removed (409 `library_not_empty`); the default library (`managed`) can't (409 `library_default`). Files in storage are left alone.
-      responses:
-        '204': { description: Deleted }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /v1/libraries/test:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-    post:
-      operationId: testLibrary
-      tags: [libraries]
-      description: |
-        Server admin only. Checks that the server can write, read and delete a small file with these
-        settings, without saving anything. With `library_id` and no `s3`, tests that library's storage as it is.
-        With both, fields left out come from the library's own stored settings; a library on default storage
-        has none, so give complete settings.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/LibraryTestInput' }
-      responses:
-        '200':
-          description: Result
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/LibraryTestResult' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-
   /v1/media-folders:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
     get:
       operationId: listMediaFolders
       tags: [media]
-      description: |
-        Folders the caller reaches (every folder for admins), plus their ancestors with `access: none` so
-        the tree can be drawn. A team reaches a folder through a content group it holds on the folder or an
-        ancestor (or `screen_access: all`), or a grant to it on the folder or an ancestor. `team_id`
-        narrows it to what that team reaches (viewer role).
+      description: Folders of the spaces the caller has a role in. `space_id` narrows to one (404 without a role there).
       parameters:
-        - name: library_id
+        - name: space_id
           in: query
           required: false
           schema: { type: string }
-        - name: team_id
-          in: query
-          required: false
-          schema: { type: string, format: uuid }
       responses:
         '200':
-          description: Folders, by library then path
+          description: Folders, by space then path
           content:
             application/json:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/MediaFolder' }
+        '404': { $ref: '#/components/responses/NotFound' }
     post:
       operationId: createMediaFolder
       tags: [media]
       description: |
-        Top-level folders (no `parent_id`): server admin only. Subfolders: editor role in a team that
-        reaches the parent. Names are unique among siblings ignoring case (409 `name_taken`) and may not
-        contain `/` or start with `.` (400). The folder is created in storage too.
+        Editor in the space. `parent_id` must be a folder of the same space (422 `invalid_folder`). Names are unique
+        among siblings ignoring case (409 `name_taken`) and may not contain `/` or start with `.` (400).
       requestBody:
         required: true
         content:
@@ -683,6 +544,7 @@ paths:
               schema: { $ref: '#/components/schemas/MediaFolder' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
@@ -704,10 +566,8 @@ paths:
       operationId: updateMediaFolder
       tags: [media]
       description: |
-        Editor role in a team that reaches the folder (moving it also needs that for the new parent;
-        a top-level folder is renamed or moved by server admins only). Renames and moves happen in
-        storage too. A folder can't move into itself or a descendant, or to another library (422
-        `invalid_folder`).
+        Editor in the space. Renames and moves within the space change only the database; nothing in the bucket moves.
+        A folder can't move into itself, a descendant or another space (422 `invalid_folder`).
       requestBody:
         required: true
         content:
@@ -728,9 +588,8 @@ paths:
       operationId: deleteMediaFolder
       tags: [media]
       description: |
-        Editor role in a team that reaches the folder (top-level folders: server admins). Deletes the
-        folder, its subfolders and their files, in storage too. Files that playlists use become missing,
-        as with `deleteMedia`. `getMediaFolderUsage` shows what would be affected.
+        Editor in the space. Deletes the folder, its subfolders and their files, as `deleteMedia` does for each.
+        `getMediaFolderUsage` shows what would be affected.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -743,7 +602,8 @@ paths:
     get:
       operationId: getMediaFolderUsage
       tags: [media]
-      description: Viewer role in a team that reaches the folder. Every playlist using any file in the folder or its subfolders, for the delete confirmation.
+      description: |
+        Any role in the space. Every playlist using a file in the folder or its subfolders, for the delete confirmation.
       responses:
         '200':
           description: Usage
@@ -760,19 +620,18 @@ paths:
       operationId: listMedia
       tags: [media]
       description: |
-        Files in folders the caller reaches, plus files the caller's teams' playlists use (`access:
-        playlist`, including missing ones). `folder_id` lists one folder (not its subfolders); `team_id`
-        narrows to what that team reaches and uses (viewer role). `source_sha256` keeps files whose
+        Files of the spaces the caller has a role in, including deleted ones playlists still use. `folder_id`
+        lists one folder (not its subfolders); `space_id` one space. `source_sha256` keeps files whose
         original bytes had that hash, so Studio can offer an existing file instead of uploading a copy.
       parameters:
         - name: folder_id
           in: query
           required: false
           schema: { type: string, format: uuid }
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
+          schema: { type: string }
         - name: kind
           in: query
           required: false
@@ -793,13 +652,12 @@ paths:
       operationId: createMedia
       tags: [media]
       description: |
-        Editor role in a team that reaches the folder. Finishes an upload started with
-        `createMediaUpload`: the server checks the bytes are in place (422 `blob_missing`, or
-        `hash_mismatch` for S3 when the size or hash differs) and records the file at
-        `<folder path>/<name>`. S3 registration uses the hash stored in `x-amz-meta-sha256`, and a
-        different whole-object `x-amz-checksum-sha256` is also a `hash_mismatch`. 409 `name_taken` if
-        the folder already has a file with that name (ignoring case). 422 `quota_exceeded` when the
-        person has reached their own media cap, or the server-wide one is full.
+        Editor in the folder's space. Finishes an upload started with `createMediaUpload`: the server looks up the
+        caller's own upload for this folder, name and sha256, checks the object (422 `blob_missing`, or
+        `hash_mismatch` when the size or hash differs) and records the file. Another person's upload can't be
+        registered. S3 registration uses the hash in `x-amz-meta-sha256`, and a different whole-object
+        `x-amz-checksum-sha256` is also a `hash_mismatch`. 409 `name_taken`; 422 `quota_exceeded` when the person
+        or the server has reached the media cap.
       requestBody:
         required: true
         content:
@@ -823,18 +681,17 @@ paths:
       operationId: createMediaUpload
       tags: [media]
       description: |
-        Editor role in a team that reaches the folder. Says where to send the bytes of a new file: a
-        presigned S3 `PUT` to the library's bucket. The URL signs the declared `size` and SHA-256, so it accepts only exactly those bytes;
-        `Content-Length` is not in the returned headers because the client's HTTP stack sends it.
-        Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
-        `x-amz-meta-sha256`, so S3 checks the hash (stores that do not check the checksum still
-        record the metadata hash). Files larger than the library's part size come back with
-        `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
-        `completeMediaUpload`. `already_present` means the bytes are already stored and no upload is
-        needed. Then call `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are
-        limited to 5 TiB); 422 `storage_not_configured` when the library has no storage; 507
-        `insufficient_storage` when the file won't fit the library's quota, counting uploads that were
-        signed but not registered yet.
+        Editor in the folder's space. Says where to send the bytes of a new file: a presigned S3 `PUT`. Every upload
+        gets its own bucket key (`spaces/<space>/<random>/<name>`); asking again for the same file gives the same key,
+        whose signature admits only the same bytes. The URL signs the declared `size` and SHA-256;
+        `Content-Length` is not in the returned headers because the client's HTTP stack sends it. Every `PUT` must
+        carry the returned headers, including `x-amz-checksum-sha256` and `x-amz-meta-sha256`, so S3 checks the hash
+        (stores that do not check the checksum still record the metadata hash). Files larger than the part size come
+        back with `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
+        `completeMediaUpload`. `already_present` means the bytes are already there and no upload is needed. Then call
+        `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are limited to 5 TiB); 422
+        `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota, counting
+        uploads that were signed but not registered yet.
       requestBody:
         required: true
         content:
@@ -926,7 +783,8 @@ paths:
     get:
       operationId: getMedia
       tags: [media]
-      description: Viewer role in a team that reaches its folder, or whose playlist uses it.
+      description: |
+        Any role in the file's space.
       responses:
         '200':
           description: Media
@@ -938,12 +796,10 @@ paths:
       operationId: updateMedia
       tags: [media]
       description: |
-        Editor role in a team that reaches its folder (and the target folder when moving). Renames and
-        moves happen in storage; a move to another library copies the object, then deletes the old copy. Between
-        libraries on the same endpoint, bucket and credentials the store copies it itself; otherwise the
-        server downloads and uploads it.
-        The sha256 stays the same, so playlists keep working. 409 `name_taken`; 422 `media_missing` for a
-        missing file; 507 `insufficient_storage`.
+        Editor in the file's space (and in the target folder's). Renames and moves change only the database; the bucket
+        object stays. A `folder_id` in another space moves the file there, refused with 409 `media_in_use`
+        (`params.playlist_ids`) while playlists of the old space use it. 409 `name_taken`; 422 `media_missing`; 507
+        `insufficient_storage`.
       requestBody:
         required: true
         content:
@@ -964,10 +820,9 @@ paths:
       operationId: deleteMedia
       tags: [media]
       description: |
-        Editor role in a team that reaches its folder. Deletes the file from storage. If playlists use it,
-        the record stays with `missing: true`: players skip those items, manifests leave them out, and
-        the last editor of each playlist gets a `media_missing` notice. `getMediaUsage` shows which
-        playlists use it.
+        Editor in the file's space. The bucket object is deleted unless a copy still uses it. If playlists use the
+        file, the record stays with `missing: true`: players skip those items, manifests leave them out, and the last
+        editor of each playlist gets a `media_missing` notice. `getMediaUsage` shows which playlists use it.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -981,11 +836,11 @@ paths:
       operationId: replaceMedia
       tags: [media]
       description: |
-        Editor role in a team that reaches its folder. Swaps in new bytes uploaded with
-        `createMediaUpload` (`replaces` set to this file) and keeps the id, so every playlist that uses
-        it gets the new version: their versions bump and their screens get `manifest_changed`. The old
-        bytes are deleted. 409 `name_taken` if the new name belongs to another file; 422 `blob_missing`,
-        `hash_mismatch`, `media_missing`, or `kind_mismatch` (a video only takes a video, and so on); 507 `insufficient_storage`.
+        Editor in the file's space. Swaps in new bytes uploaded with `createMediaUpload` (`replaces` set to this file)
+        and keeps the id, so every playlist that uses it gets the new version: their versions bump and their screens get
+        `manifest_changed`. The old object is deleted unless a copy still uses it; copies keep the old bytes. 409
+        `name_taken`; 422 `blob_missing`, `hash_mismatch`, `media_missing`, or `kind_mismatch`; 507
+        `insufficient_storage`.
       requestBody:
         required: true
         content:
@@ -1004,6 +859,32 @@ paths:
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
 
+  /v1/media/{mediaId}/copy:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/MediaId' }
+    post:
+      operationId: copyMedia
+      tags: [media]
+      description: |
+        Any role in the file's space and editor in the target folder's. Makes a second file sharing the bucket
+        object, so no storage is used twice. A name already taken gets a number. 422 `media_missing`, `quota_exceeded`; 507.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MediaCopyInput' }
+      responses:
+        '201':
+          description: The copy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Media' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
+
   /v1/media/{mediaId}/usage:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1011,7 +892,8 @@ paths:
     get:
       operationId: getMediaUsage
       tags: [media]
-      description: Same access as `getMedia`. Every playlist using the file, by team, for the delete confirmation.
+      description: |
+        Same access as `getMedia`. Every playlist using the file, for the delete confirmation.
       responses:
         '200':
           description: Usage
@@ -1026,19 +908,12 @@ paths:
     get:
       operationId: listPlaylists
       tags: [playlists]
-      description: |
-        `scope=mine` (default): playlists of the caller's teams (all teams for admins). `scope=visible`:
-        also every other team's playlist that is available on a screen the caller reaches, read-only
-        ("On my screens"). `team_id` narrows either scope to one team.
+      description: Playlists of the spaces the caller has a role in; `space_id` narrows to one (404 without a role there).
       parameters:
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
-        - name: scope
-          in: query
-          required: false
-          schema: { type: string, enum: [mine, visible], default: mine }
+          schema: { type: string }
       responses:
         '200':
           description: Playlist summaries
@@ -1051,9 +926,9 @@ paths:
       operationId: createPlaylist
       tags: [playlists]
       description: |
-        Editor of the team. Every file must be in a folder the team reaches (422 `invalid_playlist`).
-        422 `quota_exceeded` when the team or the server has reached its playlist cap; server admins
-        are subject only to the server-wide cap.
+        Editor in `space_id`. Every file must be of that space (422 `invalid_playlist`, reason `media_unreachable`).
+        422 `quota_exceeded` when the space or the server has reached its playlist cap; org admins are subject only to
+        the server-wide cap.
       requestBody:
         required: true
         content:
@@ -1076,7 +951,8 @@ paths:
     get:
       operationId: getPlaylist
       tags: [playlists]
-      description: Viewers of the owning team, and anyone who reaches a screen the playlist is available on (read-only).
+      description: |
+        Any role in the playlist's space (404 `playlist_not_visible` otherwise).
       responses:
         '200':
           description: Full playlist
@@ -1088,12 +964,11 @@ paths:
       operationId: updatePlaylist
       tags: [playlists]
       description: |
-        Replace the playlist. `base_version` must equal the current version, else 409 with the
-        current playlist in `Error.current`. On success version increments and assigned screens get
-        `manifest_changed`. Item/bed IDs supplied by the client are preserved; missing IDs are generated.
-        422 if media references are invalid, bed ranges overlap, or a bed references unknown items.
-        Newly added files must be in folders the playlist's team reaches; files already in the playlist
-        stay valid even if the team no longer reaches them or they are missing.
+        Editor in the playlist's space. Replace the playlist. `base_version` must equal the current version, else 409
+        with the current playlist in `Error.current`. On success version increments and screens get `manifest_changed`.
+        Item/bed IDs supplied by the client are preserved; missing IDs are generated. 422 if media references are
+        invalid, bed ranges overlap, or a bed references unknown items. Newly added files must be of the playlist's
+        space; items it already holds stay valid even if the file is missing.
       requestBody:
         required: true
         content:
@@ -1112,7 +987,8 @@ paths:
     patch:
       operationId: movePlaylist
       tags: [playlists]
-      description: Editor of the owning team. Moves the playlist to a folder of the same team (null = team root). Does not bump `version`. 422 `invalid_folder`.
+      description: |
+        Editor in the space. Moves the playlist to a folder of the same space (null = root). Does not bump `version`. 422 `invalid_folder`.
       requestBody:
         required: true
         content:
@@ -1130,65 +1006,40 @@ paths:
     delete:
       operationId: deletePlaylist
       tags: [playlists]
-      description: Screens that used it as fallback fall back to the home menu; overrides showing it are cleared. Affected screens are notified.
+      description: |
+        Editor in the space. Screens that used it as background fall back to the home menu; overrides showing it are
+        cleared; schedule entries for it are removed.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /v1/playlists/{playlistId}/teams:
+  /v1/playlists/{playlistId}/copy:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
       - { $ref: '#/components/parameters/PlaylistId' }
-    put:
-      operationId: putPlaylistTeams
+    post:
+      operationId: copyPlaylist
       tags: [playlists]
       description: |
-        Editor of any team the playlist is shared with. Replaces the teams the playlist is shared with. At least one
-        team is required (422 `playlist_needs_team`) and the caller must keep at least one team they edit (422 `playlist_needs_your_team`). Editors of
-        every team on the list can edit the playlist. The playlist's folder is cleared if its team is removed.
+        Any role in the playlist's space and editor in `space_id`. Copies the playlist and the media it needs: files the
+        destination already holds (same bucket object) are reused, the rest are copied into a media folder named after
+        the playlist, sharing the object. Deleted files are left out. 422 `invalid_folder`, `quota_exceeded`; 507.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TeamIdsInput' }
+            schema: { $ref: '#/components/schemas/PlaylistCopyInput' }
       responses:
-        '200':
-          description: Updated
+        '201':
+          description: The copy
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Playlist' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
-
-  /v1/playlists/{playlistId}/content-groups:
-    parameters:
-      - { $ref: '#/components/parameters/OrganizationHeader' }
-      - { $ref: '#/components/parameters/PlaylistId' }
-    put:
-      operationId: putPlaylistContentGroups
-      tags: [playlists]
-      description: |
-        Editor of the owning team. Replaces the playlist's content groups, separately from the `base_version`
-        autosave (the version does not change). An editor may only use content groups the team holds (any content group for
-        a team with `screen_access: all`, or for admins); 422 `invalid_content_group` otherwise. Screens that gain or
-        lose the playlist get `manifest_changed`. Clashes the change causes between one-off entries are
-        allowed and flagged, as for `putTeamContentGroups`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ContentGroupIdsInput' }
-      responses:
-        '200':
-          description: The playlist and any clashes
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/PlaylistChange' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
 
   /v1/playlist-folders:
     parameters:
@@ -1196,12 +1047,12 @@ paths:
     get:
       operationId: listPlaylistFolders
       tags: [playlists]
-      description: Folders of the caller's teams (all for admins), or of one team with `team_id` (viewer role).
+      description: Folders of the spaces the caller has a role in, or of one with `space_id`.
       parameters:
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
+          schema: { type: string }
       responses:
         '200':
           description: Folders, by position then name
@@ -1214,9 +1065,7 @@ paths:
       operationId: createPlaylistFolder
       tags: [playlists]
       description: |
-        Editor of the team. `parent_id` must be a folder of the same team (422 `invalid_folder`).
-        422 `quota_exceeded` when the team or the server has reached its playlist folder cap; server
-        admins are subject only to the server-wide cap.
+        Editor in the space. `parent_id` must be a folder of the same space (422 `invalid_folder`). 422 `quota_exceeded`.
       requestBody:
         required: true
         content:
@@ -1239,7 +1088,8 @@ paths:
     patch:
       operationId: updatePlaylistFolder
       tags: [playlists]
-      description: Editor of the team. Rename, reorder or move; a folder can't move into itself or a descendant (422 `invalid_folder`).
+      description: |
+        Editor in the space. Rename, reorder or move; a folder can't move into itself or a descendant (422 `invalid_folder`).
       requestBody:
         required: true
         content:
@@ -1258,7 +1108,8 @@ paths:
     delete:
       operationId: deletePlaylistFolder
       tags: [playlists]
-      description: Editor of the team. Its folders and playlists move to its parent.
+      description: |
+        Editor in the space. Its folders and playlists move to its parent.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1268,7 +1119,8 @@ paths:
     get:
       operationId: listNodes
       tags: [nodes]
-      description: Any signed-in user. Every node in the org, with its reported outputs and the screens it plays.
+      description: |
+        The nodes the caller can see (see Conventions), with their reported outputs and the screens they play.
       responses:
         '200':
           description: Nodes
@@ -1284,7 +1136,8 @@ paths:
     get:
       operationId: getNode
       tags: [nodes]
-      description: Any signed-in user.
+      description: |
+        A node the caller can see, else 404.
       responses:
         '200':
           description: Node
@@ -1296,7 +1149,7 @@ paths:
       operationId: updateNode
       tags: [nodes]
       description: |
-        Server admin only: a node edit that touches no screen. Renames the node and/or changes its mode
+        Org admin only: a node edit that touches no screen. Renames the node and/or changes its mode
         (as `putDeviceMode`: leaving player releases its screens, which become unplaced). The node gets
         `assignments_changed` on a mode change.
       requestBody:
@@ -1317,10 +1170,10 @@ paths:
       operationId: deleteNode
       tags: [nodes]
       description: |
-        Server admin only. `screens=keep` (the default) leaves the node's screens in place but unplaced
-        (`node_id` null; their schedules and content groups are unchanged). `screens=delete` deletes those
+        Org admin only. `screens=keep` (the default) leaves the node's screens in place but unplaced
+        (`node_id` null; their schedules and spaces are unchanged). `screens=delete` deletes those
         screens exactly as `deleteScreen` does. In both cases the node's assignments are removed, its device
-        token revoked, its socket sent `unpaired` and closed, and cached statuses dropped. Studio receives
+        token revoked, its socket sent `unpaired` with `reason: removed` and closed, and cached statuses dropped. Studio receives
         `node_updated` and the affected screen events. The deletion is written to the audit log as `node.deleted`.
       parameters:
         - { name: screens, in: query, required: false, schema: { type: string, enum: [keep, delete], default: keep } }
@@ -1336,7 +1189,7 @@ paths:
     get:
       operationId: getNodeAssignments
       tags: [nodes]
-      description: Any signed-in user. What each output of the node should do, with the version Studio compares against `Node.applied_assignments_version`.
+      description: Anyone who can see the node. What each output of the node should do, with the version Studio compares against `Node.applied_assignments_version`.
       responses:
         '200':
           description: Assignments
@@ -1349,10 +1202,10 @@ paths:
       tags: [nodes]
       description: |
         Full replace (`updated_by` is the user). This is how a node gets new targets. Each output whose
-        job, screen or settings change needs the caller to operate every screen it targeted before and
-        after (an admin, or an editor of a team that reaches the screen), else 403. A changed output
+        job, screen or settings change needs the caller to be editor on every screen it targeted before and
+        after (404 for a screen or node the caller can't see), else 403. A changed output
         that targets no screen before or after (for example a program job waiting for its screen) is
-        admin only. Unchanged outputs need nothing. `base_version` must equal the current version, else
+        org admin only. Unchanged outputs need nothing. `base_version` must equal the current version, else
         409 `version_conflict` with the current `Assignments` in `Error.current`. The validation rules
         are those of `putDeviceAssignments` (without its `target_not_assigned` limit), including
         capabilities: a job the node's reported capabilities do not list is 422 `invalid_assignments`
@@ -1380,8 +1233,8 @@ paths:
       operationId: moveScreen
       tags: [screens]
       description: |
-        Operate role on the screen (and on any screen the target output played). Makes `output_key` of
-        `node_id` (any player node in the org that reports the output) the screen's only program output.
+        Editor on the screen (and on any screen the target output played). Makes `output_key` of
+        `node_id` (a player node the caller can see that reports the output) the screen's only program output.
         Its previous program outputs become `off` and the settings of the first one (the audio one if
         any) move with it; a screen that was on the target output loses that output (unplaced if it was
         its last). Affected nodes get `assignments_changed`. 422: `unknown_node`,
@@ -1408,14 +1261,13 @@ paths:
       operationId: listScreens
       tags: [screens]
       description: |
-        The screens the caller reaches (every screen for admins). `team_id` narrows it to the screens
-        that team reaches. Includes unplaced screens (no `node_id`, because their program outputs were
-        released), which keep their schedule and placement.
+        The screens the caller has a role on (every screen for org admins). `space_id` narrows to one space. Includes
+        unplaced screens (no `node_id`).
       parameters:
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
+          schema: { type: string }
       responses:
         '200':
           description: Screens with live status
@@ -1443,11 +1295,9 @@ paths:
       operationId: updateScreen
       tags: [screens]
       description: |
-        Operate role. Rename, place on a floor plan, set the nothing-scheduled `fallback_playlist_id`
-        (a playlist of a team the caller edits that is available on the screen, else 422
-        `playlist_unavailable`; null = home menu), or set `timezone` (IANA, null = the org zone; 422
-        `invalid_timezone`). Content groups are set with `putScreenContentGroups`. Each change is written to the activity
-        log. The device gets `manifest_changed`; reaching users get `screen_updated` and `screen_activity`.
+        Editor on the screen. Rename, place on a floor plan, set the background playlist (one the caller can see that is
+        available on the screen, else 404 or 422 `playlist_unavailable`) or the timezone (422 `invalid_timezone`).
+        Spaces are set with `putScreenSpaces`. Each change is written to the activity log.
       requestBody:
         required: true
         content:
@@ -1466,9 +1316,10 @@ paths:
       operationId: deleteScreen
       tags: [screens]
       description: |
-        Server admin only. Deletes the screen. Assignments that targeted it become off, and the node's reported
+        Org admin only. Deletes the screen. It is taken off schedule entries; an entry left with none is deleted. Assignments that targeted it become off, and the node's reported
         outputs drop that screen. If the node has no screens left it is unpaired: the device token
-        is revoked and its socket closed. A node that still has another screen keeps its token.
+        is revoked and its socket sent `unpaired` with `reason: removed` and closed. A device that was offline finds its
+        token dead (a plain 401). A node that still has another screen keeps its token.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1482,9 +1333,7 @@ paths:
       operationId: sendScreenCommand
       tags: [screens]
       description: |
-        Remote-control a screen (operate role; logged to the activity log). 409 if the screen is offline. `jump` requires
-        `item_index` (>= 0) and takes an optional `step_index` for sequence pages (400 otherwise).
-        The node receives it on its socket with `screen_id` set.
+        Operator on the screen (logged to the activity log). 409 if the screen is offline. `jump` requires `item_index`.
       requestBody:
         required: true
         content:
@@ -1504,11 +1353,11 @@ paths:
       operationId: sendScreenCommands
       tags: [screens]
       description: |
-        Sends one command to many screens: those in `screen_ids`, those carrying any of `content_group_ids`, and with
-        `all: true` every screen the caller operates. Same validation as `sendScreenCommand`. Every named screen
-        must be one the caller operates (403 otherwise); screens matched by content group or `all` that the caller doesn't
-        operate are left out. Offline screens are listed in `offline`, not failed. Each delivery is logged to the
-        screen's activity log. 422 `no_screens` when nothing matches. For control surfaces (panic blackout, identify all).
+        One command to many screens: those in `screen_ids`, those in any of `space_ids`, the current members of
+        `group_ids`, and with `all: true` every screen the caller operates. Every named screen and group must be one the
+        caller operates (404 if unseen, 403 otherwise); screens matched by space or `all` that the caller can't operate are
+        left out. A group reaches its members even if the caller can't operate them one by one. Offline screens are listed
+        in `offline`.
       requestBody:
         required: true
         content:
@@ -1518,7 +1367,8 @@ paths:
               required: [command]
               properties:
                 screen_ids: { type: array, items: { type: string, format: uuid } }
-                content_group_ids: { type: array, items: { type: string, format: uuid } }
+                space_ids: { type: array, items: { type: string } }
+                group_ids: { type: array, items: { type: string } }
                 all: { type: boolean, default: false }
                 command: { $ref: '#/components/schemas/ScreenCommand' }
       responses:
@@ -1545,11 +1395,8 @@ paths:
       operationId: setScreenOverride
       tags: [screens]
       description: |
-        Operate role. Plays a playlist (null = blank) on this screen above every schedule entry
-        until `until`, the next scheduled change (`until_next_change`), or until cleared. The playlist
-        must belong to a team the caller edits and be available on the screen (422
-        `playlist_unavailable`). The last override wins. The device gets `manifest_changed`; reaching
-        users get `screen_updated` and `screen_activity`.
+        Operator on the screen. The playlist must be one the caller can see (404 `playlist_not_visible`) and be
+        available on the screen (422 `playlist_unavailable`). The last override wins.
       requestBody:
         required: true
         content:
@@ -1567,7 +1414,8 @@ paths:
     delete:
       operationId: clearScreenOverride
       tags: [screens]
-      description: Operate role. Returns the screen to its schedule. Any reaching editor may clear any override.
+      description: |
+        Operator on the screen. Returns it to its schedule. Anyone who operates the screen may clear any override.
       responses:
         '200':
           description: Updated screen
@@ -1577,24 +1425,22 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /v1/screens/{screenId}/content-groups:
+  /v1/screens/{screenId}/spaces:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
       - { $ref: '#/components/parameters/ScreenId' }
     put:
-      operationId: putScreenContentGroups
+      operationId: putScreenSpaces
       tags: [screens]
       description: |
-        Server admin only. Replaces the screen's content groups, which decide which teams reach it and which
-        playlists it caches. `warnings` flags a fallback or override that is no longer available
-        (`fallback_unavailable` plays the home menu instead; `override_unavailable` is skipped).
-        Clashes between one-off entries are allowed and flagged as for `putTeamContentGroups`. An ungrouped
-        screen plays nothing and gets an `ungrouped_screen` notice (to admins). Logged to the activity log.
+        Org admin. Replaces the screen's spaces. Everyone spaces need not be listed (they hold every screen) and are
+        not stored. Clashes between one-off entries are allowed and flagged; `warnings` lists a background or override
+        that stopped being available. A screen in no space plays nothing and raises a `spaceless_screen` notice.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ContentGroupIdsInput' }
+            schema: { $ref: '#/components/schemas/SpaceIdsInput' }
       responses:
         '200':
           description: The screen, clashes and warnings
@@ -1612,7 +1458,8 @@ paths:
     get:
       operationId: listScreenEvents
       tags: [screens]
-      description: Viewer of a reaching team. The screen's activity log, newest first.
+      description: |
+        Any role on the screen. The screen's activity log, newest first.
       parameters:
         - name: limit
           in: query
@@ -1635,11 +1482,11 @@ paths:
       operationId: setScreenOverrides
       tags: [screens]
       description: |
-        Sets (or with `clear: true` clears) overrides on many screens: those in `screen_ids` plus those
-        carrying any of `content_group_ids`. Every named screen must be one the caller operates (403 otherwise);
-        screens matched by content group that the caller doesn't operate are left out. The playlist must belong to
-        a team the caller edits; screens it isn't available on are skipped with an
-        `override_unavailable` warning. 422 `no_screens` when nothing matches.
+        Operator role. `screen_ids` (each must be operable) plus the current members of `group_ids` (operator on the group)
+        and the screens of any of `space_ids` or `all` that the caller operates. The playlist must be one the caller can see;
+        screens it isn't available on, directly or through a named group, are skipped with an `override_unavailable`
+        warning. An override made through a group holds only while the screen is a member and the playlist is available on
+        the group. `clear` with `group_ids` clears every member's override.
       requestBody:
         required: true
         content:
@@ -1654,6 +1501,103 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/screen-groups:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listScreenGroups
+      tags: [screen-groups]
+      description: |
+        The groups the caller has a role on: `all` (org roles only), then space groups in space order, then the rest by
+        name. Users only.
+      responses:
+        '200':
+          description: Groups
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ScreenGroup' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createScreenGroup
+      tags: [screen-groups]
+      description: |
+        Org admins (any spaces and screens), or a space admin for a group whose spaces they all administer, holding
+        screens of spaces they administer (403 `screen_not_yours`, 404 if unseen). At least one space (422
+        `space_required`). Written to the activity log; user sockets get `screen_groups_changed`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScreenGroupInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/screen-groups/{screenGroupId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/ScreenGroupId' }
+    get:
+      operationId: getScreenGroup
+      tags: [screen-groups]
+      description: |
+        Any role on the group.
+      responses:
+        '200':
+          description: The group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateScreenGroup
+      tags: [screen-groups]
+      description: |
+        Name, spaces and members: whoever manages the group (403 `group_manage_required`); automatic groups refuse
+        with 409 `automatic_group`. Adding a space re-checks every member as if newly added. Membership changes never
+        fail on clashes; those are flagged in notices. `fallback_playlist_id` (null clears) needs editor on the group
+        and a playlist available on it (422 `playlist_unavailable`, `not_on_group`). If a member already gets a
+        background from another group: 409 `schedule_conflict` and nothing changes, unless `resolution` is `skip`
+        (this group leaves those screens alone) or `replace` (the other groups do). Setting a background resets this
+        group's skip list. A screen's own background still wins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScreenGroupPatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteScreenGroup
+      tags: [screen-groups]
+      description: |
+        Whoever manages the group. It is dropped from schedule entries (entries left with no target are deleted) and
+        overrides made through it end. Automatic groups: 409 `automatic_group`.
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/schedule:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -1661,18 +1605,14 @@ paths:
       operationId: listSchedule
       tags: [schedule]
       description: |
-        Schedule entries plus the org timezone. `scope=mine` (default): entries of the caller's teams
-        (or of `team_id`, viewer role). `scope=visible`: also other teams' entries that apply to a screen
-        the caller reaches, read-only.
+        Entries naming any screen or group the caller can see (or a group holding such a screen), plus the org timezone.
+        `space_id` keeps entries naming a screen of that space or a group in it. Each entry carries the caller's `access`
+        (`edit` needs editor on every named screen and group).
       parameters:
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
-        - name: scope
-          in: query
-          required: false
-          schema: { type: string, enum: [mine, visible], default: mine }
+          schema: { type: string }
       responses:
         '200':
           description: Entries
@@ -1685,12 +1625,14 @@ paths:
       operationId: createScheduleEntry
       tags: [schedule]
       description: |
-        Editor role in `team_id`. `playlist_id` must be the team's; `screen_ids` must be screens the team
-        reaches and `content_group_ids` content groups the team holds (422 `invalid_schedule`). A one-off entry that would
-        play at the same time as another enabled one-off entry (of any team) on some screen is refused
-        with 409 `schedule_conflict`, listing the clashes in `Error.conflicts`. Affected devices get
-        `manifest_changed`; user sockets get `schedule_changed`. 422 `quota_exceeded` when the team or
-        the server has reached its schedule entry cap; server admins are subject only to the server-wide cap.
+        Editor on every screen in `screen_ids` and every group in `group_ids`; at least one target (422 `invalid_schedule`,
+        reason `targets_required`). `playlist_id` must be one the caller can see, available on every named screen and group
+        (422 `playlist_unavailable`). If an enabled entry of the same kind plays at the same time on some screen: 409
+        `schedule_conflict` and nothing changes, unless `resolution` is given. `skip` lists those screens in the new entry's
+        `skip_screen_ids` (422 `nothing_left` if that leaves nothing). `replace` takes them from the older entries only
+        there, deleting an older entry only when it then applies nowhere. Weekly entries are compared exactly, however far
+        ahead they first meet. Devices get `manifest_changed`; user sockets `schedule_changed`. 422 `quota_exceeded` when a
+        space's or the server's entry cap is reached; org admins are subject only to the server-wide cap.
       requestBody:
         required: true
         content:
@@ -1713,11 +1655,9 @@ paths:
       operationId: previewScheduleEntry
       tags: [schedule]
       description: |
-        Editor role in `team_id`. Validates an entry as `createScheduleEntry` would and, without saving,
-        reports for each screen it applies to: the ranges it wins, the ranges another entry covers it,
-        the entries it covers, and any blocking one-off clash. Weekly entries are previewed for the next
-        14 days, one-off entries over their own range (at most 14 days). `entry_id` names the entry being
-        edited, so it is left out of the comparison. Overrides are ignored.
+        Same permissions and validation as `createScheduleEntry` (and, with `entry_id`, as editing that entry) without
+        saving. `conflicts` is what saving would be refused for without a `resolution`. Only screens the caller can see are
+        listed under `screens`.
       requestBody:
         required: true
         content:
@@ -1739,7 +1679,9 @@ paths:
     put:
       operationId: updateScheduleEntry
       tags: [schedule]
-      description: Editor role. Replaces the entry (`team_id` must not change). Same rules and 409 `schedule_conflict` as `createScheduleEntry`; saving a flagged entry without a clash clears `needs_resolution`.
+      description: |
+        Editor on every screen and group the entry names now and will name. Replaces the entry. Same rules, 409 and
+        `resolution` as `createScheduleEntry`; saving a flagged entry without a clash clears `needs_resolution`.
       requestBody:
         required: true
         content:
@@ -1759,8 +1701,9 @@ paths:
       operationId: patchScheduleEntry
       tags: [schedule]
       description: |
-        Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates
-        of a weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Same 409 `schedule_conflict` as an update.
+        Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates of a
+        weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Enabling, or removing skip dates, checks for
+        clashes like an update (409 `schedule_conflict`, `resolution`).
       requestBody:
         required: true
         content:
@@ -1771,6 +1714,7 @@ paths:
                 enabled: { type: boolean }
                 skip_add: { type: array, items: { type: string, format: date } }
                 skip_remove: { type: array, items: { type: string, format: date } }
+                resolution: { $ref: '#/components/schemas/Resolution' }
       responses:
         '200':
           description: Updated
@@ -1796,16 +1740,15 @@ paths:
       operationId: getScheduleTimeline
       tags: [schedule]
       description: |
-        What each screen the caller reaches (or that `team_id` reaches, viewer role) plays between
-        `from` and `to` (at most 14 days), resolved across every team: override > once > weekly >
-        nothing-scheduled (the fallback playlist, else the home menu). Within a tier: screen match > content group
-        match > team-wide, then the newest entry. Entries whose playlist isn't available on the screen
-        are skipped. Segments are contiguous and cover the whole range.
+        What each screen the caller can see (of `space_id`, when given) plays between `from` and `to` (at most 14 days):
+        override > once > weekly > nothing-scheduled (the screen's background, else a group's, else the home menu). Within a
+        layer an entry naming the screen beats one reaching it through a group, then the newest wins. Entries whose playlist
+        isn't available on the screen or the group that brings it are skipped there.
       parameters:
-        - name: team_id
+        - name: space_id
           in: query
           required: false
-          schema: { type: string, format: uuid }
+          schema: { type: string }
         - name: from
           in: query
           required: true
@@ -1843,7 +1786,7 @@ paths:
     post:
       operationId: createFloorPlan
       tags: [floor-plans]
-      description: Server admin only. Upload the image with `createBlobUpload` first. User sockets get `floor_plans_changed`.
+      description: Org admin only. Upload the image with `createBlobUpload` first. User sockets get `floor_plans_changed`.
       requestBody:
         required: true
         content:
@@ -1866,7 +1809,7 @@ paths:
     put:
       operationId: updateFloorPlan
       tags: [floor-plans]
-      description: Server admin only. User sockets get `floor_plans_changed`.
+      description: Org admin only. User sockets get `floor_plans_changed`.
       requestBody:
         required: true
         content:
@@ -1885,11 +1828,47 @@ paths:
     delete:
       operationId: deleteFloorPlan
       tags: [floor-plans]
-      description: Server admin only. Screens placed on it lose their placement. User sockets get `floor_plans_changed`.
+      description: Org admin only. Screens placed on it lose their placement. User sockets get `floor_plans_changed`.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /claim:
+    get:
+      operationId: showClaimPage
+      tags: [pairing]
+      security: []
+      description: |
+        The page a TV's QR code opens (`claim_url` of `startPairing`): plain HTML for a person holding a phone, not
+        for the apps. No sign-in. It never looks the code up, so it cannot say whether a code exists. A `code` of the
+        right shape (6 characters of the pairing alphabet; case, spaces and dashes are tidied) is shown large as
+        `H7K 4PW` under the sentence "Enter this code in <Editor name> to add the screen", with an "Open <Editor name>"
+        button and a gentle automatic attempt (after about a second) to open the editor through
+        `<slug>://claim?code=<CODE>`. Anything else, or no `code`, gets one calm generic message and repeats nothing
+        that was sent. The product and editor names and the slug are the ones compiled in from `branding.toml`. The
+        page is self-contained (inline style and one inline script under a per-response nonce, no external requests;
+        `Content-Security-Policy: default-src 'none'`), follows the browser's dark or light setting, and is sent
+        with `Cache-Control: no-store`. Rate limited per source address: 429 with `Retry-After` and the same page
+        shell. The scheme is a plain custom URL scheme; there are no universal links yet.
+      parameters:
+        - name: code
+          in: query
+          required: false
+          schema: { type: string, maxLength: 32 }
+      responses:
+        '200':
+          description: The claim page, or the generic message
+          content:
+            text/html:
+              schema: { type: string }
+        '429':
+          description: Too many requests from this address
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            text/html:
+              schema: { type: string }
 
   /healthz:
     get:
@@ -1908,7 +1887,7 @@ paths:
       operationId: metrics
       tags: [system]
       description: |
-        Server admin, or a `monitor` API key (give a scraper a monitor key: it can read this and nothing else). Prometheus text format: counts of screens, devices,
+        Org admin, or a `monitor` API key (give a scraper a monitor key: it can read this and nothing else). Prometheus text format: counts of screens, spaces, devices,
         sockets, API keys and pending sign-in codes, the schema version, uptime, and responses by method and
         status (no paths or ids).
       responses:
@@ -1926,7 +1905,7 @@ paths:
       operationId: listApiKeys
       tags: [api-keys]
       description: |
-        Server admins see every key, everyone else their own. Never includes the token. Not available to
+        Org admins see every key, everyone else their own. Never includes the token. Not available to
         devices or API keys (403).
       responses:
         '200':
@@ -1943,11 +1922,11 @@ paths:
       description: |
         Mints a key for an unattended control surface. Creating, renewing and revoking keys share a budget of 60
         operations per person per 15 minutes (429 `too_many_attempts`), because each writes an audit row. Expired
-        keys do not count toward the 25-key cap. It acts with `role` (default `editor`) on `team_ids`
-        (default: every team the caller holds that role in; a server admin's default follows every team,
-        including later ones) and never exceeds what the caller holds: 422 `team_not_held`, 422 `no_teams`,
-        and `admin` (server admin) is for server admins only (403). Keys are never server admins unless
-        `role: admin`. A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
+        keys do not count toward the 25-key cap. It acts with `role` (default `editor`) in `space_ids`
+        (default: every space the caller holds that role in; an org admin's default is every space, including later
+        ones) and never exceeds what the caller holds: 422 `space_not_held`, `invalid_space`, `no_spaces`. `admin`
+        with no `space_ids` from an org admin is an org admin key; otherwise it is admin of the listed spaces.
+        `monitor` is for org admins (403). A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
         only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
         in the audit log.
       requestBody:
@@ -2018,8 +1997,8 @@ paths:
         `params.retry_after_secs`. There is no global lockout. Keys can't claim.
         `role: admin`, `role: monitor` and `never: true` are refused here (422 `not_via_code`, reason
         `direct_create_only`): an unauthenticated requester chose the code and the label, so this path never hands out
-        the strongest credentials; make those with `createApiKey`. Through a code, a server admin's default is the list
-        of teams that exist now (not "every team, later ones too") and the two-year expiry limit applies to them too.
+        the strongest credentials; make those with `createApiKey`. Through a code, an org admin's default is the list
+        of spaces that exist now (not "every space, later ones too") and the two-year expiry limit applies to them too.
       requestBody:
         required: true
         content:
@@ -2045,8 +2024,8 @@ paths:
                     required: [name, role]
                     properties:
                       name: { type: string }
-                      role: { type: string, enum: [viewer, editor] }
-                      team_ids: { type: [array, 'null'], items: { type: string, format: uuid } }
+                      role: { type: string, enum: [operator, editor] }
+                      space_ids: { type: [array, 'null'], items: { type: string } }
                       expires_at: { type: [string, 'null'], format: date-time }
                       client_name: { type: [string, 'null'] }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2063,7 +2042,7 @@ paths:
     delete:
       operationId: revokeApiKey
       tags: [api-keys]
-      description: A server admin revokes any key, others their own (404 otherwise). The key stops working on its next request.
+      description: An org admin revokes any key, others their own (404 otherwise). The key stops working on its next request.
       responses:
         '204': { description: Revoked }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2080,11 +2059,9 @@ paths:
       operationId: renewApiKey
       tags: [api-keys]
       description: |
-        Sets a new expiry (default a year from now; same limits as `createApiKey`) without changing the token.
-        Server admins renew any key, others their own (404 otherwise), and only while they still hold at least the
-        key's role on every team it covers (403, reason `rights_lost`): renewing is using the key's rights again, so a
-        person removed from a team cannot keep their key alive. Admin and monitor keys are renewed by server admins
-        only. Works on expired keys. Audited.
+        Org admins renew any key, others their own (404 otherwise), and only while they still hold at least the key's
+        role in every space it covers (403, reason `rights_lost`). Keys for every space and monitor keys are renewed
+        by org admins only.
       requestBody:
         required: false
         content:
@@ -2111,7 +2088,7 @@ paths:
       operationId: listAuditLog
       tags: [api-keys]
       description: |
-        Server admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
+        Org admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
         `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`,
         and `node.deleted` (with `screens` and the deleted `screen_ids`). Tokens are never recorded.
         Rows are kept for 400 days.
@@ -2222,6 +2199,9 @@ paths:
         `kind: node` pairs a multi-output node (claiming creates only the node). With `kind: node`,
         `mode` (player, controller or stage; default player) is the device's mode; `mode` with
         `kind: single` other than player is 400. At most 200 codes are pending at once and one address may hold 10 (429).
+        The code is 6 characters from an alphabet without look-alikes (no 0, O, 1, I, L or Q); clients show it as
+        `H7K 4PW` but it is stored and returned without the space. When the server has a public URL
+        (`<SLUG>_PUBLIC_URL`) the response also carries `claim_url` for the TV's QR code; a server without one omits it.
       requestBody:
         required: false
         content:
@@ -2241,13 +2221,12 @@ paths:
       operationId: claimPairing
       tags: [pairing]
       description: |
-        Server admin or an editor of any team. Creates the node (nodes have no team). For a `single`
-        pairing it also creates the node's one Screen (program output `main`) with `content_group_ids` and returns
-        that Screen. An editor must give it at least one content group a team they edit holds, and only such content groups,
-        so it lands in their reach (422 `content_group_required` / `invalid_content_group`); an admin may leave it ungrouped.
-        `playlist_id` sets the fallback and follows `updateScreen`'s rule. For a `node` pairing it returns
-        the Node (no screens yet; the node creates ungrouped screens with `createDeviceScreen`);
-        `content_group_ids` and `playlist_id` are 400 there. 422 `quota_exceeded` when this person has
+        An org admin (into any `space_ids`, or none) or a space admin (into spaces they administer, at least one:
+        422 `space_required`). Creates the node. For a `single` pairing it also creates the node's one Screen
+        (program output `main`) in `space_ids` and returns that Screen; `playlist_id` sets the background and must be
+        one the caller can see, of one of those spaces. For a `node` pairing it returns the Node (no screens yet;
+        the screens it creates with `createDeviceScreen` start in `space_ids`); `playlist_id` is 400 there. 422
+        `invalid_space`; 422 `quota_exceeded` when this person has
         reached their own device cap, or a server-wide node or screen cap is full.
       requestBody:
         required: true
@@ -2281,7 +2260,10 @@ paths:
       operationId: pollPairing
       tags: [pairing]
       security: []
-      description: Device polls (~2 s). `device_token` is returned once, on the first poll after claim.
+      description: |
+        Device polls (~2 s). `device_token` is returned once, on the first poll after claim. A claimed answer also
+        carries what the hand-off screen shows ("Screen added", the screen's name, the org's name) and the org's theme
+        and logos, so the Player needs no manifest to draw it. The logo blobs are read with the new device token.
       responses:
         '200':
           description: Status
@@ -2295,14 +2277,12 @@ paths:
       operationId: getDeviceManifest
       tags: [device]
       description: |
-        Device token only. Covers the next 48 hours: `timeline` says what to play when, `playlists`
-        holds every playlist it references, and `media`/`assets` cover all of them so the device can
-        switch on schedule while offline. The ETag changes when the active playlist, a scheduled
-        boundary, or a referenced playlist version changes; honors `If-None-Match` with 304.
-        `screen_id` selects the screen; it may be omitted when the node has exactly one screen
-        (422 `screen_id_required` otherwise). A screen that is not the node's is 404, unless the node has a
-        control or confidence assignment for it (read-only access, so a remote controller can show
-        thumbnails). Blobs are readable by any authenticated principal.
+        Device token only. Covers the next 48 hours: `timeline` says what to play when, `playlists` holds every
+        available playlist, and `media`/`assets` cover all of them so the device can switch on schedule while offline.
+        The ETag changes when the active playlist, a scheduled boundary, or a referenced playlist version changes;
+        honors `If-None-Match` with 304. `screen_id` selects the screen; it may be omitted when the node has exactly one
+        screen (422 `screen_id_required` otherwise). A screen that is not the node's is 404, unless the node has a
+        control or confidence assignment for it.
       parameters:
         - { $ref: '#/components/parameters/DeviceScreenIdQuery' }
         - name: If-None-Match
@@ -2387,7 +2367,7 @@ paths:
         unique and any `screen_id` must be one of the node's screens (422 `invalid_outputs`). A device is
         untrusted input: at most 64 outputs (reason `too_many_outputs`), and no key, name, format or audio
         device longer than 256 characters (reason `output_too_long`).
-        User sockets in the team get `node_updated`.
+        People who can see the node get `node_updated`.
       requestBody:
         required: true
         content:
@@ -2416,7 +2396,7 @@ paths:
         `Node.capabilities`; it is omitted until first reported. Saved assignments that use a job no
         longer listed are refused with 422 `invalid_assignments` reason `job_not_supported`, but jobs
         already saved are left untouched until that node's assignments are edited again. Re-reporting
-        the same capabilities is a no-op. Every user socket gets `node_updated` when the report changes.
+        the same capabilities is a no-op. People who can see the node get `node_updated` when the report changes.
         422 `invalid_capabilities` (reason `capabilities_invalid`) for a repeated or `off` job, or a cap
         outside 0..16; 400 for a malformed body or unknown platform.
       requestBody:
@@ -2439,13 +2419,13 @@ paths:
       operationId: createDeviceScreen
       tags: [device]
       description: |
-        Device token only, player mode. Creates a new ungrouped screen on one of the node's reported
-        outputs (as its program output), with no Studio approval. It grants nothing and plays nothing
-        until an admin puts it in a content group; admins get an `ungrouped_screen` notice. 422 `unknown_output` if
+        Device token only, player mode. Creates a new screen on one of the node's reported outputs (as its program
+        output), with no Studio approval, in the spaces the node was paired into. With none it plays nothing until an
+        org admin puts it in a space, and org admins get a `spaceless_screen` notice. 422 `unknown_output` if
         `output_key` is not in the node's outputs; 409 `output_has_screen` if that output already plays
         a screen; 422 `too_many_screens` once the device owns 64; the name may be at most 256 characters. The
-        matching output's `screen_id` is filled in. Admins get `screen_updated` and
-        everyone gets `node_updated`.
+        matching output's `screen_id` is filled in. People who can see them get `screen_updated` and
+        `node_updated`.
       requestBody:
         required: true
         content:
@@ -2544,8 +2524,11 @@ paths:
       tags: [device]
       description: |
         Device token only. Remote control of a screen played by another node, with the same body and
-        errors as `sendScreenCommand`. 403 unless this node has a `control` assignment targeting the screen.
-        409 `screen_offline` if the player is offline.
+        errors as `sendScreenCommand`. A node with a `control` assignment on the screen may send any command. A node
+        with only a `confidence` assignment (a presenter's confidence monitor) may send `next`, `prev` and `blackout`
+        (the monitor's forward, back and blackout); any other command is 403 `forbidden` with reason
+        `confidence_command_not_allowed` (`params.command`, `params.allowed`). A screen the node holds neither job on
+        is 403 `forbidden` with reason `screen_not_controlled`. 409 `screen_offline` if the player is offline.
       requestBody:
         required: true
         content:
@@ -2558,6 +2541,26 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /v1/device/screens/{screenId}/status:
+    parameters:
+      - { $ref: '#/components/parameters/ScreenId' }
+    get:
+      operationId: getDeviceScreenStatus
+      tags: [device]
+      description: |
+        Device token only. What a confidence monitor reads about the screen it watches when it (re)connects, so it
+        can show "No picture, last seen ..." without waiting for a message: whether the screen's player is online,
+        when its device was last heard from, and, while online, the last status it reported. For a screen the node
+        plays or holds a `control` or `confidence` assignment on; any other screen is 404.
+      responses:
+        '200':
+          description: Screen state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceScreenStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/notices:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -2565,9 +2568,9 @@ paths:
       operationId: listNotices
       tags: [notices]
       description: |
-        The caller's notices (admins also get notices addressed to every admin), newest first. By
+        The caller's notices (org admins also get notices addressed to every org admin), newest first. By
         default only open ones (not resolved, not dismissed); `all=true` includes the rest. A notice
-        resolves itself when its cause goes away (a clash is fixed, a screen gets a content group).
+        resolves itself when its cause goes away (a clash is fixed, a screen gets a space).
       parameters:
         - name: all
           in: query
@@ -2589,7 +2592,7 @@ paths:
     post:
       operationId: dismissNotice
       tags: [notices]
-      description: Hides the notice. A notice addressed to every admin is dismissed for all of them.
+      description: Hides the notice. A notice addressed to every org admin is dismissed for all of them.
       responses:
         '204': { description: Dismissed }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -2636,11 +2639,12 @@ components:
       in: path
       required: true
       schema: { type: string }
-    TeamId:
-      name: teamId
+    SpaceId:
+      name: spaceId
       in: path
       required: true
-      schema: { type: string, format: uuid }
+      schema: { type: string }
+
     MediaId:
       name: mediaId
       in: path
@@ -2651,11 +2655,6 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    LibraryId:
-      name: libraryId
-      in: path
-      required: true
-      schema: { type: string }
     PlaylistId:
       name: playlistId
       in: path
@@ -2676,11 +2675,6 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    ContentGroupId:
-      name: contentGroupId
-      in: path
-      required: true
-      schema: { type: string, format: uuid }
     FolderId:
       name: folderId
       in: path
@@ -2697,6 +2691,12 @@ components:
       required: false
       description: Which of the node's screens. Optional when the node has exactly one screen.
       schema: { type: string, format: uuid }
+    ScreenGroupId:
+      name: screenGroupId
+      in: path
+      required: true
+      description: A group id, `all`, or `space:<spaceId>`.
+      schema: { type: string }
     ScreenId:
       name: screenId
       in: path
@@ -2746,12 +2746,12 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     PayloadTooLarge:
-      description: Too large for the library (code `file_too_large`)
+      description: Too large (code `file_too_large`)
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     InsufficientStorage:
-      description: 'Not enough space in the library (code `insufficient_storage`; `free_bytes` says how much is left)'
+      description: 'Not enough space in the space''s quota (code `insufficient_storage`; `free_bytes` says how much is left)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -2772,63 +2772,63 @@ components:
             Stable machine code. Clients word their own messages from `code`, `reason` and `params`;
             `message` is English for logs and API users. Codes and the reasons each can carry:
             - `audio_conflict`: `one_output`, `other_device`
-            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `part_size_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `s3_settings_incomplete`, `scope_invalid`, `screen_access_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`
-            - `blob_missing`: `file`, `image`, `thumbnail`
+            - `automatic_group`: an automatic group can't be edited or deleted
+            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`
+            - `blob_missing`: `file`, `image`, `logo`, `thumbnail`
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503)
             - `control_needs_input`
             - `file_too_large`
-            - `forbidden`: `admin_required`, `folder_edit_required`, `playlist_edit_required`, `screen_operator_required`
+            - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `space_admin_required`, `space_editor_required`
             - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
             - `invalid_assignments`: `clock_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`
             - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16)
             - `invalid_floor_plan`
-            - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_library`, `parent_unknown`
+            - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`
             - `invalid_outputs`: `output_empty`, `output_repeated`
             - `invalid_override`
             - `invalid_playlist`: `bed_end_unknown`, `bed_needs_track`, `bed_reversed`, `bed_start_unknown`, `bed_volume`, `beds_overlap`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `transition_too_long`
-            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `entry_unknown`, `range_reversed`, `screens_unreachable`, `content_groups_not_held`, `content_groups_unknown`, `team_locked`, `time_invalid`
-            - `invalid_content_group`: `content_group_not_editable`, `content_group_not_held`, `content_group_unknown`
+            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`
+            - `invalid_space`: `space_unknown`
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
             - `kind_mismatch`
-            - `library_default`
-            - `library_not_empty`: `bucket_locked`, `has_folders`
+            - `last_space`
+            - `media_in_use`: playlists of the file's space use it (`params.playlist_ids`)
+            - `media_changed`: another replace got there first
             - `media_missing`
             - `name_taken`: `file`, `folder`
             - `no_screens`
-            - `not_found`: `folder_unknown`, `playlist_not_visible`
+            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `space_not_visible`
             - `not_supported`: `single_organization`
             - `organization_not_found`
             - `output_has_screen`
             - `pairing_not_found`
-            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per team (server admins are exempt), or per person (media files and pairing claims)
+            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per space (org admins are exempt), or per person (media files and pairing claims)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
-            - `playlist_needs_team`: `team_required`
-            - `playlist_needs_your_team`: `your_team_required`
-            - `playlist_unavailable`: `not_on_screen`, `not_team_playlist`, `playlist_unknown`
+            - `playlist_unavailable`: `not_on_group`, `not_on_screen`, `playlist_unknown`
             - `schedule_conflict`
+            - `invalid_theme`: not one of the ten theme ids (`params.themes`)
+            - `logo_too_large`: a logo blob is over 1 MiB (`params.field`, `params.max_bytes`)
             - `screen_id_required`
             - `screen_must_be_local`
             - `screen_offline`
             - `screen_required`
             - `setting_locked`: `org_name`, `timezone`
-            - `storage_locked`
-            - `storage_not_configured`: the library, or for a blob every library, has no storage
-            - `storage_unreachable`: `probe_failed`, `s3`
-            - `content_group_exists`
-            - `content_group_not_held`
-            - `content_group_required`
+            - `space_not_empty`
+            - `space_not_held`
+            - `space_required`
+            - `no_spaces`
+            - `storage_not_configured`: the server configuration provides no storage
+            - `storage_unreachable`: `s3`
             - `target_not_assigned`
-            - `team_not_empty`
             - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
             - `unauthorized`
             - `unknown_node`
             - `unknown_output`
             - `unknown_screen`
-            - `unknown_content_group`
-            - `unknown_team`: `team_unknown`
+            - `unknown_user`
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`
             - `version_conflict`: `assignments`, `playlist`
         reason:
@@ -2839,10 +2839,10 @@ components:
           additionalProperties: true
           description: |
             Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
-            `kind`/`expected` (media kinds), `content_group`/`content_groups`, `team`/`team_ids`,
-            `folder`, `library`, `library_name`, `playlist`, `screen`, `playlist_content_groups`,
-            `screen_content_groups`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`, `claim_value`, `part`,
-            `part_count`, `free_bytes` (on `insufficient_storage`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
+            `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `screen`,
+            `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
+            `claim_value`, `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
+            on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
         current:
@@ -2854,8 +2854,8 @@ components:
             - { $ref: '#/components/schemas/Assignments' }
         conflicts:
           type: array
-          description: Present on `schedule_conflict`. The one-off entries the saved entry would clash with.
-          items: { $ref: '#/components/schemas/ScheduleClash' }
+          description: Present on `schedule_conflict`. What already has some of the screens then.
+          items: { $ref: '#/components/schemas/ScheduleConflict' }
 
     ServerInfo:
       type: object
@@ -2884,23 +2884,30 @@ components:
           enum: [access_token, id_token]
           description: Which token the client must send as Bearer.
 
-    Role:
+    SpaceRole:
       type: string
-      enum: [viewer, editor, admin]
+      description: 'operator changes what is playing; editor also edits content and schedules; admin also manages the space''s people.'
+      enum: [operator, editor, admin]
+
+    OrgRole:
+      type: string
+      description: From sign-in only. admin may do everything; editor acts as space editor everywhere.
+      enum: [editor, admin]
 
     OrganizationRole:
       type: string
-      enum: [admin, member]
-      description: '`admin` = server admin (`admin_groups` or the bootstrap token).'
+      enum: [admin, editor, member]
+      description: 'The org role; `member` = none.'
 
     Organization:
       type: object
-      required: [id, name, team_count, role]
+      required: [id, name, space_count, role]
       properties:
         id: { type: string, description: 'Org id to send as `X-Organization`. Self-hosted: the server_id.' }
         name: { type: string }
-        team_count: { type: integer, description: Teams the caller belongs to in this org (all teams for admins) }
+        space_count: { type: integer, description: Spaces the caller has a role in (all of them with an org role) }
         role: { $ref: '#/components/schemas/OrganizationRole' }
+        image_sha256: { type: string, description: 'The org picture, fetched with `getBlob`' }
 
     Invite:
       type: object
@@ -2925,19 +2932,50 @@ components:
 
     OrganizationInput:
       type: object
-      required: [name, timezone, first_team_name]
+      required: [name, timezone, first_space_name]
       properties:
         name: { type: string, minLength: 1 }
         timezone: { type: string, description: IANA zone }
-        first_team_name: { type: string, minLength: 1 }
+        first_space_name: { type: string, minLength: 1 }
 
     SettingName:
       type: string
       enum: [org_name, timezone]
 
+    Theme:
+      type: string
+      description: The org's look on every TV and monitor. Chosen by the org admin; the default is `aurora`.
+      enum: [aurora, contour, contour-bands, daylight-paper, daylight-sun, playful-pastel, paper-light, cool-white, charcoal, warm-dark]
+      default: aurora
+
+    LogoPair:
+      type: object
+      description: |
+        A logo as two transparent PNG files, each a bucket blob fetched with `getBlob`: `light` is shown on dark
+        themes and `dark` on light themes. Only the sides that are set are present. The server checks that each blob
+        is in the bucket and at most 1 MiB; it cannot look inside, so clients must check that the file is a PNG and at
+        most 512 px on its longer side before setting it, and draw nothing for a side that is missing or does not decode.
+      properties:
+        light: { type: string, description: SHA-256 of the file shown on dark themes }
+        dark: { type: string, description: SHA-256 of the file shown on light themes }
+
+    DeviceLogos:
+      type: object
+      required: [spaces]
+      description: |
+        The logos a device may show: the org's pair (`org`, absent when the org has none) and the pairs of the
+        screen's own spaces, keyed by space id (only spaces that have a logo). The Player decides which to show: one
+        space = that space's, several = the org's, a space open in the picker = that space's. Devices may read exactly
+        these blobs, nothing else that is not media.
+      properties:
+        org: { $ref: '#/components/schemas/LogoPair' }
+        spaces:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/LogoPair' }
+
     Settings:
       type: object
-      required: [organization_id, org_name, timezone, locked, configured]
+      required: [organization_id, org_name, timezone, locked, configured, storage_configured]
       properties:
         organization_id: { type: string, description: Same as `server_id` }
         org_name: { type: string, description: 'Org display name; defaults to the product name until set' }
@@ -2947,16 +2985,31 @@ components:
           description: Settings fixed by env vars (`<SLUG>_ORG_NAME`, `<SLUG>_ORG_TIMEZONE`); PATCH rejects them
           items: { $ref: '#/components/schemas/SettingName' }
         configured: { type: boolean, description: 'False until the org name has been set (by env var or PATCH): drives first-run setup' }
+        storage_configured: { type: boolean, description: Whether the server configuration provides S3 storage }
+        image_sha256: { type: string, description: The org picture, fetched with `getBlob` }
+        theme: { $ref: '#/components/schemas/Theme' }
+        logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }
+        logo_dark_sha256: { type: string, description: 'The org logo for light themes; absent when not set' }
 
     SettingsPatch:
       type: object
       properties:
         org_name: { type: string, minLength: 1 }
         timezone: { type: string, description: IANA zone }
+        image_sha256:
+          type: string
+          description: 'The org picture: a blob uploaded with `createBlobUpload`. An empty string removes it.'
+        theme: { $ref: '#/components/schemas/Theme' }
+        logo_light_sha256:
+          type: string
+          description: 'The org logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. An empty string removes it.'
+        logo_dark_sha256:
+          type: string
+          description: 'The org logo for light themes, as `logo_light_sha256`. An empty string removes it.'
 
     Me:
       type: object
-      required: [kind, subject, server_admin, memberships]
+      required: [kind, subject, memberships]
       properties:
         kind:
           type: string
@@ -2964,7 +3017,7 @@ components:
         subject: { type: string }
         display_name: { type: string }
         email: { type: string }
-        server_admin: { type: boolean }
+        org_role: { $ref: '#/components/schemas/OrgRole' }
         memberships:
           type: array
           items: { $ref: '#/components/schemas/Membership' }
@@ -2979,145 +3032,114 @@ components:
 
     Membership:
       type: object
-      required: [team_id, role]
+      required: [space_id, space_name, role]
       properties:
-        team_id: { type: string, format: uuid }
-        team_name: { type: string }
-        role: { $ref: '#/components/schemas/Role' }
+        space_id: { type: string }
+        space_name: { type: string }
+        role: { $ref: '#/components/schemas/SpaceRole' }
 
     OidcBinding:
       type: object
       required: [claim_value, role]
       properties:
         claim_value: { type: string, description: Value that must appear in the IdP groups claim }
-        role: { $ref: '#/components/schemas/Role' }
+        role: { $ref: '#/components/schemas/SpaceRole' }
 
-    TeamInput:
+    Space:
       type: object
-      required: [name]
+      required: [id, name, everyone, position, role, used_bytes, created_at]
       properties:
-        name: { type: string, minLength: 1 }
-        oidc_bindings:
-          type: array
-          description: |
-            Sign-in groups (IdP `groups` claim values) and the team role each grants. Lets a server
-            admin create the first team and map their sign-in groups to it in one call. Each
-            `claim_value` must be non-empty and appear at most once.
-          items: { $ref: '#/components/schemas/OidcBinding' }
-
-    ScreenAccess:
-      type: string
-      enum: [all, content_groups]
-      description: '`all` reaches every screen; `content_groups` (default) reaches screens carrying one of the team''s content groups.'
-
-    Team:
-      type: object
-      required: [id, name, oidc_bindings, screen_access, content_group_ids, created_at]
-      properties:
-        id: { type: string, format: uuid }
+        id: { type: string, description: 'A UUID, or `main` for the space every server starts with' }
         name: { type: string }
+        everyone: { type: boolean, description: All screens are in it, and everyone with a role anywhere has one here }
+        position: { type: integer }
+        role: { $ref: '#/components/schemas/SpaceRole' }
+        used_bytes: { type: integer, format: int64, description: Size of the space's files; files sharing an object count once }
+        quota_bytes: { type: integer, format: int64 }
+        free_bytes: { type: integer, format: int64, description: Quota less used; absent when there is no quota }
+        logo_light_sha256: { type: string, description: 'The space logo for dark themes (a transparent PNG blob); absent when not set' }
+        logo_dark_sha256: { type: string, description: 'The space logo for light themes; absent when not set' }
         oidc_bindings:
           type: array
+          description: Org admins only
           items: { $ref: '#/components/schemas/OidcBinding' }
-        screen_access: { $ref: '#/components/schemas/ScreenAccess' }
-        content_group_ids:
-          type: array
-          description: Content groups the team holds
-          items: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
 
-    TeamContentGroupsInput:
-      type: object
-      required: [content_group_ids]
-      properties:
-        content_group_ids:
-          type: array
-          items: { type: string, format: uuid }
-        screen_access: { $ref: '#/components/schemas/ScreenAccess' }
-
-    TeamChange:
-      type: object
-      required: [team, clashes, warnings]
-      properties:
-        team: { $ref: '#/components/schemas/Team' }
-        clashes:
-          type: array
-          items: { $ref: '#/components/schemas/ScheduleClash' }
-        warnings:
-          type: array
-          items: { $ref: '#/components/schemas/ChangeWarning' }
-
-    TeamReach:
-      type: object
-      required: [teams]
-      properties:
-        teams:
-          type: array
-          items:
-            type: object
-            required: [team_id, team_name, screen_access, content_group_ids, screen_ids]
-            properties:
-              team_id: { type: string, format: uuid }
-              team_name: { type: string }
-              screen_access: { $ref: '#/components/schemas/ScreenAccess' }
-              content_group_ids:
-                type: array
-                items: { type: string, format: uuid }
-              screen_ids:
-                type: array
-                description: Screens the team reaches
-                items: { type: string, format: uuid }
-
-    ContentGroup:
-      type: object
-      required: [id, name, created_at]
-      properties:
-        id: { type: string, format: uuid }
-        name: { type: string, description: Unique ignoring case }
-        color: { type: string, description: 'Display color, e.g. #FF9500' }
-        created_at: { type: string, format: date-time }
-
-    ContentGroupInput:
+    SpaceInput:
       type: object
       required: [name]
       properties:
         name: { type: string, minLength: 1 }
-        color: { type: [string, 'null'] }
+        everyone: { type: boolean, default: false }
+        oidc_bindings:
+          type: array
+          description: Each `claim_value` non-empty and listed once
+          items: { $ref: '#/components/schemas/OidcBinding' }
+        quota_bytes: { type: [integer, 'null'], format: int64 }
+        position: { type: integer, description: Defaults to last }
 
-    ContentGroupPatch:
+    SpacePatch:
       type: object
       properties:
         name: { type: string, minLength: 1 }
-        color: { type: [string, 'null'] }
-
-    ContentGroupUsage:
-      type: object
-      required: [screen_ids, team_ids, playlist_ids, entry_ids]
-      properties:
-        screen_ids: { type: array, items: { type: string, format: uuid } }
-        team_ids: { type: array, items: { type: string, format: uuid } }
-        playlist_ids: { type: array, items: { type: string, format: uuid } }
-        entry_ids: { type: array, description: Schedule entries targeting the content group, items: { type: string, format: uuid } }
-
-    TeamIdsInput:
-      type: object
-      required: [team_ids]
-      properties:
-        team_ids:
+        everyone: { type: boolean }
+        oidc_bindings:
           type: array
-          items: { type: string, format: uuid }
+          items: { $ref: '#/components/schemas/OidcBinding' }
+        quota_bytes: { type: [integer, 'null'], format: int64, description: null removes the quota }
+        position: { type: integer }
+        logo_light_sha256:
+          type: [string, 'null']
+          description: 'The space logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. null or an empty string removes it. A space admin may set it.'
+        logo_dark_sha256:
+          type: [string, 'null']
+          description: 'The space logo for light themes, as `logo_light_sha256`.'
 
-    ContentGroupIdsInput:
+    SpaceMember:
       type: object
-      required: [content_group_ids]
+      required: [subject, role, created_at]
       properties:
-        content_group_ids:
+        subject: { type: string }
+        role: { $ref: '#/components/schemas/SpaceRole' }
+        display_name: { type: string }
+        email: { type: string }
+        created_at: { type: string, format: date-time }
+
+    SpaceRoleInput:
+      type: object
+      required: [role]
+      properties:
+        role: { $ref: '#/components/schemas/SpaceRole' }
+
+    SpaceInvite:
+      type: object
+      required: [id, space_id, email, role, created_by, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        space_id: { type: string }
+        email: { type: string, description: Lower case }
+        role: { $ref: '#/components/schemas/SpaceRole' }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+
+    SpaceInviteInput:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/SpaceRole' }
+
+    SpaceIdsInput:
+      type: object
+      required: [space_ids]
+      properties:
+        space_ids:
           type: array
-          items: { type: string, format: uuid }
+          items: { type: string }
 
     ScheduleClash:
       type: object
-      description: Two one-off entries that would both play on a screen over the same time.
+      description: Two entries of the same kind that would both play on a screen over the same time.
       required: [entry_ids, screen_id, starts_at, ends_at]
       properties:
         entry_ids:
@@ -3129,6 +3151,72 @@ components:
         screen_id: { type: string, format: uuid }
         starts_at: { type: string, format: date-time }
         ends_at: { type: string, format: date-time }
+
+    Resolution:
+      type: string
+      enum: [replace, skip]
+      description: 'What to do about a `schedule_conflict`: take the screens from the older item, or leave them out of the new one'
+
+    ScheduleConflict:
+      type: object
+      required: [kind, screen_ids]
+      properties:
+        entry_id: { type: string, format: uuid, description: The older entry (once and weekly) }
+        group_id: { type: string, description: The other group (background) }
+        title: { type: string, description: 'The entry''s title; for a background, the group''s name' }
+        playlist_name: { type: string }
+        kind: { type: string, enum: [once, weekly, background] }
+        screen_ids:
+          type: array
+          description: The screens both want
+          items: { type: string, format: uuid }
+        starts_at: { type: string, format: date-time, description: The first time they meet; absent for a background }
+        ends_at: { type: string, format: date-time }
+
+    ScreenGroup:
+      type: object
+      required: [id, name, space_ids, screen_ids, screens, automatic, can_manage, fallback_skip_screen_ids]
+      properties:
+        id: { type: string, description: 'A UUID, `all`, or `space:<spaceId>`' }
+        name: { type: string }
+        space_ids: { type: array, items: { type: string } }
+        screen_ids: { type: array, items: { type: string, format: uuid } }
+        screens:
+          type: array
+          description: Id and name of each member, including ones the caller can't otherwise see
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+        automatic: { type: boolean }
+        role:
+          $ref: '#/components/schemas/SpaceRole'
+          description: The caller's role on the group
+        can_manage: { type: boolean, description: May rename, change members and delete }
+        fallback_playlist_id: { type: string, format: uuid, description: The group's background }
+        fallback_skip_screen_ids:
+          type: array
+          description: Members the group's background leaves alone
+          items: { type: string, format: uuid }
+
+    ScreenGroupInput:
+      type: object
+      required: [name, space_ids]
+      properties:
+        name: { type: string }
+        space_ids: { type: array, minItems: 1, items: { type: string } }
+        screen_ids: { type: array, items: { type: string, format: uuid } }
+
+    ScreenGroupPatch:
+      type: object
+      properties:
+        name: { type: string }
+        space_ids: { type: array, minItems: 1, items: { type: string } }
+        screen_ids: { type: array, description: The whole membership, items: { type: string, format: uuid } }
+        fallback_playlist_id: { type: [string, 'null'], format: uuid }
+        resolution: { $ref: '#/components/schemas/Resolution' }
 
     ChangeWarningCode:
       type: string
@@ -3143,18 +3231,6 @@ components:
         screen_id: { type: string, format: uuid }
         playlist_id: { type: string, format: uuid }
 
-    ChangeResult:
-      type: object
-      required: [clashes, warnings]
-      properties:
-        clashes:
-          type: array
-          description: One-off clashes this change newly caused (allowed and flagged)
-          items: { $ref: '#/components/schemas/ScheduleClash' }
-        warnings:
-          type: array
-          items: { $ref: '#/components/schemas/ChangeWarning' }
-
     BlobUploadInput:
       type: object
       required: [sha256, size]
@@ -3164,7 +3240,7 @@ components:
         folder_id:
           type: string
           format: uuid
-          description: 'Use this folder''s library; otherwise the default library, or the oldest library with its own storage when there is no default storage'
+          description: 'The folder a thumbnail is for; needs editor in its space'
 
     MediaKind:
       type: string
@@ -3199,25 +3275,28 @@ components:
       type: object
       properties:
         name: { type: string }
-        folder_id: { type: string, format: uuid, description: Move to this folder (any library) }
+        folder_id: { type: string, format: uuid, description: Move to this folder; one of another space moves the file there }
+
+    MediaCopyInput:
+      type: object
+      required: [folder_id]
+      properties:
+        folder_id: { type: string, format: uuid }
 
     MediaAccess:
       type: string
-      description: |
-        What the caller can do with a file. `edit`: an editor team reaches its folder. `view`: a team
-        reaches its folder. `playlist`: only used by one of the caller's teams' playlists (it stays there
-        read-only, flagged in Studio).
-      enum: [edit, view, playlist]
+      description: '`edit`: the caller is an editor of the file''s space. `view`: a role there, or the file was deleted.'
+      enum: [edit, view]
 
     Media:
       type: object
-      required: [id, library_id, name, path, kind, sha256, mime, size, missing, access, created_at]
+      required: [id, space_id, name, path, kind, sha256, mime, size, missing, access, created_at]
       properties:
         id: { type: string, format: uuid }
-        library_id: { type: string }
+        space_id: { type: string }
         folder_id: { type: string, format: uuid, description: Absent once the file is missing }
         name: { type: string }
-        path: { type: string, description: 'Path in the library, e.g. "Lobby/Loops/Welcome loop.mov"' }
+        path: { type: string, description: 'Where it is in its space''s folders, e.g. "Loops/Welcome loop.mov"; for display' }
         kind: { $ref: '#/components/schemas/MediaKind' }
         sha256: { type: string }
         mime: { type: string }
@@ -3251,7 +3330,7 @@ components:
           format: uuid
           description: |
             The file these bytes will replace (`replaceMedia`). `folder_id` must be its folder and `name`
-            may be its own name. S3 bytes go to a staging key until the replace finishes.
+            may be its own name. The bytes go to a key of their own until the replace finishes.
 
     MediaReplaceInput:
       type: object
@@ -3338,14 +3417,14 @@ components:
 
     MediaUsagePlaylist:
       type: object
-      required: [id, name, team_id, team_name, items, member]
+      required: [id, name, space_id, space_name, items, member]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        team_id: { type: string, format: uuid }
-        team_name: { type: string }
+        space_id: { type: string }
+        space_name: { type: string }
         items: { type: integer, description: How many of its items and bed tracks use the file(s) }
-        member: { type: boolean, description: The caller is in this team (otherwise only the name and team are shown) }
+        member: { type: boolean, description: The caller has a role in the playlist's space }
 
     MediaUsage:
       type: object
@@ -3354,20 +3433,20 @@ components:
         media_count: { type: integer, description: Files covered (1 for a file; every file under a folder) }
         playlists:
           type: array
-          description: By team name, then playlist name
+          description: By space name, then playlist name
           items: { $ref: '#/components/schemas/MediaUsagePlaylist' }
 
     FolderAccess:
       type: string
-      description: '`edit`: an editor team of the caller reaches it. `view`: a team reaches it. `none`: listed only as an ancestor.'
-      enum: [edit, view, none]
+      description: '`edit`: editor in the space. `view`: operator.'
+      enum: [edit, view]
 
     MediaFolder:
       type: object
-      required: [id, library_id, name, path, access, created_at]
+      required: [id, space_id, name, path, access, created_at]
       properties:
         id: { type: string, format: uuid }
-        library_id: { type: string }
+        space_id: { type: string }
         parent_id: { type: string, format: uuid, description: Absent for a top-level folder }
         name: { type: string }
         path: { type: string, description: 'e.g. "Lobby/Loops"' }
@@ -3376,9 +3455,9 @@ components:
 
     MediaFolderInput:
       type: object
-      required: [library_id, name]
+      required: [space_id, name]
       properties:
-        library_id: { type: string }
+        space_id: { type: string }
         parent_id: { type: string, format: uuid }
         name: { type: string }
 
@@ -3386,95 +3465,7 @@ components:
       type: object
       properties:
         name: { type: string }
-        parent_id: { type: string, format: uuid, description: New parent in the same library }
-
-    S3Settings:
-      type: object
-      required: [bucket, region, access_key_id]
-      properties:
-        endpoint: { type: string, format: uri, description: 'For S3-compatible stores; default AWS' }
-        region: { type: string }
-        bucket: { type: string }
-        prefix: { type: string, description: Key prefix for the library's folders }
-        path_style: { type: boolean, description: Path-style URLs (most S3-compatible stores) }
-        access_key_id: { type: string }
-        secret_access_key: { type: string, writeOnly: true, description: Write only; never returned }
-        cdn_base_url: { type: string, format: uri, description: 'If set, players are redirected to <cdn_base_url>/<key> instead of a presigned URL' }
-        part_size_mib: { type: integer, minimum: 5, maximum: 5120, default: 64, description: 'Files larger than this are uploaded and copied in parts of this size (larger when a file needs more than 10,000)' }
-
-    Library:
-      type: object
-      required: [id, name, position, team_ids, used_bytes, created_at]
-      properties:
-        id: { type: string }
-        name: { type: string }
-        team_ids:
-          type: array
-          description: Teams that may add this library's media to their playlists
-          items: { type: string, format: uuid }
-        position: { type: integer }
-        used_bytes: { type: integer, format: int64, description: Total size of the library's files }
-        free_bytes: { type: integer, format: int64, description: 'Space left: the quota less used; absent when there is no quota' }
-        quota_bytes: { type: integer, format: int64 }
-        s3:
-          $ref: '#/components/schemas/S3Settings'
-          description: 'Admins only, without the secret; absent for a library on default storage when the server has none'
-        storage_locked:
-          type: boolean
-          description: 'True when the storage comes from the server configuration; the name and quota can still change'
-        created_at: { type: string, format: date-time }
-
-    LibraryInput:
-      type: object
-      required: [name]
-      properties:
-        name: { type: string }
-        s3:
-          $ref: '#/components/schemas/S3Settings'
-          description: 'Omit to use the server''s default storage; requires bucket, region, access_key_id and secret_access_key when there is no default'
-        quota_bytes: { type: integer, format: int64 }
-
-    LibraryPatch:
-      type: object
-      properties:
-        name: { type: string }
-        position: { type: integer }
-        quota_bytes: { type: [integer, 'null'], format: int64, description: null removes the quota }
-        s3:
-          type: object
-          description: Fields to change; omitted ones keep their value
-          properties:
-            endpoint: { type: string }
-            region: { type: string }
-            bucket: { type: string }
-            prefix: { type: string }
-            path_style: { type: boolean }
-            access_key_id: { type: string }
-            secret_access_key: { type: string, writeOnly: true }
-            cdn_base_url: { type: [string, 'null'] }
-            part_size_mib: { type: integer, minimum: 5, maximum: 5120 }
-
-    LibraryTestInput:
-      type: object
-      properties:
-        library_id: { type: string, description: 'Test this library, or fill gaps in `s3` from its own settings' }
-        s3:
-          type: object
-          properties:
-            endpoint: { type: string }
-            region: { type: string }
-            bucket: { type: string }
-            prefix: { type: string }
-            path_style: { type: boolean }
-            access_key_id: { type: string }
-            secret_access_key: { type: string, writeOnly: true }
-
-    LibraryTestResult:
-      type: object
-      required: [ok]
-      properties:
-        ok: { type: boolean }
-        message: { type: string, description: Why it failed }
+        parent_id: { type: string, format: uuid, description: New parent in the same space }
 
     AdvanceMode:
       type: string
@@ -3578,19 +3569,11 @@ components:
 
     PlaylistInput:
       type: object
-      required: [team_ids, name]
+      required: [space_id, name]
       properties:
-        team_ids:
-          type: array
-          minItems: 1
-          description: Teams the playlist is shared with; at least one (422 `playlist_needs_team`). The caller must edit one of them.
-          items: { type: string, format: uuid }
-        content_group_ids:
-          type: array
-          description: Content groups the playlist shows on screens through; each must be held by one of its teams
-          items: { type: string, format: uuid }
+        space_id: { type: string }
         name: { type: string, minLength: 1 }
-        folder_id: { type: [string, 'null'], format: uuid, description: A folder of one of its teams; null = root }
+        folder_id: { type: [string, 'null'], format: uuid, description: A playlist folder of the space; null = root }
         loop: { type: boolean, default: true, description: Restart at item 1 after the last item }
         defaults: { $ref: '#/components/schemas/PlaylistDefaults' }
         items:
@@ -3599,6 +3582,13 @@ components:
         beds:
           type: array
           items: { $ref: '#/components/schemas/Bed' }
+
+    PlaylistCopyInput:
+      type: object
+      required: [space_id]
+      properties:
+        space_id: { type: string }
+        folder_id: { type: [string, 'null'], format: uuid, description: A playlist folder of the destination; null = root }
 
     PlaylistUpdate:
       type: object
@@ -3617,36 +3607,25 @@ components:
 
     PlaylistSummary:
       type: object
-      required: [id, team_ids, name, version, item_count, content_group_ids, updated_at]
+      required: [id, space_id, name, version, item_count, total_bytes, updated_at, access]
       properties:
         id: { type: string, format: uuid }
-        team_ids:
-          type: array
-          items: { type: string, format: uuid }
+        space_id: { type: string }
         folder_id: { type: string, format: uuid }
-        content_group_ids:
-          type: array
-          items: { type: string, format: uuid }
         name: { type: string }
         version: { type: integer, format: int64 }
         item_count: { type: integer }
         total_bytes: { type: integer, format: int64 }
         updated_at: { type: string, format: date-time }
+        access: { $ref: '#/components/schemas/FolderAccess' }
 
     Playlist:
       type: object
-      required: [id, team_ids, name, version, loop, defaults, items, beds, content_group_ids, updated_at]
+      required: [id, space_id, name, version, loop, defaults, items, beds, updated_at, access]
       properties:
         id: { type: string, format: uuid }
-        team_ids:
-          type: array
-          description: Teams the playlist is shared with; editors of any of them can edit it
-          items: { type: string, format: uuid }
-        folder_id: { type: string, format: uuid, description: Absent = team root }
-        content_group_ids:
-          type: array
-          description: The playlist shows on screens sharing one of these content groups; empty = nowhere
-          items: { type: string, format: uuid }
+        space_id: { type: string }
+        folder_id: { type: string, format: uuid, description: Absent = root }
         name: { type: string }
         version: { type: integer, format: int64 }
         loop: { type: boolean }
@@ -3659,6 +3638,7 @@ components:
           items: { $ref: '#/components/schemas/Bed' }
         updated_at: { type: string, format: date-time }
         updated_by: { type: string }
+        access: { $ref: '#/components/schemas/FolderAccess' }
 
     PlaylistPatch:
       type: object
@@ -3666,34 +3646,23 @@ components:
       properties:
         folder_id: { type: [string, 'null'], format: uuid }
 
-    PlaylistChange:
-      type: object
-      required: [playlist, clashes, warnings]
-      properties:
-        playlist: { $ref: '#/components/schemas/Playlist' }
-        clashes:
-          type: array
-          items: { $ref: '#/components/schemas/ScheduleClash' }
-        warnings:
-          type: array
-          items: { $ref: '#/components/schemas/ChangeWarning' }
-
     PlaylistFolder:
       type: object
-      required: [id, team_id, name, position, created_at]
+      required: [id, space_id, name, position, created_at, access]
       properties:
         id: { type: string, format: uuid }
-        team_id: { type: string, format: uuid }
+        space_id: { type: string }
         parent_id: { type: string, format: uuid, description: Absent = top level }
         name: { type: string }
         position: { type: integer }
         created_at: { type: string, format: date-time }
+        access: { $ref: '#/components/schemas/FolderAccess' }
 
     PlaylistFolderInput:
       type: object
-      required: [team_id, name]
+      required: [space_id, name]
       properties:
-        team_id: { type: string, format: uuid }
+        space_id: { type: string }
         parent_id: { type: [string, 'null'], format: uuid }
         name: { type: string, minLength: 1 }
         position: { type: integer, description: Defaults to last }
@@ -3738,26 +3707,36 @@ components:
         position_ms: { type: integer, format: int64, description: Current video position; for timed images, the time left }
         duration_ms: { type: integer, format: int64, description: Current video length }
         blackout: { type: boolean }
+        is_video: { type: boolean, description: 'For the confidence monitor: the current step is a video. Reported by the player; absent when it does not say (treat as false). With `position_ms` and `duration_ms` it gives the countdown.' }
+        next_is_video: { type: boolean, description: The next step is a video; absent when not reported }
+        next_video_ms: { type: integer, format: int64, description: Length of the next step when it is a video }
+        is_last: { type: boolean, description: The current step is the last of the show; absent when not reported }
+        next_title: { type: string, description: 'Title of the next step, cut to 256 characters like other device text' }
         updated_at: { type: string, format: date-time }
 
     Screen:
       type: object
-      required: [id, name, content_group_ids, team_ids, output_keys, online, status, created_at]
+      required: [id, name, space_ids, output_keys, online, status, created_at]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        content_group_ids:
+        space_ids:
           type: array
-          description: Empty = ungrouped (plays nothing, flagged in notices)
-          items: { type: string, format: uuid }
-        team_ids:
+          description: Every space the screen is in, Everyone spaces included. Empty = plays nothing, flagged in notices.
+          items: { type: string }
+        group_ids:
           type: array
-          description: Teams that reach this screen
-          items: { type: string, format: uuid }
-        fallback_playlist_id: { type: string, format: uuid, description: 'Plays when nothing is scheduled; absent = the home menu' }
+          description: The groups the screen is in that the caller has a role on, automatic ones included
+          items: { type: string }
+        role:
+          $ref: '#/components/schemas/SpaceRole'
+          description: The caller's role on this screen (the highest of its spaces); absent in device responses
+        fallback_playlist_id: { type: string, format: uuid, description: 'The screen''s own background, which beats any group''s; absent = a group''s, else the home menu' }
         timezone: { type: string, description: 'IANA zone for this screen''s schedule; absent = the org zone' }
         override: { $ref: '#/components/schemas/ScreenOverride' }
         placement: { $ref: '#/components/schemas/ScreenPlacement' }
+        monitoring:
+          $ref: '#/components/schemas/ScreenMonitoring'
         node_id: { type: string, format: uuid, description: The node whose program outputs play this screen; absent = unplaced }
         output_keys:
           type: array
@@ -3783,7 +3762,7 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ScreenPlacement'
             - type: 'null'
-          description: null removes the screen from its floor plan
+          description: Org admins only. null removes the screen from its floor plan
 
     ScreenChange:
       type: object
@@ -3799,7 +3778,7 @@ components:
 
     ScreenEventKind:
       type: string
-      enum: [created, renamed, placed, fallback, timezone, content_groups, override, override_cleared, command]
+      enum: [created, renamed, placed, fallback, timezone, spaces, override, override_cleared, command]
 
     ScreenEvent:
       type: object
@@ -3810,7 +3789,7 @@ components:
         kind: { $ref: '#/components/schemas/ScreenEventKind' }
         user_sub: { type: string, description: 'Who did it: a user subject, `bootstrap`, or a node id for device changes' }
         user_name: { type: string }
-        team_id: { type: string, format: uuid, description: The team the actor acted for, when there is one }
+        space_id: { type: string, description: The space the actor acted through, when there is one }
         detail: { type: object, additionalProperties: true, description: 'Kind-specific, e.g. {"name": ...}, {"playlist_id": ...}, {"command": ...}' }
         created_at: { type: string, format: date-time }
 
@@ -3820,9 +3799,12 @@ components:
         screen_ids:
           type: array
           items: { type: string, format: uuid }
-        content_group_ids:
+        space_ids:
           type: array
-          items: { type: string, format: uuid }
+          items: { type: string }
+        group_ids:
+          type: array
+          items: { type: string }
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
         until: { type: [string, 'null'], format: date-time }
         until_next_change: { type: boolean, default: false, description: Each screen's override ends at its own next schedule change (ignored when `until` is set) }
@@ -3831,14 +3813,29 @@ components:
 
     BulkOverrideResult:
       type: object
-      required: [screens, warnings]
+      required: [screens, screen_ids, warnings]
       properties:
         screens:
           type: array
+          description: The changed screens the caller can see
           items: { $ref: '#/components/schemas/Screen' }
+        screen_ids:
+          type: array
+          description: Every screen changed, group members the caller can't see included
+          items: { type: string, format: uuid }
         warnings:
           type: array
           items: { $ref: '#/components/schemas/ChangeWarning' }
+
+    ScreenMonitoring:
+      type: object
+      description: Set while the screen's own single-output device is doing another job, so nothing plays the screen
+      required: [node_id, job, online]
+      properties:
+        node_id: { type: string, format: uuid }
+        job: { type: string, enum: [confidence, control] }
+        screen_id: { type: string, format: uuid, description: The screen it watches, when the caller can see it }
+        online: { type: boolean }
 
     ScreenPlacement:
       type: object
@@ -3847,6 +3844,15 @@ components:
         floor_plan_id: { type: string, format: uuid }
         x: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's width from the left }
         y: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's height from the top }
+        width:
+          type: number
+          minimum: 0.04
+          maximum: 0.6
+          description: The preview's width as a fraction of the plan's width (default 0.16)
+        style:
+          type: string
+          enum: [preview, icon]
+          description: A picture of what the screen plays (default), or a small icon
 
     FloorPlanInput:
       type: object
@@ -4012,8 +4018,8 @@ components:
 
     Node:
       type: object
-      description: Hardware only. A node has no team and no content groups; permissions follow the screens it serves.
-      required: [id, name, outputs, screen_ids, mode, assignments_version, applied_assignments_version, online, created_at]
+      description: Hardware. Permissions follow the screens it serves.
+      required: [id, name, outputs, screen_ids, space_ids, mode, assignments_version, applied_assignments_version, online, created_at]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
@@ -4030,6 +4036,10 @@ components:
         screen_ids:
           type: array
           items: { type: string, format: uuid }
+        space_ids:
+          type: array
+          description: Spaces it was paired into; screens it creates later start in them
+          items: { type: string }
         online: { type: boolean }
         status: { $ref: '#/components/schemas/NodeStatus' }
         last_seen_at: { type: string, format: date-time }
@@ -4076,7 +4086,8 @@ components:
         set_at: { type: string, format: date-time }
         set_by: { type: string, description: 'Subject of whoever set it (a node id when set on the device)' }
         set_by_name: { type: string }
-        team_id: { type: string, format: uuid, description: 'The team it was set for ("Overridden by Sam (Facilities)")' }
+        space_id: { type: string, description: 'The playlist''s space, or the one the person acted through' }
+        group_id: { type: string, description: The group the override was made through }
 
     ScreenOverrideInput:
       type: object
@@ -4094,29 +4105,32 @@ components:
 
     ScheduleEntryInput:
       type: object
-      required: [team_id, playlist_id, kind]
+      required: [playlist_id, kind]
       description: |
+        At least one of `screen_ids` and `group_ids`.
         `weekly`: `days` + `start_time`/`end_time`; an end at or before the start runs past midnight
         (equal = 24 h). Optional `starts_on`/`ends_on` (inclusive) bound the recurrence, and
         `skip_dates` lists occurrence start dates that don't run (one-off edits pair a skip with a `once` entry).
         `once`: `starts_at`/`ends_at`, end after start. Times are wall clock in each screen's zone.
-        Targets: `screen_ids` and `content_group_ids` both empty = team-wide (every screen the team reaches);
-        otherwise the named screens plus the screens carrying any of the content groups (only those the team reaches).
-        Precedence: override > once > weekly > nothing-scheduled. Within a tier: screen match > content group match
-        > team-wide, then the newest entry wins. An entry is skipped on a screen its playlist isn't
-        available on. A null playlist plays black (`display: blank`).
+        Precedence: override > once > weekly > nothing-scheduled. Within a layer an entry naming the screen beats one
+        through a group, then the newest wins. An entry is skipped on a screen its playlist isn't available on, by
+        itself or through a named group. A null playlist plays black (`display: blank`).
       properties:
-        team_id: { type: string, format: uuid }
         playlist_id: { type: [string, 'null'], format: uuid, description: null = blank }
         title: { type: string }
         screen_ids:
           type: array
-          description: Screens the team reaches
           items: { type: string, format: uuid }
-        content_group_ids:
+        group_ids:
           type: array
-          description: Content groups the team holds
+          items: { type: string }
+        skip_screen_ids:
+          type: array
+          description: Screens named through a target that the entry leaves alone
           items: { type: string, format: uuid }
+        resolution:
+          $ref: '#/components/schemas/Resolution'
+          description: Requests only; never returned
         kind: { $ref: '#/components/schemas/ScheduleEntryKind' }
         enabled: { type: boolean, default: true }
         days:
@@ -4138,11 +4152,13 @@ components:
       allOf:
         - $ref: '#/components/schemas/ScheduleEntryInput'
         - type: object
-          required: [id, screen_ids, content_group_ids, enabled, needs_resolution, created_at, updated_at]
+          required: [id, screen_ids, group_ids, skip_screen_ids, enabled, needs_resolution, created_at, updated_at]
           properties:
             id: { type: string, format: uuid }
             created_by: { type: string, description: Subject of the creator }
-            needs_resolution: { type: boolean, description: 'A one-off that clashes with another one-off after an admin retag or reach change; the newer one plays' }
+            needs_resolution: { type: boolean, description: 'Clashes with another entry of its kind after screens changed spaces or groups; a direct one beats a group one, then the newer plays' }
+            access: { $ref: '#/components/schemas/FolderAccess' }
+            playlist_name: { type: string, description: 'Given even when the caller cannot see the playlist''s space' }
             created_at: { type: string, format: date-time }
             updated_at: { type: string, format: date-time }
 
@@ -4158,7 +4174,7 @@ components:
     SegmentSource:
       type: string
       enum: [override, once, weekly, default]
-      description: '`default` = nothing scheduled (the fallback playlist, or the home menu)'
+      description: '`default` = nothing scheduled (the screen''s or a group''s background, or the home menu)'
 
     SegmentDisplay:
       type: string
@@ -4175,7 +4191,8 @@ components:
         source: { $ref: '#/components/schemas/SegmentSource' }
         display: { $ref: '#/components/schemas/SegmentDisplay' }
         entry_id: { type: string, format: uuid, description: Schedule entry for once/weekly }
-        team_id: { type: string, format: uuid, description: Team of the entry or override }
+        space_id: { type: string, description: The playlist's space }
+        playlist_name: { type: string, description: In `getScheduleTimeline` only }
 
     SchedulePreviewInput:
       allOf:
@@ -4193,18 +4210,20 @@ components:
 
     EntryRanges:
       type: object
-      required: [entry_id, team_id, ranges]
+      required: [entry_id, ranges]
       properties:
         entry_id: { type: string, format: uuid }
-        team_id: { type: string, format: uuid }
         ranges:
           type: array
           items: { $ref: '#/components/schemas/TimeRange' }
 
     SchedulePreview:
       type: object
-      required: [screens]
+      required: [screens, conflicts]
       properties:
+        conflicts:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleConflict' }
         screens:
           type: array
           items:
@@ -4226,7 +4245,7 @@ components:
                 items: { $ref: '#/components/schemas/EntryRanges' }
               clashes:
                 type: array
-                description: Blocking one-off clashes (saving would be 409)
+                description: Blocking clashes with entries of the same kind (saving would be 409)
                 items: { $ref: '#/components/schemas/ScheduleClash' }
 
     ScreenTimeline:
@@ -4251,6 +4270,16 @@ components:
       type: string
       enum: [go, next, prev, blackout, reload, identify, jump]
 
+    DeviceScreenStatus:
+      type: object
+      required: [screen_id, name, online]
+      properties:
+        screen_id: { type: string, format: uuid }
+        name: { type: string }
+        online: { type: boolean }
+        last_seen_at: { type: string, format: date-time, description: 'When the screen''s device was last heard from; absent when never' }
+        status: { $ref: '#/components/schemas/ScreenStatus' }
+
     ScreenCommand:
       type: object
       required: [name]
@@ -4269,13 +4298,13 @@ components:
       required: [name]
       properties:
         name: { type: string, maxLength: 80, description: 'What it is for, e.g. "Stream Deck"' }
-        role: { type: string, enum: [viewer, editor, admin, monitor], default: editor, description: 'viewer sees, editor operates, admin is a server admin, monitor may read /v1/metrics and nothing else (admin and monitor: server admins only, and never through a device code)' }
-        team_ids:
+        role: { type: string, enum: [operator, editor, admin, monitor], default: editor, description: 'A space role in `space_ids`; admin for every space is an org admin; monitor may read /v1/metrics and nothing else (admin and monitor never through a device code)' }
+        space_ids:
           type: array
           maxItems: 1000
-          items: { type: string, format: uuid }
+          items: { type: string }
         expires_at: { type: string, format: date-time, description: 'Default one year from now. Others may not ask for more than two years (422 `invalid_expiry`, reason `too_far`)' }
-        never: { type: boolean, default: false, description: No expiry. Server admins only (403 otherwise) }
+        never: { type: boolean, default: false, description: No expiry. Org admins only (403 otherwise) }
 
     ApiKey:
       type: object
@@ -4283,11 +4312,11 @@ components:
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        role: { type: string, enum: [viewer, editor, admin, monitor] }
-        team_ids:
+        role: { type: string, enum: [operator, editor, admin, monitor] }
+        space_ids:
           type: [array, 'null']
-          items: { type: string, format: uuid }
-          description: null = every team, now and later (server admins' keys)
+          items: { type: string }
+          description: null = every space, now and later (org admins' keys), and for monitor keys
         created_by: { type: string }
         created_by_name: { type: [string, 'null'] }
         created_at: { type: string, format: date-time }
@@ -4313,20 +4342,24 @@ components:
       required: [pairing_id, code, secret, expires_at]
       properties:
         pairing_id: { type: string, format: uuid }
-        code: { type: string, description: 6 chars from an unambiguous alphabet (no 0/O/1/I) }
+        code: { type: string, description: '6 characters from `23456789ABCDEFGHJKMNPRSTUVWXYZ` (no 0, O, 1, I, L or Q). Shown as 3 + 3 (`H7K 4PW`); stored and compared without the space.' }
         secret: { type: string }
         expires_at: { type: string, format: date-time }
+        claim_url:
+          type: string
+          format: uri
+          description: '`<public_url>/claim?code=<CODE>`, for the QR code. Present only when the server has a public URL (`<SLUG>_PUBLIC_URL`); self-hosted servers without one offer no claim link.'
 
     PairingClaim:
       type: object
       required: [code, name]
       properties:
-        code: { type: string }
+        code: { type: string, description: 'Case-insensitive; spaces and dashes are ignored, so `h7k-4pw` and `H7K 4PW` claim `H7K4PW`' }
         name: { type: string }
-        content_group_ids:
+        space_ids:
           type: array
-          description: Single pairings only. The new screen's content groups.
-          items: { type: string, format: uuid }
+          description: The new screen's spaces, and those of screens the device creates later. Space admins must name at least one of their own.
+          items: { type: string }
         playlist_id: { type: string, format: uuid, description: Single pairings only. The screen's fallback. }
 
     PairingStatus:
@@ -4339,6 +4372,12 @@ components:
         node_id: { type: string, format: uuid }
         screen_id: { type: string, format: uuid, description: Only for single pairings }
         device_token: { type: string, description: Returned once }
+        node_name: { type: string, description: 'Claimed only: the name given to the device (for a single pairing, also the screen''s name)' }
+        screen_name: { type: string, description: 'Claimed only, single pairings: the screen''s name, for "Screen added"' }
+        org_name: { type: string, description: 'Claimed only: the org''s name' }
+        space_ids: { type: array, items: { type: string }, description: 'Claimed only: the spaces the screen was claimed into (Everyone spaces included), or for a node the spaces its future screens start in; sorted. Empty when none. Choose the hand-off logo from these.' }
+        theme: { $ref: '#/components/schemas/Theme' }
+        logos: { $ref: '#/components/schemas/DeviceLogos' }
 
     ManifestAsset:
       type: object
@@ -4353,39 +4392,48 @@ components:
     PickerNode:
       type: object
       description: |
-        One level of the on-TV picker: Team → folder → playlist, holding only branches with a playlist
-        available on the screen. Teams are always the top level; a folder with a single child is
+        One level of the on-TV picker: Space → folder → playlist, holding only branches with a playlist
+        available on the screen. Spaces are always the top level; a folder with a single child is
         replaced by that child.
       required: [kind, id, name]
       properties:
-        kind: { type: string, enum: [team, folder, playlist] }
-        id: { type: string, format: uuid }
+        kind: { type: string, enum: [space, folder, playlist] }
+        id: { type: string }
         name: { type: string }
+        item_count: { type: integer, description: 'Playlists only: the number of items in the playlist' }
+        playlist_count: { type: integer, description: 'Spaces and folders only: every playlist below, at any depth (only playlists available on the screen are counted)' }
         children:
           type: array
-          description: Teams and folders only
+          description: Spaces and folders only
           items: { $ref: '#/components/schemas/PickerNode' }
 
     Manifest:
       type: object
-      required: [screen_id, screen_name, organization_id, organization_name, timezone, content_groups, available_playlist_ids, picker, assets, media]
+      required: [screen_id, screen_name, organization_id, organization_name, theme, logos, timezone, spaces, available_playlist_ids, picker, assets, media]
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
         timezone: { type: string, description: The screen's zone (its own, else the org's) }
-        content_groups:
+        spaces:
           type: array
-          description: The screen's content groups; empty = ungrouped, which plays nothing
-          items: { $ref: '#/components/schemas/ContentGroup' }
+          description: The screen's spaces; empty plays nothing
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
         available_playlist_ids:
           type: array
-          description: Every playlist (of any team) sharing a content group with the screen; all of them are cached
+          description: Every playlist of the screen's spaces; all of them are cached
           items: { type: string, format: uuid }
         picker:
           type: array
           items: { $ref: '#/components/schemas/PickerNode' }
         organization_id: { type: string, description: 'The org this screen is paired to (self-hosted: server_id)' }
         organization_name: { type: string, description: 'Shown on the TV, e.g. "Paired to Grace Church"' }
+        theme: { $ref: '#/components/schemas/Theme' }
+        logos: { $ref: '#/components/schemas/DeviceLogos' }
         playlist:
           $ref: '#/components/schemas/Playlist'
           description: What plays now; absent when nothing does
@@ -4408,7 +4456,7 @@ components:
 
     WsServerMessageType:
       type: string
-      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, content_groups_changed, media_changed, notice, assignments_changed, unpaired]
+      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, unpaired]
 
     WsServerMessage:
       type: object
@@ -4418,30 +4466,37 @@ components:
         type: { $ref: '#/components/schemas/WsServerMessageType' }
         server_id: { type: string, format: uuid, description: hello }
         version: { type: integer, format: int64, description: 'manifest_changed (informational; devices refetch with If-None-Match) and assignments_changed (the new assignments version; refetch getDeviceAssignments)' }
-        team_id: { type: string, format: uuid, description: schedule_changed }
-        folder_id: { type: string, format: uuid, description: 'media_changed: a folder or the files in it changed (absent when libraries or the folder tree changed); sent to every user' }
+        space_id: { type: string, description: "media_changed, and schedule_changed when one space's playlists changed" }
+        folder_id: { type: string, format: uuid, description: 'media_changed: the folder whose files changed (absent when the folder tree changed); sent to people with a role in the space' }
         command: { $ref: '#/components/schemas/ScreenCommand' }
-        screen_id: { type: string, format: uuid, description: 'manifest_changed / command (device-facing) and screen_status / online / offline / updated / activity (users who reach the screen). A device also receives screen_status, manifest_changed, screen_online and screen_offline for screens it has a control or confidence assignment for (not played by itself)' }
-        node_id: { type: string, format: uuid, description: node_online / node_offline / node_updated / node_status }
+        screen_id: { type: string, format: uuid, description: 'manifest_changed / command (device-facing) and screen_status / online / offline / updated / activity (users who can see the screen). A device also receives screen_status, manifest_changed, screen_online and screen_offline for screens it has a control or confidence assignment for (not played by itself)' }
+        node_id: { type: string, format: uuid, description: node_online / node_offline / node_updated / node_status (users who can see the node) }
         status: { $ref: '#/components/schemas/ScreenStatus' }
         outputs:
           type: array
           description: node_status
           items: { $ref: '#/components/schemas/OutputStatus' }
         updated_at: { type: string, format: date-time, description: node_status }
+        last_seen_at: { type: string, format: date-time, description: 'screen_offline: when the screen''s device was last heard from (absent when never). Sent to Studio and to nodes watching the screen.' }
+        reason:
+          type: string
+          enum: [removed]
+          description: 'unpaired: why. `removed` = the screen or its device was deleted in Studio. The device returns to a fresh pairing code and may say so. A device that was offline when this happened is not told: its next request is a plain 401.'
         event: { $ref: '#/components/schemas/ScreenEvent' }
         notice: { $ref: '#/components/schemas/Notice' }
 
     NoticeKind:
       type: string
-      enum: [schedule_conflict, ungrouped_screen, media_missing]
+      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing]
 
     Notice:
       type: object
       required: [id, kind, created_at]
       description: |
-        `schedule_conflict`: `entry_id` needs resolution (it clashes with another one-off; `detail.clashes`).
-        `ungrouped_screen`: `screen_id` has no content groups and plays nothing (addressed to every admin).
+        `schedule_conflict`: `entry_id` needs resolution (it clashes with another entry of its kind; `detail.clashes`).
+        `background_conflict`: `screen_id` is in two groups that both give it a background; the newest plays
+        (addressed to org admins).
+        `spaceless_screen`: `screen_id` is in no space and plays nothing (addressed to org admins).
         `media_missing`: a file a playlist uses was deleted (`detail.media_id`, `detail.name`,
         `detail.path`, `detail.playlist_ids`); addressed to each playlist's last editor. It resolves when
         no playlist uses the file any more.

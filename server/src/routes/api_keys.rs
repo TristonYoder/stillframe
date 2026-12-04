@@ -14,14 +14,14 @@ use serde_json::{json, Value};
 use sqlx::FromRow;
 
 use crate::{
-    audit,
-    auth::{generate_key, Kind, Principal, Role},
+    access, audit,
+    auth::{generate_key, Kind, Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     state::AppState,
     util::{new_id, now, sha256_hex},
 };
 
-/// A key lasts a year unless told otherwise; only server admins may mint one that never expires, and others
+/// A key lasts a year unless told otherwise; only org admins may mint one that never expires, and others
 /// may not ask for more than two years.
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
@@ -34,11 +34,12 @@ pub const MAX_KEYS_PER_PERSON: i64 = 25;
 const CLAIM_WINDOW: Duration = Duration::from_secs(15 * 60);
 const CLAIM_MAX_PER_PERSON: u32 = 8;
 
-/// What a key may be: team roles, server admin, or a `monitor` that can read metrics and nothing else.
+/// What a key may be: a space role (in chosen spaces, or `admin` of every space = org admin), or a `monitor` that
+/// can read metrics and nothing else.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyRole {
-    Viewer,
+    Operator,
     Editor,
     Admin,
     Monitor,
@@ -47,13 +48,14 @@ pub enum KeyRole {
 #[derive(Deserialize)]
 pub struct KeyInput {
     name: String,
-    /// viewer, editor (default), admin or monitor (admin and monitor: server admins only).
+    /// operator, editor (default), admin or monitor (monitor: org admins only).
     role: Option<KeyRole>,
-    /// Teams the key acts for. Absent: every team the creator holds the role in (all teams for a server admin).
-    team_ids: Option<Vec<String>>,
+    /// Spaces the key acts in. Absent: every space the creator holds the role in (all spaces, later ones too, for
+    /// an org admin).
+    space_ids: Option<Vec<String>>,
     /// Default: one year from now.
     expires_at: Option<DateTime<Utc>>,
-    /// No expiry. Server admins only.
+    /// No expiry. Org admins only.
     #[serde(default)]
     never: bool,
 }
@@ -63,10 +65,11 @@ pub struct ApiKey {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// Null: every space.
     #[sqlx(skip)]
-    pub team_ids: Option<Vec<String>>,
+    pub space_ids: Option<Vec<String>>,
     #[serde(skip)]
-    team_ids_json: Option<String>,
+    space_ids_json: Option<String>,
     pub created_by: String,
     pub created_by_name: Option<String>,
     pub created_at: String,
@@ -74,12 +77,12 @@ pub struct ApiKey {
     pub last_used_at: Option<String>,
 }
 
-const COLUMNS: &str = "id, name, role, team_ids AS team_ids_json, created_by, created_by_name, created_at, expires_at, last_used_at";
+const COLUMNS: &str = "id, name, role, space_ids AS space_ids_json, created_by, created_by_name, created_at, expires_at, last_used_at";
 
 impl ApiKey {
     fn parse(mut self) -> Self {
-        self.team_ids = self
-            .team_ids_json
+        self.space_ids = self
+            .space_ids_json
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok());
         self
@@ -92,14 +95,6 @@ fn require_person(p: &Principal) -> ApiResult<()> {
         Err(ApiError::forbidden())
     } else {
         Ok(())
-    }
-}
-
-fn role_name(r: Role) -> &'static str {
-    match r {
-        Role::Viewer => "viewer",
-        Role::Editor => "editor",
-        Role::Admin => "admin",
     }
 }
 
@@ -117,7 +112,7 @@ fn expiry_for(
     capped: bool,
 ) -> ApiResult<Option<String>> {
     if never {
-        if !p.server_admin {
+        if !p.is_org_admin() {
             return Err(ApiError::forbidden());
         }
         return Ok(None);
@@ -135,7 +130,7 @@ fn expiry_for(
             "expires_at must be at least five minutes away",
         )
         .because("too_soon")),
-        Some(e) if (capped || !p.server_admin) && e > now + Days::days(MAX_LIFETIME_DAYS) => Err(
+        Some(e) if (capped || !p.is_org_admin()) && e > now + Days::days(MAX_LIFETIME_DAYS) => Err(
             ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away")
                 .because("too_far")
                 .with("max_days", MAX_LIFETIME_DAYS),
@@ -150,7 +145,7 @@ fn expiry_for(
 pub struct Grant {
     pub name: String,
     pub role: String,
-    pub team_ids: Option<Vec<String>>,
+    pub space_ids: Option<Vec<String>>,
     pub expires_at: Option<String>,
     pub created_by: String,
     pub created_by_name: Option<String>,
@@ -158,8 +153,8 @@ pub struct Grant {
 }
 
 /// Validates the request against what `p` holds.
-/// `via_claim`: the request came through a device code. There an approving server admin gets an explicit list of the
-/// teams that exist now (not "every team, including later ones") and the expiry limit applies to them too.
+/// `via_claim`: the request came through a device code. There an approving org admin gets an explicit list of the
+/// spaces that exist now (not "every space, including later ones") and the expiry limit applies to them too.
 async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) -> ApiResult<Grant> {
     require_person(p)?;
     let name = input.name.trim();
@@ -180,87 +175,68 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
         )
         .with("max", MAX_KEYS_PER_PERSON));
     }
-    if wanted_role == KeyRole::Monitor {
-        if !p.server_admin {
-            return Err(ApiError::forbidden());
-        }
-        return Ok(Grant {
-            name: name.to_string(),
-            role: "monitor".into(),
-            team_ids: None,
-            expires_at,
-            created_by: p.subject.clone(),
-            created_by_name: p.display_name.clone(),
-            client_name: None,
-        });
-    }
-    let role = match wanted_role {
-        KeyRole::Viewer => Role::Viewer,
-        KeyRole::Editor => Role::Editor,
-        _ => Role::Admin,
-    };
-    let all_teams: Vec<(String,)> = sqlx::query_as("SELECT id FROM teams ORDER BY id")
-        .fetch_all(&s.db)
-        .await?;
-    let known = |id: &str| all_teams.iter().any(|(t,)| t == id);
-    let team_ids: Option<Vec<String>> = if role == Role::Admin {
-        if !p.server_admin {
-            return Err(ApiError::forbidden());
-        }
-        None
-    } else {
-        match &input.team_ids {
-            Some(ids) => {
-                let mut ids = ids.clone();
-                ids.sort();
-                ids.dedup();
-                if let Some(bad) = ids.iter().find(|t| !known(t)) {
-                    return Err(
-                        ApiError::unprocessable("invalid_team", "team does not exist")
-                            .with("team", bad),
-                    );
-                }
-                if let Some(bad) = ids.iter().find(|t| p.role_in(t).is_none_or(|r| r < role)) {
-                    return Err(ApiError::unprocessable(
-                        "team_not_held",
-                        format!("you do not hold the {} role in that team", role_name(role)),
-                    )
-                    .with("team", bad));
-                }
-                Some(ids)
-            }
-            // A server admin's default key follows every team, including ones made later.
-            None if p.server_admin => None,
-            None => Some(
-                p.memberships
-                    .iter()
-                    .filter(|m| m.role >= role)
-                    .map(|m| m.team_id.clone())
-                    .collect(),
-            ),
-        }
-    };
-    let team_ids = match team_ids {
-        None if via_claim && role != Role::Admin => {
-            Some(all_teams.iter().map(|(t,)| t.clone()).collect::<Vec<_>>())
-        }
-        other => other,
-    };
-    if role != Role::Admin && team_ids.as_ref().is_some_and(|t| t.is_empty()) {
-        return Err(ApiError::unprocessable(
-            "no_teams",
-            format!("you hold no team with the {} role", role_name(role)),
-        ));
-    }
-    Ok(Grant {
+    let grant = |role: &str, space_ids: Option<Vec<String>>| Grant {
         name: name.to_string(),
-        role: role_name(role).to_string(),
-        team_ids,
-        expires_at,
+        role: role.to_string(),
+        space_ids,
+        expires_at: expires_at.clone(),
         created_by: p.subject.clone(),
         created_by_name: p.display_name.clone(),
         client_name: None,
-    })
+    };
+    if wanted_role == KeyRole::Monitor {
+        p.require_admin()?;
+        return Ok(grant("monitor", None));
+    }
+    let role = match wanted_role {
+        KeyRole::Operator => SpaceRole::Operator,
+        KeyRole::Editor => SpaceRole::Editor,
+        _ => SpaceRole::Admin,
+    };
+    let all_spaces: Vec<(String,)> = sqlx::query_as("SELECT id FROM spaces ORDER BY id")
+        .fetch_all(&s.db)
+        .await?;
+    let all_spaces: Vec<String> = all_spaces.into_iter().map(|(id,)| id).collect();
+    let space_ids: Option<Vec<String>> = match &input.space_ids {
+        Some(ids) => {
+            let mut ids = ids.clone();
+            ids.sort();
+            ids.dedup();
+            if let Some(bad) = ids.iter().find(|s| !all_spaces.contains(s)) {
+                return Err(crate::reach::unknown_space(bad));
+            }
+            if let Some(bad) = access::spaces_not_held(p, role, &ids) {
+                return Err(ApiError::unprocessable(
+                    "space_not_held",
+                    format!("you do not hold the {} role in that space", role.as_str()),
+                )
+                .with("space", bad));
+            }
+            Some(ids)
+        }
+        // An org admin's default key follows every space, including ones made later.
+        None if p.is_org_admin() => None,
+        None => Some(
+            all_spaces
+                .iter()
+                .filter(|s| p.role_in(s).is_some_and(|r| r >= role))
+                .cloned()
+                .collect(),
+        ),
+    };
+    // Through a code there is no "every space": the approver names what exists now (and an admin key for every
+    // space is refused before this).
+    let space_ids = match space_ids {
+        None if via_claim => Some(all_spaces),
+        other => other,
+    };
+    if space_ids.as_ref().is_some_and(|s| s.is_empty()) {
+        return Err(ApiError::unprocessable(
+            "no_spaces",
+            format!("you hold no space with the {} role", role.as_str()),
+        ));
+    }
+    Ok(grant(role.as_str(), space_ids))
 }
 
 /// Inserts the key row for a grant. Only the SHA-256 of the token is stored.
@@ -271,13 +247,13 @@ pub async fn insert_key<'e>(
     g: &Grant,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO api_keys (id, name, token_hash, role, team_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(&g.name)
     .bind(sha256_hex(token.as_bytes()))
     .bind(&g.role)
-    .bind(g.team_ids.as_ref().and_then(|t| serde_json::to_string(t).ok()))
+    .bind(g.space_ids.as_ref().and_then(|t| serde_json::to_string(t).ok()))
     .bind(&g.created_by)
     .bind(&g.created_by_name)
     .bind(now())
@@ -296,7 +272,7 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     let id = new_id();
     let token = generate_key();
     insert_key(&s.db, &id, &token, &grant).await?;
-    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
+    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
 
@@ -322,10 +298,10 @@ pub async fn create(
     ))
 }
 
-/// Server admins see every key; everyone else sees their own.
+/// Org admins see every key; everyone else sees their own.
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
-    let rows: Vec<ApiKey> = if p.server_admin {
+    let rows: Vec<ApiKey> = if p.is_org_admin() {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"
         )))
@@ -342,11 +318,11 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
 
-/// A key the caller may manage: a server admin's any, otherwise their own (404 for the rest).
+/// A key the caller may manage: an org admin any, otherwise their own (404 for the rest).
 async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> {
     require_person(p)?;
     let key = fetch(s, id).await?;
-    if !p.server_admin && key.created_by != p.subject {
+    if !p.is_org_admin() && key.created_by != p.subject {
         return Err(ApiError::not_found());
     }
     Ok(key)
@@ -377,23 +353,16 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Does `p` currently hold at least the key's role on every team the key covers? Server admins always do; admin and
-/// monitor keys can only be renewed by a server admin.
+/// Does `p` currently hold at least the key's role in every space the key covers? Org admins always do; keys for
+/// every space and monitor keys can only be renewed by one.
 fn still_holds(p: &Principal, key: &ApiKey) -> bool {
-    if p.server_admin {
+    if p.is_org_admin() {
         return true;
     }
-    let need = match key.role.as_str() {
-        "editor" => Role::Editor,
-        "viewer" => Role::Viewer,
-        _ => return false,
+    let (Some(need), Some(spaces)) = (SpaceRole::parse(&key.role), &key.space_ids) else {
+        return false;
     };
-    match &key.team_ids {
-        Some(teams) => teams
-            .iter()
-            .all(|t| p.role_in(t).is_some_and(|r| r >= need)),
-        None => false,
-    }
+    access::spaces_not_held(p, need, spaces).is_none()
 }
 
 #[derive(Deserialize, Default)]
@@ -419,7 +388,7 @@ pub async fn renew(
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     // Renewing is exercising the key's rights again: whoever does it must still hold them. Otherwise a person
-    // removed from a team could keep their key alive forever.
+    // removed from a space could keep their key alive forever.
     if !still_holds(&p, &key) {
         return Err(ApiError::forbidden().because("rights_lost"));
     }
@@ -592,7 +561,7 @@ pub async fn claim(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_person(&p)?;
     // An unauthenticated requester chose the label and the code, and the approver sees only text: this path never
-    // hands out the strongest credentials. Server-admin keys and keys that never expire are made with the direct,
+    // hands out the strongest credentials. Admin keys and keys that never expire are made with the direct,
     // authenticated create call.
     if input.key.never || matches!(input.key.role, Some(KeyRole::Admin | KeyRole::Monitor)) {
         return Err(ApiError::unprocessable("not_via_code", "admin, monitor and never-expiring keys are created directly, not through a device code").because("direct_create_only"));
@@ -615,11 +584,11 @@ pub async fn claim(
             "unknown or expired code",
         ));
     }
-    audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
+    audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
     Ok((
         StatusCode::CREATED,
         Json(
-            json!({ "grant": { "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }),
+            json!({ "grant": { "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "client_name": grant.client_name } }),
         ),
     ))
 }
@@ -630,7 +599,7 @@ pub struct AuditQuery {
     action: Option<String>,
 }
 
-/// Server admins read the audit log, newest first.
+/// Org admins read the audit log, newest first.
 pub async fn audit_log(
     State(s): State<AppState>,
     p: Principal,

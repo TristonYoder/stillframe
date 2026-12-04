@@ -376,7 +376,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         grant.created_by_name.as_deref(),
         "api_key.created",
         Some(&key_id),
-        json!({ "name": grant.name, "role": grant.role, "team_ids": grant.team_ids, "expires_at": grant.expires_at, "via": "claim", "client_name": grant.client_name }),
+        json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "claim", "client_name": grant.client_name }),
     )
     .await;
     Ok(no_store(

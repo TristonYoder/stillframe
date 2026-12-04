@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     access,
-    auth::{Principal, Role},
+    auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
     models::{Output, OutputKind, OutputRole},
     notices::{self, Actor},
@@ -20,7 +20,23 @@ use crate::{
     util::{new_id, now, random_token, sha256_hex},
 };
 
-const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// Pairing code characters: no 0, O, 1, I, L or Q (look-alikes of each other or of digits), 30 in all.
+pub const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPRSTUVWXYZ";
+/// Characters in a pairing code. Clients show it as 3 + 3 (`H7K 4PW`); it is stored and compared without the space.
+pub const CODE_LEN: usize = 6;
+
+/// A code as typed or scanned: upper case, without spaces or dashes. Anything else is left for the lookup to refuse.
+pub fn normalize_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// Whether `code` (already normalised) has the shape of a code this server makes.
+pub fn is_code_shaped(code: &str) -> bool {
+    code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))
+}
 const MAX_PENDING_PAIRINGS: i64 = 200;
 const MAX_PENDING_PER_IP: i64 = 10;
 /// `nodes.token_hash` of a node whose device has not yet collected its token.
@@ -32,6 +48,9 @@ pub struct Session {
     code: String,
     secret: String,
     expires_at: String,
+    /// `<public_url>/claim?code=<CODE>`, only when the server has a public URL. The TV shows it as a QR code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -109,7 +128,7 @@ pub async fn start(
 
     let code = loop {
         let code: String = {
-            (0..6)
+            (0..CODE_LEN)
                 .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
                 .collect()
         };
@@ -138,6 +157,11 @@ pub async fn start(
         .bind(&ip)
         .execute(&s.db)
         .await?;
+    let claim_url = s
+        .cfg
+        .public_url
+        .as_ref()
+        .map(|base| format!("{base}/claim?code={code}"));
     Ok((
         StatusCode::CREATED,
         Json(Session {
@@ -145,6 +169,7 @@ pub async fn start(
             code,
             secret,
             expires_at,
+            claim_url,
         }),
     ))
 }
@@ -153,8 +178,9 @@ pub async fn start(
 pub struct Claim {
     code: String,
     name: String,
+    /// Spaces for the new screen, and for screens the device makes later.
     #[serde(default)]
-    content_group_ids: Option<Vec<String>>,
+    space_ids: Option<Vec<String>>,
     playlist_id: Option<String>,
 }
 
@@ -164,9 +190,10 @@ pub async fn claim(
     ApiJson(input): ApiJson<Claim>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     // People pair players; a control surface's key has no business adding screens.
-    if !p.is_editor_anywhere() || p.is_device() || p.is_key() {
+    if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
+    access::require_pair(&p, None)?;
     if input.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
     }
@@ -194,7 +221,7 @@ pub async fn claim(
     .await?;
     // Wrong codes are counted per person, like key claims (but kept apart from them).
     super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
-    let code = input.code.trim().to_uppercase();
+    let code = normalize_code(&input.code);
     let pairing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT id, kind, mode FROM pairings WHERE code = ? AND expires_at > ? AND node_id IS NULL ORDER BY created_at DESC LIMIT 1",
     )
@@ -211,70 +238,27 @@ pub async fn claim(
     };
     super::api_keys::release_attempt(&s, "pairing", &p.subject);
     let single = kind == "single";
-    // An empty content group list says nothing, and Studio sends one for every pairing that is not a single screen.
-    if !single
-        && (input.playlist_id.is_some()
-            || input
-                .content_group_ids
-                .as_ref()
-                .is_some_and(|t| !t.is_empty()))
-    {
-        return Err(ApiError::bad_request(
-            "content_group_ids and playlist_id only apply to single-screen pairings",
-        )
-        .because("single_screen_only"));
+    if !single && input.playlist_id.is_some() {
+        return Err(
+            ApiError::bad_request("playlist_id only applies to single-screen pairings")
+                .because("single_screen_only"),
+        );
     }
-    let content_groups =
-        reach::check_content_groups(&s, input.content_group_ids.as_deref().unwrap_or_default())
-            .await?;
-    let w = World::load(&s).await?;
-    if single && !p.server_admin {
-        // An editor's new screen must land in their reach, with only content groups their teams hold.
-        let held = |t: &String| {
-            p.memberships
-                .iter()
-                .any(|m| m.role >= Role::Editor && w.team_holds(&m.team_id, t))
-        };
-        if let Some(t) = content_groups.iter().find(|t| !held(t)) {
-            return Err(ApiError::unprocessable(
-                "invalid_content_group",
-                format!("content group {t} is not held by a team you edit"),
-            )
-            .because("content_group_not_editable")
-            .with("content_group", t));
-        }
-        let reached = p.memberships.iter().any(|m| {
-            m.role >= Role::Editor
-                && w.teams.get(&m.team_id).is_some_and(|team| {
-                    content_groups
-                        .iter()
-                        .any(|t| team.content_groups.contains(t))
-                        || (team.all && !content_groups.is_empty())
-                })
-        });
-        if !reached {
-            return Err(ApiError::unprocessable(
-                "content_group_required",
-                "give the screen at least one content group a team you edit holds",
-            ));
-        }
-    }
+    let asked = input.space_ids.clone().unwrap_or_default();
+    access::require_pair(&p, Some(&asked))?;
+    let spaces = reach::check_spaces(&s, &asked).await?;
     if let Some(pid) = &input.playlist_id {
-        let shares = w
-            .playlist_content_groups
-            .get(pid)
-            .is_some_and(|pt| content_groups.iter().any(|t| pt.contains(t)));
-        if !access::can_edit_playlist(&p, &w, pid) {
-            return Err(access::playlist_not_team(&w, pid));
-        }
-        if !shares {
-            return Err(ApiError::unprocessable(
-                "playlist_unavailable",
-                "playlist is not available on this screen",
-            )
-            .because("not_on_screen")
-            .with("playlist", pid)
-            .with("content_groups", &content_groups));
+        let mut w = World::load(&s).await?;
+        access::require_see_playlist(&p, &w, pid)?;
+        // What the screen will be in once it exists.
+        w.add_screen("new", spaces.iter().map(String::as_str));
+        if !access::playlist_available(&w, pid, "new") {
+            return Err(access::playlist_unavailable(
+                &w,
+                pid,
+                "new",
+                "not_on_screen",
+            ));
         }
     }
 
@@ -315,15 +299,7 @@ pub async fn claim(
             .bind(&created)
             .execute(&mut *tx)
             .await?;
-        for t in &content_groups {
-            sqlx::query(
-                "INSERT INTO screen_content_groups (screen_id, content_group_id) VALUES (?, ?)",
-            )
-            .bind(sid)
-            .bind(t)
-            .execute(&mut *tx)
-            .await?;
-        }
+        super::screens::set_spaces(&mut tx, sid, &spaces).await?;
         sqlx::query(
             "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?, 'main', 'program', ?, 'pairing', ?)",
         )
@@ -333,6 +309,15 @@ pub async fn claim(
         .execute(&mut *tx)
         .await?;
         sqlx::query("UPDATE nodes SET assignments_version = 1, applied_assignments_version = 1 WHERE id = ?").bind(&node_id).execute(&mut *tx).await?;
+    }
+    for space in &spaces {
+        sqlx::query(
+            "INSERT INTO node_spaces (node_id, space_id) SELECT ?, id FROM spaces WHERE id = ? AND NOT everyone",
+        )
+        .bind(&node_id)
+        .bind(space)
+        .execute(&mut *tx)
+        .await?;
     }
     let res = sqlx::query(
         "UPDATE pairings SET node_id = ?, screen_id = ? WHERE id = ? AND node_id IS NULL",
@@ -350,8 +335,11 @@ pub async fn claim(
         ));
     }
     tx.commit().await?;
-    s.hub
-        .broadcast_all(&serde_json::json!({ "type": "node_updated", "node_id": node_id }));
+    s.broadcast_node(
+        &node_id,
+        &serde_json::json!({ "type": "node_updated", "node_id": node_id }),
+    )
+    .await;
     let body = match screen_id {
         Some(sid) => {
             let w = World::load(&s).await?;
@@ -363,9 +351,11 @@ pub async fn claim(
                 serde_json::json!({ "name": input.name.trim(), "node_id": node_id }),
             )
             .await;
-            notices::sync_ungrouped(&s, &sid).await?;
+            notices::sync_spaceless(&s, &sid).await?;
+            // The new screen is a member of the automatic groups, and may meet their schedules.
+            crate::schedule::refresh_clashes(&s, Some(&p)).await?;
             let row = super::screens::fetch_row(&s, &sid).await?;
-            serde_json::to_value(super::screens::to_screen(&s, row).await?)?
+            serde_json::to_value(super::screens::to_screen(&s, Some(&p), row).await?)?
         }
         None => serde_json::to_value(
             super::nodes::to_node(&s, super::nodes::fetch_row(&s, &node_id).await?).await?,
@@ -406,9 +396,36 @@ pub async fn poll(
     }
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });
+        // What the hand-off screen shows ("Screen added", the name, the org), and its theme and logos.
+        let node_name: Option<(String,)> = sqlx::query_as("SELECT name FROM nodes WHERE id = ?")
+            .bind(&node_id)
+            .fetch_optional(&s.db)
+            .await?;
+        v["node_name"] = serde_json::json!(node_name.map(|(n,)| n));
+        v["org_name"] = serde_json::json!(s.org_name());
+        v["theme"] = serde_json::json!(s.org_theme());
+        let mut spaces = vec![];
+        // The spaces the device was claimed into: the screen's, else (a node) those its future screens start in.
+        let node_spaces = s.node_spaces(&node_id).await;
         if let Some(screen_id) = row.screen_id {
+            let name: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
+                .bind(&screen_id)
+                .fetch_optional(&s.db)
+                .await?;
+            if let Some((name,)) = name {
+                v["screen_name"] = serde_json::json!(name);
+            }
+            spaces = reach::screen_space_ids(&s, &screen_id).await?;
             v["screen_id"] = serde_json::json!(screen_id);
         }
+        let mut claimed: Vec<String> = if spaces.is_empty() {
+            node_spaces
+        } else {
+            spaces.clone()
+        };
+        claimed.sort();
+        v["space_ids"] = serde_json::json!(claimed);
+        v["logos"] = super::device::logos_json(&s, &claimed).await?;
         // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
         // collected one, so two polls racing get one token between them.
         let token = random_token(32);
@@ -442,4 +459,37 @@ pub async fn poll(
         return Ok(Json(serde_json::json!({ "status": "expired" })));
     }
     Ok(Json(serde_json::json!({ "status": "pending" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_alphabet_has_no_lookalikes() {
+        assert_eq!(ALPHABET.len(), 30);
+        for c in "01OILQ".bytes() {
+            assert!(!ALPHABET.contains(&c), "{}", c as char);
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(ALPHABET
+            .iter()
+            .all(|c| seen.insert(*c) && c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn codes_ignore_case_spaces_and_dashes() {
+        assert_eq!(normalize_code(" h7k 4pw "), "H7K4PW");
+        assert_eq!(normalize_code("h7k-4pw"), "H7K4PW");
+        assert_eq!(normalize_code("H7K\t- 4 PW"), "H7K4PW");
+        assert!(is_code_shaped("H7K4PW"));
+        assert!(!is_code_shaped("H7K4P"), "too short");
+        assert!(!is_code_shaped("H7K4PWX"), "too long");
+        assert!(!is_code_shaped("H7K4P0"), "0 is not in the alphabet");
+        assert!(!is_code_shaped("H7K4PL"), "L is not in the alphabet");
+        assert!(
+            !is_code_shaped("H7K 4PW"),
+            "spaces are removed before the check"
+        );
+    }
 }

@@ -212,14 +212,15 @@ impl Hub {
         users.retain(|_, u| !to(&u.principal) || push(&u.tx, Out::Msg(text.clone())));
     }
 
-    pub fn broadcast_team(&self, team_id: &str, msg: &Value) {
-        self.broadcast_where(msg, |p| p.can_view(team_id));
+    /// Everyone with a role in the space.
+    pub fn broadcast_space(&self, space_id: &str, msg: &Value) {
+        self.broadcast_where(msg, |p| p.role_in(space_id).is_some());
     }
 
-    /// Admins and members of any of `teams` (the teams that reach a screen).
-    pub fn broadcast_teams(&self, teams: &[String], msg: &Value) {
+    /// Org admins and everyone with a role in any of `spaces` (the spaces of a screen).
+    pub fn broadcast_spaces(&self, spaces: &[String], msg: &Value) {
         self.broadcast_where(msg, |p| {
-            p.server_admin || p.memberships.iter().any(|m| teams.contains(&m.team_id))
+            p.is_org_admin() || spaces.iter().any(|s| p.role_in(s).is_some())
         });
     }
 
@@ -231,7 +232,7 @@ impl Hub {
     pub fn send_user(&self, subject: Option<&str>, msg: &Value) {
         match subject {
             Some(sub) => self.broadcast_where(msg, |p| p.subject == sub),
-            None => self.broadcast_where(msg, |p| p.server_admin),
+            None => self.broadcast_where(msg, |p| p.is_org_admin()),
         }
     }
 }

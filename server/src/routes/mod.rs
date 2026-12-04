@@ -1,22 +1,23 @@
 mod api_keys;
 mod blobs;
-mod content_groups;
+mod claim;
 mod device;
 mod device_auth;
 mod floor_plans;
 mod folders;
-mod libraries;
 mod media;
 mod notices;
-mod teams;
+mod spaces;
 pub use media::{sweep_uploads, sweep_uploads_once};
 mod assignments;
 mod media_folders;
 pub mod nodes;
 mod org;
+pub use org::{DEFAULT_THEME, THEMES};
 mod pairing;
 mod playlists;
 mod schedule;
+mod screen_groups;
 mod screens;
 mod system;
 mod ws;
@@ -41,22 +42,17 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
-        .route("/v1/teams", get(teams::list).post(teams::create))
-        .route("/v1/teams/reach", get(teams::reach_matrix))
-        .route("/v1/teams/{id}", get(teams::get).put(teams::update).delete(teams::delete))
-        .route("/v1/teams/{id}/content-groups", put(teams::put_content_groups))
-        .route("/v1/content-groups", get(content_groups::list).post(content_groups::create))
-        .route("/v1/content-groups/{id}", patch(content_groups::patch).delete(content_groups::delete))
-        .route("/v1/content-groups/{id}/usage", get(content_groups::usage))
+        .route("/v1/spaces", get(spaces::list).post(spaces::create))
+        .route("/v1/spaces/{id}", get(spaces::get).patch(spaces::patch).delete(spaces::delete))
+        .route("/v1/spaces/{id}/members", get(spaces::members))
+        .route("/v1/spaces/{id}/members/{subject}", put(spaces::put_member).delete(spaces::delete_member))
+        .route("/v1/spaces/{id}/invites", get(spaces::invites).post(spaces::create_invite))
+        .route("/v1/spaces/{id}/invites/{inviteId}", axum::routing::delete(spaces::delete_invite))
         .route("/v1/blobs/uploads", post(blobs::upload))
         .route(
             "/v1/blobs/{sha}",
             get(blobs::get).head(blobs::get),
         )
-        .route("/v1/libraries", get(libraries::list).post(libraries::create))
-        .route("/v1/libraries/test", post(libraries::test))
-        .route("/v1/libraries/{id}/teams", put(libraries::put_teams))
-        .route("/v1/libraries/{id}", get(libraries::get).patch(libraries::patch).delete(libraries::delete))
         .route("/v1/media-folders", get(media_folders::list).post(media_folders::create))
         .route(
             "/v1/media-folders/{id}",
@@ -71,23 +67,28 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/media/{id}", get(media::get).patch(media::patch).delete(media::delete))
         .route("/v1/media/{id}/usage", get(media::usage))
         .route("/v1/media/{id}/replace", post(media::replace))
+        .route("/v1/media/{id}/copy", post(media::copy))
         .route("/v1/playlists", get(playlists::list).post(playlists::create))
         .route(
             "/v1/playlists/{id}",
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
-        .route("/v1/playlists/{id}/content-groups", put(playlists::put_content_groups))
-        .route("/v1/playlists/{id}/teams", put(playlists::put_teams))
+        .route("/v1/playlists/{id}/copy", post(playlists::copy))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/nodes", get(nodes::list))
         .route("/v1/nodes/{id}", get(nodes::get).patch(nodes::patch).delete(nodes::delete))
         .route("/v1/nodes/{id}/assignments", get(assignments::node_get).put(assignments::node_put))
         .route("/v1/screens/{id}/move", post(assignments::move_screen))
+        .route("/v1/screen-groups", get(screen_groups::list).post(screen_groups::create))
+        .route(
+            "/v1/screen-groups/{id}",
+            get(screen_groups::get).patch(screen_groups::patch).delete(screen_groups::delete),
+        )
         .route("/v1/screens", get(screens::list))
         .route("/v1/screens/overrides", post(screens::bulk_override))
         .route("/v1/screens/commands", post(screens::bulk_command))
-        .route("/v1/screens/{id}/content-groups", put(screens::put_content_groups))
+        .route("/v1/screens/{id}/spaces", put(screens::put_spaces))
         .route("/v1/screens/{id}/events", get(screens::events))
         .route("/v1/screens/{id}", get(screens::get).patch(screens::patch).delete(screens::delete))
         .route("/v1/screens/{id}/command", post(screens::command))
@@ -108,6 +109,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/device_authorization", post(device_auth::authorize))
         .route("/v1/auth/token", post(device_auth::token))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))
+        .route("/claim", get(claim::page_for))
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))
         .route("/v1/pairing/{id}", get(pairing::poll))
@@ -121,6 +123,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/assignments", get(assignments::device_get).put(assignments::device_put))
         .route("/v1/device/mode", put(assignments::device_mode))
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))
+        .route("/v1/device/screens/{id}/status", get(assignments::device_screen_status))
         .route("/v1/ws", get(ws::upgrade))
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::middleware::from_fn_with_state(state.clone(), system::count_requests))

@@ -1,29 +1,23 @@
-//! A library's bytes live in an S3 bucket, under the library's key prefix.
+//! Files live in one S3 bucket, under the configured key prefix.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use base64::Engine;
-use futures_util::StreamExt;
 use rusty_s3::{
     actions::{
         AbortMultipartUpload, CreateMultipartUpload, DeleteObject, GetObject, HeadObject,
-        ListObjectsV2, PutObject, UploadPart,
+        PutObject, UploadPart,
     },
     Bucket, Credentials, S3Action, UrlStyle,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
-use crate::{
-    error::{ApiError, ApiResult},
-    util::new_id,
-};
+use crate::error::{ApiError, ApiResult};
 
 const MIB: i64 = 1024 * 1024;
 pub const S3_MAX_OBJECT: i64 = 5 * 1024 * 1024 * MIB;
 pub const DEFAULT_PART_SIZE_MIB: i64 = 64;
 const MAX_PARTS: i64 = 10_000;
-const COPY_CONCURRENCY: usize = 8;
 pub const PRESIGN_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -431,237 +425,6 @@ impl S3 {
         }))
     }
 
-    pub async fn put_file(&self, path: &str, file: &Path, sha: &str) -> ApiResult<()> {
-        let f = tokio::fs::File::open(file).await?;
-        let len = f.metadata().await?.len();
-        if let Some((part, count)) = self.plan(len as i64) {
-            return self.put_file_multipart(path, file, sha, part, count).await;
-        }
-        let (url, headers) = self.put_url(path, sha, len as i64)?;
-        let mut req = self
-            .http
-            .put(url)
-            .header(reqwest::header::CONTENT_LENGTH, len);
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f));
-        let resp = req.body(body).send().await.map_err(s3_err)?;
-        if !resp.status().is_success() {
-            return Err(s3_err(format!("PUT {path}: {}", resp.status())));
-        }
-        Ok(())
-    }
-
-    async fn put_file_multipart(
-        &self,
-        path: &str,
-        file: &Path,
-        sha: &str,
-        part: i64,
-        count: i64,
-    ) -> ApiResult<()> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let upload_id = self.create_multipart(path, sha).await?;
-        let put_part = |n: i64| {
-            let upload_id = &upload_id;
-            async move {
-                let mut f = tokio::fs::File::open(file).await?;
-                f.seek(std::io::SeekFrom::Start(((n - 1) * part) as u64))
-                    .await?;
-                let mut buf = Vec::with_capacity(part as usize);
-                f.take(part as u64).read_to_end(&mut buf).await?;
-                let url = self.part_url(path, upload_id, n as u16, buf.len() as i64);
-                let resp = self.http.put(url).body(buf).send().await.map_err(s3_err)?;
-                let etag = resp
-                    .headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                match etag {
-                    Some(etag) if resp.status().is_success() => Ok((n as u16, etag)),
-                    _ => Err(s3_err(format!("PUT part {n} of {path}: {}", resp.status()))),
-                }
-            }
-        };
-        let parts: ApiResult<Vec<_>> = futures_util::stream::iter(1..=count)
-            .map(put_part)
-            .buffered(2)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect();
-        let result = match parts {
-            Ok(parts) => self.complete_multipart(path, &upload_id, &parts).await,
-            Err(e) => Err(e),
-        };
-        if result.is_err() {
-            let _ = self.abort_multipart(path, &upload_id).await;
-        }
-        result
-    }
-
-    pub async fn download(&self, path: &str, to: &Path) -> ApiResult<()> {
-        let key = self.key(path);
-        let url = GetObject::new(&self.bucket, Some(&self.creds), &key).sign(PRESIGN_TTL);
-        let resp = self.http.get(url).send().await.map_err(s3_err)?;
-        if !resp.status().is_success() {
-            return Err(s3_err(format!("GET {key}: {}", resp.status())));
-        }
-        let mut out = tokio::fs::File::create(to).await?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            out.write_all(&chunk.map_err(s3_err)?).await?;
-        }
-        out.flush().await?;
-        Ok(())
-    }
-
-    fn copy_source(&self, key: &str) -> String {
-        format!(
-            "/{}/{}",
-            self.bucket.name(),
-            key.split('/')
-                .map(|c| urlencode(c))
-                .collect::<Vec<_>>()
-                .join("/")
-        )
-    }
-
-    pub async fn copy(&self, from: &str, to: &str) -> ApiResult<()> {
-        self.copy_from(self, from, to).await
-    }
-
-    /// Whether `other` is the same bucket at the same endpoint with the same credentials, so this one can copy
-    /// its objects inside the store.
-    pub fn same_bucket(&self, other: &S3) -> bool {
-        self.bucket.base_url() == other.bucket.base_url()
-            && self.creds.key() == other.creds.key()
-            && self.creds.secret() == other.creds.secret()
-    }
-
-    /// Moves `from` in `src` to `to` here. Within one bucket the store copies the object; otherwise it comes
-    /// through a temp file in `tmp_dir`.
-    pub async fn move_from(
-        &self,
-        src: &S3,
-        from: &str,
-        to: &str,
-        sha: &str,
-        tmp_dir: &Path,
-    ) -> ApiResult<()> {
-        if self.same_bucket(src) {
-            // Two libraries may share a prefix: then it is one object, and there is nothing to move.
-            if self.key(to) == src.key(from) {
-                return Ok(());
-            }
-            self.copy_from(src, from, to).await?;
-        } else {
-            let tmp = tmp_dir.join(new_id());
-            let result = match src.download(from, &tmp).await {
-                Ok(()) => self.put_file(to, &tmp, sha).await,
-                Err(e) => Err(e),
-            };
-            let _ = tokio::fs::remove_file(&tmp).await;
-            result?;
-        }
-        src.delete(from).await
-    }
-
-    /// Server-side copy of `from` in `src`, which must be the same bucket and credentials.
-    async fn copy_from(&self, src: &S3, from: &str, to: &str) -> ApiResult<()> {
-        let info = src
-            .head_info(from)
-            .await?
-            .ok_or_else(|| s3_err(format!("copy {from}: not found")))?;
-        let (from_key, dst) = (src.key(from), self.key(to));
-        if let Some((part, count)) = self.plan(info.size) {
-            let sha = info
-                .sha()
-                .ok_or_else(|| s3_err(format!("copy {from}: its SHA-256 is unknown")))?;
-            return self
-                .copy_multipart(&from_key, to, &sha, info.size, part, count)
-                .await;
-        }
-        let source = self.copy_source(&from_key);
-        let mut action = PutObject::new(&self.bucket, Some(&self.creds), &dst);
-        action
-            .headers_mut()
-            .insert("x-amz-copy-source", source.clone());
-        let resp = self
-            .http
-            .put(action.sign(PRESIGN_TTL))
-            .header("x-amz-copy-source", source)
-            .header(reqwest::header::CONTENT_LENGTH, 0)
-            .send()
-            .await
-            .map_err(s3_err)?;
-        if !resp.status().is_success() {
-            return Err(s3_err(format!(
-                "copy {from_key} to {dst}: {}",
-                resp.status()
-            )));
-        }
-        Ok(())
-    }
-
-    async fn copy_multipart(
-        &self,
-        from_key: &str,
-        to: &str,
-        sha: &str,
-        size: i64,
-        part: i64,
-        count: i64,
-    ) -> ApiResult<()> {
-        let upload_id = self.create_multipart(to, sha).await?;
-        let (dst, source) = (self.key(to), self.copy_source(from_key));
-        let copy_part = |n: i64| {
-            let (dst, source, upload_id) = (&dst, &source, &upload_id);
-            async move {
-                let range = format!("bytes={}-{}", (n - 1) * part, (n * part).min(size) - 1);
-                let mut action =
-                    UploadPart::new(&self.bucket, Some(&self.creds), dst, n as u16, upload_id);
-                action
-                    .headers_mut()
-                    .insert("x-amz-copy-source", source.clone());
-                action
-                    .headers_mut()
-                    .insert("x-amz-copy-source-range", range.clone());
-                let resp = self
-                    .http
-                    .put(action.sign(PRESIGN_TTL))
-                    .header("x-amz-copy-source", source.as_str())
-                    .header("x-amz-copy-source-range", range)
-                    .header(reqwest::header::CONTENT_LENGTH, 0)
-                    .send()
-                    .await
-                    .map_err(s3_err)?;
-                let status = resp.status();
-                let text = resp.text().await.map_err(s3_err)?;
-                match xml_field(&text, "ETag") {
-                    Some(etag) if status.is_success() => Ok((n as u16, etag)),
-                    _ => Err(s3_err(format!("copy part {n} of {from_key}: {status}"))),
-                }
-            }
-        };
-        let parts: ApiResult<Vec<_>> = futures_util::stream::iter(1..=count)
-            .map(copy_part)
-            .buffered(COPY_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect();
-        let result = match parts {
-            Ok(parts) => self.complete_multipart(to, &upload_id, &parts).await,
-            Err(e) => Err(e),
-        };
-        if result.is_err() {
-            let _ = self.abort_multipart(to, &upload_id).await;
-        }
-        result
-    }
-
     pub async fn delete(&self, path: &str) -> ApiResult<()> {
         let key = self.key(path);
         let url = DeleteObject::new(&self.bucket, Some(&self.creds), &key).sign(PRESIGN_TTL);
@@ -670,87 +433,6 @@ impl S3 {
             return Err(s3_err(format!("DELETE {key}: {}", resp.status())));
         }
         Ok(())
-    }
-
-    /// Paths (relative to the library) of every object under `dir/`.
-    pub async fn list(&self, dir: &str) -> ApiResult<Vec<String>> {
-        let prefix = self.key(&format!("{dir}/"));
-        let mut out = vec![];
-        let mut token: Option<String> = None;
-        loop {
-            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
-            action.with_prefix(prefix.clone());
-            if let Some(t) = &token {
-                action.with_continuation_token(t.clone());
-            }
-            let resp = self
-                .http
-                .get(action.sign(PRESIGN_TTL))
-                .send()
-                .await
-                .map_err(s3_err)?;
-            if !resp.status().is_success() {
-                return Err(s3_err(format!("list {prefix}: {}", resp.status())));
-            }
-            let text = resp.text().await.map_err(s3_err)?;
-            let parsed = ListObjectsV2::parse_response(&text).map_err(s3_err)?;
-            out.extend(
-                parsed
-                    .contents
-                    .into_iter()
-                    .filter_map(|c| c.key.strip_prefix(&self.prefix).map(String::from)),
-            );
-            match parsed.next_continuation_token {
-                Some(t) => token = Some(t),
-                None => break,
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn rename(&self, from: &str, to: &str) -> ApiResult<()> {
-        self.copy(from, to).await?;
-        self.delete(from).await
-    }
-
-    pub async fn rename_dir(&self, from: &str, to: &str) -> ApiResult<()> {
-        for key in self.list(from).await? {
-            let rest = &key[from.len()..];
-            self.rename(&key, &format!("{to}{rest}")).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn remove_dir(&self, dir: &str) -> ApiResult<()> {
-        for key in self.list(dir).await? {
-            self.delete(&key).await?;
-        }
-        Ok(())
-    }
-
-    /// Writes, reads back and deletes a small probe object.
-    pub async fn probe(&self, tmp_dir: &Path) -> Result<(), String> {
-        let name = format!(".probe-{}", new_id());
-        let body = b"probe";
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body));
-        let tmp = tmp_dir.join(new_id());
-        tokio::fs::write(&tmp, body)
-            .await
-            .map_err(|e| e.to_string())?;
-        let result = async {
-            self.put_file(&name, &tmp, &sha)
-                .await
-                .map_err(|e| e.message)?;
-            let head = self.head(&name).await.map_err(|e| e.message)?;
-            self.delete(&name).await.map_err(|e| e.message)?;
-            match head {
-                Some(_) => Ok(()),
-                None => Err("the probe file was not found after writing it".into()),
-            }
-        }
-        .await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        result
     }
 }
 

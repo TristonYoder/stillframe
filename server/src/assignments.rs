@@ -569,7 +569,7 @@ pub async fn apply_set(
         .bind(&node.id)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE screens SET node_id = NULL WHERE node_id = ?")
+    sqlx::query("UPDATE screens SET last_node_id = node_id, node_id = NULL WHERE node_id = ?")
         .bind(&node.id)
         .execute(&mut **tx)
         .await?;
@@ -646,8 +646,11 @@ pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
         &node.id,
         &json!({ "type": "assignments_changed", "version": applied.version }),
     );
-    s.hub
-        .broadcast_all(&json!({ "type": "node_updated", "node_id": node.id }));
+    s.broadcast_node(
+        &node.id,
+        &json!({ "type": "node_updated", "node_id": node.id }),
+    )
+    .await;
     for id in applied.released.iter().chain(&applied.claimed) {
         s.broadcast_screen(id, &json!({ "type": "screen_updated", "screen_id": id }))
             .await;

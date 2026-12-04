@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    auth::{Kind, Membership, Principal, Role},
+    auth::{Kind, Membership, Principal},
     error::{ApiError, ApiJson, ApiResult},
     state::AppState,
     BRAND_NAME, BRAND_SLUG,
@@ -42,16 +42,19 @@ pub async fn auth_config(State(s): State<AppState>) -> Json<Value> {
 }
 
 pub async fn me(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
-    let memberships: Vec<Membership> = if p.server_admin {
+    // With an org role, every space is listed with the role it gives there.
+    let memberships: Vec<Membership> = if p.org_role.is_some() {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, name FROM teams ORDER BY name")
+            sqlx::query_as("SELECT id, name FROM spaces ORDER BY position, name")
                 .fetch_all(&s.db)
                 .await?;
         rows.into_iter()
-            .map(|(team_id, team_name)| Membership {
-                team_id,
-                team_name,
-                role: Role::Admin,
+            .filter_map(|(space_id, space_name)| {
+                p.role_in(&space_id).map(|role| Membership {
+                    space_id,
+                    space_name,
+                    role,
+                })
             })
             .collect()
     } else {
@@ -60,9 +63,11 @@ pub async fn me(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value
     let mut v = json!({
         "kind": p.kind,
         "subject": p.subject,
-        "server_admin": p.server_admin,
         "memberships": memberships,
     });
+    if let Some(role) = p.org_role {
+        v["org_role"] = json!(role);
+    }
     if let Some(n) = &p.display_name {
         v["display_name"] = json!(n);
     }
@@ -166,7 +171,7 @@ pub async fn count_requests(
     resp
 }
 
-/// Prometheus text exposition. Server admins and `monitor` keys only (give a scraper a monitor key). Gauges are read at scrape time.
+/// Prometheus text exposition. Org admins and `monitor` keys only (give a scraper a monitor key). Gauges are read at scrape time.
 pub async fn metrics(
     State(s): State<AppState>,
     p: Principal,
@@ -184,6 +189,7 @@ pub async fn metrics(
         }
     };
     let screens = count("SELECT COUNT(*) FROM screens").await;
+    let spaces = count("SELECT COUNT(*) FROM spaces").await;
     let nodes = count("SELECT COUNT(*) FROM nodes").await;
     let keys = count("SELECT COUNT(*) FROM api_keys").await;
     let pending = {
@@ -204,6 +210,7 @@ pub async fn metrics(
         );
     };
     gauge("screens", "Screens known to the server", screens);
+    gauge("spaces", "Spaces", spaces);
     gauge("nodes", "Paired devices", nodes);
     gauge("nodes_online", "Devices with a live socket", online as i64);
     gauge("node_sockets", "Open device sockets", node_sockets as i64);

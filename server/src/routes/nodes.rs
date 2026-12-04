@@ -7,10 +7,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    access,
     assignments::Mode,
     auth::Principal,
     error::{ApiError, ApiJson, ApiQuery, ApiResult},
     models::{Node, NodeRow, Output, ScreenRow, NODE_COLUMNS, SCREEN_COLUMNS},
+    reach::World,
     state::AppState,
 };
 
@@ -37,8 +39,38 @@ pub async fn screen_ids(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+async fn paired_spaces(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id")
+            .bind(node_id)
+            .fetch_all(&s.db)
+            .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Whether the caller can see the device: through a screen it plays, controls or watches, or a space it was paired
+/// into.
+pub async fn can_see(s: &AppState, p: &Principal, w: &World, node_id: &str) -> bool {
+    if p.is_org_admin() {
+        return true;
+    }
+    let spaces = s.node_spaces(node_id).await;
+    access::can_see_node(p, w, [], &spaces)
+}
+
+/// A device the caller can see; 404 otherwise.
+pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<NodeRow> {
+    super::assignments::require_user(p)?;
+    let row = fetch_row(s, node_id).await?;
+    if !can_see(s, p, &World::load(s).await?, node_id).await {
+        return Err(ApiError::not_found());
+    }
+    Ok(row)
+}
+
 pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
     let screen_ids = screen_ids(s, &row.id).await?;
+    let space_ids = paired_spaces(s, &row.id).await?;
     let outputs = outputs_of(&row);
     let capabilities = crate::assignments::capabilities_of(&row);
     Ok(Node {
@@ -51,6 +83,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         app_version: row.app_version,
         outputs,
         screen_ids,
+        space_ids,
         mode: row.mode,
         assignments_version: row.assignments_version,
         applied_assignments_version: row.applied_assignments_version,
@@ -67,9 +100,12 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     )))
     .fetch_all(&s.db)
     .await?;
+    let w = World::load(&s).await?;
     let mut out = vec![];
     for row in rows {
-        out.push(to_node(&s, row).await?);
+        if can_see(&s, &p, &w, &row.id).await {
+            out.push(to_node(&s, row).await?);
+        }
     }
     Ok(Json(out))
 }
@@ -79,8 +115,7 @@ pub async fn get(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Node>> {
-    super::assignments::require_user(&p)?;
-    let row = fetch_row(&s, &id).await?;
+    let row = visible(&s, &p, &id).await?;
     Ok(Json(to_node(&s, row).await?))
 }
 
@@ -113,8 +148,8 @@ pub async fn patch(
         let by = p.subject.clone();
         crate::assignments::set_mode(&s, row, mode, &by, false).await?;
     } else {
-        s.hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": id }));
+        s.broadcast_node(&id, &json!({ "type": "node_updated", "node_id": id }))
+            .await;
     }
     Ok(Json(to_node(&s, fetch_row(&s, &id).await?).await?))
 }
@@ -142,7 +177,7 @@ pub struct DeleteQuery {
     screens: ScreensMode,
 }
 
-/// Server-admin deletion of a device. `screens=keep` leaves its screens unplaced; `screens=delete`
+/// Org admin deletion of a device. `screens=keep` leaves its screens unplaced; `screens=delete`
 /// deletes them through the same code path as `DELETE /v1/screens/{id}`.
 pub async fn delete(
     State(s): State<AppState>,
@@ -160,6 +195,8 @@ pub async fn delete(
     .await?;
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
+    // Read before the device and its links are gone.
+    let audience = s.node_spaces(&id).await;
     let removed_by_helper = if keep {
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM assignments WHERE node_id = ?")
@@ -187,15 +224,18 @@ pub async fn delete(
     if !removed_by_helper {
         s.forget_device_tokens(&id);
         s.node_statuses.lock().remove(&id);
-        s.hub.send_node(&id, &json!({ "type": "unpaired" }));
-        s.hub.close_node(&id);
         s.hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": &id }));
+            .send_node(&id, &json!({ "type": "unpaired", "reason": "removed" }));
+        s.hub.close_node(&id);
+        s.hub.broadcast_spaces(
+            &audience,
+            &json!({ "type": "node_updated", "node_id": &id }),
+        );
     }
     if keep {
         for screen_id in &screen_ids {
             s.statuses.lock().remove(screen_id);
-            let offline = json!({ "type": "screen_offline", "screen_id": screen_id });
+            let offline = crate::routes::screens::offline_message(&s, screen_id).await;
             s.broadcast_screen(screen_id, &offline).await;
             s.hub.send_subscribers(screen_id, Some(&id), &offline);
             s.broadcast_screen(

@@ -21,59 +21,81 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_PORT` | 8420 | |
 | `STILLFRAME_BIND` | 0.0.0.0 | |
 | `STILLFRAME_DATA_DIR` | ./data | `db.sqlite`, `backups/`, `tmp/` |
-| `STILLFRAME_BOOTSTRAP_TOKEN_FILE` | | static server-admin bearer token |
+| `STILLFRAME_BOOTSTRAP_TOKEN_FILE` | | static org-admin bearer token |
 | `STILLFRAME_OIDC_ISSUER` | | enables OIDC sign-in |
 | `STILLFRAME_OIDC_CLIENT_ID` | | set this or the audience: with OIDC on, the server refuses to start without one |
 | `STILLFRAME_OIDC_AUDIENCE` | client id | expected `aud`; tokens the issuer signed for other applications are refused |
 | `STILLFRAME_OIDC_GROUPS_CLAIM` | groups | |
-| `STILLFRAME_OIDC_ADMIN_GROUPS` | | comma list, grants server admin |
+| `STILLFRAME_OIDC_ADMIN_GROUPS` | | comma list, grants org admin |
+| `STILLFRAME_OIDC_EDITOR_GROUPS` | | comma list, grants org editor |
 | `STILLFRAME_OIDC_TOKEN_TYPE` | access_token | or `id_token` |
 | `STILLFRAME_BONJOUR` | true | mDNS advertisement |
 | `STILLFRAME_ORG_NAME` | | organization name shown in the apps and on paired TVs; if unset, set it in Studio's first-run setup |
 | `STILLFRAME_ORG_TIMEZONE` | host zone, else UTC | IANA zone for every schedule; if unset, Studio can set it. `STILLFRAME_TIMEZONE` is refused at startup |
 | `STILLFRAME_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
-| `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info` |
-| `STILLFRAME_S3_ENDPOINT` | | default storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
+| `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info`. Setting it turns on the pairing claim link and QR code on the TV (see Pairing and the TV menus) |
+| `STILLFRAME_S3_ENDPOINT` | | file storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
 | `STILLFRAME_S3_BUCKET` | | |
 | `STILLFRAME_S3_ACCESS_KEY_ID` | | |
 | `STILLFRAME_S3_SECRET_ACCESS_KEY_FILE` | | or `STILLFRAME_S3_SECRET_ACCESS_KEY` |
 | `STILLFRAME_S3_REGION` | auto | |
-| `STILLFRAME_S3_PREFIX` | | key prefix; each library lives under `<prefix>/libraries/<id>/` |
+| `STILLFRAME_S3_PREFIX` | | key prefix for every file |
 | `STILLFRAME_S3_PATH_STYLE` | true | |
 | `STILLFRAME_TRUST_FORWARDED_FOR` | false | believe the last `X-Forwarded-For` hop as the client address: shown to whoever approves a sign-in code, and used for per-address limits on unauthenticated codes. Turn on only behind a proxy you control that sets it |
 | `STILLFRAME_LISTEN_MODE` | 666 | octal permission bits of the unix socket; use 660 with a shared group to restrict who can connect |
 
-The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, server admin). People belong to **Teams**; a team's `oidc_bindings` map sign-in groups (the IdP groups claim) to viewer, editor or admin. Server admins (`OIDC_ADMIN_GROUPS` or the bootstrap token) manage teams and settings. Screens, devices and floor plans belong to the organization; teams own content. Server admins put screens in content groups and give each team the content groups it reaches, and a team's playlists show on a screen only when they share a content group with it. A screen with no content group plays nothing until an admin adds one.
+The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
 
-Upgrading to this release drops existing screens, devices and schedules: re-pair every device after the upgrade.
+### Pairing and the TV menus
 
-### Media libraries
+A new TV shows a six character code (no `0 O 1 I L Q`; shown as `H7K 4PW`, typed in any case, with or without the space or a dash). When `STILLFRAME_PUBLIC_URL` is set, the pairing response also carries a claim link, `<public url>/claim?code=<CODE>`, which the TV draws as a QR code. Scanning it opens a small page on the server (`GET /claim`, no sign-in, no external requests) that shows the code and tries to open Stillframe Studio through `stillframe://claim?code=<CODE>`. A self-hosted server without a public URL offers no claim link: the TV shows only the code, to type into Studio.
 
-Media lives in folders of **libraries**, which server admins manage in Studio. Every library is a place in an S3 bucket (AWS or any S3-compatible store); media bytes go directly between the apps and the bucket, not through the server.
+The org picks one **theme** (ten ids, default `aurora`) in Studio, applying to every space and every TV. The org and each space can have a **logo** as a pair of transparent PNG files, one for dark themes and one for light themes, at most 512 px and 1 MiB (the server enforces the size and that the files are in the bucket; Studio checks the PNG and its pixel size). An org admin sets the org's; a space admin sets their space's. TVs read the theme, the org's logo and the logos of the spaces they play in from their manifest.
 
-- **Default storage:** set by the `STILLFRAME_S3_*` variables. The built-in library and every library added without its own settings use it. The database records only that they do, so the endpoint, bucket, credentials and prefix can be changed in configuration.
-- **Own storage:** a library can have its own bucket, with an optional key prefix and CDN URL.
+A screen or device deleted in Studio tells a connected TV so it can say it was removed; one that was offline simply finds its token no longer works.
 
-Without default storage the built-in library refuses uploads (`storage_not_configured`).
+### Spaces and roles
 
-Players download from S3 or the CDN directly, so they need internet access to it. Studio uploads straight to the bucket, in parts for files over the part size (64 MiB by default, up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and `s3:ListBucket` on the prefix.
+A **space** holds folders of media and playlists. A new server has one, `Main`. A screen is in one or more spaces and shows playlists from any of them; a playlist uses only its own space's media (copy or move a file to use it elsewhere). A screen in no space plays nothing until an org admin puts it in one. A space can be marked **Everyone**: every screen is in it, and everyone with a role anywhere has one there (up to editor).
 
-Between two libraries on the same endpoint, bucket and credentials, moving a file copies it inside the bucket; otherwise the server downloads and uploads it.
+| Role | Scope | Can |
+|---|---|---|
+| Org admin (`OIDC_ADMIN_GROUPS`, bootstrap token) | everything | spaces, screens, sign-in bindings, quotas, settings, plus all below |
+| Org editor (`OIDC_EDITOR_GROUPS`) | every space | add and edit content and schedules anywhere; no people or settings |
+| Space admin | their spaces | add and invite people, pair new screens into the space, plus all of editor |
+| Space editor | their spaces | add and edit media, playlists and schedules |
+| Space operator | their spaces | change what is playing (override, commands); no editing |
 
-To move a server to another installation, copy the database and the bucket objects, then point the configuration at the new bucket. Libraries with their own storage keep the settings in the database.
+Space roles come from a space's sign-in group bindings (the IdP groups claim), from people added by hand, and from email invitations; the highest wins. An invitation sends no mail: it becomes membership the first time someone signs in with that address and the provider says it is verified (`email_verified: true`), so the provider must send `email` and `email_verified`.
 
-Upgrading to this release removes libraries that were server directories, with their media, and empties the playlists that used them.
+Upgrading to this release replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
+
+### Screen groups and what plays
+
+A **screen group** is a target like a screen: it can be scheduled, overridden, sent commands and given a background playlist. It belongs to one or more spaces, and its playlists come from them; a group can show a space's content on a screen that is not otherwise in that space. `All screens` and one group per space exist automatically. Org admins manage any group, a space admin those of their own spaces and screens.
+
+What a screen plays, strongest first: manual override, one-off, weekly, background (the screen's own, else a group's). A screen holds one item per layer at a time, so saving a second is refused until you choose to replace the older one or skip those screens. Clashes that appear because a screen joined a group or space are flagged in notices instead.
+
+### Media storage
+
+Files are in one S3 bucket (AWS or any S3-compatible store), set by the `STILLFRAME_S3_*` variables; nothing about storage is kept in the database, so the endpoint, bucket, credentials and prefix can be changed in configuration. Media bytes go directly between the apps and the bucket, not through the server. Without storage, uploads are refused (`storage_not_configured`).
+
+Each upload gets a key of its own (`spaces/<space>/<random>/<name>`) that never changes: renaming and moving are database changes only, and copying a file or playlist shares the object, which is deleted when the last file using it goes. Each space can have a storage limit.
+
+Players download from the bucket directly, so they need access to it. Studio uploads straight to the bucket, in parts for files over 64 MiB (up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the prefix.
+
+To move a server to another installation, copy the database and the bucket objects, then point the configuration at the new bucket.
 
 ## API keys
 
 Control surfaces such as the Bitfocus Companion module sign in with an API key instead of a person's token. A surface asks for a code (`POST /v1/auth/device_authorization`, the OAuth 2.0 device grant, RFC 8628), shows it, and a signed-in person approves it with `POST /v1/api-keys/claim`; the surface then collects the key once from `POST /v1/auth/token`. The key is minted at that moment, so no usable token is stored, and only its SHA-256 is kept.
 
-- **What a key can do.** Viewer or editor on chosen teams, never more than the person who approved it. Server-admin keys, `monitor` keys (read `/v1/metrics` and nothing else, for Prometheus) and keys that never expire are made only with the direct, authenticated `POST /v1/api-keys`, never through a code: an unauthenticated requester chose the code and the label, so that path does not hand out the strongest credentials. A person may hold 25 unexpired keys. A key cannot make or manage keys, add screens, or read the audit log.
+- **What a key can do.** Operator or editor in chosen spaces, never more than the person who approved it. Admin keys, `monitor` keys (read `/v1/metrics` and nothing else, for Prometheus) and keys that never expire are made only with the direct, authenticated `POST /v1/api-keys`, never through a code: an unauthenticated requester chose the code and the label, so that path does not hand out the strongest credentials. A person may hold 25 unexpired keys. A key cannot make or manage keys, add screens, or read the audit log.
 - **Approving safely.** `GET /v1/api-keys/claim/preview` shows what is asking (its label and User-Agent are unverified text; the requester's address is shown when the server knows it, see `STILLFRAME_TRUST_FORWARDED_FOR`). Confirm that the device is the one in front of you: a code relayed to you by someone else is the way this flow is attacked.
 - **Operations.** Creating, renewing and revoking keys are limited to 60 per person per 15 minutes; the audit log is kept 400 days and at most 200,000 rows.
 - **Guessing.** Each attempt uses one of 8 per person per 15 minutes, reserved before the lookup; a right code gives its attempt back, wrong ones stay counted. Unauthenticated codes are capped at 200 pending, 10 per address.
-- **Lifetime.** Keys expire after a year (`POST /v1/api-keys/{id}/renew`). Renewing needs the rights the key carries, so a person removed from a team cannot keep their key alive. Revoking (`DELETE /v1/api-keys/{id}`) closes the key's sockets. Roles are fixed when a key is made, so a key outlives its owner leaving a team until it expires or is revoked: review keys when people leave.
-- **Format.** `sfk_` followed by 56 hex characters (the last 8 are a checksum), so secret scanners can match `sfk_[0-9a-f]{56}`. Server admins read the audit log at `GET /v1/audit-log` (kept 400 days).
+- **Lifetime.** Keys expire after a year (`POST /v1/api-keys/{id}/renew`). Renewing needs the rights the key carries, so a person removed from a space cannot keep their key alive. Revoking (`DELETE /v1/api-keys/{id}`) closes the key's sockets. Roles are fixed when a key is made, so a key outlives its owner leaving a space until it expires or is revoked: review keys when people leave.
+- **Format.** `sfk_` followed by 56 hex characters (the last 8 are a checksum), so secret scanners can match `sfk_[0-9a-f]{56}`. Org admins read the audit log at `GET /v1/audit-log` (kept 400 days).
 
 ## Upgrading from a development build
 
@@ -83,17 +105,16 @@ Migrations are applied in order and recorded in `PRAGMA user_version`. `0011` an
 
 Every principal is budgeted so one client cannot exhaust the server: writes (a paired player 5 per second with a burst
 of 20, people and keys 40 per second with a burst of 200) and new sockets answer `429 rate_limited` with
-`retry_after_secs`; the heavy reads (library usage, schedule preview and timeline) share four slots and answer
+`retry_after_secs`; the heavy reads (media usage, schedule preview and timeline) share four slots and answer
 `503 busy` when none frees up in three seconds. Request bodies are scanned before they are used: long strings are
 `400 field_too_long`, long lists `400 too_many_items`, deep or huge JSON `400 too_complex`. Each kind of object has a
 ceiling (for example 5,000 screens, 1,000 nodes, 200,000 media) and creating past it is `422 quota_exceeded`. A sweep
-every ten minutes trims old screen events, resolved notices, long-expired keys and the audit log in bounded batches. Granting a media folder to
-another team is open to anyone who can edit the folder, by design.
+every ten minutes trims old screen events, resolved notices, long-expired keys and the audit log in bounded batches.
 
 ## Health, metrics and backups
 
 - `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.
-- `GET /v1/metrics` (server admin or a `monitor` API key, which can read nothing else) is Prometheus text: screens, devices, sockets, API keys, pending codes, schema version, uptime and responses by method and status.
+- `GET /v1/metrics` (org admin or a `monitor` API key, which can read nothing else) is Prometheus text: screens, spaces, devices, sockets, API keys, pending codes, schema version, uptime and responses by method and status.
 - Before applying a migration to an existing database the server saves a snapshot to `<data dir>/backups` (the last three are kept), and it refuses to start on a database written by a newer server. `db.sqlite` is owner-only.
 - Continuous replication: on NixOS set `services.stillframe.backup.litestream.enable = true;` with `replicas` (Litestream replica definitions; put credentials in `environmentFile`, not in the config). Elsewhere run [Litestream](https://litestream.io) against `db.sqlite`. Media is not in the database: back up the bucket separately.
 
@@ -170,12 +191,12 @@ To build it yourself on a Linux builder: `nix build .#docker && docker load < re
 
 - **Clients cannot discover the server:** mDNS (UDP 5353) must be reachable; in Docker use host networking, or enter the URL manually. Check `STILLFRAME_BONJOUR` is not false. Advertisement failures only log a warning.
 - **401 with an OIDC token:** `iss` must equal the configured issuer exactly (including trailing slash), `aud` must match the audience or client id, and `STILLFRAME_OIDC_TOKEN_TYPE` must match the token the client sends.
-- **Signed in but no teams visible:** the IdP groups claim must contain a value listed in a team's `oidc_bindings`; check `STILLFRAME_OIDC_GROUPS_CLAIM`.
+- **Signed in but no spaces visible:** the IdP groups claim must contain a value listed in a space's `oidc_bindings` (or the person must be a member); check `STILLFRAME_OIDC_GROUPS_CLAIM`.
 - **404 `organization_not_found`:** the client sent an `X-Organization` header for a different server; sign in again.
 - **Lost bootstrap token:** read `<data dir>/bootstrap-token`, or set `STILLFRAME_BOOTSTRAP_TOKEN_FILE`.
 - **Uploads fail with 422 `hash_mismatch`:** the object in the bucket differs from the declared SHA-256; re-upload.
-- **Adding a library fails with `storage_unreachable`:** the server couldn't write, read back and delete a test file. Studio shows the cause (`params.detail` in the error): check the S3 endpoint, region, bucket, path-style setting and key permissions.
-- **Uploads fail with 507 `insufficient_storage`:** the library's quota is full (`free_bytes` in the error).
+- **Uploads fail with 422 `storage_unreachable`:** the server couldn't reach the bucket; the cause is in `params.detail`. Check the S3 endpoint, region, bucket, path-style setting and key permissions.
+- **Uploads fail with 507 `insufficient_storage`:** the space's quota is full (`free_bytes` in the error).
 - **Players don't download media:** they're redirected to S3 or the CDN URL; that host must be reachable from the TVs' network.
 - **Scheduled content starts at the wrong hour:** schedule times are wall-clock in the organization's timezone. Check it in Studio's settings, then `STILLFRAME_ORG_TIMEZONE` / `services.stillframe.orgTimezone`. The server refuses to start with an unknown zone name.
 - **Schedule doesn't switch while the server is down:** players switch offline only within the 48 h timeline they last fetched, and only to playlists they've finished caching. Let the screen reconnect once after editing the schedule.
