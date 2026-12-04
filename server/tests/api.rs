@@ -8344,7 +8344,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 26",
+        "stillframe_db_schema_version 27",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8472,7 +8472,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v26-"));
+        .starts_with("pre-migrate-v10-to-v27-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8481,7 +8481,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 26);
+    assert_eq!(v, 27);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -12227,7 +12227,9 @@ async fn a_connected_device_is_told_it_was_removed() {
         .call_as(&token3, "GET", "/v1/device/manifest", None)
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert!(r.json().get("reason").is_none());
+    // The device that was offline learns why on its next call.
+    assert_eq!(r.json()["reason"], "device_unpaired");
+    assert_eq!(r.json()["params"]["reason"], "removed");
     let _ = token2;
 }
 
@@ -12470,4 +12472,293 @@ async fn the_picker_counts_items_and_playlists() {
         .await
         .json();
     assert_eq!(m["picker"][0]["playlist_count"], 3);
+}
+
+// MARK: Re-pairing a screen
+
+async fn raw_pairing(app: &App, kind: &str) -> (String, String, String) {
+    let s = app
+        .send(
+            "POST",
+            "/v1/pairing",
+            Some(&app.token),
+            &[],
+            Body::from(
+                json!({ "kind": kind, "model": "Apple TV 4K", "device_name": "Apple TV" })
+                    .to_string(),
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{:?}", s.body);
+    let s = s.json();
+    (
+        s["code"].as_str().unwrap().to_string(),
+        s["pairing_id"].as_str().unwrap().to_string(),
+        s["secret"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
+    let o = org().await;
+    let app = &o.app;
+    let (screen, token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+
+    // Editors and operators read; they do not disconnect.
+    let r = app
+        .call_as(
+            &o.le,
+            "DELETE",
+            &format!("/v1/nodes/{node}?reason=disconnected"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // A space admin of every space the screen is in may.
+    let admin = space_admin(&o).await;
+    let (_c, mut node_rx) = app.state.hub.register_node(&node);
+    let r = app
+        .call_as(
+            &admin,
+            "DELETE",
+            &format!("/v1/nodes/{node}?reason=disconnected"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let msg = recv_json(&mut node_rx).await;
+    assert_eq!(msg["type"], "unpaired");
+    assert_eq!(msg["reason"], "disconnected");
+
+    // An offline device finds out on its next call, with the reason.
+    let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["reason"], "device_unpaired");
+    assert_eq!(r.json()["params"]["reason"], "disconnected");
+
+    // The screen is still there with no device, and says what happened.
+    let s = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json();
+    assert!(s["node_id"].is_null(), "{s}");
+    assert_eq!(s["space_ids"], json!([o.lobby]));
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen}/events"), None)
+        .await
+        .json();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "device_disconnected"),
+        "{events}"
+    );
+    let log = app
+        .call("GET", "/v1/audit-log?action=node.disconnected", None)
+        .await
+        .json();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+
+    // A plain removal still says removed.
+    let (screen2, token2) = pair_into(app, "Other", json!([o.lobby])).await;
+    let node2: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen2)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    app.call("DELETE", &format!("/v1/nodes/{node2}"), None)
+        .await;
+    let r = app.call_as(&token2, "GET", "/v1/device/node", None).await;
+    assert_eq!(r.json()["params"]["reason"], "removed");
+}
+
+#[tokio::test]
+async fn a_new_device_replaces_a_screens_device_in_one_step() {
+    let o = org().await;
+    let app = &o.app;
+    let (screen, old_token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let old_node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let (_c, mut old_rx) = app.state.hub.register_node(&old_node);
+
+    // An editor may not replace; a code that does not exist and one that timed out read the same.
+    let (code, pairing_id, secret) = raw_pairing(app, "single").await;
+    let body = |c: &str| json!({ "code": c, "replace_screen_id": screen });
+    let r = app
+        .call_as(&o.le, "POST", "/v1/pairing/claim", Some(body(&code)))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let unknown = app
+        .call("POST", "/v1/pairing/claim", Some(body("ZZZZZZ")))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE pairings SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+        .bind(&pairing_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let expired = app
+        .call("POST", "/v1/pairing/claim", Some(body(&code)))
+        .await;
+    assert_eq!(expired.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json(), expired.json(), "no probing");
+
+    // A Mac or iPad node is not an Apple TV.
+    let (ncode, _, _) = raw_pairing(app, "node").await;
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(body(&ncode)))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "replace_needs_screen_device");
+
+    // The check step shows what is behind a good code.
+    let (code, pairing_id, secret2) = {
+        let (c, i, s) = raw_pairing(app, "single").await;
+        (c, i, s)
+    };
+    let _ = secret;
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/pairing/preview?code={code}&replace_screen_id={screen}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["model"], "Apple TV 4K");
+
+    // A different network needs the screen's name typed.
+    sqlx::query("UPDATE nodes SET last_ip = '203.0.113.5' WHERE id = ?")
+        .bind(&old_node)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pairings SET requester_ip = '198.51.100.9' WHERE id = ?")
+        .bind(&pairing_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/pairing/preview?code={code}&replace_screen_id={screen}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.json()["same_network"], false);
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(body(&code)))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "different_network");
+    // The old device is untouched until the claim succeeds.
+    assert_eq!(
+        app.call_as(&old_token, "GET", "/v1/device/node", None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let mut b = body(&code);
+    b["confirm_screen_name"] = json!("Lobby TV");
+    let r = app.call("POST", "/v1/pairing/claim", Some(b)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert_eq!(r.json()["id"], json!(screen));
+
+    // Old device: told online, 401 with the reason when it comes back.
+    let msg = recv_json(&mut old_rx).await;
+    assert_eq!(msg["reason"], "replaced");
+    let r = app
+        .call_as(&old_token, "GET", "/v1/device/node", None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["params"]["reason"], "replaced");
+
+    // New device: claimed into the same screen, gets a token that works.
+    let poll = format!("/v1/pairing/{pairing_id}?secret={secret2}");
+    let v = app
+        .send("GET", &poll, None, &[], Body::empty(), false)
+        .await
+        .json();
+    assert_eq!(v["status"], "claimed");
+    assert_eq!(v["screen_id"], json!(screen));
+    let new_token = v["device_token"].as_str().unwrap();
+    assert_eq!(
+        app.call_as(new_token, "GET", "/v1/device/node", None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let s = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .json();
+    assert!(s["node_id"].is_string() && s["node_id"] != json!(old_node));
+    assert_eq!(s["space_ids"], json!([o.lobby]));
+    let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE id = ?")
+        .bind(&old_node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(gone, 0);
+
+    // The same code cannot be used twice: that device belongs to a screen now.
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(body(&code)))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["code"], "device_in_use");
+
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen}/events"), None)
+        .await
+        .json();
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "device_replaced"));
+    let log = app
+        .call("GET", "/v1/audit-log?action=screen.device_replaced", None)
+        .await
+        .json();
+    assert_eq!(log.as_array().unwrap().len(), 1);
+
+    // A screen with no device takes a new one the same way.
+    let node: String = s["node_id"].as_str().unwrap().to_string();
+    app.call(
+        "DELETE",
+        &format!("/v1/nodes/{node}?reason=disconnected"),
+        None,
+    )
+    .await;
+    let (code, pid, sec) = raw_pairing(app, "single").await;
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(body(&code)))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let v = app
+        .send(
+            "GET",
+            &format!("/v1/pairing/{pid}?secret={sec}"),
+            None,
+            &[],
+            Body::empty(),
+            false,
+        )
+        .await
+        .json();
+    assert_eq!(v["screen_id"], json!(screen));
 }

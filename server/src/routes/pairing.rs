@@ -66,6 +66,15 @@ struct StartInput {
     #[serde(default)]
     kind: PairingKind,
     mode: Option<crate::assignments::Mode>,
+    /// What the device is, so an admin replacing a screen's device can check the right TV is on the other end.
+    model: Option<String>,
+    device_name: Option<String>,
+}
+
+/// A device's own words about itself are shown to admins: trimmed and kept short.
+fn short(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().chars().take(80).collect::<String>())
+        .filter(|v| !v.is_empty())
 }
 
 /// The body is optional: an absent body (or `kind: "single"`) pairs a single-screen device such as an Apple TV.
@@ -146,7 +155,7 @@ pub async fn start(
     let secret = random_token(32);
     let expires_at =
         (Utc::now() + Duration::minutes(10)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    sqlx::query("INSERT INTO pairings (id, code, secret_hash, expires_at, kind, mode, created_at, requester_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO pairings (id, code, secret_hash, expires_at, kind, mode, created_at, requester_ip, model, device_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&code)
         .bind(sha256_hex(secret.as_bytes()))
@@ -155,6 +164,8 @@ pub async fn start(
         .bind(mode.as_str())
         .bind(now())
         .bind(&ip)
+        .bind(short(input.model))
+        .bind(short(input.device_name))
         .execute(&s.db)
         .await?;
     let claim_url = s
@@ -177,7 +188,16 @@ pub async fn start(
 #[derive(Deserialize)]
 pub struct Claim {
     code: String,
+    /// The new device's name. Required for a new screen; with `replace_screen_id` it defaults to the screen's name.
+    #[serde(default)]
     name: String,
+    /// Bind the device to this existing screen instead of making one. The screen's old device, if any, is
+    /// disconnected in the same transaction.
+    #[serde(default)]
+    replace_screen_id: Option<String>,
+    /// Replacing from a different network than the old device: the admin has typed the screen's name to say so.
+    #[serde(default)]
+    confirm_screen_name: Option<String>,
     /// Spaces for the new screen, and for screens the device makes later.
     #[serde(default)]
     space_ids: Option<Vec<String>>,
@@ -192,6 +212,9 @@ pub async fn claim(
     // People pair players; a control surface's key has no business adding screens.
     if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
+    }
+    if let Some(screen_id) = input.replace_screen_id.clone() {
+        return claim_replace(&s, &p, input, screen_id).await;
     }
     access::require_pair(&p, None)?;
     if input.name.trim().is_empty() {
@@ -363,6 +386,281 @@ pub async fn claim(
         )?,
     };
     Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// The old device's last address and the new one's: only a hint that they are on one network.
+async fn same_network(
+    s: &AppState,
+    screen: &crate::models::ScreenRow,
+    pairing_ip: Option<&str>,
+) -> Option<bool> {
+    let old: Option<String> = match &screen.node_id {
+        Some(n) => sqlx::query_scalar("SELECT last_ip FROM nodes WHERE id = ?")
+            .bind(n)
+            .fetch_optional(&s.db)
+            .await
+            .ok()
+            .flatten()
+            .flatten(),
+        None => None,
+    };
+    match (old.as_deref(), pairing_ip) {
+        (Some(a), Some(b)) => Some(super::device_auth::same_source(a, b)),
+        _ => None,
+    }
+}
+
+/// An admin of the screen, with the screen's spaces. 404 for a screen that does not exist.
+async fn replace_target(
+    s: &AppState,
+    p: &Principal,
+    screen_id: &str,
+) -> ApiResult<crate::models::ScreenRow> {
+    let row = super::screens::fetch_row(s, screen_id).await?;
+    let spaces = reach::screen_space_ids(s, screen_id).await?;
+    access::require_device_admin(p, &spaces)?;
+    Ok(row)
+}
+
+fn code_not_found() -> ApiError {
+    // One wording for never existed and timed out, so nobody can probe for valid codes.
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "pairing_not_found",
+        "unknown or expired code",
+    )
+}
+
+#[derive(Deserialize)]
+pub struct PreviewQuery {
+    code: String,
+    replace_screen_id: String,
+}
+
+/// What an admin sees at the check step: the old device, the new one waiting behind the code, and whether they look
+/// to be on one network. Counts against the same wrong-code budget as claiming.
+pub async fn preview(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<PreviewQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if p.is_device() || p.is_key() {
+        return Err(ApiError::forbidden());
+    }
+    let screen = replace_target(&s, &p, &q.replace_screen_id).await?;
+    super::api_keys::reserve(&s, "repair", &p.subject, 5)?;
+    let code = normalize_code(&q.code);
+    let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT kind, model, device_name, requester_ip, node_id FROM pairings WHERE code = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&code)
+    .bind(now())
+    .fetch_optional(&s.db)
+    .await?;
+    let Some((kind, model, device_name, ip, claimed)) = row else {
+        return Err(code_not_found());
+    };
+    if claimed.is_some() {
+        return Err(ApiError::conflict(
+            "device_in_use",
+            "that device belongs to a screen already",
+        ));
+    }
+    super::api_keys::release_attempt(&s, "repair", &p.subject);
+    let mut v = serde_json::json!({
+        "kind": kind,
+        "model": model,
+        "device_name": device_name,
+        "code": code,
+    });
+    if let Some(same) = same_network(&s, &screen, ip.as_deref()).await {
+        v["same_network"] = serde_json::json!(same);
+    }
+    Ok(Json(v))
+}
+
+/// `POST /v1/pairing/claim` with `replace_screen_id`: the new device takes over an existing screen. The old device's
+/// token is revoked in the same transaction that binds the new one, so two devices are never live at once.
+async fn claim_replace(
+    s: &AppState,
+    p: &Principal,
+    input: Claim,
+    screen_id: String,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let screen = replace_target(s, p, &screen_id).await?;
+    let spaces = reach::screen_space_ids(s, &screen_id).await?;
+    super::api_keys::reserve(s, "repair", &p.subject, 5)?;
+    let code = normalize_code(&input.code);
+    let pairing: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, kind, node_id, requester_ip, device_name FROM pairings WHERE code = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&code)
+    .bind(now())
+    .fetch_optional(&s.db)
+    .await?;
+    let Some((pairing_id, kind, claimed, ip, device_name)) = pairing else {
+        return Err(code_not_found());
+    };
+    if claimed.is_some() {
+        return Err(ApiError::conflict(
+            "device_in_use",
+            "that device belongs to a screen already",
+        ));
+    }
+    super::api_keys::release_attempt(s, "repair", &p.subject);
+    if kind != "single" {
+        return Err(ApiError::unprocessable(
+            "replace_needs_screen_device",
+            "this code is from a Mac or iPad node, not a single-screen device such as an Apple TV",
+        ));
+    }
+    // A different network is allowed, but the admin says so by typing the screen's name.
+    if same_network(s, &screen, ip.as_deref()).await == Some(false)
+        && input.confirm_screen_name.as_deref().map(str::trim) != Some(screen.name.as_str())
+    {
+        return Err(ApiError::unprocessable(
+            "different_network",
+            "the new device is on a different network: type the screen's name to confirm",
+        ));
+    }
+    let name = match input.name.trim() {
+        "" => device_name.unwrap_or_else(|| screen.name.clone()),
+        n => n.to_string(),
+    };
+
+    let node_id = new_id();
+    let created = now();
+    let old_node = screen.node_id.clone();
+    let audience = match &old_node {
+        Some(n) => s.node_spaces(n).await,
+        None => vec![],
+    };
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(old) = &old_node {
+        super::nodes::tombstone(&mut tx, old, "replaced").await?;
+        sqlx::query("DELETE FROM assignments WHERE node_id = ?")
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let outputs = serde_json::to_string(&[Output {
+        key: "main".into(),
+        kind: OutputKind::Display,
+        name: "Main".into(),
+        role: OutputRole::Program,
+        screen_id: Some(screen_id.clone()),
+        format: None,
+        audio_device: None,
+        supported_formats: None,
+    }])?;
+    sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at, created_by) VALUES (?, ?, ?, ?, 1, 'player', ?, ?)")
+        .bind(&node_id)
+        .bind(&name)
+        .bind(format!("{PENDING_TOKEN}{node_id}"))
+        .bind(outputs)
+        .bind(&created)
+        .bind(&p.subject)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE screens SET node_id = ? WHERE id = ?")
+        .bind(&node_id)
+        .bind(&screen_id)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(old) = &old_node {
+        sqlx::query("DELETE FROM nodes WHERE id = ?")
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?, 'main', 'program', ?, 'pairing', ?)",
+    )
+    .bind(&node_id)
+    .bind(&screen_id)
+    .bind(&created)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE nodes SET assignments_version = 1, applied_assignments_version = 1 WHERE id = ?",
+    )
+    .bind(&node_id)
+    .execute(&mut *tx)
+    .await?;
+    for space in &spaces {
+        sqlx::query(
+            "INSERT INTO node_spaces (node_id, space_id) SELECT ?, id FROM spaces WHERE id = ? AND NOT everyone",
+        )
+        .bind(&node_id)
+        .bind(space)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let res = sqlx::query(
+        "UPDATE pairings SET node_id = ?, screen_id = ? WHERE id = ? AND node_id IS NULL",
+    )
+    .bind(&node_id)
+    .bind(&screen_id)
+    .bind(&pairing_id)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(code_not_found());
+    }
+    tx.commit().await?;
+
+    if let Some(old) = &old_node {
+        s.forget_device_tokens(old);
+        s.node_statuses.lock().remove(old);
+        s.hub.send_node(
+            old,
+            &serde_json::json!({ "type": "unpaired", "reason": "replaced" }),
+        );
+        s.hub.close_node(old);
+        s.hub.broadcast_spaces(
+            &audience,
+            &serde_json::json!({ "type": "node_updated", "node_id": old }),
+        );
+    }
+    s.statuses.lock().remove(&screen_id);
+    s.broadcast_node(
+        &node_id,
+        &serde_json::json!({ "type": "node_updated", "node_id": node_id }),
+    )
+    .await;
+    let offline = super::screens::offline_message(s, &screen_id).await;
+    s.broadcast_screen(&screen_id, &offline).await;
+    s.broadcast_screen(
+        &screen_id,
+        &serde_json::json!({ "type": "screen_updated", "screen_id": screen_id }),
+    )
+    .await;
+    let detail =
+        serde_json::json!({ "old_node_id": old_node, "new_node_id": node_id, "by": "studio" });
+    let w = World::load(s).await?;
+    notices::log(
+        s,
+        &screen_id,
+        "device_replaced",
+        &Actor::of(p, &w, &screen_id),
+        detail.clone(),
+    )
+    .await;
+    crate::audit::record(
+        s,
+        Some(p),
+        "screen.device_replaced",
+        Some(&screen_id),
+        detail,
+    )
+    .await;
+    let row = super::screens::fetch_row(s, &screen_id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(
+            super::screens::to_screen(s, Some(p), row).await?,
+        )?),
+    ))
 }
 
 #[derive(Deserialize)]

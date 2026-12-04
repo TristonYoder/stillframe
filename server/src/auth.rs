@@ -217,6 +217,17 @@ where
         let p = principal_from_parts(&state, parts).await?;
         if !p.is_device() {
             check_organization(&state, parts)?;
+        } else if let (Some(node), Some(ip)) = (
+            &p.node_id,
+            crate::routes::device_auth::requester_ip(&state, parts),
+        ) {
+            // The address the device last called from: only a hint, for telling whether a new TV is on the same network.
+            let _ =
+                sqlx::query("UPDATE nodes SET last_ip = ?1 WHERE id = ?2 AND last_ip IS NOT ?1")
+                    .bind(ip)
+                    .bind(node)
+                    .execute(&state.db)
+                    .await;
         }
         Ok(p)
     }
@@ -362,6 +373,19 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
         });
     }
 
+    if token.matches('.').count() != 2 {
+        // A device token that was revoked says why, so a TV that was offline at the time can show the right notice.
+        let gone: Option<(String,)> =
+            sqlx::query_as("SELECT reason FROM revoked_tokens WHERE token_hash = ?")
+                .bind(&hash)
+                .fetch_optional(&state.db)
+                .await?;
+        if let Some((reason,)) = gone {
+            return Err(ApiError::unauthorized()
+                .because("device_unpaired")
+                .with("reason", reason));
+        }
+    }
     if let Some(oidc) = &state.oidc {
         if token.matches('.').count() == 2 {
             let claims = oidc.validate(token).await?;

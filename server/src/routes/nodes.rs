@@ -68,7 +68,43 @@ pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<No
     Ok(row)
 }
 
+/// Remembers why a node's token stops working, so the device can be told on its next call. Run before the node row
+/// goes (or its token changes), in the same transaction.
+pub async fn tombstone(
+    tx: &mut sqlx::SqliteConnection,
+    node_id: &str,
+    reason: &str,
+) -> ApiResult<()> {
+    let hash: Option<String> = sqlx::query_scalar("SELECT token_hash FROM nodes WHERE id = ?")
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    // A device that never collected its token has nothing to be told.
+    if let Some(h) = hash.filter(|h| !h.starts_with("pending:")) {
+        sqlx::query("INSERT OR REPLACE INTO revoked_tokens (token_hash, reason, created_at) VALUES (?, ?, ?)")
+            .bind(h)
+            .bind(reason)
+            .bind(crate::util::now())
+            .execute(&mut *tx)
+            .await?;
+    }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(90))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("DELETE FROM revoked_tokens WHERE created_at < ?")
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
+    let paired_by: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(u.display_name, u.email) FROM nodes n JOIN users u ON u.subject = n.created_by WHERE n.id = ?",
+    )
+    .bind(&row.id)
+    .fetch_optional(&s.db)
+    .await?
+    .flatten();
     let screen_ids = screen_ids(s, &row.id).await?;
     let space_ids = paired_spaces(s, &row.id).await?;
     let outputs = outputs_of(&row);
@@ -90,6 +126,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         capabilities,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
+        paired_by,
     })
 }
 
@@ -171,10 +208,30 @@ impl ScreensMode {
     }
 }
 
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpairReason {
+    #[default]
+    Removed,
+    Disconnected,
+}
+
+impl UnpairReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            UnpairReason::Removed => "removed",
+            UnpairReason::Disconnected => "disconnected",
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct DeleteQuery {
     #[serde(default)]
     screens: ScreensMode,
+    /// What the device is told: `removed` (the default) or `disconnected` (Studio's Disconnect).
+    #[serde(default)]
+    reason: UnpairReason,
 }
 
 /// Org admin deletion of a device. `screens=keep` leaves its screens unplaced; `screens=delete`
@@ -185,8 +242,11 @@ pub async fn delete(
     Path(id): Path<String>,
     ApiQuery(q): ApiQuery<DeleteQuery>,
 ) -> ApiResult<StatusCode> {
-    p.require_admin()?;
     fetch_row(&s, &id).await?;
+    // An org admin, or an admin of every space the device's screens are in.
+    let audience = s.node_spaces(&id).await;
+    access::require_device_admin(&p, &audience)?;
+    let reason = q.reason.as_str();
     let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?"
     )))
@@ -195,10 +255,9 @@ pub async fn delete(
     .await?;
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
-    // Read before the device and its links are gone.
-    let audience = s.node_spaces(&id).await;
     let removed_by_helper = if keep {
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        tombstone(&mut tx, &id, reason).await?;
         sqlx::query("DELETE FROM assignments WHERE node_id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -214,7 +273,7 @@ pub async fn delete(
         tx.commit().await?;
         false
     } else {
-        crate::routes::screens::delete_rows(&s, &p, rows, Some(&id))
+        crate::routes::screens::delete_rows_because(&s, &p, rows, Some(&id), reason)
             .await?
             .removed_node
             .is_some()
@@ -225,7 +284,7 @@ pub async fn delete(
         s.forget_device_tokens(&id);
         s.node_statuses.lock().remove(&id);
         s.hub
-            .send_node(&id, &json!({ "type": "unpaired", "reason": "removed" }));
+            .send_node(&id, &json!({ "type": "unpaired", "reason": reason }));
         s.hub.close_node(&id);
         s.hub.broadcast_spaces(
             &audience,
@@ -245,13 +304,31 @@ pub async fn delete(
             .await;
         }
     }
+    let (action, kind) = match q.reason {
+        UnpairReason::Removed => ("node.deleted", None),
+        UnpairReason::Disconnected => ("node.disconnected", Some("device_disconnected")),
+    };
     crate::audit::record(
         &s,
         Some(&p),
-        "node.deleted",
+        action,
         Some(&id),
-        json!({ "screens": q.screens.as_str(), "screen_ids": screen_ids }),
+        json!({ "screens": q.screens.as_str(), "screen_ids": screen_ids, "by": "studio" }),
     )
     .await;
+    // The screens that stay say so in their own Activity list.
+    if let (Some(kind), true) = (kind, keep) {
+        let w = World::load(&s).await?;
+        for screen_id in &screen_ids {
+            crate::notices::log(
+                &s,
+                screen_id,
+                kind,
+                &crate::notices::Actor::of(&p, &w, screen_id),
+                json!({ "node_id": id, "by": "studio" }),
+            )
+            .await;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }

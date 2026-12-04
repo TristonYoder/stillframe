@@ -755,6 +755,9 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     pub created_at: String,
+    /// The name of the person who paired the device, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_by: Option<String>,
 }
 
 #[cfg(test)]

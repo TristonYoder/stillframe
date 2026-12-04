@@ -444,7 +444,7 @@ fn budget_key(kind: &str, subject: &str) -> String {
     format!("{kind}\u{1f}{subject}")
 }
 
-fn reserve(s: &AppState, kind: &str, person: &str, max: u32) -> ApiResult<()> {
+pub(super) fn reserve(s: &AppState, kind: &str, person: &str, max: u32) -> ApiResult<()> {
     let mut map = s.claim_failures.lock();
     map.retain(|_, (_, since)| since.elapsed() <= CLAIM_WINDOW);
     let e = map

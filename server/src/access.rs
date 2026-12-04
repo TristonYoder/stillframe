@@ -366,6 +366,22 @@ pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     Ok(())
 }
 
+/// Disconnecting or replacing a screen's device: an org admin, or someone who administers every space the screen is
+/// in. A screen in no space is the org admins' alone. Editors and operators only read.
+pub fn require_device_admin(p: &Principal, spaces: &[String]) -> ApiResult<()> {
+    if p.is_org_admin() {
+        return Ok(());
+    }
+    if spaces.is_empty()
+        || spaces
+            .iter()
+            .any(|sp| p.role_in(sp).is_none_or(|r| r < SpaceRole::Admin))
+    {
+        return Err(ApiError::forbidden().because("admin_required"));
+    }
+    Ok(())
+}
+
 /// A key never exceeds its creator: they hold at least `role` in every space it names.
 pub fn spaces_not_held<'a>(
     p: &Principal,

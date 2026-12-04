@@ -851,6 +851,17 @@ pub async fn delete_rows(
     rows: Vec<ScreenRow>,
     remove_node: Option<&str>,
 ) -> ApiResult<DeletedScreens> {
+    delete_rows_because(s, p, rows, remove_node, "removed").await
+}
+
+/// `delete_rows`, telling an unpaired device `reason` (`removed` or `disconnected`).
+pub async fn delete_rows_because(
+    s: &AppState,
+    p: &Principal,
+    rows: Vec<ScreenRow>,
+    remove_node: Option<&str>,
+    reason: &'static str,
+) -> ApiResult<DeletedScreens> {
     // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
     let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
     let seen: HashMap<String, Option<String>> = rows
@@ -939,6 +950,7 @@ pub async fn delete_rows(
             .iter()
             .any(|r| r.node_id.as_deref() == Some(node_id.as_str()));
         if remove_node == Some(node_id.as_str()) || (owned && remaining == 0) {
+            super::nodes::tombstone(&mut tx, node_id, reason).await?;
             sqlx::query("DELETE FROM nodes WHERE id = ?")
                 .bind(node_id)
                 .execute(&mut *tx)
@@ -999,7 +1011,7 @@ pub async fn delete_rows(
         s.forget_device_tokens(node_id);
         s.node_statuses.lock().remove(node_id);
         s.hub
-            .send_node(node_id, &json!({ "type": "unpaired", "reason": "removed" }));
+            .send_node(node_id, &json!({ "type": "unpaired", "reason": reason }));
         s.hub.close_node(node_id);
         if remove_node.is_some() {
             // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a
