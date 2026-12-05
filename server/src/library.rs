@@ -378,7 +378,7 @@ async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool
     Ok(found)
 }
 
-/// Largest logo file a space or the org may set, in bytes. Clients check that it is a PNG of at most 512 px.
+/// Largest logo file a space or the org may set, in bytes. Clients check that it is a PNG of at most 4096 px.
 pub const LOGO_MAX_BYTES: i64 = 1024 * 1024;
 
 /// A logo must be a bucket blob that is really in the bucket, and small. The server cannot look inside the file, so
