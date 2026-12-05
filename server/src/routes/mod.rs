@@ -2,7 +2,7 @@ mod api_keys;
 mod blobs;
 mod claim;
 mod device;
-mod device_auth;
+pub(crate) mod device_auth;
 mod floor_plans;
 mod folders;
 mod media;
@@ -112,7 +112,9 @@ pub fn router(state: AppState) -> Router {
         .route("/claim", get(claim::page_for))
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))
+        .route("/v1/pairing/preview", get(pairing::preview))
         .route("/v1/pairing/{id}", get(pairing::poll))
+        .route("/v1/device", axum::routing::delete(nodes::device_disconnect))
         .route("/v1/device/manifest", get(device::manifest))
         .route("/v1/device/playlists", get(device::playlists))
         .route("/v1/device/playlist", put(device::select_playlist))

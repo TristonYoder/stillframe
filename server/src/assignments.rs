@@ -388,10 +388,20 @@ async fn check(
         if a.settings.clock.is_some_and(|c| c != 12 && c != 24) {
             return Err(invalid("clock must be 12 or 24").because("clock_invalid"));
         }
-        if a.settings.pixel_format.as_deref().is_some_and(|f| !matches!(f, "v210" | "2vuy" | "BGRA")) {
-            return Err(invalid("pixel_format must be v210, 2vuy or BGRA").because("pixel_format_invalid"));
+        if a.settings
+            .pixel_format
+            .as_deref()
+            .is_some_and(|f| !matches!(f, "v210" | "2vuy" | "BGRA"))
+        {
+            return Err(
+                invalid("pixel_format must be v210, 2vuy or BGRA").because("pixel_format_invalid")
+            );
         }
-        if a.settings.idle.as_deref().is_some_and(|i| !matches!(i, "black" | "hold" | "off")) {
+        if a.settings
+            .idle
+            .as_deref()
+            .is_some_and(|i| !matches!(i, "black" | "hold" | "off"))
+        {
             return Err(invalid("idle must be black, hold or off").because("idle_invalid"));
         }
         if mode != Mode::Player && !matches!(a.job, Job::Control | Job::Confidence | Job::Off) {

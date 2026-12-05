@@ -196,7 +196,7 @@ pub struct SpacePatch {
     #[serde(default, deserialize_with = "double_option")]
     quota_bytes: Option<Option<i64>>,
     position: Option<i64>,
-    /// Bucket blobs: a transparent PNG for dark themes and one for light themes (at most 512 px and 1 MiB; clients
+    /// Bucket blobs: a transparent PNG for dark themes and one for light themes (at most 4096 px and 1 MiB, scaled to fit when shown; clients
     /// check the PNG and its size). `null` or an empty string removes that side. A space admin may set these.
     #[serde(default, deserialize_with = "double_option")]
     logo_light_sha256: Option<Option<String>>,

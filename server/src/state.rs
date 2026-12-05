@@ -361,6 +361,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0024_placement_look.sql"),
     include_str!("../migrations/0025_screen_last_node.sql"),
     include_str!("../migrations/0026_logos.sql"),
+    include_str!("../migrations/0027_repair.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

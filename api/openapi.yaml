@@ -1170,13 +1170,18 @@ paths:
       operationId: deleteNode
       tags: [nodes]
       description: |
-        Org admin only. `screens=keep` (the default) leaves the node's screens in place but unplaced
+        An org admin, or someone who administers every space the node's screens are in (403 `admin_required` otherwise;
+        editors and operators only read). `screens=keep` (the default) leaves the node's screens in place but unplaced
         (`node_id` null; their schedules and spaces are unchanged). `screens=delete` deletes those
         screens exactly as `deleteScreen` does. In both cases the node's assignments are removed, its device
-        token revoked, its socket sent `unpaired` with `reason: removed` and closed, and cached statuses dropped. Studio receives
-        `node_updated` and the affected screen events. The deletion is written to the audit log as `node.deleted`.
+        token revoked, its socket sent `unpaired` with `reason` (default `removed`) and closed, and cached statuses dropped.
+        Studio receives `node_updated` and the affected screen events. The deletion is written to the audit log as
+        `node.deleted`; with `reason=disconnected` (Studio's Disconnect) it is `node.disconnected`, and each kept screen
+        also gets a `device_disconnected` entry in its activity list. A kept screen shows as No device (`node_id` absent)
+        and keeps its name, schedule, spaces, tags and floor plan spot.
       parameters:
         - { name: screens, in: query, required: false, schema: { type: string, enum: [keep, delete], default: keep } }
+        - { name: reason, in: query, required: false, schema: { type: string, enum: [removed, disconnected], default: removed } }
       responses:
         '204': { description: Deleted }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2221,13 +2226,26 @@ paths:
       operationId: claimPairing
       tags: [pairing]
       description: |
-        An org admin (into any `space_ids`, or none) or a space admin (into spaces they administer, at least one:
+        With `replace_screen_id` the code binds to that existing screen instead (see below). Otherwise: An org admin (into any `space_ids`, or none) or a space admin (into spaces they administer, at least one:
         422 `space_required`). Creates the node. For a `single` pairing it also creates the node's one Screen
         (program output `main`) in `space_ids` and returns that Screen; `playlist_id` sets the background and must be
         one the caller can see, of one of those spaces. For a `node` pairing it returns the Node (no screens yet;
         the screens it creates with `createDeviceScreen` start in `space_ids`); `playlist_id` is 400 there. 422
         `invalid_space`; 422 `quota_exceeded` when this person has
         reached their own device cap, or a server-wide node or screen cap is full.
+
+        **Replacing a device.** With `replace_screen_id` the new single-screen device takes over that screen in one
+        transaction: the screen's old node is deleted and its token revoked (its socket is sent `unpaired` with
+        `reason: replaced`; an offline device gets a 401 with reason `device_unpaired`), and the new node is bound with
+        the screen's name, schedule, spaces, tags and floor plan spot unchanged. There is never a moment with two live
+        devices, and there is no undo: going back means replacing again with the code the old device now shows. Allowed
+        for an org admin, or someone who administers every space the screen is in (403 `admin_required`); a screen
+        with no space is the org admins' alone. `name` then defaults to the device's own name. 404 `pairing_not_found`
+        for a code that never existed or timed out (one wording); 409 `device_in_use` for a code whose device already
+        has a screen; 422 `replace_needs_screen_device` for a node pairing; 422 `different_network` when the new
+        device's public address differs from the old one's, unless `confirm_screen_name` equals the screen's name.
+        Five wrong codes in the window pause the caller (429 `too_many_attempts`). Written to the audit log as
+        `screen.device_replaced` and to the screen's activity list as `device_replaced`. Returns the Screen.
       requestBody:
         required: true
         content:
@@ -2245,6 +2263,43 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/pairing/preview:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: previewPairing
+      tags: [pairing]
+      description: |
+        The check step of replacing a screen's device: what is behind the code (`kind`, the device's `model` and
+        `device_name` when it said), and `same_network`, whether its public address matches the old device's (absent
+        when either is unknown; only a hint). Same permission as replacing, same wrong-code budget, same wording for a
+        code that is unknown or expired (404 `pairing_not_found`); 409 `device_in_use`.
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+        - { name: replace_screen_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: What is waiting behind the code
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kind, code]
+                properties:
+                  kind: { $ref: '#/components/schemas/PairingKind' }
+                  code: { type: string }
+                  model: { type: string, nullable: true }
+                  device_name: { type: string, nullable: true }
+                  same_network: { type: boolean }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429':
+          description: Too many wrong codes; wait `params.retry_after_secs`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /v1/pairing/{pairingId}:
     parameters:
@@ -2271,6 +2326,21 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PairingStatus' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/device:
+    delete:
+      operationId: disconnectDevice
+      tags: [device]
+      description: |
+        Device token only. The device drops itself, from the TV's Screen Options. Its screens stay as No device
+        (`node_id` absent; name, schedule, spaces, tags and floor plan spot kept), its token stops working (a later
+        call gets 401 with reason `device_unpaired`, `params.reason` `disconnected`), its socket is closed and its
+        assignments are removed. A device can only detach itself, never delete a screen. Written to the audit log as
+        `node.disconnected` with `by: device`, and to each screen's activity list as `device_disconnected`.
+      responses:
+        '204': { description: Disconnected }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/device/manifest:
     get:
@@ -2805,7 +2875,10 @@ components:
             - `not_supported`: `single_organization`
             - `organization_not_found`
             - `output_has_screen`
-            - `pairing_not_found`
+            - `pairing_not_found`: one wording for a code that never existed and one that expired, so codes cannot be probed
+            - `device_in_use`: the code belongs to a device that already has a screen (409)
+            - `different_network`: replacing a device from another network needs `confirm_screen_name` (422)
+            - `replace_needs_screen_device`: the code is from a Mac or iPad node, not a single-screen device (422)
             - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per space (org admins are exempt), or per person (media files and pairing claims)
             - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
             - `playlist_unavailable`: `not_on_group`, `not_on_screen`, `playlist_unknown`
@@ -2825,7 +2898,7 @@ components:
             - `storage_unreachable`: `s3`
             - `target_not_assigned`
             - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
-            - `unauthorized`
+            - `unauthorized`: reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why
             - `unknown_node`
             - `unknown_output`
             - `unknown_screen`
@@ -2955,7 +3028,7 @@ components:
         A logo as two transparent PNG files, each a bucket blob fetched with `getBlob`: `light` is shown on dark
         themes and `dark` on light themes. Only the sides that are set are present. The server checks that each blob
         is in the bucket and at most 1 MiB; it cannot look inside, so clients must check that the file is a PNG and at
-        most 512 px on its longer side before setting it, and draw nothing for a side that is missing or does not decode.
+        most 4096 px on its longer side before setting it, and draw nothing for a side that is missing or does not decode.
       properties:
         light: { type: string, description: SHA-256 of the file shown on dark themes }
         dark: { type: string, description: SHA-256 of the file shown on light themes }
@@ -3003,7 +3076,7 @@ components:
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256:
           type: string
-          description: 'The org logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. An empty string removes it.'
+          description: 'The org logo for dark themes: a transparent PNG (at most 4096 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. An empty string removes it.'
         logo_dark_sha256:
           type: string
           description: 'The org logo for light themes, as `logo_light_sha256`. An empty string removes it.'
@@ -3091,7 +3164,7 @@ components:
         position: { type: integer }
         logo_light_sha256:
           type: [string, 'null']
-          description: 'The space logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. null or an empty string removes it. A space admin may set it.'
+          description: 'The space logo for dark themes: a transparent PNG (at most 4096 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. null or an empty string removes it. A space admin may set it.'
         logo_dark_sha256:
           type: [string, 'null']
           description: 'The space logo for light themes, as `logo_light_sha256`.'
@@ -3779,7 +3852,7 @@ components:
 
     ScreenEventKind:
       type: string
-      enum: [created, renamed, placed, fallback, timezone, spaces, override, override_cleared, command]
+      enum: [created, renamed, placed, fallback, timezone, spaces, override, override_cleared, command, device_disconnected, device_replaced]
 
     ScreenEvent:
       type: object
@@ -4040,6 +4113,7 @@ components:
         assignments_version: { type: integer, format: int64, description: Desired assignments version; bumps on every change }
         applied_assignments_version: { type: integer, format: int64, description: The version the device last reported (status messages) or applied itself; Pending while lower than assignments_version }
         capabilities: { $ref: '#/components/schemas/Capabilities', description: Absent when the device has not reported any }
+        paired_by: { type: string, description: The name of the person who paired the device, when known }
         model: { type: string }
         os_version: { type: string }
         app_version: { type: string }
@@ -4349,6 +4423,7 @@ components:
         model: { type: string }
         os_version: { type: string }
         app_version: { type: string }
+        device_name: { type: string, description: 'The device''s own name, shown to an admin replacing a screen''s device.' }
 
     PairingSession:
       type: object
@@ -4365,10 +4440,12 @@ components:
 
     PairingClaim:
       type: object
-      required: [code, name]
+      required: [code]
       properties:
         code: { type: string, description: 'Case-insensitive; spaces and dashes are ignored, so `h7k-4pw` and `H7K 4PW` claim `H7K4PW`' }
-        name: { type: string }
+        name: { type: string, description: 'Required (not empty) unless `replace_screen_id` is set, when it defaults to the device''s own name' }
+        replace_screen_id: { type: string, format: uuid, description: Bind the device to this existing screen instead of making one }
+        confirm_screen_name: { type: string, description: 'With `replace_screen_id`, from a different network than the old device: the screen''s name, typed by the admin' }
         space_ids:
           type: array
           description: The new screen's spaces, and those of screens the device creates later. Space admins must name at least one of their own.
@@ -4385,6 +4462,7 @@ components:
         node_id: { type: string, format: uuid }
         screen_id: { type: string, format: uuid, description: Only for single pairings }
         device_token: { type: string, description: Returned once }
+        replaced: { type: boolean, description: 'Claimed only: present and true when the code took over an existing screen (the hand-off says "Screen replaced")' }
         node_name: { type: string, description: 'Claimed only: the name given to the device (for a single pairing, also the screen''s name)' }
         screen_name: { type: string, description: 'Claimed only, single pairings: the screen''s name, for "Screen added"' }
         org_name: { type: string, description: 'Claimed only: the org''s name' }
@@ -4493,8 +4571,8 @@ components:
         last_seen_at: { type: string, format: date-time, description: 'screen_offline: when the screen''s device was last heard from (absent when never). Sent to Studio and to nodes watching the screen.' }
         reason:
           type: string
-          enum: [removed]
-          description: 'unpaired: why. `removed` = the screen or its device was deleted in Studio. The device returns to a fresh pairing code and may say so. A device that was offline when this happened is not told: its next request is a plain 401.'
+          enum: [removed, disconnected, replaced]
+          description: 'unpaired: why. `removed` = the screen or its device was deleted in Studio; `disconnected` = an admin disconnected the device and the screen stays; `replaced` = another device took the screen over. The device returns to a fresh pairing code and says so. A device that was offline when this happened gets the same reason on its next request: a 401 with reason `device_unpaired` and `params.reason`.'
         event: { $ref: '#/components/schemas/ScreenEvent' }
         notice: { $ref: '#/components/schemas/Notice' }
 
