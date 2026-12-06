@@ -11457,7 +11457,10 @@ async fn pairing_offers_a_claim_link_only_with_a_public_url() {
         .send("GET", "/v1/info", None, &[], Body::empty(), false)
         .await
         .json();
-    assert!(info.get("public_claim_url").is_none(), "no public URL, no claim page: {info}");
+    assert!(
+        info.get("public_claim_url").is_none(),
+        "no public URL, no claim page: {info}"
+    );
 
     let app = App::with(|c| c.public_url = Some("https://tv.example".into())).await;
     let info = app
@@ -12811,4 +12814,990 @@ async fn a_device_can_disconnect_itself_and_nothing_else() {
         .await
         .json();
     assert_eq!(log[0]["detail"]["by"], "device");
+}
+
+#[tokio::test]
+async fn node_outputs_list_and_assign_actions() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, token) = pair(&app, &g, "Hall", None).await;
+
+    // Find the node that owns the paired screen.
+    let screen = app
+        .call("GET", &format!("/v1/screens/{screen_a}"), None)
+        .await
+        .json();
+    let node_id = screen["node_id"].as_str().unwrap().to_string();
+
+    // Report outputs from the device. Keep any existing output keys so existing assignments remain valid.
+    let existing = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let mut outputs = existing.as_array().unwrap().clone();
+    outputs.push(json!({ "key": "hdmi-2", "kind": "display", "name": "HDMI 2" }));
+    outputs.push(json!({ "key": "v-1", "kind": "virtual", "name": "Virtual" }));
+    let r = app
+        .call_as(
+            &token,
+            "PUT",
+            "/v1/device/outputs",
+            Some(Value::Array(outputs.clone())),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    // List outputs (all).
+    let r = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), outputs.len());
+    let keys: Vec<_> = list.iter().map(|o| o["key"].as_str().unwrap()).collect();
+    assert!(keys.contains(&"hdmi-2") && keys.contains(&"v-1"));
+
+    // Unassigned filter returns only outputs with no active assignment.
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/nodes/{node_id}/outputs?unassigned=true"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let unassigned = r.json().as_array().unwrap().clone();
+    // hdmi-2 and v-1 were just reported with no assignment.
+    assert!(
+        unassigned.iter().any(|o| o["key"] == "hdmi-2"),
+        "{unassigned:?}"
+    );
+    assert!(
+        unassigned.iter().any(|o| o["key"] == "v-1"),
+        "{unassigned:?}"
+    );
+
+    // new_screen on hdmi-2.
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
+            Some(json!({ "action": "new_screen", "name": "Lobby", "space_ids": [g] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let body = r.json();
+    let screen_b = body["screen"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["screen"]["name"], "Lobby");
+    assert_eq!(body["screen"]["node_id"], node_id);
+    // DB/body effect: screen exists and is assigned to hdmi-2.
+    let sb = app
+        .call("GET", &format!("/v1/screens/{screen_b}"), None)
+        .await
+        .json();
+    assert_eq!(sb["node_id"], node_id);
+    assert_eq!(sb["name"], "Lobby");
+    let outs = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let hdmi2 = outs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "hdmi-2")
+        .unwrap();
+    assert_eq!(hdmi2["assignment"]["job"], "program");
+    assert_eq!(hdmi2["assignment"]["screen_id"], screen_b);
+
+    // mirror on v-1 showing screen_a (same node) - success.
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
+            Some(json!({ "action": "mirror", "mirror_of": screen_a })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let outs = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let v1 = outs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "v-1")
+        .unwrap();
+    assert_eq!(v1["assignment"]["job"], "mirror");
+    assert_eq!(v1["assignment"]["mirror_of"], screen_a);
+
+    // mirror target must be on the same node.
+    let (other_screen, _other_token) = pair(&app, &g, "Other", None).await;
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
+            Some(json!({ "action": "mirror", "mirror_of": other_screen })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "screen_must_be_local");
+    // DB unchanged: still mirroring screen_a.
+    let outs = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let v1 = outs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "v-1")
+        .unwrap();
+    assert_eq!(v1["assignment"]["mirror_of"], screen_a);
+
+    // confidence on v-1 watching screen_b.
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
+            Some(json!({ "action": "confidence", "screen_id": screen_b })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let outs = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let v1 = outs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "v-1")
+        .unwrap();
+    assert_eq!(v1["assignment"]["job"], "confidence");
+    assert_eq!(v1["assignment"]["screen_id"], screen_b);
+
+    // off on v-1.
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
+            Some(json!({ "action": "off" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let outs = app
+        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await
+        .json();
+    let v1 = outs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "v-1")
+        .unwrap();
+    assert!(
+        v1["assignment"].is_null() || v1["assignment"]["job"] == "off",
+        "{v1}"
+    );
+
+    // Unauthorised callers refused.
+    let r = app
+        .send(
+            "GET",
+            &format!("/v1/nodes/{node_id}/outputs"),
+            None,
+            &[],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = app
+        .send(
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
+            None,
+            &[],
+            Body::from(serde_json::to_vec(&json!({ "action": "off" })).unwrap()),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // A device token is not a Studio user.
+    let r = app
+        .call_as(&token, "GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &token,
+            "POST",
+            &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
+            Some(json!({ "action": "off" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn guest_link_lifecycle_and_scope() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
+    let (screen_b, _device_b) = pair(&app, &g, "Lobby", None).await;
+
+    // Org setting off => refused.
+    let r = app
+        .call_as(
+            &device_a,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "guest_remote_disabled");
+
+    // Enable at org level, then mint with device token.
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 60 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &device_a,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let created = r.json();
+    let link_id = created["id"].as_str().unwrap().to_string();
+    let guest_token = created["token"].as_str().unwrap().to_string();
+    assert_eq!(created["screen_id"], screen_a);
+    assert!(created["expires_at"].as_str().is_some());
+    assert!(guest_token.starts_with("sgr_"));
+
+    // Hashed at rest: raw token not stored, hash is.
+    let hash = screen_server::util::sha256_hex(guest_token.as_bytes());
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT id, token_hash FROM guest_links WHERE id = ?")
+            .bind(&link_id)
+            .fetch_optional(&app.state.db)
+            .await
+            .unwrap();
+    let (db_id, db_hash) = row.expect("link row");
+    assert_eq!(db_id, link_id);
+    assert_eq!(db_hash, hash);
+    assert_ne!(db_hash, guest_token);
+
+    // Activity event written on create.
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
+        .await
+        .json();
+    let created_ev = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "guest_link_created")
+        .expect("guest_link_created event");
+    assert_eq!(created_ev["detail"]["guest_link_id"], link_id);
+
+    // List (Studio, screen editor/admin) shows the link.
+    let r = app
+        .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], link_id);
+    assert_eq!(list[0]["screen_id"], screen_a);
+    assert_eq!(list[0]["status"], "active");
+    assert!(list[0].get("token").is_none());
+    assert!(list[0].get("token_hash").is_none());
+
+    // === Allowed guest endpoints (own screen) ===
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/manifest?screen_id={screen_a}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["screen_id"], screen_a);
+
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/playlists?screen_id={screen_a}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_a}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["screen_id"], screen_a);
+
+    // Command is authorized for the guest's screen (screen is offline in this test, so the command fails after authz).
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/command"),
+            Some(json!({ "name": "reload" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "screen_offline");
+
+    // select playlist endpoint (screen-scoped). Use a missing playlist to get a clean 4xx/422 that still proves authz passed.
+    // Better: create a real playlist and select it.
+    let r = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": g, "name": "P", "items": [] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let pl = r.json()["id"].as_str().unwrap().to_string();
+    let r = app
+        .call_as(
+            &guest_token,
+            "PUT",
+            "/v1/device/playlist",
+            Some(json!({ "screen_id": screen_a, "playlist_id": pl })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+
+    // Extend (guest self).
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            "/v1/guest-link/extend",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let extended = r.json();
+    assert_eq!(extended["id"], link_id);
+    assert_eq!(extended["screen_id"], screen_a);
+    let new_expires = extended["expires_at"].as_str().unwrap().to_string();
+    assert!(new_expires.as_str() > created["expires_at"].as_str().unwrap());
+    // DB effect: expires_at updated.
+    let db_expires: (String,) = sqlx::query_as("SELECT expires_at FROM guest_links WHERE id = ?")
+        .bind(&link_id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(db_expires.0, new_expires);
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
+        .await
+        .json();
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "guest_link_extended" && e["detail"]["guest_link_id"] == link_id));
+
+    // === Refused: other screen on allowed endpoint families ===
+    let other_screen_status = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_b}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        other_screen_status.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        other_screen_status.body
+    );
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            &format!("/v1/device/screens/{screen_b}/command"),
+            Some(json!({"name":"reload"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/manifest?screen_id={screen_b}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/playlists?screen_id={screen_b}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "PUT",
+            "/v1/device/playlist",
+            Some(json!({"screen_id": screen_b, "playlist_id": pl})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+
+    // === Refused: every non-screen / non-guest endpoint family (representative, all families) ===
+    // Device endpoints not scoped to the guest screen.
+    let r = app
+        .call_as(&guest_token, "GET", "/v1/device/node", None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(&guest_token, "PUT", "/v1/device/outputs", Some(json!([])))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app.call_as(&guest_token, "PUT", "/v1/device/capabilities", Some(json!({"platform":"macos","jobs":["program","control","confidence","mirror"],"max_virtual_outputs":0}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            "/v1/device/screens",
+            Some(json!({"output_key":"x","name":"X"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(&guest_token, "GET", "/v1/device/assignments", None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "PUT",
+            "/v1/device/assignments",
+            Some(json!({"base_version":0,"assignments":[]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "PUT",
+            "/v1/device/mode",
+            Some(json!({"mode":"player"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(&guest_token, "DELETE", "/v1/device", None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+
+    // Studio / admin / user endpoints.
+    let r = app.call_as(&guest_token, "GET", "/v1/screens", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/screens/{screen_a}"),
+            None,
+        )
+        .await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/screens/{screen_b}"),
+            None,
+        )
+        .await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/spaces", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/nodes", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/settings", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/me", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(&guest_token, "GET", "/v1/playlists", None)
+        .await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/media", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/schedule", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app.call_as(&guest_token, "GET", "/v1/api-keys", None).await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(&guest_token, "GET", "/v1/audit-log", None)
+        .await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(
+            &guest_token,
+            "POST",
+            &format!("/v1/screens/{screen_a}/guest-links"),
+            Some(json!({})),
+        )
+        .await;
+    // no such POST route, but also must not be allowed; 405/404/403 are all refusals
+    assert!(
+        r.status == StatusCode::METHOD_NOT_ALLOWED
+            || r.status == StatusCode::NOT_FOUND
+            || r.status == StatusCode::FORBIDDEN,
+        "{:?}",
+        r.body
+    );
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/screens/{screen_a}/guest-links"),
+            None,
+        )
+        .await;
+    assert!(
+        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
+        "{:?}",
+        r.body
+    );
+
+    // Websocket refused for guest token.
+    let r = app
+        .send(
+            "GET",
+            "/v1/ws",
+            Some(&guest_token),
+            &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+
+    // Revoke by guest (self).
+    let r = app
+        .call_as(&guest_token, "DELETE", "/v1/guest-link", None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    // DB effect: revoked.
+    let revoked: (Option<String>,) =
+        sqlx::query_as("SELECT revoked_at FROM guest_links WHERE id = ?")
+            .bind(&link_id)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert!(revoked.0.is_some());
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
+        .await
+        .json();
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "guest_link_revoked" && e["detail"]["guest_link_id"] == link_id));
+
+    // Revoked token is refused.
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_a}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn guest_link_host_revoke_and_expiry() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
+
+    // Enable guest remote.
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 60 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    // Mint two links: one to revoke by host, one to expire.
+    let r = app
+        .call_as(
+            &device_a,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let host_revoke = r.json();
+    let host_link_id = host_revoke["id"].as_str().unwrap().to_string();
+    let host_token = host_revoke["token"].as_str().unwrap().to_string();
+
+    let r = app
+        .call_as(
+            &device_a,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let expiring = r.json();
+    let expiring_id = expiring["id"].as_str().unwrap().to_string();
+    let expiring_token = expiring["token"].as_str().unwrap().to_string();
+
+    // Host (Studio screen editor/admin) revokes one link.
+    let r = app
+        .call(
+            "DELETE",
+            &format!("/v1/screens/{screen_a}/guest-links/{host_link_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let row: (Option<String>,) = sqlx::query_as("SELECT revoked_at FROM guest_links WHERE id = ?")
+        .bind(&host_link_id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert!(row.0.is_some(), "revoked_at set in DB");
+    // Revoked token is refused.
+    let r = app
+        .call_as(
+            &host_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_a}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+    // Activity event written.
+    let events = app
+        .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
+        .await
+        .json();
+    assert!(events.as_array().unwrap().iter().any(|e| {
+        e["kind"] == "guest_link_revoked" && e["detail"]["guest_link_id"] == host_link_id
+    }));
+
+    // Expiry: force the link to be expired, then it is refused.
+    let past = "2000-01-01T00:00:00.000Z";
+    sqlx::query("UPDATE guest_links SET expires_at = ? WHERE id = ?")
+        .bind(past)
+        .bind(&expiring_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call_as(
+            &expiring_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_a}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+    // Extend also refuses an expired link.
+    let r = app
+        .call_as(
+            &expiring_token,
+            "POST",
+            "/v1/guest-link/extend",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+
+    // List shows statuses.
+    let r = app
+        .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let list = r.json().as_array().unwrap().clone();
+    let revoked = list.iter().find(|l| l["id"] == host_link_id).unwrap();
+    assert_eq!(revoked["status"], "revoked");
+    let expired = list.iter().find(|l| l["id"] == expiring_id).unwrap();
+    assert_eq!(expired["status"], "expired");
+}
+
+#[tokio::test]
+async fn guest_link_endpoints_require_auth() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
+    let (_screen_b, device_b) = pair(&app, &g, "Lobby", None).await;
+
+    // Enable and mint a link.
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await;
+    let r = app
+        .call_as(
+            &device_a,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let link_id = r.json()["id"].as_str().unwrap().to_string();
+    let guest_token = r.json()["token"].as_str().unwrap().to_string();
+
+    // Unauthenticated callers refused.
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        ),
+        ("GET", format!("/v1/screens/{screen_a}/guest-links"), None),
+        (
+            "DELETE",
+            format!("/v1/screens/{screen_a}/guest-links/{link_id}"),
+            None,
+        ),
+        ("POST", "/v1/guest-link/extend".to_string(), Some(json!({}))),
+        ("DELETE", "/v1/guest-link".to_string(), None),
+    ] {
+        let r = app
+            .send(
+                method,
+                &path,
+                None,
+                &[],
+                body.map(|b| Body::from(serde_json::to_vec(&b).unwrap()))
+                    .unwrap_or_else(Body::empty),
+                false,
+            )
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {:?}",
+            r.body
+        );
+    }
+
+    // A device token that does not own the screen cannot mint a link for it.
+    let r = app
+        .call_as(
+            &device_b,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/guest-link"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+
+    // Non-guest cannot use guest self endpoints.
+    let r = app
+        .call("POST", "/v1/guest-link/extend", Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app.call("DELETE", "/v1/guest-link", None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+
+    // The minted link still works (no side effects from refusals).
+    let r = app
+        .call_as(
+            &guest_token,
+            "GET",
+            &format!("/v1/device/screens/{screen_a}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn space_guest_remote_overrides_via_api() {
+    let app = App::new().await;
+    let g = app.space().await;
+
+    // Org admin sees the override fields (null by default).
+    let r = app.call("GET", &format!("/v1/spaces/{g}"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let body = r.json();
+    assert!(body.get("guest_remote_enabled").is_some());
+    assert!(body["guest_remote_enabled"].is_null());
+    assert!(body["guest_remote_duration_minutes"].is_null());
+
+    // Set overrides.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 120 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let body = r.json();
+    assert_eq!(body["guest_remote_enabled"], true);
+    assert_eq!(body["guest_remote_duration_minutes"], 120);
+
+    // DB effect.
+    let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
+    )
+    .bind(&g)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(row.0, Some(1));
+    assert_eq!(row.1, Some(120));
+
+    // GET reflects it.
+    let r = app.call("GET", &format!("/v1/spaces/{g}"), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["guest_remote_enabled"], true);
+    assert_eq!(r.json()["guest_remote_duration_minutes"], 120);
+
+    // Clear override with null.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "guest_remote_enabled": null, "guest_remote_duration_minutes": null })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.json()["guest_remote_enabled"].is_null());
+    assert!(r.json()["guest_remote_duration_minutes"].is_null());
+    let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
+    )
+    .bind(&g)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(row, (None, None));
+
+    // Validation: duration out of range.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "guest_remote_duration_minutes": 1 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+
+    // Unauthenticated refused.
+    let r = app
+        .send(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            None,
+            &[],
+            Body::from(serde_json::to_vec(&json!({ "guest_remote_enabled": true })).unwrap()),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
 }
