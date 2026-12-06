@@ -20,6 +20,7 @@ pub async fn info(State(s): State<AppState>) -> Json<Value> {
     });
     if let Some(u) = &s.cfg.public_url {
         v["public_url"] = json!(u);
+        v["public_claim_url"] = json!(format!("{u}/claim"));
     }
     Json(v)
 }
