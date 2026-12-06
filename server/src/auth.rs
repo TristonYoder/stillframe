@@ -142,7 +142,6 @@ pub fn guest_well_formed(token: &str) -> bool {
     bool::from(guest_checksum(body).as_bytes().ct_eq(check.as_bytes()))
 }
 
-
 /// Whether the key behind a socket still exists and hasn't expired.
 pub async fn key_still_valid(state: &AppState, subject: &str) -> bool {
     let Some(id) = subject.strip_prefix("apikey:") else {
@@ -229,6 +228,10 @@ impl Principal {
         self.kind == Kind::ApiKey
     }
 
+    pub fn is_guest(&self) -> bool {
+        self.kind == Kind::Guest
+    }
+
     /// The identity a per-person limit counts. A key's `owner` is the subject of the person who made it
     /// (`api_keys.created_by`, verbatim from their OIDC `sub`), so the key and that person's own sessions share one
     /// allowance. Everyone else is counted by their own subject.
@@ -242,6 +245,19 @@ pub struct DeviceInfo {
     pub node_id: String,
 }
 
+fn guest_path_allowed(method: &axum::http::Method, path: &str) -> bool {
+    match (method.as_str(), path) {
+        ("GET", "/v1/device/manifest") => true,
+        ("GET", "/v1/device/playlists") => true,
+        ("PUT", "/v1/device/playlist") => true,
+        ("POST", "/v1/guest-link/extend") => true,
+        ("DELETE", "/v1/guest-link") => true,
+        ("POST", p) if p.starts_with("/v1/device/screens/") && p.ends_with("/command") => true,
+        ("GET", p) if p.starts_with("/v1/device/screens/") && p.ends_with("/status") => true,
+        _ => false,
+    }
+}
+
 impl<S> FromRequestParts<S> for Principal
 where
     S: Send + Sync,
@@ -252,6 +268,9 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let state = AppState::from_ref(state);
         let p = principal_from_parts(&state, parts).await?;
+        if p.is_guest() && !guest_path_allowed(&parts.method, parts.uri.path()) {
+            return Err(ApiError::forbidden().because("guest_not_allowed"));
+        }
         if !p.is_device() && p.kind != Kind::Guest {
             check_organization(&state, parts)?;
         } else if let (Some(node), Some(ip)) = (

@@ -92,6 +92,12 @@ fn too_many_sockets() -> ApiError {
 }
 
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
+    // A guest remote link is scoped to HTTP screen actions; the live socket is not guest-scoped.
+    if p.is_guest() {
+        return ApiError::forbidden()
+            .because("guest_not_allowed")
+            .into_response();
+    }
     // Connecting costs a broadcast to every viewer, so it has a budget too.
     if let Err(e) = crate::limits::admit_connect(&s, &p) {
         return e.into_response();
