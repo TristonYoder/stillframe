@@ -46,15 +46,17 @@ pub enum Job {
     Program,
     Control,
     Confidence,
+    Mirror,
     Off,
 }
 
 impl Job {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Job::Program => "program",
             Job::Control => "control",
             Job::Confidence => "confidence",
+            Job::Mirror => "mirror",
             Job::Off => "off",
         }
     }
@@ -64,6 +66,7 @@ impl Job {
             "program" => Job::Program,
             "control" => Job::Control,
             "confidence" => Job::Confidence,
+            "mirror" => Job::Mirror,
             _ => Job::Off,
         }
     }
@@ -73,6 +76,7 @@ impl Job {
             Job::Program => OutputRole::Program,
             Job::Control => OutputRole::Control,
             Job::Confidence => OutputRole::Confidence,
+            Job::Mirror => OutputRole::Mirror,
             Job::Off => OutputRole::None,
         }
     }
@@ -126,6 +130,9 @@ pub struct Assignment {
     pub job: Job,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_id: Option<String>,
+    /// The screen this output mirrors (job `mirror`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
     #[serde(default)]
     pub settings: AssignmentSettings,
     /// Server-set; ignored on input.
@@ -141,9 +148,19 @@ impl Assignment {
             output_key: output_key.to_string(),
             job: Job::Off,
             screen_id: None,
+            mirror_of: None,
             settings: AssignmentSettings::default(),
             updated_by: None,
             updated_at: None,
+        }
+    }
+
+    /// The screen this assignment shows or watches (mirror uses `mirror_of`).
+    pub fn target_screen(&self) -> Option<&str> {
+        match self.job {
+            Job::Mirror => self.mirror_of.as_deref().or(self.screen_id.as_deref()),
+            Job::Off => None,
+            _ => self.screen_id.as_deref(),
         }
     }
 }
@@ -203,7 +220,7 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
         if *job == Job::Off || !seen.insert(*job) {
             return Err(ApiError::unprocessable(
                 "invalid_capabilities",
-                "jobs must list program, control or confidence once each",
+                "jobs must list program, control, confidence or mirror once each",
             )
             .because("capabilities_invalid")
             .with("field", "jobs"));
@@ -269,10 +286,17 @@ struct AssignmentRow {
 }
 
 fn to_assignment(r: AssignmentRow) -> Assignment {
+    let job = Job::parse(&r.job);
+    let mirror_of = if job == Job::Mirror {
+        r.screen_id.clone()
+    } else {
+        None
+    };
     Assignment {
         output_key: r.output_key,
-        job: Job::parse(&r.job),
+        job,
         screen_id: r.screen_id,
+        mirror_of,
         settings: serde_json::from_str(&r.settings).unwrap_or_default(),
         updated_by: r.updated_by,
         updated_at: Some(r.updated_at),
@@ -437,6 +461,36 @@ async fn check(
             )
             .with("output", &output.key));
         }
+        if a.job == Job::Mirror {
+            let Some(target) = a.mirror_of.as_deref() else {
+                return Err(ApiError::unprocessable(
+                    "screen_required",
+                    "mirror_of is required for a mirror job",
+                ));
+            };
+            let row: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+                    .bind(target)
+                    .fetch_optional(&s.db)
+                    .await?;
+            let Some((owner,)) = row else {
+                return Err(ApiError::unprocessable(
+                    "unknown_screen",
+                    "screen does not exist",
+                ));
+            };
+            let claimed_here = set.iter().any(|x| {
+                x.job == Job::Program && x.screen_id.as_deref() == Some(target)
+            });
+            if owner.as_deref() != Some(&node.id) && !claimed_here && !releasing.contains(target)
+            {
+                return Err(ApiError::unprocessable(
+                    "screen_must_be_local",
+                    "a mirror can only show a screen played by this node",
+                ));
+            }
+            continue;
+        }
         let Some(screen_id) = a.screen_id.as_deref() else {
             if a.job == Job::Program {
                 continue; // the device creates the screen through POST /v1/device/screens
@@ -472,7 +526,7 @@ async fn check(
     // One audio-enabled assignment per screen, across the org.
     let mut audio: HashMap<&str, usize> = HashMap::new();
     for a in set.iter().filter(|a| a.settings.audio_on()) {
-        if let Some(id) = a.screen_id.as_deref().filter(|_| a.job != Job::Off) {
+        if let Some(id) = a.target_screen() {
             *audio.entry(id).or_default() += 1;
         }
     }
@@ -516,6 +570,7 @@ pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<S
             (
                 a.job,
                 a.screen_id.clone(),
+                a.mirror_of.clone(),
                 serde_json::to_value(&a.settings).unwrap_or_default(),
             )
         })
@@ -540,7 +595,7 @@ pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<S
             .into_iter()
             .flatten()
             .filter(|a| a.job != Job::Off)
-            .filter_map(|a| a.screen_id.clone())
+            .filter_map(|a| a.target_screen().map(String::from))
             .collect();
         out.push((key.to_string(), screens));
     }
@@ -564,9 +619,11 @@ pub fn overlay_outputs(outputs: &mut [Output], set: &[Assignment]) {
     for o in outputs {
         let a = set.iter().find(|a| a.output_key == o.key);
         o.role = a.map_or(OutputRole::None, |a| a.job.role());
-        o.screen_id = a
-            .filter(|a| a.job == Job::Program)
-            .and_then(|a| a.screen_id.clone());
+        o.screen_id = a.and_then(|a| match a.job {
+            Job::Program => a.screen_id.clone(),
+            Job::Mirror => a.mirror_of.clone().or(a.screen_id.clone()),
+            _ => None,
+        });
     }
 }
 
@@ -600,22 +657,34 @@ pub async fn apply_set(
         .await?;
     let mut claimed = vec![];
     for a in set {
-        let screen_id = (a.job != Job::Off)
-            .then_some(a.screen_id.as_deref())
-            .flatten();
+        let mirror_of = a.mirror_of.as_deref().or(a.screen_id.as_deref());
+        let screen_id = match a.job {
+            Job::Off => None,
+            Job::Mirror => mirror_of,
+            _ => a.screen_id.as_deref(),
+        };
+        let mut store = a.clone();
+        if a.job == Job::Mirror {
+            store.mirror_of = mirror_of.map(String::from);
+            store.screen_id = mirror_of.map(String::from);
+        }
+        if a.job == Job::Off {
+            store.screen_id = None;
+            store.mirror_of = None;
+        }
         sqlx::query(
             "INSERT INTO assignments (node_id, output_key, job, screen_id, settings, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&node.id)
-        .bind(&a.output_key)
-        .bind(a.job.as_str())
+        .bind(&store.output_key)
+        .bind(store.job.as_str())
         .bind(screen_id)
-        .bind(serde_json::to_string(&a.settings)?)
+        .bind(serde_json::to_string(&store.settings)?)
         .bind(updated_by)
         .bind(&stamp)
         .execute(&mut **tx)
         .await?;
-        if let (Job::Program, Some(id)) = (a.job, screen_id) {
+        if let (Job::Program, Some(id)) = (store.job, screen_id) {
             // Only an unplaced screen, or one this node already released above, can be claimed.
             let res = sqlx::query(
                 "UPDATE screens SET node_id = ? WHERE id = ? AND (node_id IS NULL OR node_id = ?)",
@@ -800,6 +869,13 @@ pub async fn replace(
     for a in &mut input.assignments {
         if a.job == Job::Off {
             a.screen_id = None;
+            a.mirror_of = None;
+        }
+        if a.job == Job::Mirror {
+            if a.mirror_of.is_none() {
+                a.mirror_of = a.screen_id.clone();
+            }
+            a.screen_id = a.mirror_of.clone();
         }
     }
     validate(s, &node, &input.assignments).await?;

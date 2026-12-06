@@ -90,29 +90,36 @@ pub async fn device_mode(
 /// Remote control. A node holding a `control` assignment on a screen may send it any command. A node holding only a
 /// `confidence` assignment (a presenter's confidence monitor) may send `next`, `prev` and `blackout`, so the
 /// presenter can move the show; every other command is refused, and so is any screen the node has no job on.
+/// A guest remote link may control its one screen.
 pub async fn device_command(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
     ApiJson(cmd): ApiJson<ScreenCommand>,
 ) -> ApiResult<StatusCode> {
-    let node_id = device_node(&p)?;
-    if !assignments::targets(&s, node_id, &id, false).await? {
-        if !assignments::targets(&s, node_id, &id, true).await? {
-            return Err(ApiError::forbidden().because("screen_not_controlled"));
+    if let Some(gid) = &p.guest_screen_id {
+        if gid != &id {
+            return Err(ApiError::forbidden());
         }
-        if !matches!(
-            cmd.name,
-            CommandName::Next | CommandName::Prev | CommandName::Blackout
-        ) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "a confidence screen may only send next, prev and blackout",
-            )
-            .because("confidence_command_not_allowed")
-            .with("command", cmd.name)
-            .with("allowed", ["next", "prev", "blackout"]));
+    } else {
+        let node_id = device_node(&p)?;
+        if !assignments::targets(&s, node_id, &id, false).await? {
+            if !assignments::targets(&s, node_id, &id, true).await? {
+                return Err(ApiError::forbidden().because("screen_not_controlled"));
+            }
+            if !matches!(
+                cmd.name,
+                CommandName::Next | CommandName::Prev | CommandName::Blackout
+            ) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "a confidence screen may only send next, prev and blackout",
+                )
+                .because("confidence_command_not_allowed")
+                .with("command", cmd.name)
+                .with("allowed", ["next", "prev", "blackout"]));
+            }
         }
     }
     let row = super::screens::fetch_row(&s, &id).await?;
@@ -121,19 +128,26 @@ pub async fn device_command(
 
 /// What a confidence monitor needs about the screen it watches, when it (re)connects: whether the screen is online,
 /// when its device was last heard from, and the last reported status. A node may read its own screens and the screens
-/// it holds a control or confidence job on; any other screen is 404.
+/// it holds a control or confidence job on; any other screen is 404. A guest remote link may read its one screen.
 pub async fn device_screen_status(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let node_id = device_node(&p)?;
-    let row = super::screens::fetch_row(&s, &id).await?;
-    if row.node_id.as_deref() != Some(node_id)
-        && !assignments::targets(&s, node_id, &id, true).await?
-    {
-        return Err(ApiError::not_found());
+    if let Some(gid) = &p.guest_screen_id {
+        if gid != &id {
+            return Err(ApiError::not_found());
+        }
+    } else {
+        let node_id = device_node(&p)?;
+        let row_check = super::screens::fetch_row(&s, &id).await?;
+        if row_check.node_id.as_deref() != Some(node_id)
+            && !assignments::targets(&s, node_id, &id, true).await?
+        {
+            return Err(ApiError::not_found());
+        }
     }
+    let row = super::screens::fetch_row(&s, &id).await?;
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     let mut body = serde_json::json!({ "screen_id": row.id, "name": row.name, "online": online });
     if let Some(t) = &row.last_seen_at {
@@ -289,6 +303,7 @@ pub async fn move_screen(
         output_key: input.output_key.clone(),
         job: Job::Program,
         screen_id: Some(id.clone()),
+        mirror_of: None,
         settings,
         updated_by: None,
         updated_at: None,

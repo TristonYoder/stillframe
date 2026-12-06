@@ -652,6 +652,7 @@ pub enum OutputRole {
     Program,
     Control,
     Confidence,
+    Mirror,
     #[default]
     None,
 }

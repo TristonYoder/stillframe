@@ -3,7 +3,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
@@ -397,4 +397,261 @@ pub async fn device_disconnect(State(s): State<AppState>, p: Principal) -> ApiRe
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+pub struct OutputsQuery {
+    #[serde(default)]
+    unassigned: bool,
+}
+
+#[derive(Serialize)]
+pub struct NodeOutput {
+    pub key: String,
+    pub kind: crate::models::OutputKind,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_formats: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<crate::assignments::Assignment>,
+}
+
+/// Studio-facing list of a device's outputs and their assignment state.
+pub async fn list_outputs(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<OutputsQuery>,
+) -> ApiResult<Json<Vec<NodeOutput>>> {
+    let row = visible(&s, &p, &id).await?;
+    let assignments = crate::assignments::load(&s, &id).await?;
+    let outputs = outputs_of(&row);
+    let mut out = vec![];
+    for o in outputs {
+        let a = assignments.iter().find(|a| a.output_key == o.key).cloned();
+        let is_unassigned = a
+            .as_ref()
+            .is_none_or(|a| a.job == crate::assignments::Job::Off);
+        if q.unassigned && !is_unassigned {
+            continue;
+        }
+        out.push(NodeOutput {
+            key: o.key,
+            kind: o.kind,
+            name: o.name,
+            format: o.format,
+            audio_device: o.audio_device,
+            supported_formats: o.supported_formats,
+            assignment: a,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct AssignOutputInput {
+    pub action: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub space_ids: Option<Vec<String>>,
+    pub screen_id: Option<String>,
+    pub mirror_of: Option<String>,
+}
+
+/// Assigns one output: new screen, mirror, confidence, or off. New screen is created under the
+/// device's existing authorisation (no extra code).
+pub async fn assign_output(
+    State(s): State<AppState>,
+    p: Principal,
+    Path((id, output_key)): Path<(String, String)>,
+    ApiJson(input): ApiJson<AssignOutputInput>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    super::assignments::require_user(&p)?;
+    let node = visible(&s, &p, &id).await?;
+    let outputs = outputs_of(&node);
+    if !outputs.iter().any(|o| o.key == output_key) {
+        return Err(ApiError::unprocessable(
+            "unknown_output",
+            "output_key is not in the node's reported outputs",
+        ));
+    }
+    let w = World::load(&s).await?;
+    let current = crate::assignments::load(&s, &id).await?;
+    let existing = current.iter().find(|a| a.output_key == output_key).cloned();
+
+    match input.action.as_str() {
+        "off" | "confidence" | "mirror" => {
+            let mut set = current.clone();
+            let new_a = match input.action.as_str() {
+                "off" => crate::assignments::Assignment::off(&output_key),
+                "confidence" => {
+                    let sid = input.screen_id.as_deref().ok_or_else(|| {
+                        ApiError::unprocessable("screen_required", "screen_id is required for confidence")
+                    })?;
+                    super::screens::fetch_row(&s, sid).await?;
+                    crate::assignments::Assignment {
+                        output_key: output_key.clone(),
+                        job: crate::assignments::Job::Confidence,
+                        screen_id: Some(sid.to_string()),
+                        mirror_of: None,
+                        settings: existing.as_ref().map(|e| e.settings.clone()).unwrap_or_default(),
+                        updated_by: None,
+                        updated_at: None,
+                    }
+                }
+                "mirror" => {
+                    let target = input.mirror_of.as_deref().or(input.screen_id.as_deref()).ok_or_else(|| {
+                        ApiError::unprocessable("screen_required", "mirror_of is required for a mirror")
+                    })?;
+                    let screen = super::screens::fetch_row(&s, target).await?;
+                    if screen.node_id.as_deref() != Some(id.as_str()) {
+                        return Err(ApiError::unprocessable(
+                            "screen_must_be_local",
+                            "a mirror can only show a screen played by this node",
+                        ));
+                    }
+                    crate::assignments::Assignment {
+                        output_key: output_key.clone(),
+                        job: crate::assignments::Job::Mirror,
+                        screen_id: Some(target.to_string()),
+                        mirror_of: Some(target.to_string()),
+                        settings: existing.as_ref().map(|e| e.settings.clone()).unwrap_or_default(),
+                        updated_by: None,
+                        updated_at: None,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            if let Some(slot) = set.iter_mut().find(|x| x.output_key == output_key) {
+                *slot = new_a;
+            } else {
+                set.push(new_a);
+            }
+            // permission check like node_put: each changed output needs editor on affected screens.
+            for (_, screens) in crate::assignments::changes(&current, &set) {
+                if screens.is_empty() {
+                    p.require_admin()?;
+                }
+                for screen in &screens {
+                    if w.screen_spaces.contains_key(screen) {
+                        access::require_screen(&p, &w, screen, crate::auth::SpaceRole::Editor)?;
+                    }
+                }
+            }
+            let version = node.assignments_version;
+            let body = crate::assignments::replace(
+                &s,
+                node,
+                crate::assignments::AssignmentsInput { base_version: version, assignments: set },
+                &p.subject,
+                false,
+            )
+            .await?;
+            Ok((StatusCode::OK, Json(body)))
+        }
+        "new_screen" => {
+            let name = input.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| {
+                ApiError::bad_request("name is required for a new screen")
+            })?;
+            if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
+                return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+            }
+            let mut space_ids = input.space_ids.clone().unwrap_or_default();
+            space_ids.sort();
+            space_ids.dedup();
+            if space_ids.is_empty() {
+                let rows: Vec<(String,)> = sqlx::query_as(
+                    "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
+                )
+                .bind(&id)
+                .fetch_all(&s.db)
+                .await?;
+                space_ids = rows.into_iter().map(|(x,)| x).collect();
+            }
+            if space_ids.is_empty() {
+                p.require_admin()?;
+            } else if !p.is_org_admin() {
+                for sp in &space_ids {
+                    access::require_space(&p, sp, crate::auth::SpaceRole::Admin)?;
+                }
+            }
+            for sp in &space_ids {
+                let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM spaces WHERE id = ?")
+                    .bind(sp)
+                    .fetch_optional(&s.db)
+                    .await?;
+                if exists.is_none() {
+                    return Err(ApiError::unprocessable("unknown_space", "space does not exist"));
+                }
+            }
+            if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
+                return Err(ApiError::unprocessable(
+                    "job_not_allowed_in_mode",
+                    "only player devices own screens",
+                )
+                .because("screens_need_player"));
+            }
+            if existing.as_ref().is_some_and(|a| a.job == crate::assignments::Job::Program && a.screen_id.is_some()) {
+                return Err(ApiError::conflict("output_has_screen", "that output already has a screen"));
+            }
+
+            let screen_id = crate::util::new_id();
+            let stamp = crate::util::now();
+            let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+            let (made,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
+                .bind(&id).bind(&id).fetch_one(&mut *tx).await?;
+            if made >= 64 {
+                return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", 64));
+            }
+            let taken: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
+            )
+            .bind(&id).bind(&output_key).fetch_optional(&mut *tx).await?;
+            if taken.is_some() {
+                return Err(ApiError::conflict("output_has_screen", "that output already has a screen"));
+            }
+            sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
+                .bind(&screen_id).bind(name).bind(&id).bind(&id).bind(&stamp).execute(&mut *tx).await?;
+            for sp in &space_ids {
+                let everyone: Option<(i64,)> = sqlx::query_as("SELECT everyone FROM spaces WHERE id = ?").bind(sp).fetch_optional(&mut *tx).await?;
+                if everyone.is_some_and(|(e,)| e == 1) { continue; }
+                sqlx::query("INSERT OR IGNORE INTO screen_spaces (screen_id, space_id) VALUES (?, ?)").bind(&screen_id).bind(sp).execute(&mut *tx).await?;
+            }
+            let settings = existing.as_ref().map(|e| serde_json::to_string(&e.settings).unwrap_or_else(|_| "{}".into())).unwrap_or_else(|| "{}".into());
+            sqlx::query(
+                "INSERT INTO assignments (node_id, output_key, job, screen_id, settings, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?5, updated_at = ?6",
+            )
+            .bind(&id).bind(&output_key).bind(&screen_id).bind(&settings).bind(&p.subject).bind(&stamp).execute(&mut *tx).await?;
+            let mut out = outputs_of(&node);
+            if let Some(o) = out.iter_mut().find(|o| o.key == output_key) {
+                o.role = crate::models::OutputRole::Program;
+                o.screen_id = Some(screen_id.clone());
+            }
+            let version: i64 = sqlx::query_scalar(
+                "UPDATE nodes SET outputs = ?, assignments_version = assignments_version + 1, applied_assignments_version = assignments_version + 1 WHERE id = ? RETURNING assignments_version",
+            )
+            .bind(serde_json::to_string(&out)?)
+            .bind(&id).fetch_one(&mut *tx).await?;
+            tx.commit().await?;
+            let actor = crate::notices::Actor::of(&p, &w, &screen_id);
+            crate::notices::log(&s, &screen_id, "created", &actor, json!({ "name": name, "node_id": id, "output_key": output_key })).await;
+            crate::notices::sync_spaceless(&s, &screen_id).await?;
+            crate::schedule::refresh_clashes(&s, None).await?;
+            super::screens::broadcast_updated(&s, &screen_id).await;
+            s.broadcast_node(&id, &json!({ "type": "node_updated", "node_id": id })).await;
+            s.hub.send_node(&id, &json!({ "type": "assignments_changed", "version": version }));
+            crate::assignments::refresh_subscriptions(&s, &id).await;
+            s.notify_manifest(Some(&id), &screen_id, 0);
+
+            let row = super::screens::fetch_row(&s, &screen_id).await?;
+            let screen = super::screens::to_screen(&s, Some(&p), row).await?;
+            Ok((StatusCode::CREATED, Json(json!({ "screen": screen, "assignments": crate::assignments::body(&s, &fetch_row(&s, &id).await?).await? }))))
+        }
+        other => Err(ApiError::bad_request(format!("unknown action {other}")).because("unknown_action")),
+    }
 }
