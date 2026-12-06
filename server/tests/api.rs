@@ -13717,22 +13717,40 @@ async fn guest_link_endpoints_require_auth() {
 
 #[tokio::test]
 async fn space_guest_remote_overrides_via_api() {
-    let app = App::new().await;
-    let g = app.space().await;
+    let o = org().await;
+    let app = &o.app;
+    let la = space_admin(&o).await;
+    let path = format!("/v1/spaces/{}", o.lobby);
 
     // Org admin sees the override fields (null by default).
-    let r = app.call("GET", &format!("/v1/spaces/{g}"), None).await;
+    let r = app.call("GET", &path, None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let body = r.json();
     assert!(body.get("guest_remote_enabled").is_some());
     assert!(body["guest_remote_enabled"].is_null());
     assert!(body["guest_remote_duration_minutes"].is_null());
 
-    // Set overrides.
+    // The space admin sees them too; an editor and an operator of the space do not.
+    let r = app.call_as(&la, "GET", &path, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.json().get("guest_remote_enabled").is_some());
+    for token in [&o.le, &o.lo] {
+        let r = app.call_as(token, "GET", &path, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        assert!(
+            r.json().get("guest_remote_enabled").is_none(),
+            "{:?}",
+            r.body
+        );
+        assert!(r.json().get("guest_remote_duration_minutes").is_none());
+    }
+
+    // A space admin sets the overrides.
     let r = app
-        .call(
+        .call_as(
+            &la,
             "PATCH",
-            &format!("/v1/spaces/{g}"),
+            &path,
             Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 120 })),
         )
         .await;
@@ -13745,24 +13763,64 @@ async fn space_guest_remote_overrides_via_api() {
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
     )
-    .bind(&g)
+    .bind(&o.lobby)
     .fetch_one(&app.state.db)
     .await
     .unwrap();
     assert_eq!(row.0, Some(1));
     assert_eq!(row.1, Some(120));
 
-    // GET reflects it.
-    let r = app.call("GET", &format!("/v1/spaces/{g}"), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.json()["guest_remote_enabled"], true);
-    assert_eq!(r.json()["guest_remote_duration_minutes"], 120);
+    // GET reflects it, for the space admin and the org admin.
+    for token in [&la, &app.token] {
+        let r = app.call_as(token, "GET", &path, None).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json()["guest_remote_enabled"], true);
+        assert_eq!(r.json()["guest_remote_duration_minutes"], 120);
+    }
 
-    // Clear override with null.
+    // An editor and an operator may not set either field.
+    for token in [&o.le, &o.lo] {
+        let r = app
+            .call_as(
+                token,
+                "PATCH",
+                &path,
+                Some(json!({ "guest_remote_enabled": false })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        assert_eq!(r.json()["code"], "forbidden");
+        assert_eq!(r.json()["reason"], "space_admin_required");
+    }
+    // The fields stay as the space admin set them.
+    let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
+    )
+    .bind(&o.lobby)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(row, (Some(1), Some(120)));
+
+    // A space admin cannot smuggle other space changes in with the override.
     let r = app
-        .call(
+        .call_as(
+            &la,
             "PATCH",
-            &format!("/v1/spaces/{g}"),
+            &path,
+            Some(json!({ "name": "Renamed", "guest_remote_enabled": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "forbidden");
+    assert_eq!(r.json()["reason"], "admin_required");
+
+    // Clear the override with null.
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &path,
             Some(json!({ "guest_remote_enabled": null, "guest_remote_duration_minutes": null })),
         )
         .await;
@@ -13772,7 +13830,7 @@ async fn space_guest_remote_overrides_via_api() {
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
     )
-    .bind(&g)
+    .bind(&o.lobby)
     .fetch_one(&app.state.db)
     .await
     .unwrap();
@@ -13780,19 +13838,68 @@ async fn space_guest_remote_overrides_via_api() {
 
     // Validation: duration out of range.
     let r = app
-        .call(
+        .call_as(
+            &la,
             "PATCH",
-            &format!("/v1/spaces/{g}"),
+            &path,
             Some(json!({ "guest_remote_duration_minutes": 1 })),
         )
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "invalid_duration");
+
+    // The override decides whether a screen's device may mint a guest link.
+    let (screen, device) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let mint = |token: &str| {
+        let path = format!("/v1/device/screens/{screen}/guest-link");
+        let token = token.to_string();
+        async move { app.call_as(&token, "POST", &path, Some(json!({}))).await }
+    };
+    // Org off, space on: allowed.
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": false })),
+    )
+    .await;
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &path,
+            Some(json!({ "guest_remote_enabled": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = mint(&device).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert!(r.json()["token"].as_str().unwrap().starts_with("sgr_"));
+
+    // Org on, space off: refused.
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await;
+    let r = app
+        .call_as(
+            &la,
+            "PATCH",
+            &path,
+            Some(json!({ "guest_remote_enabled": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = mint(&device).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "guest_remote_disabled");
 
     // Unauthenticated refused.
     let r = app
         .send(
             "PATCH",
-            &format!("/v1/spaces/{g}"),
+            &path,
             None,
             &[],
             Body::from(serde_json::to_vec(&json!({ "guest_remote_enabled": true })).unwrap()),
