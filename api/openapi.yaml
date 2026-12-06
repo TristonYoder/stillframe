@@ -4591,7 +4591,7 @@ components:
         status:
           type: string
           enum: [active, expired, revoked]
-          description: `active` while the link has not been revoked and has not run out; `expired` or `revoked`.
+          description: "`active` while the link has not been revoked and has not run out; `expired` or `revoked`."
 
     GuestLinkExtended:
       type: object
