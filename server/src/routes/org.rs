@@ -100,6 +100,8 @@ fn settings_json(s: &AppState) -> Value {
     if let Some(sha) = dark {
         settings["logo_dark_sha256"] = json!(sha);
     }
+    settings["guest_remote_enabled"] = json!(s.org_guest_remote_enabled());
+    settings["guest_remote_duration_minutes"] = json!(s.org_guest_remote_duration_minutes());
     settings
 }
 
@@ -123,6 +125,9 @@ pub struct SettingsPatch {
     /// clients check the PNG and its size). Empty removes that side.
     logo_light_sha256: Option<String>,
     logo_dark_sha256: Option<String>,
+    /// Guest remote links (screen-scoped, expiring).
+    guest_remote_enabled: Option<bool>,
+    guest_remote_duration_minutes: Option<i64>,
 }
 
 pub async fn patch_settings(
@@ -249,9 +254,33 @@ pub async fn patch_settings(
             }
         }
     }
+    if let Some(v) = input.guest_remote_enabled {
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('guest_remote_enabled', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
+            .bind(if v { "true" } else { "false" })
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(v) = input.guest_remote_duration_minutes {
+        if !(5..=60 * 24 * 30).contains(&v) {
+            return Err(ApiError::unprocessable(
+                "invalid_duration",
+                "guest_remote_duration_minutes must be between 5 and 43200",
+            ));
+        }
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('guest_remote_duration_minutes', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
+            .bind(v.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     {
         let mut org = s.org.lock();
+        if let Some(v) = input.guest_remote_enabled {
+            org.guest_remote_enabled = Some(v);
+        }
+        if let Some(v) = input.guest_remote_duration_minutes {
+            org.guest_remote_duration_minutes = Some(v);
+        }
         if theme.is_some() {
             org.theme = theme;
         }

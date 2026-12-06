@@ -1231,6 +1231,72 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/nodes/{nodeId}/outputs:
+    parameters:
+      - { $ref: '#/components/parameters/NodeId' }
+    get:
+      operationId: listNodeOutputs
+      tags: [nodes]
+      description: |
+        Studio-facing list of a device's reported outputs with their current assignment. Anyone who can see the node.
+        `unassigned=true` returns only outputs with no active (non-off) assignment.
+      parameters:
+        - name: unassigned
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Outputs
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/NodeOutput' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/nodes/{nodeId}/outputs/{outputKey}/assign:
+    parameters:
+      - { $ref: '#/components/parameters/NodeId' }
+      - name: outputKey
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: assignNodeOutput
+      tags: [nodes]
+      description: |
+        Studio-facing way to assign one output. Actions: `new_screen` (creates a screen under the device's existing
+        authorisation; no extra code or auth), `mirror` (mirror another screen on this node), `confidence` (watch a
+        screen), or `off`. For `new_screen`, `name` is required and `space_ids` defaults to the node's paired spaces.
+        Permissions follow assignment edits: editor on affected screens; org admin when the change touches no screen.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignOutputInput' }
+      responses:
+        '200':
+          description: Updated assignments (off, confidence, mirror)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Assignments' }
+        '201':
+          description: Screen created (new_screen)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [screen, assignments]
+                properties:
+                  screen: { $ref: '#/components/schemas/Screen' }
+                  assignments: { $ref: '#/components/schemas/Assignments' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/screens/{screenId}/move:
     parameters:
       - { $ref: '#/components/parameters/ScreenId' }
@@ -1329,6 +1395,61 @@ paths:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/screens/{screenId}/guest-links:
+    parameters:
+      - { $ref: '#/components/parameters/ScreenId' }
+    get:
+      operationId: listGuestLinks
+      tags: [screens]
+      description: Studio-facing list of guest remote links for a screen. Editor on the screen.
+      responses:
+        '200':
+          description: Guest links
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/GuestLink' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/screens/{screenId}/guest-links/{linkId}:
+    parameters:
+      - { $ref: '#/components/parameters/ScreenId' }
+      - { name: linkId, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokeGuestLink
+      tags: [screens]
+      description: Revoke (Stop sharing) a guest remote link. Editor on the screen.
+      responses:
+        '204': { description: Revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/guest-link/extend:
+    post:
+      operationId: extendGuestLink
+      tags: [device]
+      description: Guest token only. Extends the current guest link by the screen's effective duration.
+      responses:
+        '200':
+          description: Extended
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuestLinkExtended' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/guest-link:
+    delete:
+      operationId: revokeOwnGuestLink
+      tags: [device]
+      description: Guest token only. Stop sharing (revoke) the current guest link.
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/screens/{screenId}/command:
     parameters:
@@ -2942,6 +3063,7 @@ components:
         server_id: { type: string, format: uuid, description: Stable per-installation ID }
         oidc_enabled: { type: boolean }
         public_url: { type: string, description: 'Externally reachable base URL, when configured (`<SLUG>_PUBLIC_URL`)' }
+        public_claim_url: { type: string, format: uri, description: 'The public claim page (`<public_url>/claim`), for a QR code. Present only when the server has a public URL (`<SLUG>_PUBLIC_URL`); without it the TV and Mac show the code only.' }
 
     AuthConfig:
       type: object
@@ -3064,6 +3186,8 @@ components:
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The org logo for light themes; absent when not set' }
+        guest_remote_enabled: { type: boolean, description: 'Org default: whether guest remote links may be created for screens.' }
+        guest_remote_duration_minutes: { type: integer, minimum: 5, maximum: 43200, description: 'Org default guest remote link lifetime, in minutes.' }
 
     SettingsPatch:
       type: object
@@ -3080,6 +3204,8 @@ components:
         logo_dark_sha256:
           type: string
           description: 'The org logo for light themes, as `logo_light_sha256`. An empty string removes it.'
+        guest_remote_enabled: { type: boolean, description: 'Org default: whether guest remote links may be created for screens.' }
+        guest_remote_duration_minutes: { type: integer, minimum: 5, maximum: 43200, description: 'Org default guest remote link lifetime, in minutes.' }
 
     Me:
       type: object
@@ -3087,7 +3213,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [user, bootstrap, device, api_key]
+          enum: [user, bootstrap, device, api_key, guest]
         subject: { type: string }
         display_name: { type: string }
         email: { type: string }
@@ -3961,10 +4087,11 @@ components:
 
     AssignmentJob:
       type: string
-      enum: [program, control, confidence, off]
+      enum: [program, control, confidence, mirror, off]
       description: |
         `program` shows the screen (a screen may have several program outputs, all on one node, all
         identical; at most one with audio). `control` and `confidence` target a screen on any node.
+        `mirror` renders the same screen on another output of the same node (same frames; set `mirror_of`).
 
     CapabilityPlatform:
       type: string
@@ -3972,7 +4099,7 @@ components:
 
     CapabilityJob:
       type: string
-      enum: [program, control, confidence]
+      enum: [program, control, confidence, mirror]
       description: "`off` is always available and is therefore not listed."
 
     Capabilities:
@@ -4017,7 +4144,8 @@ components:
       properties:
         output_key: { type: string }
         job: { $ref: '#/components/schemas/AssignmentJob' }
-        screen_id: { type: string, format: uuid, description: Target screen. Optional for a program job whose screen is not created yet; required for control and confidence; ignored for off }
+        screen_id: { type: string, format: uuid, description: Target screen. Optional for a program job whose screen is not created yet; required for control and confidence; ignored for off. For a mirror, set to the mirrored screen (same as `mirror_of`). }
+        mirror_of: { type: string, format: uuid, description: The screen this output mirrors (job `mirror`). Required for mirror; ignored otherwise. }
         settings: { $ref: '#/components/schemas/AssignmentSettings' }
         updated_by: { type: string, description: Server-set, ignored on input }
         updated_at: { type: string, format: date-time, description: Server-set, ignored on input }
@@ -4054,9 +4182,42 @@ components:
         node_id: { type: string, format: uuid }
         output_key: { type: string }
 
+    NodeOutput:
+      type: object
+      required: [key, kind, name]
+      properties:
+        key: { type: string }
+        kind: { $ref: '#/components/schemas/OutputKind' }
+        name: { type: string }
+        format: { type: string }
+        audio_device: { type: string }
+        supported_formats:
+          type: array
+          items: { type: string }
+        assignment:
+          allOf:
+            - { $ref: '#/components/schemas/Assignment' }
+          nullable: true
+          description: The output's current assignment (null when none).
+
+    AssignOutputInput:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [new_screen, mirror, confidence, off]
+        name: { type: string, description: Required for `new_screen`. }
+        space_ids:
+          type: array
+          items: { type: string }
+          description: For `new_screen`. Defaults to the node's paired spaces; org admin may leave empty for a spaceless screen.
+        screen_id: { type: string, format: uuid, description: Required for `confidence` (and accepted for `mirror`). }
+        mirror_of: { type: string, format: uuid, description: Required for `mirror` (the screen to mirror, on this node). }
+
     OutputRole:
       type: string
-      enum: [program, control, confidence, none]
+      enum: [program, control, confidence, mirror, none]
 
     Output:
       type: object
@@ -4069,7 +4230,7 @@ components:
         kind: { $ref: '#/components/schemas/OutputKind' }
         name: { type: string }
         role: { $ref: '#/components/schemas/OutputRole' }
-        screen_id: { type: string, format: uuid, description: The screen this output plays (role=program); server-maintained }
+        screen_id: { type: string, format: uuid, description: The screen this output plays (role=program or mirror); server-maintained }
         format: { type: string, description: 'Display mode, e.g. 1920x1080@59.94' }
         audio_device: { type: string }
         supported_formats:

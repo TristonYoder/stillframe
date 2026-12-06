@@ -21,6 +21,7 @@ mod screen_groups;
 mod screens;
 mod system;
 mod ws;
+mod guest_links;
 
 use axum::{
     http::Request,
@@ -78,6 +79,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/nodes", get(nodes::list))
         .route("/v1/nodes/{id}", get(nodes::get).patch(nodes::patch).delete(nodes::delete))
+        .route("/v1/nodes/{id}/outputs", get(nodes::list_outputs))
+        .route("/v1/nodes/{id}/outputs/{output_key}/assign", post(nodes::assign_output))
         .route("/v1/nodes/{id}/assignments", get(assignments::node_get).put(assignments::node_put))
         .route("/v1/screens/{id}/move", post(assignments::move_screen))
         .route("/v1/screen-groups", get(screen_groups::list).post(screen_groups::create))
@@ -91,6 +94,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/screens/{id}/spaces", put(screens::put_spaces))
         .route("/v1/screens/{id}/events", get(screens::events))
         .route("/v1/screens/{id}", get(screens::get).patch(screens::patch).delete(screens::delete))
+        .route("/v1/screens/{id}/guest-links", get(guest_links::list_for_screen))
+        .route("/v1/screens/{id}/guest-links/{link_id}", axum::routing::delete(guest_links::revoke_for_screen))
+        .route("/v1/guest-link/extend", post(guest_links::extend_self))
+        .route("/v1/guest-link", axum::routing::delete(guest_links::revoke_self))
         .route("/v1/screens/{id}/command", post(screens::command))
         .route("/v1/screens/{id}/override", put(screens::set_override).delete(screens::clear_override))
         .route("/v1/schedule", get(schedule::list).post(schedule::create))
@@ -122,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/outputs", put(device::put_outputs))
         .route("/v1/device/capabilities", put(device::put_capabilities))
         .route("/v1/device/screens", post(device::create_screen))
+        .route("/v1/device/screens/{id}/guest-link", post(guest_links::create_for_device_screen))
         .route("/v1/device/assignments", get(assignments::device_get).put(assignments::device_put))
         .route("/v1/device/mode", put(assignments::device_mode))
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))

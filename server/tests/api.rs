@@ -8344,7 +8344,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 27",
+        "stillframe_db_schema_version 28",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8472,7 +8472,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v27-"));
+        .starts_with("pre-migrate-v10-to-v28-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8481,7 +8481,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 27);
+    assert_eq!(v, 28);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -9984,6 +9984,7 @@ async fn heavy_requests_are_capped_per_principal() {
         monitor: false,
         token_exp: None,
         owner: owner.map(str::to_string),
+        guest_screen_id: None,
     };
     let alice = principal("alice", None);
     let held = screen_server::limits::heavy(&app.state, &alice)
@@ -11452,8 +11453,19 @@ async fn pairing_offers_a_claim_link_only_with_a_public_url() {
     assert!(s.get("claim_url").is_none(), "no public URL, no link: {s}");
     let n = start_pairing(&app, Some(json!({ "kind": "node" }))).await;
     assert!(n.get("claim_url").is_none());
+    let info = app
+        .send("GET", "/v1/info", None, &[], Body::empty(), false)
+        .await
+        .json();
+    assert!(info.get("public_claim_url").is_none(), "no public URL, no claim page: {info}");
 
     let app = App::with(|c| c.public_url = Some("https://tv.example".into())).await;
+    let info = app
+        .send("GET", "/v1/info", None, &[], Body::empty(), false)
+        .await
+        .json();
+    assert_eq!(info["public_url"], "https://tv.example");
+    assert_eq!(info["public_claim_url"], "https://tv.example/claim");
     let s = start_pairing(&app, None).await;
     let code = s["code"].as_str().unwrap();
     assert_eq!(

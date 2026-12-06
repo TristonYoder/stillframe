@@ -67,6 +67,9 @@ pub struct StoredOrg {
     /// SHA-256 of the org logo files (bucket blobs): `light` is shown on dark themes, `dark` on light themes.
     pub logo_light: Option<String>,
     pub logo_dark: Option<String>,
+    /// Guest remote links (screen-scoped, expiring). Default off, 48 hours.
+    pub guest_remote_enabled: Option<bool>,
+    pub guest_remote_duration_minutes: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -124,6 +127,18 @@ impl AppState {
     pub fn org_logos(&self) -> (Option<String>, Option<String>) {
         let org = self.org.lock();
         (org.logo_light.clone(), org.logo_dark.clone())
+    }
+
+    pub fn org_guest_remote_enabled(&self) -> bool {
+        self.org.lock().guest_remote_enabled.unwrap_or(false)
+    }
+
+    pub fn org_guest_remote_duration_minutes(&self) -> i64 {
+        self.org
+            .lock()
+            .guest_remote_duration_minutes
+            .unwrap_or(2880)
+            .clamp(5, 60 * 24 * 30)
     }
 
     /// Whether the org name has been set by env or setup.
@@ -243,7 +258,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
     };
 
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_image', 'org_theme', 'org_logo_light', 'org_logo_dark')",
+        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_image', 'org_theme', 'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes')",
     )
     .fetch_all(&db)
     .await?;
@@ -257,6 +272,8 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
             }
             "org_logo_light" => org.logo_light = Some(v),
             "org_logo_dark" => org.logo_dark = Some(v),
+            "guest_remote_enabled" => org.guest_remote_enabled = Some(v == "true" || v == "1"),
+            "guest_remote_duration_minutes" => org.guest_remote_duration_minutes = v.parse().ok(),
             _ => org.timezone = Some(v),
         }
     }
@@ -362,6 +379,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_screen_last_node.sql"),
     include_str!("../migrations/0026_logos.sql"),
     include_str!("../migrations/0027_repair.sql"),
+    include_str!("../migrations/0028_guest_links.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

@@ -459,6 +459,7 @@ mod tests {
             monitor: false,
             token_exp: None,
             owner: None,
+            guest_screen_id: None,
         }
     }
 

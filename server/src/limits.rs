@@ -680,6 +680,7 @@ mod tests {
             monitor: false,
             token_exp: None,
             owner: owner.map(str::to_string),
+            guest_screen_id: None,
         }
     }
 

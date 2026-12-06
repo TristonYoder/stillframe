@@ -32,11 +32,19 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
 
 /// The screen a device call is about. An explicit `screen_id` must belong to the node (404 otherwise);
 /// without one, the node's only screen is used, so single-screen devices need no changes.
+/// A guest remote link may access only its one screen.
 async fn device_screen(
     s: &AppState,
     p: &Principal,
     explicit: Option<&str>,
 ) -> ApiResult<ScreenRow> {
+    if let Some(gid) = &p.guest_screen_id {
+        let id = explicit.unwrap_or(gid.as_str());
+        if id != gid {
+            return Err(ApiError::not_found());
+        }
+        return super::screens::fetch_row(s, id).await;
+    }
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
         let row = super::screens::fetch_row(s, id).await?;
@@ -64,11 +72,19 @@ async fn device_screen(
 
 /// Like `device_screen`, but a screen this node holds a control assignment on is accepted too
 /// (remote playlist choice). Confidence-only targets are 403; unrelated screens are 404.
+/// A guest remote link may access only its one screen.
 async fn controlled_screen(
     s: &AppState,
     p: &Principal,
     explicit: Option<&str>,
 ) -> ApiResult<ScreenRow> {
+    if let Some(gid) = &p.guest_screen_id {
+        let id = explicit.unwrap_or(gid.as_str());
+        if id != gid {
+            return Err(ApiError::not_found());
+        }
+        return super::screens::fetch_row(s, id).await;
+    }
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
         let row = super::screens::fetch_row(s, id).await?;
@@ -353,11 +369,19 @@ pub async fn manifest(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     // Read-only access also covers screens this node watches through control or confidence assignments.
-    let screen = match q.screen_id.as_deref() {
-        Some(id) if crate::assignments::targets(&s, device_node(&p)?, id, true).await? => {
-            super::screens::fetch_row(&s, id).await?
+    let screen = if let Some(gid) = &p.guest_screen_id {
+        let id = q.screen_id.as_deref().unwrap_or(gid.as_str());
+        if id != gid {
+            return Err(ApiError::not_found());
         }
-        other => device_screen(&s, &p, other).await?,
+        super::screens::fetch_row(&s, id).await?
+    } else {
+        match q.screen_id.as_deref() {
+            Some(id) if crate::assignments::targets(&s, device_node(&p)?, id, true).await? => {
+                super::screens::fetch_row(&s, id).await?
+            }
+            other => device_screen(&s, &p, other).await?,
+        }
     };
     let now = Utc::now();
     let w = World::load(&s).await?;

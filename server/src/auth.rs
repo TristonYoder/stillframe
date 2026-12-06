@@ -69,6 +69,7 @@ pub enum Kind {
     Bootstrap,
     Device,
     ApiKey,
+    Guest,
 }
 
 /// Every API key token starts with this, so it is never mistaken for a device token or a JWT.
@@ -108,6 +109,40 @@ pub fn key_well_formed(token: &str) -> bool {
     bool::from(key_checksum(body).as_bytes().ct_eq(check.as_bytes()))
 }
 
+/// A guest remote link token: `sgr_` + 192 random bits (hex) + an 8 hex checksum. Hashed at rest.
+pub const GUEST_PREFIX: &str = "sgr_";
+const GUEST_BODY_LEN: usize = 48;
+const GUEST_CHECK_LEN: usize = 8;
+
+pub fn generate_guest_token() -> String {
+    let mut raw = [0u8; GUEST_BODY_LEN / 2];
+    rand::fill(&mut raw[..]);
+    let body = hex::encode(raw);
+    format!("{GUEST_PREFIX}{body}{}", guest_checksum(&body))
+}
+
+fn guest_checksum(body: &str) -> String {
+    hex::encode(
+        &sha2::Sha256::digest(format!("{GUEST_PREFIX}{body}").as_bytes())[..GUEST_CHECK_LEN / 2],
+    )
+}
+
+pub fn guest_well_formed(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix(GUEST_PREFIX) else {
+        return false;
+    };
+    if rest.len() != GUEST_BODY_LEN + GUEST_CHECK_LEN
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let (body, check) = rest.split_at(GUEST_BODY_LEN);
+    bool::from(guest_checksum(body).as_bytes().ct_eq(check.as_bytes()))
+}
+
+
 /// Whether the key behind a socket still exists and hasn't expired.
 pub async fn key_still_valid(state: &AppState, subject: &str) -> bool {
     let Some(id) = subject.strip_prefix("apikey:") else {
@@ -141,6 +176,8 @@ pub struct Principal {
     pub token_exp: Option<i64>,
     /// For an API key, the person who made it: budgets are shared with them so many keys are not many allowances.
     pub owner: Option<String>,
+    /// A guest remote link is scoped to this one screen.
+    pub guest_screen_id: Option<String>,
 }
 
 impl Principal {
@@ -215,7 +252,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let state = AppState::from_ref(state);
         let p = principal_from_parts(&state, parts).await?;
-        if !p.is_device() {
+        if !p.is_device() && p.kind != Kind::Guest {
             check_organization(&state, parts)?;
         } else if let (Some(node), Some(ip)) = (
             &p.node_id,
@@ -331,11 +368,18 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
                 monitor: false,
                 token_exp: None,
                 owner: None,
+                guest_screen_id: None,
             });
         }
     }
 
     let hash = sha256_hex(token.as_bytes());
+    if token.starts_with(GUEST_PREFIX) {
+        if !guest_well_formed(token) {
+            return Err(ApiError::unauthorized());
+        }
+        return guest_principal(state, &hash).await;
+    }
     if token.starts_with(KEY_PREFIX) {
         if !key_well_formed(token) {
             return Err(ApiError::unauthorized());
@@ -370,6 +414,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             monitor: false,
             token_exp: None,
             owner: None,
+            guest_screen_id: None,
         });
     }
 
@@ -458,6 +503,51 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         monitor,
         token_exp: None,
         owner: Some(owner),
+        guest_screen_id: None,
+    })
+}
+
+async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, screen_id, expires_at, revoked_at FROM guest_links WHERE token_hash = ?",
+    )
+    .bind(hash)
+    .fetch_optional(&state.db)
+    .await?;
+    let (id, screen_id, expires_at, revoked_at) = row.ok_or_else(ApiError::unauthorized)?;
+    if revoked_at.is_some() || expires_at.as_str() <= now().as_str() {
+        return Err(ApiError::unauthorized());
+    }
+    let subject = format!("guest:{id}");
+    let due = {
+        let mut touched = state.touched.lock();
+        let due = touched
+            .get(&subject)
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+        if due {
+            touched.insert(subject.clone(), Instant::now());
+        }
+        due
+    };
+    if due {
+        let _ = sqlx::query("UPDATE guest_links SET last_used_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(&id)
+            .execute(&state.db)
+            .await;
+    }
+    Ok(Principal {
+        kind: Kind::Guest,
+        subject,
+        display_name: Some("Guest remote".into()),
+        email: None,
+        org_role: None,
+        memberships: vec![],
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        owner: None,
+        guest_screen_id: Some(screen_id),
     })
 }
 
@@ -539,6 +629,7 @@ async fn user_principal(
             .as_i64()
             .or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
         owner: None,
+        guest_screen_id: None,
     })
 }
 
