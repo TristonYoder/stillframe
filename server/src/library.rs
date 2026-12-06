@@ -27,10 +27,12 @@ pub struct SpaceRow {
     /// Bucket blobs: a transparent PNG for dark themes and one for light themes.
     pub logo_light_sha256: Option<String>,
     pub logo_dark_sha256: Option<String>,
+    /// The space's own guest-remote override; None means the org default applies.
+    pub guest_remote_enabled: Option<bool>,
+    pub guest_remote_duration_minutes: Option<i64>,
 }
 
-pub const SPACE_COLUMNS: &str =
-    "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256";
+pub const SPACE_COLUMNS: &str = "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes";
 
 pub fn storage_not_configured() -> ApiError {
     ApiError::unprocessable("storage_not_configured", "no storage is configured")

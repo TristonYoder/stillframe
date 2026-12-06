@@ -42,6 +42,11 @@ async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Val
     if let Some(free) = library::free_bytes(s, space).await? {
         v["free_bytes"] = json!(free);
     }
+    // The guest remote override: the org default applies where the space has none, so an absent override is null.
+    if p.is_org_admin() || p.role_in(&space.id) == Some(SpaceRole::Admin) {
+        v["guest_remote_enabled"] = json!(space.guest_remote_enabled);
+        v["guest_remote_duration_minutes"] = json!(space.guest_remote_duration_minutes);
+    }
     // Which sign-in groups lead here is the org admin's business.
     if p.is_org_admin() {
         v["oidc_bindings"] = serde_json::from_str(&space.oidc_bindings).unwrap_or(json!([]));
@@ -202,6 +207,12 @@ pub struct SpacePatch {
     logo_light_sha256: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     logo_dark_sha256: Option<Option<String>>,
+    /// The space's guest remote override: on/off, and how long a link lasts. Null clears the override and lets
+    /// the org default apply. A space admin or the org admin may set them.
+    #[serde(default, deserialize_with = "double_option")]
+    guest_remote_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    guest_remote_duration_minutes: Option<Option<i64>>,
 }
 
 pub async fn patch(
@@ -218,10 +229,12 @@ pub async fn patch(
         || input.oidc_bindings.is_some()
         || input.quota_bytes.is_some()
         || input.position.is_some();
-    if logo_touched {
+    let guest_touched = input.guest_remote_enabled.is_some() || input.guest_remote_duration_minutes.is_some();
+    if logo_touched || guest_touched {
+        // The logo and the guest override are the space admin's to change; the rest of a space is the org admin's.
         access::require_space(&p, &id, SpaceRole::Admin)?;
     }
-    if other_touched || !logo_touched {
+    if other_touched || (!logo_touched && !guest_touched) {
         p.require_admin()?;
     }
     let pick = |wanted: &Option<Option<String>>, current: &Option<String>| -> Option<String> {
@@ -254,9 +267,25 @@ pub async fn patch(
     let quota = input.quota_bytes.unwrap_or(current.quota_bytes);
     check_quota(quota)?;
     let everyone = input.everyone.unwrap_or(current.everyone);
+    let guest_enabled = match input.guest_remote_enabled {
+        None => current.guest_remote_enabled,
+        Some(v) => v,
+    };
+    let guest_duration = match input.guest_remote_duration_minutes {
+        None => current.guest_remote_duration_minutes,
+        Some(v) => v,
+    };
+    if let Some(v) = input.guest_remote_duration_minutes.and_then(|v| v) {
+        if !(5..=60 * 24 * 30).contains(&v) {
+            return Err(ApiError::unprocessable(
+                "invalid_duration",
+                "guest_remote_duration_minutes must be between 5 and 43200",
+            ));
+        }
+    }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
-            logo_light_sha256 = ?, logo_dark_sha256 = ? WHERE id = ?",
+            logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(everyone)
@@ -265,6 +294,8 @@ pub async fn patch(
     .bind(input.position.unwrap_or(current.position))
     .bind(&logo_light)
     .bind(&logo_dark)
+    .bind(&guest_enabled)
+    .bind(&guest_duration)
     .bind(&id)
     .execute(&s.db)
     .await?;

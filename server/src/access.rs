@@ -4,7 +4,7 @@
 //! What you can't see is 404; what you can see but not change is 403.
 
 use crate::{
-    auth::{Principal, SpaceRole},
+    auth::{Kind, Principal, SpaceRole},
     error::{ApiError, ApiResult},
     library::{Access, Tree},
     reach::{World, ALL_GROUP},
@@ -53,8 +53,12 @@ pub fn screen_role(p: &Principal, w: &World, screen: &str) -> Option<SpaceRole> 
         .max()
 }
 
-/// The caller may see this screen.
+/// The caller may see this screen. A guest remote link is scoped to the one screen its token was minted for,
+/// so that screen and no other is visible to it.
 pub fn can_see_screen(p: &Principal, w: &World, screen: &str) -> bool {
+    if p.kind == Kind::Guest {
+        return p.guest_screen_id.as_deref().is_some_and(|g| g == screen);
+    }
     screen_role(p, w, screen).is_some()
 }
 

@@ -2753,6 +2753,35 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/device/screens/{screenId}/guest-link:
+    parameters:
+      - { $ref: '#/components/parameters/ScreenId' }
+    post:
+      operationId: mintGuestLink
+      tags: [device]
+      description: |
+        Device token only (the screen's own device). Mint a guest remote link for the screen: a screen-scoped
+        expiring token the Remote app holds instead of a person (see `GuestLink`). The org default
+        (`Settings.guest_remote_enabled`) or the space override (`Space.guest_remote_enabled`) decides whether
+        links may be created at all (403 `guest_remote_disabled`). The token is returned once; only its hash is
+        stored. The guest holds everything the Remote app does for that one screen.
+      responses:
+        '201':
+          description: Guest link created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, screen_id, token, expires_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  screen_id: { type: string, format: uuid }
+                  token: { type: string, description: The `sgr_` token, shown once; only its hash is stored' }
+                  expires_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/notices:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -2804,6 +2833,8 @@ paths:
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
         node and serves all of its screens, so device-facing messages carry `screen_id`; the server
         announces `screen_online`/`screen_offline` for each screen of the node.
+        A guest token (a guest remote link) opens one socket and is served only the screen its link was minted
+        for; every other screen of the node gets nothing from it.
       parameters:
         - { $ref: '#/components/parameters/TokenQuery' }
       responses:
