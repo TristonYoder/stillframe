@@ -268,9 +268,6 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let state = AppState::from_ref(state);
         let p = principal_from_parts(&state, parts).await?;
-        if p.is_guest() && !guest_path_allowed(&parts.method, parts.uri.path()) {
-            return Err(ApiError::forbidden().because("guest_not_allowed"));
-        }
         if !p.is_device() && p.kind != Kind::Guest {
             check_organization(&state, parts)?;
         } else if let (Some(node), Some(ip)) = (
@@ -313,6 +310,10 @@ async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Princip
         .or_else(|| query_token(parts))
         .ok_or_else(ApiError::unauthorized)?;
     let p = authenticate(state, &token).await?;
+    // A guest remote link reaches only the screen-scoped routes it was made for, whichever extractor asks.
+    if p.is_guest() && !guest_path_allowed(&parts.method, parts.uri.path()) {
+        return Err(ApiError::forbidden().because("guest_not_allowed"));
+    }
     // A monitor key reads metrics and nothing else, whatever a handler would otherwise let any signed-in caller do.
     if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
         return Err(ApiError::forbidden());

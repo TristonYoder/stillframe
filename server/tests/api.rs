@@ -13453,6 +13453,65 @@ async fn guest_link_lifecycle_and_scope() {
         r.body
     );
 
+    // Every other authenticated route family refuses a guest at the extractor, before any handler. (Public
+    // routes - health, metrics, info, auth config, the claim page, pairing, device authorization, the API-key
+    // claim and blob reads - do not read a principal, so there is no screen scope to leak there.)
+    for (method, path, body) in [
+        (
+            "PATCH",
+            "/v1/me".to_string(),
+            Some(json!({ "name": "Guest" })),
+        ),
+        ("GET", "/v1/me/organizations".to_string(), None),
+        (
+            "POST",
+            "/v1/organizations".to_string(),
+            Some(json!({ "name": "X" })),
+        ),
+        ("POST", "/v1/invites/x/accept".to_string(), None),
+        ("GET", "/v1/media-folders".to_string(), None),
+        ("GET", "/v1/playlist-folders".to_string(), None),
+        ("GET", "/v1/screen-groups".to_string(), None),
+        ("GET", "/v1/floor-plans".to_string(), None),
+        ("GET", "/v1/notices".to_string(), None),
+        ("GET", format!("/v1/spaces/{g}/members"), None),
+        ("GET", format!("/v1/spaces/{g}/invites"), None),
+        (
+            "POST",
+            "/v1/blobs/uploads".to_string(),
+            Some(json!({ "sha256": "0".repeat(64), "size": 1 })),
+        ),
+        ("GET", "/v1/nodes/x/outputs".to_string(), None),
+        ("GET", format!("/v1/screens/{screen_a}/events"), None),
+        (
+            "POST",
+            "/v1/screens/commands".to_string(),
+            Some(json!({ "screen_ids": [screen_a], "command": { "name": "reload" } })),
+        ),
+        ("GET", "/v1/schedule/timeline".to_string(), None),
+        ("GET", "/v1/device/node".to_string(), None),
+    ] {
+        let is_json = body.is_some();
+        let r = app
+            .send(
+                method,
+                &path,
+                Some(&guest_token),
+                &[],
+                body.map(|b| Body::from(b.to_string()))
+                    .unwrap_or_else(Body::empty),
+                is_json,
+            )
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {:?}",
+            r.body
+        );
+        assert_eq!(r.json()["reason"], "guest_not_allowed", "{method} {path}");
+    }
+
     // Websocket refused for guest token: a guest link is for HTTP screen actions only.
     let upgrade = [
         ("connection", "Upgrade"),
