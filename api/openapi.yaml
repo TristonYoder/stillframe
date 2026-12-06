@@ -3290,6 +3290,15 @@ components:
         free_bytes: { type: integer, format: int64, description: Quota less used; absent when there is no quota }
         logo_light_sha256: { type: string, description: 'The space logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The space logo for light themes; absent when not set' }
+        guest_remote_enabled:
+          type: [boolean, 'null']
+          description: 'Space override for guest remote links; null means the org default applies. Present for org admins and space admins.'
+        guest_remote_duration_minutes:
+          type: [integer, 'null']
+          format: int64
+          minimum: 5
+          maximum: 43200
+          description: 'Space override for guest remote link lifetime, in minutes; null means the org default applies. Present for org admins and space admins.'
         oidc_bindings:
           type: array
           description: Org admins only
@@ -3325,6 +3334,15 @@ components:
         logo_dark_sha256:
           type: [string, 'null']
           description: 'The space logo for light themes, as `logo_light_sha256`.'
+        guest_remote_enabled:
+          type: [boolean, 'null']
+          description: 'Guest remote links for screens in this space. null clears the override and lets the org default apply. A space admin or the org admin may set it.'
+        guest_remote_duration_minutes:
+          type: [integer, 'null']
+          format: int64
+          minimum: 5
+          maximum: 43200
+          description: 'Guest remote link lifetime, in minutes. null clears the override. A space admin or the org admin may set it.'
 
     SpaceMember:
       type: object
