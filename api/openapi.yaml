@@ -2833,13 +2833,14 @@ paths:
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
         node and serves all of its screens, so device-facing messages carry `screen_id`; the server
         announces `screen_online`/`screen_offline` for each screen of the node.
-        A guest token (a guest remote link) opens one socket and is served only the screen its link was minted
-        for; every other screen of the node gets nothing from it.
+        A guest remote link token is refused here with 403 (reason `guest_not_allowed`): a guest link is for
+        the Remote app's HTTP screen actions, not the live socket.
       parameters:
         - { $ref: '#/components/parameters/TokenQuery' }
       responses:
         '101': { description: Switching protocols }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/TooManySockets' }
 
 components:

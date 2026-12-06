@@ -13453,23 +13453,39 @@ async fn guest_link_lifecycle_and_scope() {
         r.body
     );
 
-    // Websocket refused for guest token.
+    // Websocket refused for guest token: a guest link is for HTTP screen actions only.
+    let upgrade = [
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
     let r = app
         .send(
             "GET",
             "/v1/ws",
             Some(&guest_token),
-            &[
-                ("connection", "Upgrade"),
-                ("upgrade", "websocket"),
-                ("sec-websocket-version", "13"),
-                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
-            ],
+            &upgrade,
             Body::empty(),
             false,
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(r.json()["code"], "forbidden");
+    assert_eq!(r.json()["reason"], "guest_not_allowed");
+    // The same upgrade with a user token passes the guest check; the test harness has no real upgrade state,
+    // so it stops at 426 instead of 403.
+    let r = app
+        .send(
+            "GET",
+            "/v1/ws",
+            Some(&app.token),
+            &upgrade,
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{:?}", r.body);
 
     // Revoke by guest (self).
     let r = app
