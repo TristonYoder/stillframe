@@ -420,6 +420,8 @@ pub async fn create(
 pub struct CopyInput {
     space_id: String,
     folder_id: Option<String>,
+    /// The copy's name; the source's when left out.
+    name: Option<String>,
 }
 
 /// A folder name made from a playlist's name.
@@ -470,9 +472,28 @@ async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<S
     Ok(id)
 }
 
-/// Copies a playlist and the media it needs into a space. Files the space already holds (the same object) are
-/// reused; the rest become new rows sharing the object, in a folder named after the playlist. Deleted files are
-/// left out.
+/// New item and bed ids, so nothing that goes by id confuses a copy with its source.
+fn renumber(pl: &mut Playlist) {
+    let mut ids: HashMap<Uuid, Uuid> = HashMap::new();
+    for item in &mut pl.items {
+        let new = Uuid::new_v4();
+        if let Some(old) = item.id.replace(new) {
+            ids.insert(old, new);
+        }
+    }
+    for bed in &mut pl.beds {
+        bed.id = Some(Uuid::new_v4());
+        for end in [&mut bed.start_item_id, &mut bed.end_item_id] {
+            if let Some(new) = ids.get(end) {
+                *end = *new;
+            }
+        }
+    }
+}
+
+/// Copies a playlist and the media it needs into a space, its own included. Files the space already holds (the same
+/// object) are reused; the rest become new rows sharing the object, in a folder named after the copy. Deleted files
+/// are left out. Schedules and screen assignments stay with the source.
 pub async fn copy(
     State(s): State<AppState>,
     p: Principal,
@@ -484,6 +505,10 @@ pub async fn copy(
     let space = library::space(&s, &input.space_id).await?;
     check_caps(&s, &p, &space.id).await?;
     check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
+    let name = input.name.as_deref().map(str::trim);
+    if name == Some("") {
+        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
+    }
     let gate = s.media_gate.lock().await;
     let mut source = visible(&s, &p, &id).await?;
     let used: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -499,12 +524,19 @@ pub async fn copy(
         .map(|m| m.id.clone())
         .collect();
     super::device::prune_missing(&mut source, &missing);
+    if let Some(name) = name {
+        source.name = name.to_string();
+    }
 
     // Old media id to the one the copy uses. Decide everything that can refuse before writing anything.
     let mut map: HashMap<String, String> = HashMap::new();
     let mut to_copy: Vec<&Media> = vec![];
     let mut new_bytes: HashMap<&str, i64> = HashMap::new();
     for m in used.iter().filter(|m| m.missing_at.is_none()) {
+        // Seeing the playlist is not seeing a file of some other space it still holds.
+        if !access::can_see_space(&p, &m.space_id) {
+            return Err(access::media_not_addable(&m.id, &space.id));
+        }
         let held: Option<(String,)> = sqlx::query_as(
             "SELECT id FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL
              ORDER BY id != ?, created_at LIMIT 1",
@@ -579,6 +611,7 @@ pub async fn copy(
     for bed in &mut source.beds {
         bed.tracks.iter_mut().for_each(swap);
     }
+    renumber(&mut source);
     let new = insert(
         &s,
         &p,

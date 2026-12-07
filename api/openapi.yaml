@@ -1022,9 +1022,12 @@ paths:
       operationId: copyPlaylist
       tags: [playlists]
       description: |
-        Any role in the playlist's space and editor in `space_id`. Copies the playlist and the media it needs: files the
-        destination already holds (same bucket object) are reused, the rest are copied into a media folder named after
-        the playlist, sharing the object. Deleted files are left out. 422 `invalid_folder`, `quota_exceeded`; 507.
+        Any role in the playlist's space and editor in `space_id`, which may be the same space (a duplicate). Copies the
+        playlist and the media it needs: files the destination already holds (same bucket object) are reused, the rest
+        are copied into a media folder named after the copy, sharing the object. Deleted files are left out. Items and
+        beds get new ids. Schedules and screen assignments are not copied.
+        400 `name_empty`; 422 `invalid_folder`, `invalid_playlist` (`media_unreachable`: the playlist holds a file of a
+        space the caller has no role in), `quota_exceeded`; 507.
       requestBody:
         required: true
         content:
@@ -1036,6 +1039,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Playlist' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
@@ -3841,6 +3845,7 @@ components:
       properties:
         space_id: { type: string }
         folder_id: { type: [string, 'null'], format: uuid, description: A playlist folder of the destination; null = root }
+        name: { type: string, minLength: 1, description: "The copy's name; the source's when left out" }
 
     PlaylistUpdate:
       type: object

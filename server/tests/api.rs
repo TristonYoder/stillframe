@@ -5677,6 +5677,132 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
 }
 
 #[tokio::test]
+async fn duplicating_a_playlist_makes_an_independent_one() {
+    let o = org().await;
+    let app = &o.app;
+    let (a, _) = app.media(&o.lobby, "image", "image/png", b"first").await;
+    let (track, _) = app.media(&o.lobby, "audio", "audio/mp4", b"track").await;
+    let ia = "00000000-0000-4000-8000-00000000000a";
+    let ib = "00000000-0000-4000-8000-00000000000b";
+    let bed = "00000000-0000-4000-8000-00000000000c";
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": o.lobby, "name": "Welcome", "loop": false,
+                "defaults": { "then": "hold", "while_waiting": "black",
+                    "transition": { "type": "cut", "duration_ms": 0 }, "image_duration_ms": 4000,
+                    "clip_audio": "mute" },
+                "items": [
+                    { "id": ia, "kind": "image", "media_id": a, "label": "Hello", "duration_ms": 2500,
+                      "transition": { "type": "dissolve", "duration_ms": 300 } },
+                    { "id": ib, "kind": "sequence", "pages": [a], "play_count": 3 },
+                ],
+                "beds": [{ "id": bed, "label": "Lounge", "start_item_id": ib, "end_item_id": ib,
+                    "tracks": [track], "shuffle": true, "volume": 0.5, "duck_volume": 0.1, "fade_ms": 900 }] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let source = r.json();
+    let url = format!("/v1/playlists/{}", source["id"].as_str().unwrap());
+    let copy = format!("{url}/copy");
+
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            &copy,
+            Some(json!({ "space_id": o.lobby, "name": "  " })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
+
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            &copy,
+            Some(json!({ "space_id": o.lobby, "name": "Welcome copy" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let made = r.json();
+    assert_eq!(made["name"], "Welcome copy");
+    assert_ne!(made["id"], source["id"]);
+    assert_eq!(made["loop"], false);
+    assert_eq!(made["defaults"], source["defaults"]);
+    // Everything but the ids is the same, and a bed still covers the same item.
+    let bare = |pl: &serde_json::Value, list: &str| {
+        let mut v = pl[list].clone();
+        for x in v.as_array_mut().unwrap() {
+            let x = x.as_object_mut().unwrap();
+            for key in ["id", "start_item_id", "end_item_id"] {
+                x.remove(key);
+            }
+        }
+        v
+    };
+    assert_eq!(bare(&made, "items"), bare(&source, "items"));
+    assert_eq!(bare(&made, "beds"), bare(&source, "beds"));
+    assert_ne!(made["items"][0]["id"], source["items"][0]["id"]);
+    assert_ne!(made["items"][1]["id"], source["items"][1]["id"]);
+    assert_ne!(made["beds"][0]["id"], source["beds"][0]["id"]);
+    assert_eq!(made["beds"][0]["start_item_id"], made["items"][1]["id"]);
+    assert_eq!(made["beds"][0]["end_item_id"], made["items"][1]["id"]);
+
+    // Deleting the source leaves the copy whole.
+    let r = app.call_as(&o.le, "DELETE", &url, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let r = app
+        .call_as(
+            &o.le,
+            "GET",
+            &format!("/v1/playlists/{}", made["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(r.json()["items"], made["items"]);
+}
+
+#[tokio::test]
+async fn copying_a_playlist_never_hands_over_a_file_the_caller_cannot_see() {
+    let o = org().await;
+    let app = &o.app;
+    let (a, _) = app.media(&o.lobby, "image", "image/png", b"first").await;
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": o.lobby, "name": "Welcome",
+                "items": [{ "kind": "image", "media_id": a }] })),
+        )
+        .await;
+    let source = id(&r);
+    // No route leaves a playlist holding another space's file; the copy must not rely on that.
+    sqlx::query("UPDATE media SET space_id = ? WHERE id = ?")
+        .bind(&o.kitchen)
+        .bind(&a)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            &format!("/v1/playlists/{source}/copy"),
+            Some(json!({ "space_id": o.lobby })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    let r = app
+        .call("GET", &format!("/v1/playlists?space_id={}", o.lobby), None)
+        .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn without_storage_uploads_are_refused() {
     let app = App::bare().await;
     let r = app.call("GET", "/v1/settings", None).await;
