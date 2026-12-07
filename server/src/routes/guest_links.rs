@@ -35,6 +35,10 @@ fn status(expires_at: &str, revoked_at: &Option<String>) -> &'static str {
     }
 }
 
+pub(super) async fn enabled_for_screen(s: &AppState, screen_id: &str) -> ApiResult<bool> {
+    Ok(effective_enabled_duration(s, screen_id).await?.0)
+}
+
 async fn effective_enabled_duration(s: &AppState, screen_id: &str) -> ApiResult<(bool, i64)> {
     // Per-space override: if any screen space has an explicit setting, prefer a non-null one.
     let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(

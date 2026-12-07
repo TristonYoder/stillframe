@@ -5329,6 +5329,104 @@ async fn manifest_leaves_out_missing_media() {
 }
 
 #[tokio::test]
+async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (_screen_id, token) = pair(&app, &g, "Lobby", None).await;
+
+    // Default: org setting off.
+    let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let etag_off = r.headers[header::ETAG].to_str().unwrap().to_string();
+    let m = r.json();
+    assert_eq!(m["guest_remote_enabled"], false);
+
+    // ETag is stable while nothing changed.
+    let r = app
+        .send(
+            "GET",
+            "/v1/device/manifest",
+            Some(&token),
+            &[("if-none-match", &etag_off)],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+
+    // Turn org setting on => manifest reports true and ETag changes.
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app
+        .send(
+            "GET",
+            "/v1/device/manifest",
+            Some(&token),
+            &[("if-none-match", &etag_off)],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let etag_org_on = r.headers[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_org_on, etag_off);
+    assert_eq!(r.json()["guest_remote_enabled"], true);
+
+    // Space override false beats org default true.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "guest_remote_enabled": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app
+        .send(
+            "GET",
+            "/v1/device/manifest",
+            Some(&token),
+            &[("if-none-match", &etag_org_on)],
+            Body::empty(),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let etag_space_off = r.headers[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_space_off, etag_org_on);
+    assert_eq!(r.json()["guest_remote_enabled"], false);
+
+    // Space override true beats org default off.
+    let r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "guest_remote_enabled": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let etag_space_on = r.headers[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_space_on, etag_space_off);
+    assert_eq!(r.json()["guest_remote_enabled"], true);
+}
+
+#[tokio::test]
 async fn files_go_to_the_configured_storage_under_keys_of_their_own() {
     let app = App::new().await;
     let r = app.call("GET", "/v1/settings", None).await;

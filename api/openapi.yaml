@@ -4735,7 +4735,7 @@ components:
 
     Manifest:
       type: object
-      required: [screen_id, screen_name, organization_id, organization_name, theme, logos, timezone, spaces, available_playlist_ids, picker, assets, media]
+      required: [screen_id, screen_name, organization_id, organization_name, theme, logos, timezone, spaces, available_playlist_ids, picker, assets, media, guest_remote_enabled]
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
@@ -4760,6 +4760,7 @@ components:
         organization_name: { type: string, description: 'Shown on the TV, e.g. "Paired to Grace Church"' }
         theme: { $ref: '#/components/schemas/Theme' }
         logos: { $ref: '#/components/schemas/DeviceLogos' }
+        guest_remote_enabled: { type: boolean, description: 'Whether guest remote links may be created for this screen (the effective setting: space override, else the org default).' }
         playlist:
           $ref: '#/components/schemas/Playlist'
           description: What plays now; absent when nothing does

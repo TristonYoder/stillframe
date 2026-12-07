@@ -462,6 +462,7 @@ pub async fn manifest(
         .filter_map(|v| v["id"].as_str().map(String::from))
         .collect();
     let logos = logos_json(&s, &space_ids).await?;
+    let guest_remote_enabled = super::guest_links::enabled_for_screen(&s, &screen.id).await?;
     let fingerprint = json!({
         "theme": theme,
         "logos": logos,
@@ -474,6 +475,7 @@ pub async fn manifest(
         "spaces": spaces,
         "picker": picker,
         "tz": tz.name(),
+        "guest_remote": guest_remote_enabled,
     });
     let etag = format!(
         "\"{}\"",
@@ -567,6 +569,7 @@ pub async fn manifest(
         "playlists": playlists,
         "media": media,
         "assets": assets,
+        "guest_remote_enabled": guest_remote_enabled,
     });
     if let Some(pl) = active {
         body["playlist"] = serde_json::to_value(pl)?;
