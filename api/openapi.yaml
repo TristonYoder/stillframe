@@ -212,7 +212,7 @@ paths:
         Org admin. First-run setup writes the org name and timezone here. Fields set by env vars
         are listed in `locked`; changing one fails with `409 setting_locked`. Changing the timezone
         re-resolves every schedule (devices get `manifest_changed`, user sockets `schedule_changed`).
-        `theme` is one of the ten ids of `Theme` (422 `invalid_theme`, with `params.themes`); it applies to every
+        `theme` is one of the ids of `Theme` (422 `invalid_theme`, with `params.themes`); it applies to every
         screen whose space has no theme of its own (see `SpacePatch.theme`). The org logo is a pair of blobs (`logo_light_sha256`, `logo_dark_sha256`; see `SettingsPatch`): 422
         `blob_missing` when not uploaded, 422 `logo_too_large` over 1 MiB (`params.max_bytes`); an empty string
         removes that side and its blob is deleted once nothing refers to it. Changing the name, theme or logo
@@ -3178,9 +3178,9 @@ components:
 
     Theme:
       type: string
-      description: The org's look on every TV and monitor. Chosen by the org admin; the default is `aurora`.
-      enum: [aurora, contour, contour-bands, daylight-paper, daylight-sun, playful-pastel, paper-light, cool-white, charcoal, warm-dark]
-      default: aurora
+      description: The org's look on every TV and monitor. Chosen by the org admin; the default is `gaff`.
+      enum: [gaff, aurora, contour, contour-bands, daylight-paper, daylight-sun, playful-pastel, paper-light, cool-white, charcoal, warm-dark]
+      default: gaff
 
     LogoPair:
       type: object

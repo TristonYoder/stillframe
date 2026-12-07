@@ -11830,12 +11830,13 @@ async fn the_claim_page_is_rate_limited() {
 }
 
 #[tokio::test]
-async fn the_org_picks_one_of_ten_themes() {
+async fn the_org_picks_one_of_the_themes() {
     let o = org().await;
     let app = &o.app;
     let r = app.call("GET", "/v1/settings", None).await;
-    assert_eq!(r.json()["theme"], "aurora", "the default");
+    assert_eq!(r.json()["theme"], "gaff", "the default");
     let ids = [
+        "gaff",
         "aurora",
         "contour",
         "contour-bands",
@@ -11929,7 +11930,7 @@ async fn the_theme_survives_a_restart() {
     let app = app.restart(default_storage(&endpoint)).await;
     assert_eq!(
         app.call("GET", "/v1/settings", None).await.json()["theme"],
-        "aurora"
+        "gaff"
     );
 }
 
@@ -14246,7 +14247,7 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
             r.json()["theme"].as_str().unwrap().to_string()
         }
     };
-    assert_eq!(theme(token.clone()).await, "aurora");
+    assert_eq!(theme(token.clone()).await, "gaff");
 
     let path = format!("/v1/spaces/{kids}");
     let r = app
@@ -14264,7 +14265,7 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
 
     // In two spaces it is the org's again, as with the logo.
     app.put_screen(&screen, &[&kids, &other]).await;
-    assert_eq!(theme(token.clone()).await, "aurora");
+    assert_eq!(theme(token.clone()).await, "gaff");
     app.put_screen(&screen, &[&kids]).await;
     assert_eq!(theme(token.clone()).await, "charcoal");
 
@@ -14272,5 +14273,5 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
         .call("PATCH", &path, Some(json!({ "theme": null })))
         .await;
     assert!(r.json().get("theme").is_none(), "{:?}", r.body);
-    assert_eq!(theme(token).await, "aurora");
+    assert_eq!(theme(token).await, "gaff");
 }

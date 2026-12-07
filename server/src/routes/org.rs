@@ -15,7 +15,8 @@ use crate::{
 };
 
 /// The themes an org may pick, by id. Every space shows the org's theme.
-pub const THEMES: [&str; 10] = [
+pub const THEMES: [&str; 11] = [
+    "gaff",
     "aurora",
     "contour",
     "contour-bands",
@@ -28,7 +29,7 @@ pub const THEMES: [&str; 10] = [
     "warm-dark",
 ];
 
-/// 422 `invalid_theme` for anything but one of the ten ids.
+/// 422 `invalid_theme` for anything but one of the theme ids.
 pub fn check_theme(theme: &str) -> Result<(), ApiError> {
     if THEMES.contains(&theme) {
         return Ok(());
@@ -41,7 +42,7 @@ pub fn check_theme(theme: &str) -> Result<(), ApiError> {
 }
 
 /// The theme of an org that has not picked one.
-pub const DEFAULT_THEME: &str = "aurora";
+pub const DEFAULT_THEME: &str = "gaff";
 
 /// The unscoped org list. It ignores `X-Organization` because this server has one org.
 pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult<Json<Value>> {
