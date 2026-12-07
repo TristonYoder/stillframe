@@ -39,6 +39,9 @@ async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Val
     if let Some(sha) = &space.logo_dark_sha256 {
         v["logo_dark_sha256"] = json!(sha);
     }
+    if let Some(theme) = &space.theme {
+        v["theme"] = json!(theme);
+    }
     if let Some(free) = library::free_bytes(s, space).await? {
         v["free_bytes"] = json!(free);
     }
@@ -207,6 +210,9 @@ pub struct SpacePatch {
     logo_light_sha256: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     logo_dark_sha256: Option<Option<String>>,
+    /// The theme of this space's screens. `null` or an empty string goes back to the org's. A space admin may set it.
+    #[serde(default, deserialize_with = "double_option")]
+    theme: Option<Option<String>>,
     /// The space's guest remote override: on/off, and how long a link lasts. Null clears the override and lets
     /// the org default apply. A space admin or the org admin may set them.
     #[serde(default, deserialize_with = "double_option")]
@@ -222,8 +228,10 @@ pub async fn patch(
     ApiJson(mut input): ApiJson<SpacePatch>,
 ) -> ApiResult<Json<Value>> {
     let current = held(&s, &p, &id, SpaceRole::Operator).await?;
-    // The logo is the space admin's to change; everything else about a space is the org admin's.
-    let logo_touched = input.logo_light_sha256.is_some() || input.logo_dark_sha256.is_some();
+    // The look (logo and theme) is the space admin's to change; everything else about a space is the org admin's.
+    let logo_touched = input.logo_light_sha256.is_some()
+        || input.logo_dark_sha256.is_some()
+        || input.theme.is_some();
     let other_touched = input.name.is_some()
         || input.everyone.is_some()
         || input.oidc_bindings.is_some()
@@ -252,6 +260,10 @@ pub async fn patch(
         if let Some(sha) = wanted.as_deref().filter(|_| wanted != now) {
             library::check_logo(&s, sha, field).await?;
         }
+    }
+    let theme = pick(&input.theme, &current.theme);
+    if let Some(t) = theme.as_deref().filter(|_| theme != current.theme) {
+        super::org::check_theme(t)?;
     }
     let name = match &input.name {
         Some(n) => clean_name(n)?,
@@ -285,7 +297,7 @@ pub async fn patch(
     }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
-            logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ? WHERE id = ?",
+            logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(everyone)
@@ -296,6 +308,7 @@ pub async fn patch(
     .bind(&logo_dark)
     .bind(&guest_enabled)
     .bind(&guest_duration)
+    .bind(&theme)
     .bind(&id)
     .execute(&s.db)
     .await?;

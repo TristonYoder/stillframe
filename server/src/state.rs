@@ -380,6 +380,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0026_logos.sql"),
     include_str!("../migrations/0027_repair.sql"),
     include_str!("../migrations/0028_guest_links.sql"),
+    include_str!("../migrations/0029_space_theme.sql"),
 ];
 
 /// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a

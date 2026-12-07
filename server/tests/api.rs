@@ -8572,7 +8572,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 28",
+        "stillframe_db_schema_version 29",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8700,7 +8700,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v28-"));
+        .starts_with("pre-migrate-v10-to-v29-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8709,7 +8709,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 28);
+    assert_eq!(v, 29);
 
     // A database from a newer server is refused, and left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -14230,4 +14230,47 @@ async fn the_preview_says_what_kind_of_device_is_waiting_before_it_is_added() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json()["code"], "pairing_not_found");
+}
+
+#[tokio::test]
+async fn a_screen_in_one_space_wears_that_spaces_theme() {
+    let app = App::new().await;
+    let kids = app.space().await;
+    let other = app.space().await;
+    let (screen, token) = pair(&app, &kids, "Lobby", None).await;
+    let theme = |token: String| {
+        let app = &app;
+        async move {
+            let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
+            assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            r.json()["theme"].as_str().unwrap().to_string()
+        }
+    };
+    assert_eq!(theme(token.clone()).await, "aurora");
+
+    let path = format!("/v1/spaces/{kids}");
+    let r = app
+        .call("PATCH", &path, Some(json!({ "theme": "neon" })))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["code"], "invalid_theme");
+
+    let r = app
+        .call("PATCH", &path, Some(json!({ "theme": "charcoal" })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["theme"], "charcoal");
+    assert_eq!(theme(token.clone()).await, "charcoal");
+
+    // In two spaces it is the org's again, as with the logo.
+    app.put_screen(&screen, &[&kids, &other]).await;
+    assert_eq!(theme(token.clone()).await, "aurora");
+    app.put_screen(&screen, &[&kids]).await;
+    assert_eq!(theme(token.clone()).await, "charcoal");
+
+    let r = app
+        .call("PATCH", &path, Some(json!({ "theme": null })))
+        .await;
+    assert!(r.json().get("theme").is_none(), "{:?}", r.body);
+    assert_eq!(theme(token).await, "aurora");
 }

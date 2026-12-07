@@ -722,7 +722,6 @@ pub async fn poll(
         if row.replaced {
             v["replaced"] = serde_json::json!(true);
         }
-        v["theme"] = serde_json::json!(s.org_theme());
         let mut spaces = vec![];
         // The spaces the device was claimed into: the screen's, else (a node) those its future screens start in.
         let node_spaces = s.node_spaces(&node_id).await;
@@ -744,6 +743,7 @@ pub async fn poll(
         };
         claimed.sort();
         v["space_ids"] = serde_json::json!(claimed);
+        v["theme"] = serde_json::json!(super::device::theme_for(&s, &claimed).await?);
         v["logos"] = super::device::logos_json(&s, &claimed).await?;
         // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
         // collected one, so two polls racing get one token between them.

@@ -119,6 +119,20 @@ fn logo_pair(light: Option<&String>, dark: Option<&String>) -> Option<serde_json
     Some(serde_json::Value::Object(v))
 }
 
+/// The theme a screen in these spaces wears, chosen the way its logo is: one space uses its own, several use the org's.
+pub async fn theme_for(s: &AppState, space_ids: &[String]) -> ApiResult<String> {
+    if let [only] = space_ids {
+        let own: Option<Option<String>> = sqlx::query_scalar("SELECT theme FROM spaces WHERE id = ?")
+            .bind(only)
+            .fetch_optional(&s.db)
+            .await?;
+        if let Some(theme) = own.flatten() {
+            return Ok(theme);
+        }
+    }
+    Ok(s.org_theme())
+}
+
 /// `{ "org": { "light": sha, "dark": sha }, "spaces": { "<space id>": { ... } } }`: the org's logo pair (absent when
 /// it has none) and the pairs of the given spaces (only spaces with a logo). Each sha is a bucket blob the device may
 /// fetch from `/v1/blobs/{sha}`. The Player decides which one to show.
@@ -456,11 +470,11 @@ pub async fn manifest(
     let tz = schedule::screen_tz(&screen, &org);
 
     let org_name = s.org_name();
-    let theme = s.org_theme();
     let space_ids: Vec<String> = spaces
         .iter()
         .filter_map(|v| v["id"].as_str().map(String::from))
         .collect();
+    let theme = theme_for(&s, &space_ids).await?;
     let logos = logos_json(&s, &space_ids).await?;
     let guest_remote_enabled = super::guest_links::enabled_for_screen(&s, &screen.id).await?;
     let fingerprint = json!({

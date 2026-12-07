@@ -28,6 +28,18 @@ pub const THEMES: [&str; 10] = [
     "warm-dark",
 ];
 
+/// 422 `invalid_theme` for anything but one of the ten ids.
+pub fn check_theme(theme: &str) -> Result<(), ApiError> {
+    if THEMES.contains(&theme) {
+        return Ok(());
+    }
+    Err(ApiError::unprocessable(
+        "invalid_theme",
+        format!("theme must be one of {}", THEMES.join(", ")),
+    )
+    .with("themes", THEMES))
+}
+
 /// The theme of an org that has not picked one.
 pub const DEFAULT_THEME: &str = "aurora";
 
@@ -182,13 +194,7 @@ pub async fn patch_settings(
 
     let theme = input.theme.map(|t| t.trim().to_string());
     if let Some(t) = &theme {
-        if !THEMES.contains(&t.as_str()) {
-            return Err(ApiError::unprocessable(
-                "invalid_theme",
-                format!("theme must be one of {}", THEMES.join(", ")),
-            )
-            .with("themes", THEMES));
-        }
+        check_theme(t)?;
     }
     let logos = [
         (

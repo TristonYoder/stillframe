@@ -213,7 +213,7 @@ paths:
         are listed in `locked`; changing one fails with `409 setting_locked`. Changing the timezone
         re-resolves every schedule (devices get `manifest_changed`, user sockets `schedule_changed`).
         `theme` is one of the ten ids of `Theme` (422 `invalid_theme`, with `params.themes`); it applies to every
-        space. The org logo is a pair of blobs (`logo_light_sha256`, `logo_dark_sha256`; see `SettingsPatch`): 422
+        screen whose space has no theme of its own (see `SpacePatch.theme`). The org logo is a pair of blobs (`logo_light_sha256`, `logo_dark_sha256`; see `SettingsPatch`): 422
         `blob_missing` when not uploaded, 422 `logo_too_large` over 1 MiB (`params.max_bytes`); an empty string
         removes that side and its blob is deleted once nothing refers to it. Changing the name, theme or logo
         sends devices `manifest_changed`.
@@ -2444,7 +2444,7 @@ paths:
       security: []
       description: |
         Device polls (~2 s). `device_token` is returned once, on the first poll after claim. A claimed answer also
-        carries what the hand-off screen shows ("Screen added", the screen's name, the org's name) and the org's theme
+        carries what the hand-off screen shows ("Screen added", the screen's name, the org's name) and the theme
         and logos, so the Player needs no manifest to draw it. The logo blobs are read with the new device token.
       responses:
         '200':
@@ -3297,6 +3297,7 @@ components:
         free_bytes: { type: integer, format: int64, description: Quota less used; absent when there is no quota }
         logo_light_sha256: { type: string, description: 'The space logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The space logo for light themes; absent when not set' }
+        theme: { $ref: '#/components/schemas/Theme', description: "The theme of this space's screens; absent when it uses the org's" }
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Space override for guest remote links; null means the org default applies. Present for org admins and space admins.'
@@ -3341,6 +3342,9 @@ components:
         logo_dark_sha256:
           type: [string, 'null']
           description: 'The space logo for light themes, as `logo_light_sha256`.'
+        theme:
+          type: [string, 'null']
+          description: "One of the `Theme` ids (422 `invalid_theme`); null or an empty string goes back to the org's. A space admin may set it. A screen in exactly one space wears that space's theme; a screen in several wears the org's."
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Guest remote links for screens in this space. null clears the override and lets the org default apply. A space admin or the org admin may set it.'
