@@ -11,6 +11,7 @@ bundle_id_prefix = "dev.7co.stillframe"
 development_team = ""           # Apple Team ID; empty = sign locally / automatic
 player_name = "Stillframe"      # tvOS app display name
 editor_name = "Stillframe Studio"
+remote_name = "Stillframe Remote"        # the presenter and operator remote app
 
 [network]
 bonjour_type = "_stillframe._tcp"
