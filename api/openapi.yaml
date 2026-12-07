@@ -3182,7 +3182,7 @@ components:
         A logo as two transparent PNG files, each a bucket blob fetched with `getBlob`: `light` is shown on dark
         themes and `dark` on light themes. Only the sides that are set are present. The server checks that each blob
         is in the bucket and at most 1 MiB; it cannot look inside, so clients must check that the file is a PNG and at
-        most 512 px on its longer side before setting it, and draw nothing for a side that is missing or does not decode.
+        most 4096 px on its longer side before setting it, and draw nothing for a side that is missing or does not decode.
       properties:
         light: { type: string, description: SHA-256 of the file shown on dark themes }
         dark: { type: string, description: SHA-256 of the file shown on light themes }
@@ -3232,7 +3232,7 @@ components:
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256:
           type: string
-          description: 'The org logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. An empty string removes it.'
+          description: 'The org logo for dark themes: a transparent PNG (at most 4096 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. An empty string removes it.'
         logo_dark_sha256:
           type: string
           description: 'The org logo for light themes, as `logo_light_sha256`. An empty string removes it.'
@@ -3331,7 +3331,7 @@ components:
         position: { type: integer }
         logo_light_sha256:
           type: [string, 'null']
-          description: 'The space logo for dark themes: a transparent PNG (at most 512 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. null or an empty string removes it. A space admin may set it.'
+          description: 'The space logo for dark themes: a transparent PNG (at most 4096 px, checked by the client) uploaded with `createBlobUpload`, at most 1 MiB. null or an empty string removes it. A space admin may set it.'
         logo_dark_sha256:
           type: [string, 'null']
           description: 'The space logo for light themes, as `logo_light_sha256`.'

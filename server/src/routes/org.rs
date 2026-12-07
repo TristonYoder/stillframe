@@ -121,7 +121,7 @@ pub struct SettingsPatch {
     image_sha256: Option<String>,
     /// One of `THEMES`.
     theme: Option<String>,
-    /// Bucket blobs: a transparent PNG shown on dark themes and one shown on light themes (at most 512 px and 1 MiB;
+    /// Bucket blobs: a transparent PNG shown on dark themes and one shown on light themes (at most 4096 px and 1 MiB, scaled to fit when shown;
     /// clients check the PNG and its size). Empty removes that side.
     logo_light_sha256: Option<String>,
     logo_dark_sha256: Option<String>,
