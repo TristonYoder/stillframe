@@ -2392,13 +2392,15 @@ paths:
       operationId: previewPairing
       tags: [pairing]
       description: |
-        The check step of replacing a screen's device: what is behind the code (`kind`, the device's `model` and
-        `device_name` when it said), and `same_network`, whether its public address matches the old device's (absent
-        when either is unknown; only a hint). Same permission as replacing, same wrong-code budget, same wording for a
-        code that is unknown or expired (404 `pairing_not_found`); 409 `device_in_use`.
+        What is behind a code before it is claimed: `kind`, and the device's `model` and `device_name` when it said.
+        Without `replace_screen_id` this is the check before adding a device (same permission as pairing). With it, the
+        check step of replacing a screen's device (same permission as replacing), which also returns `same_network`,
+        whether its public address matches the old device's (absent when either is unknown; only a hint). Wrong codes
+        count against the matching claim's budget, with the same wording for a code that is unknown or expired
+        (404 `pairing_not_found`); 409 `device_in_use`.
       parameters:
         - { name: code, in: query, required: true, schema: { type: string } }
-        - { name: replace_screen_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: replace_screen_id, in: query, required: false, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: What is waiting behind the code

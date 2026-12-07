@@ -434,11 +434,13 @@ fn code_not_found() -> ApiError {
 #[derive(Deserialize)]
 pub struct PreviewQuery {
     code: String,
-    replace_screen_id: String,
+    replace_screen_id: Option<String>,
 }
 
-/// What an admin sees at the check step: the old device, the new one waiting behind the code, and whether they look
-/// to be on one network. Counts against the same wrong-code budget as claiming.
+/// What is waiting behind a code, before it is claimed. Without `replace_screen_id` (adding a device), so the client
+/// knows whether it is one screen or a device with its own outputs. With it, the check step of replacing a screen's
+/// device, which also says whether old and new look to be on one network. Wrong codes count against the budget of
+/// whichever claim follows.
 pub async fn preview(
     State(s): State<AppState>,
     p: Principal,
@@ -447,8 +449,20 @@ pub async fn preview(
     if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
-    let screen = replace_target(&s, &p, &q.replace_screen_id).await?;
-    super::api_keys::reserve(&s, "repair", &p.subject, 5)?;
+    let screen = match &q.replace_screen_id {
+        Some(id) => Some(replace_target(&s, &p, id).await?),
+        None => {
+            access::require_pair(&p, None)?;
+            None
+        }
+    };
+    let budget = if screen.is_some() {
+        super::api_keys::reserve(&s, "repair", &p.subject, 5)?;
+        "repair"
+    } else {
+        super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
+        "pairing"
+    };
     let code = normalize_code(&q.code);
     let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT kind, model, device_name, requester_ip, node_id FROM pairings WHERE code = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
@@ -466,15 +480,17 @@ pub async fn preview(
             "that device belongs to a screen already",
         ));
     }
-    super::api_keys::release_attempt(&s, "repair", &p.subject);
+    super::api_keys::release_attempt(&s, budget, &p.subject);
     let mut v = serde_json::json!({
         "kind": kind,
         "model": model,
         "device_name": device_name,
         "code": code,
     });
-    if let Some(same) = same_network(&s, &screen, ip.as_deref()).await {
-        v["same_network"] = serde_json::json!(same);
+    if let Some(screen) = &screen {
+        if let Some(same) = same_network(&s, screen, ip.as_deref()).await {
+            v["same_network"] = serde_json::json!(same);
+        }
     }
     Ok(Json(v))
 }

@@ -5335,7 +5335,9 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     let (_screen_id, token) = pair(&app, &g, "Lobby", None).await;
 
     // Default: org setting off.
-    let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
+    let r = app
+        .call_as(&token, "GET", "/v1/device/manifest", None)
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let etag_off = r.headers[header::ETAG].to_str().unwrap().to_string();
     let m = r.json();
@@ -5419,7 +5421,9 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
+    let r = app
+        .call_as(&token, "GET", "/v1/device/manifest", None)
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let etag_space_on = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_ne!(etag_space_on, etag_space_off);
@@ -14080,4 +14084,24 @@ async fn space_guest_remote_overrides_via_api() {
         )
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn the_preview_says_what_kind_of_device_is_waiting_before_it_is_added() {
+    let app = App::new().await;
+    for (body, kind) in [(None, "single"), (Some(json!({ "kind": "node" })), "node")] {
+        let s = start_pairing(&app, body).await;
+        let code = s["code"].as_str().unwrap();
+        let r = app
+            .call("GET", &format!("/v1/pairing/preview?code={code}"), None)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        assert_eq!(r.json()["kind"], kind);
+        assert!(r.json().get("same_network").is_none());
+    }
+    let r = app
+        .call("GET", "/v1/pairing/preview?code=ZZZZZZ", None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["code"], "pairing_not_found");
 }
