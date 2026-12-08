@@ -1,4 +1,4 @@
-//! The server's single organization: org listing for the apps, and the org settings.
+//! The server's single organization. Org listing and settings for the apps.
 
 use axum::{
     extract::{Path, State},
@@ -14,7 +14,7 @@ use crate::{
     state::AppState,
 };
 
-/// The themes an org may pick, by id. Every space shows the org's theme.
+/// Themes an org may pick, by id. Every space shows the org's theme.
 pub const THEMES: [&str; 11] = [
     "gaff",
     "aurora",
@@ -41,10 +41,10 @@ pub fn check_theme(theme: &str) -> Result<(), ApiError> {
     .with("themes", THEMES))
 }
 
-/// The theme of an org that has not picked one.
+/// Theme for an org that hasn't picked one.
 pub const DEFAULT_THEME: &str = "gaff";
 
-/// The unscoped org list. It ignores `X-Organization` because this server has one org.
+/// Unscoped org list. `X-Organization` is ignored because this server has one org.
 pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult<Json<Value>> {
     if p.is_device() {
         return Err(ApiError::forbidden());
@@ -130,15 +130,14 @@ pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<
 pub struct SettingsPatch {
     org_name: Option<String>,
     timezone: Option<String>,
-    /// A bucket blob to show as the org's picture; empty removes it.
+    /// A bucket blob for the org's picture. Empty removes it.
     image_sha256: Option<String>,
     /// One of `THEMES`.
     theme: Option<String>,
-    /// Bucket blobs: a transparent PNG shown on dark themes and one shown on light themes (at most 4096 px and 1 MiB, scaled to fit when shown;
-    /// clients check the PNG and its size). Empty removes that side.
+    /// Bucket blobs: transparent PNGs, one per theme, max 4096 px and 1 MiB. Empty removes.
     logo_light_sha256: Option<String>,
     logo_dark_sha256: Option<String>,
-    /// Guest remote links (screen-scoped, expiring).
+    /// Guest remote links for one screen, with an expiry.
     guest_remote_enabled: Option<bool>,
     guest_remote_duration_minutes: Option<i64>,
 }
@@ -326,7 +325,7 @@ pub async fn patch_settings(
         || s.org_theme() != before_theme
         || after_logos != before_logos
     {
-        // Devices read the name, theme and logos from the manifest.
+        // Devices read the name, theme, and logos from the manifest.
         schedule::notify_all(&s).await;
     }
     Ok(Json(settings_json(&s)))

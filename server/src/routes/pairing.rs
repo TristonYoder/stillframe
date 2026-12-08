@@ -20,12 +20,12 @@ use crate::{
     util::{new_id, now, random_token, sha256_hex},
 };
 
-/// Pairing code characters: no 0, O, 1, I, L or Q (look-alikes of each other or of digits), 30 in all.
+/// Pairing codes include 30 characters and omit 0, O, 1, I, L, and Q.
 pub const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPRSTUVWXYZ";
-/// Characters in a pairing code. Clients show it as 3 + 3 (`H7K 4PW`); it is stored and compared without the space.
+/// Pairing codes are six characters, displayed as `H7K 4PW`, stored without the space.
 pub const CODE_LEN: usize = 6;
 
-/// A code as typed or scanned: upper case, without spaces or dashes. Anything else is left for the lookup to refuse.
+/// Normalizes codes to uppercase without spaces or dashes. Anything else is left for refusal.
 pub fn normalize_code(raw: &str) -> String {
     raw.chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
@@ -33,13 +33,13 @@ pub fn normalize_code(raw: &str) -> String {
         .collect()
 }
 
-/// Whether `code` (already normalised) has the shape of a code this server makes.
+/// Whether `code`, already normalized, has the shape this server makes.
 pub fn is_code_shaped(code: &str) -> bool {
     code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))
 }
 const MAX_PENDING_PAIRINGS: i64 = 200;
 const MAX_PENDING_PER_IP: i64 = 10;
-/// `nodes.token_hash` of a node whose device has not yet collected its token.
+/// `nodes.token_hash` of a node whose device hasn't collected its token.
 const PENDING_TOKEN: &str = "pending:";
 
 #[derive(Serialize)]
@@ -48,7 +48,7 @@ pub struct Session {
     code: String,
     secret: String,
     expires_at: String,
-    /// `<public_url>/claim?code=<CODE>`, only when the server has a public URL. The TV shows it as a QR code.
+    /// `<public_url>/claim`. `code`. If `public_url` set. TV shows QR.
     #[serde(skip_serializing_if = "Option::is_none")]
     claim_url: Option<String>,
 }
@@ -66,18 +66,18 @@ struct StartInput {
     #[serde(default)]
     kind: PairingKind,
     mode: Option<crate::assignments::Mode>,
-    /// What the device is, so an admin replacing a screen's device can check the right TV is on the other end.
+    /// Device model shown so an admin can check the right TV.
     model: Option<String>,
     device_name: Option<String>,
 }
 
-/// A device's own words about itself are shown to admins: trimmed and kept short.
+/// Device-supplied text shown to admins, trimmed and kept short.
 fn short(s: Option<String>) -> Option<String> {
     s.map(|v| v.trim().chars().take(80).collect::<String>())
         .filter(|v| !v.is_empty())
 }
 
-/// The body is optional: an absent body (or `kind: "single"`) pairs a single-screen device such as an Apple TV.
+/// Optional body. Absent, or `kind: "single"`, pairs a single-screen device.
 pub async fn start(
     State(s): State<AppState>,
     parts: axum::http::request::Parts,
@@ -107,7 +107,7 @@ pub async fn start(
         .bind(cutoff)
         .execute(&s.db)
         .await?;
-    // Unauthenticated, so bounded: a flood must not fill the table.
+    // Unauthenticated, so bounded. A flood must not fill the table.
     let (pending,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL")
             .bind(now())
@@ -188,17 +188,16 @@ pub async fn start(
 #[derive(Deserialize)]
 pub struct Claim {
     code: String,
-    /// The new device's name. Required for a new screen; with `replace_screen_id` it defaults to the screen's name.
+    /// New device name. Required for a new screen. `replace_screen_id` uses screen name.
     #[serde(default)]
     name: String,
-    /// Bind the device to this existing screen instead of making one. The screen's old device, if any, is
-    /// disconnected in the same transaction.
+    /// Bind to an existing screen instead of creating one. Disconnect any old device atomically.
     #[serde(default)]
     replace_screen_id: Option<String>,
-    /// Replacing from a different network than the old device: the admin has typed the screen's name to say so.
+    /// On replacement from a different network, the admin types the screen's name.
     #[serde(default)]
     confirm_screen_name: Option<String>,
-    /// Spaces for the new screen, and for screens the device makes later.
+    /// Spaces for a new screen and screens the device makes later.
     #[serde(default)]
     space_ids: Option<Vec<String>>,
     playlist_id: Option<String>,
@@ -209,7 +208,7 @@ pub async fn claim(
     p: Principal,
     ApiJson(input): ApiJson<Claim>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    // People pair players; a control surface's key has no business adding screens.
+    // Only people can pair players. Control-surface keys can't add screens.
     if p.is_device() || p.is_key() {
         return Err(ApiError::forbidden());
     }
@@ -242,7 +241,7 @@ pub async fn claim(
         "devices",
     )
     .await?;
-    // Wrong codes are counted per person, like key claims (but kept apart from them).
+    // Wrong codes count per person, separately from key claims.
     super::api_keys::reserve_attempt(&s, "pairing", &p.subject)?;
     let code = normalize_code(&input.code);
     let pairing: Option<(String, String, String)> = sqlx::query_as(
@@ -273,7 +272,7 @@ pub async fn claim(
     if let Some(pid) = &input.playlist_id {
         let mut w = World::load(&s).await?;
         access::require_see_playlist(&p, &w, pid)?;
-        // What the screen will be in once it exists.
+        // Check playlist access against spaces the new screen will join.
         w.add_screen("new", spaces.iter().map(String::as_str));
         if !access::playlist_available(&w, pid, "new") {
             return Err(access::playlist_unavailable(
@@ -305,7 +304,7 @@ pub async fn claim(
     sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&node_id)
         .bind(input.name.trim())
-        // No token exists yet: it is made when the device collects it, so none is ever stored. This value is not a hash of anything.
+        // No token exists yet. `PENDING_TOKEN` is a placeholder, not a hash.
         .bind(format!("{PENDING_TOKEN}{node_id}"))
         .bind(outputs)
         .bind(single)
@@ -376,7 +375,7 @@ pub async fn claim(
             )
             .await;
             notices::sync_spaceless(&s, &sid).await?;
-            // The new screen is a member of the automatic groups, and may meet their schedules.
+            // The new screen joins automatic groups and may match their schedules.
             crate::schedule::refresh_clashes(&s, Some(&p)).await?;
             let row = super::screens::fetch_row(&s, &sid).await?;
             serde_json::to_value(super::screens::to_screen(&s, Some(&p), row).await?)?
@@ -388,7 +387,7 @@ pub async fn claim(
     Ok((StatusCode::CREATED, Json(body)))
 }
 
-/// The old device's last address and the new one's: only a hint that they are on one network.
+/// Old and new device addresses. A match only suggests one network.
 async fn same_network(
     s: &AppState,
     screen: &crate::models::ScreenRow,
@@ -410,7 +409,7 @@ async fn same_network(
     }
 }
 
-/// An admin of the screen, with the screen's spaces. 404 for a screen that does not exist.
+/// Requires admin on the screen. 404 if it doesn't exist.
 async fn replace_target(
     s: &AppState,
     p: &Principal,
@@ -423,7 +422,7 @@ async fn replace_target(
 }
 
 fn code_not_found() -> ApiError {
-    // One wording for never existed and timed out, so nobody can probe for valid codes.
+    // Same error for unknown and expired codes. Valid codes can't be probed.
     ApiError::new(
         StatusCode::NOT_FOUND,
         "pairing_not_found",
@@ -437,10 +436,7 @@ pub struct PreviewQuery {
     replace_screen_id: Option<String>,
 }
 
-/// What is waiting behind a code, before it is claimed. Without `replace_screen_id` (adding a device), so the client
-/// knows whether it is one screen or a device with its own outputs. With it, the check step of replacing a screen's
-/// device, which also says whether old and new look to be on one network. Wrong codes count against the budget of
-/// whichever claim follows.
+/// Previews a code's device. Replacement checks `same_network`. Wrong codes count.
 pub async fn preview(
     State(s): State<AppState>,
     p: Principal,
@@ -495,8 +491,8 @@ pub async fn preview(
     Ok(Json(v))
 }
 
-/// `POST /v1/pairing/claim` with `replace_screen_id`: the new device takes over an existing screen. The old device's
-/// token is revoked in the same transaction that binds the new one, so two devices are never live at once.
+/// `POST /v1/pairing/claim` with `replace_screen_id`. Replaces a screen's device atomically.
+/// Revokes the old token as it binds the new one. No two devices are live at once.
 async fn claim_replace(
     s: &AppState,
     p: &Principal,
@@ -530,7 +526,7 @@ async fn claim_replace(
             "this code is from a Mac or iPad node, not a single-screen device such as an Apple TV",
         ));
     }
-    // A different network is allowed, but the admin says so by typing the screen's name.
+    // A different network is allowed when the admin types the screen's name.
     if same_network(s, &screen, ip.as_deref()).await == Some(false)
         && input.confirm_screen_name.as_deref().map(str::trim) != Some(screen.name.as_str())
     {
@@ -691,7 +687,7 @@ struct PairingRow {
     node_id: Option<String>,
     screen_id: Option<String>,
     replaced: bool,
-    /// Only set on rows written before tokens were minted at hand-over; delivered once and cleared.
+    /// Legacy token stored before hand-over. Delivered once and cleared.
     device_token: Option<String>,
 }
 
@@ -712,7 +708,7 @@ pub async fn poll(
     }
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });
-        // What the hand-off screen shows ("Screen added", the name, the org), and its theme and logos.
+        // Hand-off screen shows "Screen added", name, org, theme, and logos.
         let node_name: Option<(String,)> = sqlx::query_as("SELECT name FROM nodes WHERE id = ?")
             .bind(&node_id)
             .fetch_optional(&s.db)
@@ -723,7 +719,7 @@ pub async fn poll(
             v["replaced"] = serde_json::json!(true);
         }
         let mut spaces = vec![];
-        // The spaces the device was claimed into: the screen's, else (a node) those its future screens start in.
+        // Spaces claimed for a screen, or future screens on a node.
         let node_spaces = s.node_spaces(&node_id).await;
         if let Some(screen_id) = row.screen_id {
             let name: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
@@ -745,8 +741,7 @@ pub async fn poll(
         v["space_ids"] = serde_json::json!(claimed);
         v["theme"] = serde_json::json!(super::device::theme_for(&s, &claimed).await?);
         v["logos"] = super::device::logos_json(&s, &claimed).await?;
-        // The token is made now, at hand-over, and only its hash is stored. The update only matches a node that has not
-        // collected one, so two polls racing get one token between them.
+        // Mint a token at hand-over and store only its hash. Racing polls get one token.
         let token = random_token(32);
         let taken = sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ? AND token_hash = ?")
             .bind(sha256_hex(token.as_bytes()))
@@ -762,7 +757,7 @@ pub async fn poll(
                 .await?;
             v["device_token"] = serde_json::json!(token);
         } else if let Some(old) = &row.device_token {
-            // A pairing made before this change still holds its token: hand it over once and clear it.
+            // Legacy pairings hold a token. Deliver it once and clear it.
             let cleared = sqlx::query("UPDATE pairings SET device_token = NULL, token_delivered = 1 WHERE id = ? AND device_token IS NOT NULL")
                 .bind(&id)
                 .execute(&s.db)

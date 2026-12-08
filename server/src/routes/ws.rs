@@ -21,10 +21,9 @@ use crate::{
     util::now,
 };
 
-/// Largest message or frame a socket may send. Status reports are a few hundred bytes; the default (16 MiB frames)
-/// would let any paired device push megabytes at the database and every viewer.
+/// Max socket message and frame size. Larger payloads are rejected.
 const MAX_MESSAGE: usize = 64 * 1024;
-/// How long one write to a client may take. A client that stops reading must not hold its connection and task forever.
+/// Max time for one client write. Stopped readers can't hold a connection forever.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn send(sock: &mut WebSocket, m: Message) -> bool {
@@ -33,8 +32,8 @@ async fn send(sock: &mut WebSocket, m: Message) -> bool {
         .is_ok_and(|r| r.is_ok())
 }
 
-/// A sliding allowance for one socket: `RATE` messages per second on average with a burst of `BURST`; a flood of
-/// `CLOSE_AFTER` dropped messages in a row ends the connection.
+/// Per-socket rate limit allows `RATE` messages per second with burst `BURST`.
+/// `CLOSE_AFTER` consecutive dropped messages close the connection.
 const RATE: f64 = 20.0;
 const BURST: f64 = 60.0;
 const CLOSE_AFTER: u32 = 600;
@@ -92,7 +91,7 @@ fn too_many_sockets() -> ApiError {
 }
 
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
-    // A guest remote link is scoped to HTTP screen actions; the live socket is not guest-scoped.
+    // Guest remote links can't use the live socket. They are scoped to HTTP screen actions.
     if p.is_guest() {
         return ApiError::forbidden()
             .because("guest_not_allowed")
@@ -102,7 +101,7 @@ pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgra
     if let Err(e) = crate::limits::admit_connect(&s, &p) {
         return e.into_response();
     }
-    // A key's sockets count towards the person who made it, as do that person's own sessions.
+    // Key sockets count toward the key creator's limit, like that person's own sessions.
     if !p.is_device() && s.hub.user_sockets(p.person()) >= s.cfg.max_user_sockets {
         return too_many_sockets().into_response();
     }
@@ -124,7 +123,7 @@ struct ClientMessage {
     screen_id: Option<String>,
     status: Option<ScreenStatus>,
     outputs: Option<Vec<OutputStatus>>,
-    /// The assignments version the device is running; Studio shows it as Applied.
+    /// Assignments version the device is running. Studio shows it as Applied.
     assignments_version: Option<i64>,
 }
 
@@ -179,8 +178,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(text))) => {
-                    // A player may report a few times a second. Beyond that its messages are dropped, and a socket that
-                    // keeps flooding is closed: each message costs queries and a broadcast to every viewer.
+                    // Too-frequent reports are dropped. Sustained flooding closes the socket.
                     match limiter.admit() {
                         Admit::Yes => {}
                         Admit::Drop => continue,
@@ -201,7 +199,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                         "status" => {
                             let Some(mut status) = m.status else { continue };
                             status.clip();
-                            // Ownership is the screens table, not the list from connect. A query failure keeps that list.
+                            // Ownership comes from screens table, not connect list. A query failure keeps current list.
                             let current = match node_screens(&s, &node_id).await {
                                 Ok(ids) => ids,
                                 Err(_) => continue,
@@ -260,7 +258,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     if s.hub.unregister_node(&node_id, conn) {
         s.node_statuses.lock().remove(&node_id);
         touch_last_seen(&s, &node_id).await;
-        // Union the cache with a fresh read. A deleted screen is already gone from the table, and a failed read must not skip offline.
+        // Union cached screens with a fresh read. Failed reads must not skip offline.
         let mut ids = screens;
         if let Ok(current) = node_screens(&s, &node_id).await {
             for id in current {
@@ -271,7 +269,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
         for id in ids {
             s.statuses.lock().remove(&id);
-            // `last_seen_at` is when the screen's device was last heard from: a confidence monitor says "last seen ...".
+            // `last_seen_at` is when the screen's device was last heard from.
             let msg = super::screens::offline_message(&s, &id).await;
             s.broadcast_screen(&id, &msg).await;
             s.hub.send_subscribers(&id, Some(&node_id), &msg);
@@ -384,9 +382,8 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            // A key's socket ends when the key is revoked (also closed at once) or expires.
-            // A key's socket ends when the key is revoked (also closed at once) or expires; a user's when the token
-            // it was opened with expires. Reconnecting needs a fresh one, so removed access does not linger.
+            // Revoked or expired keys end. User tokens end when expired.
+            // Reconnecting needs a fresh one. Removed access doesn't linger.
             _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await
                 && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await)
                 && p.token_exp.is_none_or(|e| e > chrono::Utc::now().timestamp()),
@@ -436,7 +433,7 @@ mod tests {
             "the burst gets through, the rest does not ({admitted})"
         );
         assert!(closed_at.is_some(), "a sustained flood ends the connection");
-        // An ordinary player (a message every 100 ms) is never limited.
+        // An ordinary player reporting every 100 ms is never limited.
         let mut calm = RateLimiter::default();
         calm.at = std::time::Instant::now() - std::time::Duration::from_secs(5);
         assert!(matches!(calm.admit(), Admit::Yes));

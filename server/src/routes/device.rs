@@ -30,9 +30,8 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
     }
 }
 
-/// The screen a device call is about. An explicit `screen_id` must belong to the node (404 otherwise);
-/// without one, the node's only screen is used, so single-screen devices need no changes.
-/// A guest remote link may access only its one screen.
+/// Screen for a device call. `screen_id` defaults to the node's only screen.
+/// Explicit `screen_id` must match an allowed screen. Guests can access only theirs.
 async fn device_screen(
     s: &AppState,
     p: &Principal,
@@ -70,9 +69,8 @@ async fn device_screen(
     }
 }
 
-/// Like `device_screen`, but a screen this node holds a control assignment on is accepted too
-/// (remote playlist choice). Confidence-only targets are 403; unrelated screens are 404.
-/// A guest remote link may access only its one screen.
+/// Like `device_screen`, plus screens with `control`. Confidence-only targets are 403.
+/// Unrelated screens are 404. Guests can access only their one screen.
 async fn controlled_screen(
     s: &AppState,
     p: &Principal,
@@ -104,7 +102,7 @@ async fn controlled_screen(
     device_screen(s, p, None).await
 }
 
-/// A logo pair as the apps read it: only the sides that are set.
+/// A logo pair as the apps read it. Only sides that are set are included.
 fn logo_pair(light: Option<&String>, dark: Option<&String>) -> Option<serde_json::Value> {
     if light.is_none() && dark.is_none() {
         return None;
@@ -119,7 +117,7 @@ fn logo_pair(light: Option<&String>, dark: Option<&String>) -> Option<serde_json
     Some(serde_json::Value::Object(v))
 }
 
-/// The theme a screen in these spaces wears, chosen the way its logo is: one space uses its own, several use the org's.
+/// Theme for a screen. One space uses its own if set. Several spaces use the org's.
 pub async fn theme_for(s: &AppState, space_ids: &[String]) -> ApiResult<String> {
     if let [only] = space_ids {
         let own: Option<Option<String>> = sqlx::query_scalar("SELECT theme FROM spaces WHERE id = ?")
@@ -133,9 +131,8 @@ pub async fn theme_for(s: &AppState, space_ids: &[String]) -> ApiResult<String> 
     Ok(s.org_theme())
 }
 
-/// `{ "org": { "light": sha, "dark": sha }, "spaces": { "<space id>": { ... } } }`: the org's logo pair (absent when
-/// it has none) and the pairs of the given spaces (only spaces with a logo). Each sha is a bucket blob the device may
-/// fetch from `/v1/blobs/{sha}`. The Player decides which one to show.
+/// Returns org and per-space logo pairs with `light`/`dark` shas, omitting unset logos.
+/// Sha values can be fetched from `/v1/blobs/{sha}`. The Player chooses which to show.
 pub async fn logos_json(s: &AppState, space_ids: &[String]) -> ApiResult<serde_json::Value> {
     let (light, dark) = s.org_logos();
     let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
@@ -202,8 +199,8 @@ impl PickerNode {
     }
 }
 
-/// Space → folder → playlist, holding only branches with a playlist available on the screen. Spaces stay at the
-/// top; a folder with a single child is replaced by it.
+/// Space → folder → playlist tree. Only non-empty branches. Spaces stay top.
+/// Single-child folders collapse.
 pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<PickerNode>> {
     let available: HashSet<String> = w.available_on(screen_id).into_iter().collect();
     if available.is_empty() {
@@ -410,7 +407,7 @@ pub async fn manifest(
         now,
         now + schedule::DEVICE_HORIZON,
     );
-    // The screen's own playlists, plus whatever a group is bringing it.
+    // The screen's own playlists plus any brought in by groups.
     let available = schedule::playable(&w, &screen, &entries, &org, now);
 
     let mut playlists: Vec<Playlist> = vec![];
@@ -429,7 +426,7 @@ pub async fn manifest(
             prune_missing(pl, &missing);
         }
     }
-    // Download order: the active playlist, later timeline playlists by start, then the rest by name.
+    // Download order: active playlist, later timeline playlists by start, then the rest by name.
     let mut order: Vec<String> = vec![];
     for seg in &timeline {
         if let Some(id) = &seg.playlist_id {
@@ -591,8 +588,7 @@ pub async fn manifest(
     Ok(([(header::ETAG, etag_value)], Json(body)).into_response())
 }
 
-/// Leaves out items and bed tracks whose file is missing. A bed keeps its range over the items
-/// that remain, and is dropped when none do or it has no tracks left.
+/// Drops items and bed tracks with missing files. Beds re-range or drop.
 pub(super) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
     let gone = |m: &uuid::Uuid| missing.contains(&m.to_string());
     let old: Vec<Option<uuid::Uuid>> = pl.items.iter().map(|i| i.id).collect();
@@ -651,7 +647,7 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
     ))
 }
 
-/// Outputs (and so screens) one device may have.
+/// Maximum outputs, and therefore screens, one device may have.
 const MAX_OUTPUTS: usize = 64;
 /// Display modes one output may list as supported.
 const MAX_OUTPUT_FORMATS: usize = 128;
@@ -662,8 +658,7 @@ pub async fn put_outputs(
     ApiJson(outputs): ApiJson<Vec<Output>>,
 ) -> ApiResult<Json<crate::models::Node>> {
     let node_id = device_node(&p)?;
-    // A player is a device in a public place holding a long-lived token: what it reports is untrusted, stored, and
-    // sent to every viewer. Same limits as the socket path.
+    // Untrusted device reports are stored and shown to viewers. Apply socket limits.
     if outputs.len() > MAX_OUTPUTS {
         return Err(
             ApiError::unprocessable("invalid_outputs", "too many outputs")
@@ -714,7 +709,7 @@ pub async fn put_outputs(
             .with("output", &o.key));
         }
     }
-    // role and screen_id are copies of the assignments. A hardware report cannot change them.
+    // `role` and `screen_id` are copies of assignments. Hardware reports can't change them.
     let node = super::nodes::fetch_row(&s, node_id)
         .await
         .map_err(|_| ApiError::unauthorized())?;
@@ -739,7 +734,7 @@ pub async fn put_outputs(
     ))
 }
 
-/// A device tells the server which jobs it can actually perform. Until it does, every job is allowed.
+/// A device reports which jobs it can perform. Until it does, every job is allowed.
 pub async fn put_capabilities(
     State(s): State<AppState>,
     p: Principal,
@@ -774,8 +769,7 @@ pub struct NewScreen {
     name: String,
 }
 
-/// A node creates a new screen on one of its outputs (as its program output), in the spaces the node was paired
-/// into. A node paired into none makes a screen that plays nothing until an org admin puts it in a space.
+/// Creates a program screen on an output in paired spaces. Unpaired nodes await an org admin.
 pub async fn create_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -812,8 +806,7 @@ pub async fn create_screen(
     output.screen_id = Some(id.clone());
     output.role = crate::models::OutputRole::Program;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    // Counted for life (screens this device ever created, released or not), inside the write transaction, so neither
-    // releasing and recreating nor a burst of requests gets round the cap.
+    // Count screens ever created in-transaction. Releasing, recreating, or racing can't bypass cap.
     let (made,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
             .bind(&node_id)
@@ -854,7 +847,7 @@ pub async fn create_screen(
     .bind(&node_id)
     .execute(&mut *tx)
     .await?;
-    // The program job for this output; any settings already stored for it are kept.
+    // Set this output's program job. Keep any settings already stored.
     sqlx::query(
         "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?1, ?4) \
          ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?1, updated_at = ?4",
@@ -894,7 +887,7 @@ pub async fn create_screen(
     )
     .await;
     crate::notices::sync_spaceless(&s, &id).await?;
-    // The new screen is a member of the automatic groups, and may meet their schedules.
+    // The new screen joins automatic groups and may match their schedules.
     schedule::refresh_clashes(&s, None).await?;
     super::screens::broadcast_updated(&s, &id).await;
     s.broadcast_node(

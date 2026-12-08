@@ -126,7 +126,7 @@ fn check_sha(sha: &str) -> ApiResult<()> {
     }
 }
 
-/// The space of a folder the caller may add files to, and the cleaned name and display path of one there.
+/// Space, cleaned name, and display path for a file in a writable folder.
 async fn target(
     s: &AppState,
     p: &Principal,
@@ -154,7 +154,7 @@ pub struct UploadInput {
     replaces: Option<String>,
 }
 
-/// An object that was signed, or joined from parts, and is waiting to be registered. Only its uploader may use it.
+/// Signed or multipart-joined object awaiting registration. Only its uploader may use it.
 #[derive(sqlx::FromRow)]
 struct TargetRow {
     object_key: String,
@@ -162,8 +162,7 @@ struct TargetRow {
     size: i64,
 }
 
-/// This person's waiting uploads of these bytes: for a new file called `name` in the folder, or (any name) to
-/// replace `replaces`.
+/// This person's pending uploads of these bytes for `name`, or any name when replacing `replaces`.
 async fn own_targets(
     s: &AppState,
     by: &str,
@@ -225,7 +224,7 @@ async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// The target is still waiting: nothing registered or swept it since it was looked up.
+/// Target is still pending. Nothing registered or swept it since lookup.
 async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
     let (waiting,): (bool,) =
         sqlx::query_as("SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)")
@@ -242,7 +241,7 @@ async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
     }
 }
 
-/// The uploaded object among this person's targets that is what was signed.
+/// Finds an uploaded object among this person's targets matching what was signed.
 async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64)> {
     let mut found_wrong = false;
     for t in targets {
@@ -295,7 +294,7 @@ pub async fn upload(
             "S3 objects are limited to 5 TiB",
         ));
     }
-    // Asking again for the same file gets the same key (and so the same signed bytes); anything else gets its own.
+    // Re-requesting the same file reuses its key and signed bytes. Anything else gets a new key.
     let earlier = own_targets(
         &s,
         &p.subject,
@@ -319,7 +318,7 @@ pub async fn upload(
             return Ok(Json(json!({ "already_present": true })));
         }
         library::ensure_space_for_upload(&s, &space, input.size, None).await?;
-        // A fresh key for every multipart upload: parts carry no checksum, so two uploads must never share one.
+        // Each multipart upload needs a fresh key because parts have no checksum.
         let key = library::new_object_key(&space.id, &name);
         let s3_upload_id = b.create_multipart(&key, &input.sha256).await?;
         let id = new_id();
@@ -402,7 +401,7 @@ async fn upload_row(s: &AppState, id: &str) -> ApiResult<Option<UploadRow>> {
     .await?)
 }
 
-/// The caller's multipart upload, while they may still add files to its space, and the bucket.
+/// Caller's multipart upload if they can still add files to its space, plus the bucket.
 async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
     super::assignments::require_user(p)?;
     let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
@@ -620,7 +619,7 @@ pub async fn sweep_uploads_once(s: &AppState) {
             };
         if used.is_none() {
             let Ok(b) = s.storage() else { continue };
-            // The key was issued for this upload alone, so whatever is there is abandoned.
+            // The key was issued for this upload alone, so any object there is abandoned.
             if let Err(e) = b.delete(&key).await {
                 tracing::warn!("deleting stale target {key}: {}", e.message);
                 continue;
@@ -700,7 +699,7 @@ pub async fn create(
     )
     .await?;
     let (key, size) = uploaded(&b, &targets).await?;
-    // Held so one upload is registered once, and not while the sweep removes it. The bucket is not asked under it.
+    // Hold `media_gate`. An upload registers once and can't be swept. No bucket checks under it.
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
@@ -728,7 +727,7 @@ pub async fn create(
     .bind(input.source_sha256.as_ref().unwrap_or(&input.sha256))
     .bind(&input.thumbnail_sha256)
     .bind(size)
-    // An API key's media belongs to its person, so all of their keys share one cap.
+    // API-key media belongs to its person, so all that person's keys share one cap.
     .bind(p.person())
     .bind(now())
     .execute(&s.db)
@@ -743,7 +742,6 @@ pub async fn create(
     ))
 }
 
-/// A file the caller may change.
 async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tree)> {
     super::assignments::require_user(p)?;
     let m = library::fetch_media(s, id).await?;
@@ -761,14 +759,14 @@ async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tr
     Ok((m, tree))
 }
 
-/// Renames or moves a file. Only the database changes. A folder in another space moves the file there.
+/// Renames or moves a file without moving bytes. A folder in another space moves the file.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
     ApiJson(input): ApiJson<MediaPatch>,
 ) -> ApiResult<Json<Media>> {
-    // Held so no playlist can start using the file while it changes space.
+    // Hold `media_gate` so no playlist can start using the file while it changes space.
     let _gate = s.media_gate.lock().await;
     let (m, tree) = editable(&s, &p, &id).await?;
     let old_folder = m.folder_id.clone().unwrap_or_default();
@@ -829,7 +827,7 @@ pub async fn patch(
     ))
 }
 
-/// `name`, or with a number before its extension, whichever the folder does not have yet.
+/// `name`, or `name` with a number before its extension, if not already taken.
 async fn unused_name(s: &AppState, folder_id: &str, name: &str) -> ApiResult<String> {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
@@ -851,7 +849,7 @@ async fn unused_name(s: &AppState, folder_id: &str, name: &str) -> ApiResult<Str
     Ok(candidate)
 }
 
-/// A second row for the same object, in `folder_id`. Call with `media_gate` held. Returns the new id.
+/// Adds a row for the same object in `folder_id`. Returns id. `media_gate` must be held.
 pub(super) async fn copy_row(
     s: &AppState,
     p: &Principal,
@@ -975,7 +973,7 @@ pub async fn replace(
     }
     check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
     let (m, _) = editable(&s, &p, &id).await?;
-    // What was uploaded for these bytes, checked before taking the lock: the bucket may be slow.
+    // Check uploaded bytes before taking `media_gate`. Bucket checks may be slow.
     let incoming = if input.sha256 == m.sha256 {
         None
     } else {
@@ -986,7 +984,7 @@ pub async fn replace(
         match uploaded(&b, &targets).await {
             Ok(found) => Some(found),
             Err(e) => {
-                // What was uploaded for this replace is not what it claimed: throw it away.
+                // Uploaded content doesn't match what was claimed. Delete it.
                 if e.code == "hash_mismatch" {
                     for t in &targets {
                         b.delete(&t.object_key).await?;
@@ -1015,7 +1013,7 @@ pub async fn replace(
             require_target(&s, &key).await?;
             (key, size)
         }
-        // The same bytes as before: only what describes them changes.
+        // Same bytes. Only description fields change.
         None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size),
         None => {
             return Err(ApiError::conflict(

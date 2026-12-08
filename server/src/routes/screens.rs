@@ -115,7 +115,7 @@ fn view(
     }
 }
 
-/// Screens as `p` sees them (`None` for a device, which holds no role).
+/// Screens as `p` sees them. `None` means a device, which holds no role.
 pub async fn views(
     s: &AppState,
     w: &World,
@@ -218,8 +218,7 @@ pub async fn get(
     Ok(Json(views(&s, &w, Some(&p), vec![row]).await?.remove(0)))
 }
 
-/// A playlist someone may show on a screen: one they can see (any, for a device) that is available there, or, when
-/// shown through `group`, available on that group. Returns its version.
+/// Checks playlist visibility and availability on `screen` or `group`. Returns its version.
 async fn check_playlist(
     s: &AppState,
     w: &World,
@@ -256,7 +255,7 @@ pub async fn patch(
     ApiJson(patch): ApiJson<ScreenPatch>,
 ) -> ApiResult<Json<Screen>> {
     let (row, w) = held(&s, &p, &id, SpaceRole::Editor).await?;
-    // Arranging floor plans is the org admin's; everyone else looks.
+    // Arranging floor plans is org-admin only. Everyone else can look.
     if patch.placement.is_some() {
         p.require_admin()?;
     }
@@ -401,8 +400,7 @@ pub struct SpaceIds {
     space_ids: Vec<String>,
 }
 
-/// Stores a screen's spaces. Everyone spaces hold every screen already, so they are not stored: a screen must not
-/// stay in one that stops being for everyone.
+/// Stores explicit spaces. `everyone` spaces are implicit and already hold every screen.
 pub async fn set_spaces(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     screen_id: &str,
@@ -439,7 +437,7 @@ pub async fn put_spaces(
     let before = reach::screen_space_ids(&s, &id).await?;
     let mut tx = s.db.begin().await?;
     set_spaces(&mut tx, &id, &spaces).await?;
-    // A single-screen device follows its screen: a screen it makes later starts where this one now is.
+    // Single-screen devices follow this screen. Screens made later start in its current spaces.
     if let Some(node) = &row.node_id {
         sqlx::query(
             "DELETE FROM node_spaces WHERE node_id = ? AND EXISTS (SELECT 1 FROM nodes WHERE id = node_id AND single)",
@@ -531,8 +529,7 @@ pub async fn events(
     ))
 }
 
-/// Sets the override after the caller's checks. `p` may be a device (the node is the actor); `group` is the group
-/// it is set through, if the caller got to the screen that way.
+/// Sets an override after caller checks. `p` may be a device. `group` is the accessing group.
 pub async fn set_override_row(
     s: &AppState,
     w: &World,
@@ -550,7 +547,7 @@ pub async fn set_override_row(
         ));
     }
     let actor = Actor::of(p, w, &row.id);
-    // The space the override is for: the playlist's, else the one the person acts through.
+    // Use the playlist's space, or the space the person acts through.
     let space = match playlist {
         Some(pl) => w.playlist_space.get(pl).cloned(),
         None => actor.space_id.clone(),
@@ -651,12 +648,12 @@ pub struct BulkOverride {
     /// Every screen of these spaces that the caller operates.
     #[serde(default)]
     space_ids: Vec<String>,
-    /// Every current member of these groups; needs operator on the group, not on each screen.
+    /// Every current member of these groups. Needs operator on the group, not on each screen.
     #[serde(default)]
     group_ids: Vec<String>,
     playlist_id: Option<String>,
     until: Option<chrono::DateTime<chrono::Utc>>,
-    /// Each screen's override ends at its own next schedule change (ignored when `until` is set).
+    /// End each override at its own next schedule change. `until`, if set, takes priority.
     #[serde(default)]
     until_next_change: bool,
     #[serde(default)]
@@ -666,15 +663,13 @@ pub struct BulkOverride {
     all: bool,
 }
 
-/// One screen a bulk call is for, and the group the caller reaches it through when not on its own.
+/// One target screen and the group used to reach it, if not directly.
 struct Target {
     screen: String,
     group: Option<String>,
 }
 
-/// The screens a bulk call is for: those named (each must be operable), those of `space_ids` (or all) that the
-/// caller operates, and the current members of `group_ids` (each group must be operable). With a `playlist`, a
-/// screen it can't show on its own goes through a named group that has it.
+/// Collects operable screens by id, space, group, or `all`. `playlist` can use a group.
 fn bulk_targets(
     p: &Principal,
     w: &World,
@@ -796,7 +791,7 @@ pub async fn bulk_override(
             set_override_row(&s, &w, &p, &row, playlist, until, group.as_deref()).await?;
         }
         applied.push(id.clone());
-        // A group reaches screens the caller may not see: of those only the id comes back.
+        // Screens reached through groups need not be visible. Return only their ids.
         if access::can_see_screen(&p, &w, &id) {
             done.push(fetch_row(&s, &id).await?);
         }
@@ -807,8 +802,7 @@ pub async fn bulk_override(
     ))
 }
 
-/// `{ "type": "screen_offline", "screen_id", "last_seen_at"? }`: `last_seen_at` is the time the screen's device was
-/// last heard from, left out when never.
+/// Builds `screen_offline`. `screen_id` is always set. `last_seen_at` appears when known.
 pub async fn offline_message(s: &AppState, screen_id: &str) -> serde_json::Value {
     let seen: Option<(Option<String>,)> =
         sqlx::query_as("SELECT last_seen_at FROM screens WHERE id = ?")
@@ -836,15 +830,14 @@ pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
     .await;
 }
 
-/// The outcome of deleting screens, shared by `deleteScreen` and `deleteNode`.
+/// Result of deleting screens, shared by screen and node deletion.
 #[derive(Default)]
 pub struct DeletedScreens {
-    /// Set when the node was unpaired as part of the deletion (its token and socket are already gone).
+    /// Node unpaired by deletion. Its token and socket are already gone.
     pub removed_node: Option<String>,
 }
 
-/// Deletes `rows` with exactly the rules of `DELETE /v1/screens/{id}`, for one screen or several at once.
-/// `remove_node` additionally unpaired that node, even if none of the screens belongs to it.
+/// Deletes screens with `DELETE /v1/screens/{id}` rules. `remove_node` also unpairs a node.
 pub async fn delete_rows(
     s: &AppState,
     p: &Principal,
@@ -854,7 +847,7 @@ pub async fn delete_rows(
     delete_rows_because(s, p, rows, remove_node, "removed").await
 }
 
-/// `delete_rows`, telling an unpaired device `reason` (`removed` or `disconnected`).
+/// Like `delete_rows`, but sends `reason`, `removed` or `disconnected`, to an unpaired device.
 pub async fn delete_rows_because(
     s: &AppState,
     p: &Principal,
@@ -862,7 +855,7 @@ pub async fn delete_rows_because(
     remove_node: Option<&str>,
     reason: &'static str,
 ) -> ApiResult<DeletedScreens> {
-    // Reach and ownership are read while the screens still exist, like the single-screen endpoint does.
+    // Read reach and ownership while screens still exist.
     let mut deleted: Vec<(String, Option<String>, Vec<String>)> = vec![];
     let seen: HashMap<String, Option<String>> = rows
         .iter()
@@ -876,7 +869,7 @@ pub async fn delete_rows_because(
         ));
     }
 
-    // Likewise who can see each device involved.
+    // Record audiences for every device involved.
     let mut audiences: HashMap<String, Vec<String>> = HashMap::new();
     let involved: Vec<(String,)> = sqlx::query_as(
         "SELECT node_id FROM assignments WHERE screen_id IN (SELECT value FROM json_each(?1))
@@ -910,7 +903,7 @@ pub async fn delete_rows_because(
                 node_ids.push(owner.clone());
             }
         }
-        // Off, with no screen id, before the row goes away. ON DELETE SET NULL must not leave a live job.
+        // Turn jobs off and clear targets first. `ON DELETE SET NULL` can't leave a live job.
         sqlx::query("UPDATE assignments SET job = 'off', screen_id = NULL, settings = '{}' WHERE screen_id = ?")
             .bind(&row.id)
             .execute(&mut *tx)
@@ -921,7 +914,7 @@ pub async fn delete_rows_because(
             .await?;
     }
     if let Some(node_id) = remove_node {
-        // No job of a deleted node may survive it, including control jobs on another node's screen.
+        // No job of a deleted node may survive, including control jobs on other screens.
         sqlx::query("DELETE FROM assignments WHERE node_id = ?")
             .bind(node_id)
             .execute(&mut *tx)
@@ -945,7 +938,7 @@ pub async fn delete_rows_because(
             .bind(node_id)
             .fetch_one(&mut *tx)
             .await?;
-        // `nodes.single` is the pairing kind, not a screen count. Unpair only when nothing is left.
+        // `nodes.single` is pairing kind, not screen count. Unpair only when nothing remains.
         let owned = rows
             .iter()
             .any(|r| r.node_id.as_deref() == Some(node_id.as_str()));
@@ -967,7 +960,7 @@ pub async fn delete_rows_because(
         .await?;
         versions.push((node_id.clone(), version));
     }
-    // An entry must name something: drop the deleted screens, and entries left with no screen or group.
+    // Remove deleted screens and entries left with no screen or group.
     let ids = serde_json::to_string(&rows.iter().map(|r| &r.id).collect::<Vec<_>>())?;
     sqlx::query(
         "UPDATE schedule_entries SET screen_ids = (SELECT json_group_array(value) FROM json_each(screen_ids)
@@ -1014,8 +1007,7 @@ pub async fn delete_rows_because(
             .send_node(node_id, &json!({ "type": "unpaired", "reason": reason }));
         s.hub.close_node(node_id);
         if remove_node.is_some() {
-            // An explicit node deletion refreshes Studio; a screen deletion that happens to unpair a
-            // node keeps its existing socket-only unpaired behaviour.
+            // Explicit node deletion refreshes Studio. Incidental unpairing stays socket-only.
             s.hub.broadcast_spaces(
                 audiences.get(node_id).map_or(&[][..], Vec::as_slice),
                 &json!({ "type": "node_updated", "node_id": node_id }),
@@ -1092,7 +1084,7 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
     if !online {
         return Err(ApiError::conflict("screen_offline", "screen is offline"));
     }
-    // The player toggles blackout. For an explicit state, skip the send when it already matches.
+    // The player toggles blackout. Skip sending an explicit state that already matches.
     if let (CommandName::Blackout, Some(want)) = (cmd.name, cmd.on) {
         let now_on = s
             .statuses
@@ -1134,8 +1126,7 @@ pub struct BulkCommand {
     command: ScreenCommand,
 }
 
-/// Sends one command to many screens: those in `screen_ids`, those in any of `space_ids`, the members of
-/// `group_ids`, or (`all`) every screen the caller operates. Offline screens are reported, not failed.
+/// Sends one command to screens by id, space, group, or `all`. Offline screens are reported.
 pub async fn bulk_command(
     State(s): State<AppState>,
     p: Principal,

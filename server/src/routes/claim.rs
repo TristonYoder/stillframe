@@ -1,6 +1,4 @@
-//! `GET /claim?code=<CODE>`: the page a TV's QR code opens. It is for a person holding a phone, not for the apps, so it
-//! is plain HTML. It never looks the code up (so it cannot say whether a code exists) and shows only a code of the
-//! right shape. Product and editor names come from `branding.toml`.
+//! `GET /claim` with `code`. It shows well-formed codes without checking.
 
 use axum::{
     extract::{RawQuery, State},
@@ -12,11 +10,10 @@ use serde::Deserialize;
 use super::pairing::{is_code_shaped, normalize_code};
 use crate::{state::AppState, util::random_token, BRAND_EDITOR_NAME, BRAND_NAME, BRAND_SLUG};
 
-/// Requests per second one source may keep up, and the burst it may spend at once. A page needs no database, but
-/// it is unauthenticated, so it is bounded like the other unauthenticated routes.
+/// `RATE` requests per second per source, with `BURST` allowed at once.
 const RATE: f64 = 0.5;
 const BURST: f64 = 20.0;
-/// Longest `code` query value looked at. A code is 6 characters; spaces and dashes are allowed around them.
+/// Longest `code` value read. Six-character codes may include spaces or dashes.
 const MAX_RAW: usize = 32;
 
 #[derive(Deserialize)]
@@ -66,7 +63,7 @@ p{margin:0 0 20px}\
 .button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}\
 .hint{margin:20px 0 0;color:var(--dim);font-size:15px}";
 
-/// Content-Security-Policy: nothing is loaded from anywhere; the one inline style and script carry this response's nonce.
+/// Content-Security-Policy allows no external content. Inline assets share a per-response nonce.
 fn page(status: StatusCode, body: impl FnOnce(&str) -> String) -> Response {
     let nonce = random_token(16);
     let product = escape(BRAND_NAME);
@@ -119,7 +116,7 @@ pub async fn page_for(
         return r;
     }
     let editor = escape(BRAND_EDITOR_NAME);
-    // Only a value of the right shape is ever shown; anything else gets the same calm message, whatever was wrong.
+    // Anything not code-shaped gets the same calm message.
     let code = query
         .as_deref()
         .and_then(|q| serde_urlencoded::from_str::<Query>(q).ok())

@@ -63,7 +63,7 @@ impl App {
         Self::with(|_| {}).await
     }
 
-    /// A server whose default storage is a fresh fake S3, unless `tweak` changes it.
+    /// Server with fresh fake S3 storage, unless `tweak` changes it.
     async fn with(tweak: impl FnOnce(&mut Config)) -> Self {
         let (endpoint, store) = fake_s3().await;
         let dir = tempfile::tempdir().unwrap();
@@ -90,7 +90,7 @@ impl App {
         Self::with(|c| c.default_storage = None).await
     }
 
-    /// Stops the server and starts it again on the same data directory with this default storage.
+    /// Stops and restarts the server on same data directory with this default storage.
     async fn restart(self, storage: DefaultStorage) -> Self {
         let Self {
             router: old,
@@ -121,7 +121,7 @@ impl App {
         }
     }
 
-    /// The bytes behind `GET /v1/blobs/{sha}`, following the redirect; None when the server doesn't know the blob.
+    /// Bytes behind `GET /v1/blobs/{sha}` after redirect. `None` if blob unknown.
     async fn blob(&self, sha: &str) -> Option<Vec<u8>> {
         let r = self.call("GET", &format!("/v1/blobs/{sha}"), None).await;
         if r.status == StatusCode::NOT_FOUND {
@@ -194,7 +194,7 @@ impl App {
         }
     }
 
-    /// A new space, beside the `Main` one every server starts with.
+    /// A new space beside `Main`, which every server starts with.
     async fn space(&self) -> String {
         let n = self
             .files
@@ -209,7 +209,7 @@ impl App {
         r.json()["id"].as_str().unwrap().to_string()
     }
 
-    /// Puts a screen in these spaces (org admin).
+    /// Puts a screen in these spaces as org admin.
     async fn put_screen(&self, screen: &str, spaces: &[&str]) -> Resp {
         let r = self
             .call(
@@ -222,7 +222,7 @@ impl App {
         r
     }
 
-    /// A playlist in `space` made by `token`; returns its id.
+    /// A playlist in `space` made by `token`. Returns its id.
     async fn playlist(&self, token: &str, space: &str, name: &str, items: Value) -> String {
         let r = self
             .call_as(
@@ -286,7 +286,7 @@ impl App {
         f
     }
 
-    /// Puts a file's bytes in the bucket, ready to register under `name`. Returns their sha.
+    /// Uploads bytes ready to register under `name`. Returns sha.
     async fn put_file(&self, folder: &str, name: &str, data: &[u8]) -> String {
         let sha = hex::encode(Sha256::digest(data));
         let r = s3_target(self, folder, name, &sha, data.len() as i64).await;
@@ -542,7 +542,7 @@ async fn organizations() {
     let r = app.call("POST", "/v1/invites/abc/accept", None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // X-Organization: absent or matching is accepted, a mismatch is organization_not_found.
+    // `X-Organization`. Absent or matching accepted. Mismatch returns `organization_not_found`.
     let t = app.token.clone();
     let r = app
         .send(
@@ -582,7 +582,7 @@ async fn organizations() {
         .await;
     assert_eq!(r.status, StatusCode::OK);
 
-    // Devices ignore the header; the manifest names the org.
+    // Devices ignore the header. The manifest names the org.
     let (_, device) = pair(&app, &team, "Hall", None).await;
     let r = app
         .send(
@@ -751,7 +751,7 @@ async fn org_settings_from_env_are_locked() {
     }
 }
 
-/// Every operation in api/openapi.yaml is routed: secured ones answer 401 without a token.
+/// Every operation in api/openapi.yaml is routed. Secured operations answer 401 without token.
 #[tokio::test]
 async fn contract_operations_are_routed() {
     let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../api/openapi.yaml"))
@@ -893,7 +893,7 @@ async fn media_lifecycle_and_delete_conflict() {
     assert_eq!(r.json()["playlists"][0]["id"], pid.as_str());
     assert_eq!(r.json()["playlists"][0]["items"], 1);
 
-    // Deleting a file in use keeps it as missing; the playlist keeps the item.
+    // Deleting a file in use keeps it as missing. The playlist keeps the item.
     let r = app
         .call("DELETE", &format!("/v1/media/{media_id}"), None)
         .await;
@@ -1736,7 +1736,7 @@ async fn single_pairing_creates_node_and_screen() {
     assert_eq!(r.json()["node"]["id"], node_id);
     assert_eq!(r.json()["screens"][0]["id"], screen_id);
 
-    // Explicit screen_id works; someone else's screen does not.
+    // Explicit `screen_id` works. Someone else's screen doesn't.
     let r = app
         .call_as(
             &token,
@@ -1775,7 +1775,7 @@ async fn single_pairing_creates_node_and_screen() {
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
 
-    // Editors cannot reach device endpoints and devices cannot list nodes' teams' data.
+    // Editors can't reach device endpoints. Devices can't list node teams' data.
     let r = app.call("GET", "/v1/device/node", None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
@@ -1786,7 +1786,7 @@ async fn node_outputs_and_screen_creation() {
     let g = app.space().await;
     let (node_id, token) = pair_node(&app, &g, "Mac mini").await;
 
-    // No screens yet: implicit resolution is ambiguous.
+    // No screens yet. Implicit resolution is ambiguous.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await;
@@ -1851,7 +1851,7 @@ async fn node_outputs_and_screen_creation() {
             .status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    // A reported screen_id is ignored. The stored role comes from assignments, which are still empty.
+    // Reported `screen_id` is ignored. Stored role comes from empty assignments.
     let foreign = json!([{ "key": "a", "kind": "display", "name": "A", "role": "program", "screen_id": "nope" }]);
     let r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(foreign))
@@ -1897,7 +1897,7 @@ async fn node_outputs_and_screen_creation() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["code"], "output_has_screen");
 
-    // One screen: implicit works. Two screens: it no longer does, but explicit does.
+    // One screen. Implicit works. Two screens. Implicit stops. Explicit works.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await;
@@ -1969,7 +1969,7 @@ async fn node_outputs_and_screen_creation() {
         StatusCode::OK
     );
 
-    // Deleting a screen of a multi-output node keeps the node and its token.
+    // Deleting a screen of multi-output node keeps node and token.
     let r = app
         .call("DELETE", &format!("/v1/screens/{right_id}"), None)
         .await;
@@ -2013,7 +2013,7 @@ async fn node_socket_routes_screen_messages_and_jump() {
         .unwrap()
         .to_string();
 
-    // Offline: a valid jump is delivered nowhere.
+    // Offline. A valid jump is delivered nowhere.
     let jump = json!({ "name": "jump", "item_index": 2, "step_index": 1 });
     let r = app
         .call(
@@ -2073,7 +2073,7 @@ async fn node_socket_routes_screen_messages_and_jump() {
     };
     assert_eq!(serde_json::from_str::<Value>(&m).unwrap()["screen_id"], a);
 
-    // Manifest changes are routed to the node and name the screen.
+    // Manifest changes are routed to node. They name the screen.
     let r = app
         .call(
             "PATCH",
@@ -2128,7 +2128,7 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
         .to_string();
     app.put_screen(&a, &[&g]).await;
 
-    // A schedule entry and a space on the first screen must survive the deletion.
+    // Schedule entry and space on first screen must survive deletion.
     let playlist = app.playlist(&app.token, &g, "P", json!([])).await;
     let entry = app
         .call(
@@ -2148,7 +2148,7 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
     let r = app.call("DELETE", &format!("/v1/nodes/{node}"), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
 
-    // The device is unpaired: it gets the message, then its socket is closed, and its token is dead.
+    // Device unpaired. Gets message. Socket closes. Token dies.
     assert_eq!(recv_json(&mut node_rx).await["type"], "unpaired");
     assert!(matches!(node_rx.recv().await, Some(Out::Close)));
     assert_eq!(
@@ -2164,7 +2164,7 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
         StatusCode::NOT_FOUND
     );
 
-    // Studio hears about the node and both screens, in that order.
+    // Studio hears about node and both screens, in order.
     let mut kinds = vec![];
     for _ in 0..5 {
         kinds.push(recv_json(&mut rx).await);
@@ -2243,7 +2243,7 @@ async fn delete_node_deletes_its_screens_with_the_screen_logic() {
         .unwrap()
         .to_string();
 
-    // Another node watches the first screen: its assignment must go off, like `deleteScreen` does.
+    // Another node watches first screen. Its assignment must go off.
     let (controller, ct) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &ct).await;
     let r = put_n(
@@ -2287,7 +2287,7 @@ async fn delete_node_deletes_its_screens_with_the_screen_logic() {
         .json();
     assert_eq!(assignments["assignments"][0]["job"], "off");
     assert!(assignments["assignments"][0].get("screen_id").is_none());
-    // The watcher's job is turned off (Studio, not the device, gets the node_updated event).
+    // Watcher job turned off. Studio, not device, gets `node_updated`.
     assert_eq!(
         recv_json(&mut controller_rx).await["type"],
         "assignments_changed"
@@ -2393,7 +2393,7 @@ async fn outputs(app: &App, token: &str) {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 }
 
-/// A player node with outputs a, b, dl, v and a screen on `a`.
+/// Player node with outputs a, b, dl, v. Screen on `a`.
 async fn player(app: &App, g: &str, name: &str) -> (String, String, String) {
     let (node, token) = pair_node(app, g, name).await;
     outputs(app, &token).await;
@@ -2418,7 +2418,7 @@ async fn player(app: &App, g: &str, name: &str) -> (String, String, String) {
     (node, token, screen)
 }
 
-/// Studio-side (admin) replacement of a node's assignments.
+/// Studio-side admin replacement of a node's assignments.
 async fn put_n(app: &App, node: &str, base: i64, list: Value) -> Resp {
     app.call(
         "PUT",
@@ -2471,7 +2471,7 @@ async fn assignments_validation_and_versions() {
     let app = App::new().await;
     let g = app.space().await;
     let (node, token, screen) = player(&app, &g, "Mini").await;
-    // create_screen made the screen job.
+    // `create_screen` made the screen job.
     let cur = app
         .call_as(&token, "GET", "/v1/device/assignments", None)
         .await
@@ -2512,7 +2512,7 @@ async fn assignments_validation_and_versions() {
     )
     .await;
     assert_eq!(c, "control_needs_input");
-    // The device can only use screens it is already assigned to; Studio can't take another node's screen.
+    // Device can only use assigned screens. Studio can't take another node's screen.
     let (_n2, _t2, other) = player(&app, &g, "Other").await;
     let c = code(
         bad(json!([keep, { "output_key": "b", "job": "control", "screen_id": other }])).await,
@@ -2555,7 +2555,7 @@ async fn assignments_validation_and_versions() {
     assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.body);
     assert_eq!(ok.json()["version"], 2);
 
-    // Audio: one enabled assignment per screen, across devices too.
+    // Only one enabled audio assignment per screen across devices.
     let audio = |key: &str, job: &str, sid: &str| json!({ "output_key": key, "job": job, "screen_id": sid, "settings": { "audio": { "enabled": true } } });
     let c = code(
         put_a(
@@ -2582,7 +2582,7 @@ async fn assignments_validation_and_versions() {
         "audio_conflict"
     );
 
-    // Stale base_version: 409 with the current body.
+    // Stale `base_version`. 409 with current body.
     let r = put_a(&app, &token, 1, json!([])).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     let body = r.json();
@@ -2613,7 +2613,7 @@ async fn controller_mode_limits_jobs() {
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
         "job_not_allowed_in_mode"
     );
-    // Controller devices own no screens, so creating one is refused as well.
+    // Controller devices own no screens. Creating one refused.
     let r = app
         .call_as(
             &token,
@@ -2626,7 +2626,7 @@ async fn controller_mode_limits_jobs() {
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
         "job_not_allowed_in_mode"
     );
-    // Control and confidence may target any screen, on any output of a controller node.
+    // `control` and `confidence` can target any screen on any controller output.
     let r = put_n(&app, &node, 0, json!([
         { "output_key": "a", "job": "control", "screen_id": screen, "settings": { "view": "operator", "clock": 24 } },
         { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12 } },
@@ -2634,7 +2634,7 @@ async fn controller_mode_limits_jobs() {
     ])).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
-    // A shared hardware output keeps its chosen mode and its on switch, even with no job.
+    // Shared output keeps chosen mode and on switch even with no job.
     let dl = r.json()["assignments"]
         .as_array()
         .unwrap()
@@ -2686,7 +2686,7 @@ async fn controller_mode_limits_jobs() {
         "invalid_assignments"
     );
 
-    // The device can rearrange its own assignments.
+    // Device can rearrange its own assignments.
     let r = put_a(
         &app,
         &token,
@@ -2703,7 +2703,7 @@ async fn device_capabilities_limit_jobs() {
     let g = app.space().await;
     let (node, token, screen) = player(&app, &g, "Apple TV").await;
 
-    // An unreported node omits the field everywhere and still accepts every job.
+    // Unreported node omits capability field. Still accepts every job.
     assert!(app.call("GET", "/v1/nodes", None).await.json()[0]
         .get("capabilities")
         .is_none());
@@ -2733,7 +2733,7 @@ async fn device_capabilities_limit_jobs() {
     assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
     let v = first.json()["version"].as_i64().unwrap();
 
-    // Bad reports: unknown platform, missing field, `off` in jobs, repeats, out-of-range cap.
+    // Bad reports include unknown platforms, missing fields, `off`, repeats, invalid caps.
     for body in [
         json!({ "platform": "watchos", "jobs": [], "max_virtual_outputs": 1 }),
         json!({ "platform": "tvos", "jobs": [] }),
@@ -2788,7 +2788,7 @@ async fn device_capabilities_limit_jobs() {
         assert_eq!(got["capabilities"], caps);
     }
 
-    // The control job saved before the report stays until the set is edited again.
+    // Control job saved before report stays until assignments edited.
     let cur = app
         .call_as(&token, "GET", "/v1/device/assignments", None)
         .await
@@ -2816,7 +2816,7 @@ async fn device_capabilities_limit_jobs() {
     };
     rejected(put_a(&app, &token, v, unsupported()).await).await;
     rejected(put_n(&app, &node, v, unsupported()).await).await;
-    // A mode change re-saves the control job it keeps, so it is refused too.
+    // Mode change re-saves kept control job. It is refused too.
     rejected(
         app.call_as(
             &token,
@@ -2840,7 +2840,7 @@ async fn device_capabilities_limit_jobs() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    // Once no unsupported job is left, the same mode change succeeds and drops the program job.
+    // No unsupported job. Same mode change succeeds. Program dropped.
     let r = app
         .call_as(
             &token,
@@ -2872,7 +2872,7 @@ async fn unplace_on_job_removal_and_mode_change() {
         .await;
     let second = r.json()["id"].as_str().unwrap().to_string();
 
-    // Removing the screen job unplaces, never deletes.
+    // Removing screen job unplaces. Never deletes.
     let v = version(&app, &token).await;
     let r = put_a(
         &app,
@@ -2907,7 +2907,7 @@ async fn unplace_on_job_removal_and_mode_change() {
         .await
         .json();
     assert_eq!(n["screen_ids"], json!([second]));
-    // An unplaced screen is no longer the device's to take; Studio can place it again.
+    // Unplaced screen no longer device's. Studio can place it again.
     let v = version(&app, &token).await;
     let take = json!([
         { "output_key": "a", "job": "program", "screen_id": screen },
@@ -2935,7 +2935,7 @@ async fn unplace_on_job_removal_and_mode_change() {
         json!(["a"])
     );
 
-    // Leaving player releases all screens and drops screen/mirror jobs but keeps control.
+    // Leaving player releases screens, removes program/mirror jobs, keeps control.
     let v = version(&app, &token).await;
     let r = put_a(
         &app,
@@ -3015,7 +3015,7 @@ async fn editor_assignments_and_move() {
     .await;
     assert_eq!(r.status, StatusCode::OK);
 
-    // Editor GET/PUT on a node, versioned, with updated_by set from the user.
+    // Editor `GET` and `PUT`, versioned, with `updated_by` from user.
     let r = app
         .call("GET", &format!("/v1/nodes/{n2}/assignments"), None)
         .await;
@@ -3047,7 +3047,7 @@ async fn editor_assignments_and_move() {
         (Some(1), Some(0))
     );
 
-    // Move the screen to the other node's output; its settings follow and the old output goes off.
+    // Move to other node output. Settings follow. Old output goes off.
     let r = app
         .call(
             "POST",
@@ -3115,7 +3115,7 @@ async fn editor_assignments_and_move() {
     );
     assert_eq!(a["settings"]["audio"]["device"], "HDMI");
     assert_eq!(new["version"], 2);
-    // The confidence job on the new node keeps pointing at the screen.
+    // Confidence job on new node keeps pointing at screen.
     assert!(new["assignments"]
         .as_array()
         .unwrap()
@@ -3127,7 +3127,7 @@ async fn editor_assignments_and_move() {
         .json();
     assert_eq!(n1_json["screen_ids"], json!([]));
 
-    // Moving to an output in controller mode is refused.
+    // Moving to output in controller mode refused.
     let (nc, tc) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &tc).await;
     let r = app
@@ -3141,7 +3141,7 @@ async fn editor_assignments_and_move() {
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
         "job_not_allowed_in_mode"
     );
-    // Move back by moving onto the first node again (old output off, a different output used).
+    // Move back to first node. Old output off. Another output used.
     let r = app
         .call(
             "POST",
@@ -3159,7 +3159,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
     let app = App::new().await;
     let g = app.space().await;
     let (node, token, screen) = player(&app, &g, "Mini").await;
-    // One screen may play on several outputs of its node; the device may move it between them.
+    // One screen can play on several outputs. Device can move it.
     let v = version(&app, &token).await;
     let r = put_a(
         &app,
@@ -3204,7 +3204,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
         { "output_key": "v", "job": "program", "screen_id": second_id },
     ])).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    // Moving `screen` onto b takes that output; `second` keeps playing on v.
+    // Moving `screen` onto `b`. `second` keeps playing on `v`.
     let r = app
         .call(
             "POST",
@@ -3249,7 +3249,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
         json!(["v"])
     );
 
-    // An unplaced screen moved onto an output does not take that output's audio.
+    // Unplaced screen onto output doesn't take output's audio.
     let v = body["version"].as_i64().unwrap();
     let r = put_a(&app, &token, v, json!([
         { "output_key": "b", "job": "program", "screen_id": screen, "settings": { "audio": { "enabled": true, "device": "HDMI" } } },
@@ -3292,7 +3292,7 @@ async fn remote_command_manifest_and_blob_access() {
     let (cn, ct) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &ct).await;
 
-    // Without an assignment: no remote command, no remote manifest.
+    // Without assignment, no remote command or remote manifest.
     let cmd = json!({ "name": "next" });
     let r = app
         .call_as(
@@ -3325,7 +3325,7 @@ async fn remote_command_manifest_and_blob_access() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
-    // The owner must be online to receive it.
+    // Owner must be online to receive it.
     let r = app
         .call_as(
             &ct,
@@ -3373,8 +3373,8 @@ async fn remote_command_manifest_and_blob_access() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    // Confidence alone allows only next, prev and blackout (see the confidence test); the rest, and unrelated screens
-    // and plain devices, are refused.
+    // Confidence-only can send `next`, `prev`, `blackout`. Others refused.
+    // Unrelated screens and plain devices are refused.
     let r = app
         .call_as(
             &ct,
@@ -3393,7 +3393,7 @@ async fn remote_command_manifest_and_blob_access() {
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 
-    // Read-only manifest and blobs for control and confidence targets; writes stay with the owner.
+    // `control` and `confidence`. Read manifest/blobs. No writes.
     for id in [&screen, &other] {
         let r = app
             .call_as(
@@ -3406,7 +3406,7 @@ async fn remote_command_manifest_and_blob_access() {
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
         assert_eq!(r.json()["screen_id"], *id);
     }
-    // Remote playlist choice: control target allowed, confidence-only 403, unrelated 404.
+    // Remote playlist. `control`. Confidence-only 403. Unrelated 404.
     let pl = app
         .call(
             "POST",
@@ -3474,7 +3474,7 @@ async fn remote_command_manifest_and_blob_access() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    // The followed screens' files are readable; a blob nothing refers to is not.
+    // Followed screens' files readable. Unrelated blobs aren't.
     let (media, file) = app.media(&g, "image", "image/png", b"on screen").await;
     app.playlist(
         &app.token,
@@ -3488,7 +3488,7 @@ async fn remote_command_manifest_and_blob_access() {
     assert_eq!(blob_status(&app, &ct, &loose).await, StatusCode::NOT_FOUND);
 }
 
-/// `GET` and `HEAD` on a blob, which must agree.
+/// `GET` and `HEAD` on blob must agree.
 async fn blob_status(app: &App, token: &str, sha: &str) -> StatusCode {
     let uri = format!("/v1/blobs/{sha}");
     let get = app.call_as(token, "GET", &uri, None).await.status;
@@ -3496,7 +3496,7 @@ async fn blob_status(app: &App, token: &str, sha: &str) -> StatusCode {
     get
 }
 
-/// A lobby image with a thumbnail: (media id, file sha, thumbnail sha).
+/// Lobby image with thumbnail. Returns media id, file sha, thumbnail sha.
 async fn image_with_thumbnail(app: &App, team: &str, name: &str) -> (String, String, String) {
     let folder = app.folder(team).await;
     let thumb = app
@@ -3558,7 +3558,7 @@ async fn people_and_keys_read_only_the_blobs_they_can_see() {
     }
     assert_eq!(blob_status(app, &app.token, &loose).await, S::FOUND);
 
-    // A refusal reads the same as a blob that doesn't exist.
+    // Refusal reads same as nonexistent blob.
     let refused = app
         .call_as(&o.ke, "GET", &format!("/v1/blobs/{file}"), None)
         .await;
@@ -3571,7 +3571,7 @@ async fn people_and_keys_read_only_the_blobs_they_can_see() {
         .await;
     assert_eq!(r.status, S::NOT_FOUND);
 
-    // A copy in Kitchen gives Kitchen the bytes.
+    // Copy in Kitchen gives Kitchen the bytes.
     let folder = app.folder(&o.kitchen).await;
     let r = app
         .call(
@@ -3615,7 +3615,7 @@ async fn devices_read_only_the_blobs_of_screens_they_may_see() {
     )
     .await;
 
-    // The playlist's space is not one of the screen's.
+    // Playlist's space isn't one of screen's spaces.
     assert_eq!(blob_status(app, &front_token, &file).await, S::NOT_FOUND);
     app.put_screen(&front, &[&o.lobby]).await;
 
@@ -3640,7 +3640,7 @@ async fn devices_read_only_the_blobs_of_screens_they_may_see() {
     }
     assert_eq!(blob_status(app, &front_token, &plan).await, S::NOT_FOUND);
 
-    // Following the screen, for control or as a confidence monitor, opens its files; stopping closes them.
+    // `control`. `confidence`. Opens. Stopping.
     let mut version = 0;
     for job in ["control", "confidence"] {
         let r = put_n(
@@ -3689,7 +3689,7 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
         (m["type"].as_str(), m["version"].as_i64()),
         (Some("assignments_changed"), Some(1))
     );
-    // The current status is pushed as soon as the node starts watching.
+    // Current status pushed when node starts watching.
     let m = recv_json(&mut crx).await;
     assert_eq!(
         (
@@ -3704,14 +3704,14 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
         )
     );
 
-    // Status the player reports is fanned out to the watcher but not echoed to the player.
+    // Player status fanned out. Not echoed.
     let msg =
         json!({ "type": "screen_status", "screen_id": screen, "status": { "state": "idle" } });
     app.state.hub.send_subscribers(&screen, Some(&pn), &msg);
     assert_eq!(recv_json(&mut crx).await["type"], "screen_status");
     assert!(prx.try_recv().is_err());
 
-    // Manifest changes reach the watcher too (and the player, once each).
+    // Manifest changes reach watcher and player, once each.
     let r = app
         .call(
             "PATCH",
@@ -3731,7 +3731,7 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
     assert!(m.contains("manifest_changed"));
     assert!(prx.try_recv().is_err());
 
-    // Dropping the assignment stops the fan-out.
+    // Dropping assignment stops fan-out.
     let r = put_n(&app, &cn, 1, json!([{ "output_key": "a", "job": "off" }])).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(recv_json(&mut crx).await["type"], "assignments_changed");
@@ -3743,7 +3743,7 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
 
 const TEST_CLIENT_ID: &str = "screen-test";
 
-/// A local OIDC provider: discovery and JWKS on loopback, Ed25519 tokens signed with a key made per run.
+/// Local OIDC provider. Discovery and JWKS. Loopback. Ed25519 per-run keys.
 struct Idp {
     issuer: String,
     pkcs8: Vec<u8>,
@@ -3781,7 +3781,7 @@ impl Idp {
         self.token_for(TEST_CLIENT_ID, sub, groups)
     }
 
-    /// A token with these claims added.
+    /// Token with these claims added.
     fn token_claims(&self, sub: &str, groups: &[&str], extra: Value) -> String {
         let mut claims = json!({ "sub": sub, "iss": self.issuer, "aud": TEST_CLIENT_ID, "name": sub,
             "groups": groups, "exp": chrono::Utc::now().timestamp() + 3600 });
@@ -3816,7 +3816,7 @@ impl Idp {
     }
 }
 
-/// Spaces Lobby and Kitchen. Org admin, Lobby editor, Lobby operator and Kitchen editor tokens.
+/// Spaces Lobby and Kitchen. Tokens for org admin, Lobby editor/operator, Kitchen editor.
 struct Org {
     app: App,
     idp: Idp,
@@ -3874,7 +3874,7 @@ async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
     }
 }
 
-/// Single pairing by the admin into these spaces; returns the screen and its device token.
+/// Single pairing by admin into these spaces. Returns screen id and device token.
 async fn pair_into(app: &App, name: &str, spaces: Value) -> (String, String) {
     let s = app
         .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
@@ -3935,7 +3935,7 @@ async fn screens_belong_to_spaces() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let s_none = r.json()["id"].as_str().unwrap().to_string();
 
-    // A screen is seen through its spaces; one in no space is the org admin's.
+    // Screens seen through spaces. No-space screens are org-admin only.
     let mine = app.call_as(&o.le, "GET", "/v1/screens", None).await.json();
     assert_eq!(ids(&mine), vec![s_front.clone()]);
     assert_eq!(mine[0]["space_ids"], json!([o.lobby]));
@@ -3976,7 +3976,7 @@ async fn screens_belong_to_spaces() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Operators change what is playing; they don't rename, schedule or set the background.
+    // Operators change what is playing. Can't rename, schedule, or set background.
     assert_eq!(
         app.call_as(&o.lo, "GET", &format!("/v1/screens/{s_front}"), None)
             .await
@@ -4009,7 +4009,7 @@ async fn screens_belong_to_spaces() {
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(r.json()["reason"], "screen_editor_required");
     }
-    // Arranging floor plans is the org admin's alone, even for an editor of the screen.
+    // Floor plans org-admin only. Even screen editors can't.
     let placed = json!({ "placement": { "floor_plan_id": "any", "x": 0.5, "y": 0.5 } });
     for body in [placed, json!({ "placement": null })] {
         let r = app
@@ -4054,7 +4054,7 @@ async fn screens_belong_to_spaces() {
         .await;
     assert_eq!(r.json()["reason"], "playlist_edit_required");
 
-    // A playlist shows only on screens of its space.
+    // Playlist shows only on screens in its space.
     let r = app
         .call_as(
             &o.le,
@@ -4082,7 +4082,7 @@ async fn screens_belong_to_spaces() {
         )
         .await;
     assert_eq!(r.json()["reason"], "not_on_screen", "{:?}", r.body);
-    // Playlists of other spaces are not there to be seen or used.
+    // Playlists from other spaces can't be seen or used.
     for (method, path) in [
         ("GET", format!("/v1/playlists/{menu}")),
         ("DELETE", format!("/v1/playlists/{menu}")),
@@ -4134,7 +4134,7 @@ async fn screens_belong_to_spaces() {
         "invalid_space"
     );
 
-    // Leaving the playlist's space makes the background unavailable: the change goes through with warnings.
+    // Leaving playlist space makes background unavailable. Change succeeds.
     let r = app.put_screen(&s_front, &[&o.kitchen]).await;
     let warnings: Vec<String> = r.json()["warnings"]
         .as_array()
@@ -4149,7 +4149,7 @@ async fn screens_belong_to_spaces() {
         .json();
     assert!(m.get("playlist").is_none(), "{m}");
 
-    // A screen in no space raises an org admin notice that resolves once it is in one.
+    // No-space screen raises org admin notice. Resolves once in space.
     let open = |n: Value| {
         n.as_array()
             .unwrap()
@@ -4210,7 +4210,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
     };
     let ctl = |key: &str, screen: &str| json!({ "output_key": key, "job": "control", "screen_id": screen });
 
-    // A device no space leads to is the org admin's alone.
+    // No-space device org-admin only.
     assert_eq!(
         put(o.le.clone(), json!([ctl("a", &s_front)])).await.status,
         StatusCode::NOT_FOUND
@@ -4221,7 +4221,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
             .status,
         StatusCode::OK
     );
-    // Now Lobby sees it, and its editors assign Lobby screens only.
+    // Now Lobby sees it. Its editors assign Lobby screens only.
     assert_eq!(
         put(
             o.le.clone(),
@@ -4247,7 +4247,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         StatusCode::NOT_FOUND
     );
 
-    // Devices are listed through the same links.
+    // Devices listed through same links.
     assert_eq!(
         app.call_as(&o.le, "GET", "/v1/nodes", None)
             .await
@@ -4282,7 +4282,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         (r.status, r.json()["name"].as_str()),
         (StatusCode::OK, Some("Desk"))
     );
-    // Moving a screen needs to edit it.
+    // Moving screen requires editor on it.
     let back_node = app
         .call("GET", &format!("/v1/screens/{s_back}"), None)
         .await
@@ -4300,7 +4300,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Pairing: org admins anywhere, space admins into their own spaces, nobody else.
+    // Pairing. Org admins anywhere. Space admins own spaces. Nobody else.
     let la = space_admin(&o).await;
     let s = app
         .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
@@ -4344,7 +4344,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
     assert_eq!(r.json()["space_ids"], json!([o.lobby]));
     assert_eq!(r.json()["role"], "admin");
 
-    // A device paired into a space puts the screens it makes there.
+    // Device paired into space puts screens it makes there.
     let s = app
         .send(
             "POST",
@@ -4390,7 +4390,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
     assert_eq!(r.json()["space_ids"], json!([o.lobby]), "{:?}", r.body);
 }
 
-/// Makes `lobby-admin` sign-ins admins of Lobby, and returns one.
+/// Makes `lobby-admin` sign-ins admins of Lobby. Returns one.
 async fn space_admin(o: &Org) -> String {
     let r = o
         .app
@@ -4412,7 +4412,7 @@ async fn me(app: &App, token: &str) -> Value {
     app.call_as(token, "GET", "/v1/me", None).await.json()
 }
 
-/// `space_id: role` for everything in `/v1/me`.
+/// `space_id` and role for everything in `/v1/me`.
 fn roles(me: &Value) -> std::collections::BTreeMap<String, String> {
     me["memberships"]
         .as_array()
@@ -4436,7 +4436,7 @@ async fn org_roles_and_the_everyone_space() {
     assert_eq!(m["org_role"], "editor");
     assert!(m.get("server_admin").is_none());
     assert!(roles(&m).values().all(|r| r == "editor") && roles(&m).len() == 3);
-    // An org editor edits anywhere but changes no people or settings.
+    // Org editor can edit anywhere. Can't change people or settings.
     playlist_as(app, &editor, &o.kitchen, "Anywhere").await;
     for (method, path, body) in [
         ("POST", "/v1/spaces".to_string(), json!({ "name": "No" })),
@@ -4460,7 +4460,7 @@ async fn org_roles_and_the_everyone_space() {
         .await;
     assert_eq!(r.json()["reason"], "space_admin_required", "{:?}", r.body);
 
-    // A new Everyone space: all screens are in it, and everyone with a role holds their highest there, up to editor.
+    // Everyone space. All screens in it. Each role highest, capped at editor.
     let (screen, token) = pair_into(app, "Hall", json!([o.lobby])).await;
     let common = app
         .new_space(json!({ "name": "Common", "everyone": true }))
@@ -4502,7 +4502,7 @@ async fn org_roles_and_the_everyone_space() {
         .json();
     assert_eq!(m["playlist"]["id"], logo.as_str());
 
-    // Writing a screen's spaces doesn't pin it into an Everyone space.
+    // Writing screen spaces doesn't pin it into Everyone.
     app.put_screen(&screen, &[&o.lobby, &common]).await;
     app.call(
         "PATCH",
@@ -4525,7 +4525,7 @@ async fn members_and_invites() {
     let members = format!("/v1/spaces/{}/members", o.lobby);
     let invites = format!("/v1/spaces/{}/invites", o.lobby);
 
-    // Editors and operators manage nobody; a space admin manages only their own space.
+    // Editors/operators manage nobody. Space admin own space.
     for token in [&o.le, &o.lo] {
         for (method, path, body) in [
             ("GET", members.clone(), None),
@@ -4582,7 +4582,7 @@ async fn members_and_invites() {
         .json()
         .get("oidc_bindings")
         .is_none());
-    // No role above the space's own, and none over the org.
+    // No role above space's own. None over org.
     for role in ["org_admin", "owner"] {
         let r = app
             .call_as(
@@ -4615,7 +4615,7 @@ async fn members_and_invites() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(r.json()["email"], "new.person@example.org");
     assert_eq!(r.json()["created_by"], "u-lobby-admin");
-    // Inviting again changes the role.
+    // Inviting again changes role.
     let r = app
         .call_as(
             &la,
@@ -4629,7 +4629,7 @@ async fn members_and_invites() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["role"], "operator");
 
-    // Only a verified address claims it, whatever its case.
+    // Only verified address claims it, whatever case.
     let email = "NEW.person@example.ORG";
     for claims in [
         json!({ "email": email }),
@@ -4657,7 +4657,7 @@ async fn members_and_invites() {
     assert_eq!(list[0]["subject"], "u-new");
     assert_eq!(list[0]["role"], "operator");
 
-    // Changing a member's role takes effect at once; the highest of sign-in and membership wins.
+    // Role change immediate. Highest sign-in or membership wins.
     let principal = screen_server::auth::authenticate(&app.state, &plain)
         .await
         .unwrap();
@@ -4693,7 +4693,7 @@ async fn members_and_invites() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert!(roles(&me(app, &plain).await).is_empty());
 
-    // An invitation can be withdrawn.
+    // Invitation can be withdrawn.
     let r = app
         .call_as(
             &la,
@@ -4752,7 +4752,7 @@ async fn api_keys_stay_within_their_spaces() {
         let r = mint(token, body.clone()).await;
         assert_eq!(r.json()["code"], want, "{body}: {:?}", r.body);
     }
-    // A space admin's admin key stays a space admin's.
+    // Space admin's admin key stays space admin's.
     let r = mint(&la, json!({ "name": "k", "role": "admin" })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(r.json()["key"]["space_ids"], json!([o.lobby]));
@@ -4767,7 +4767,7 @@ async fn api_keys_stay_within_their_spaces() {
             .status,
         StatusCode::NOT_FOUND
     );
-    // An org editor's keys name the spaces; they never become "every space".
+    // Org editor keys name spaces. Never every-space.
     let editor = o.idp.token("u-org-editor", &["editors"]);
     let r = mint(&editor, json!({ "name": "k" })).await;
     assert_eq!(r.json()["key"]["space_ids"].as_array().unwrap().len(), 3);
@@ -4795,7 +4795,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
         .call_as(&o.le, "POST", "/v1/schedule", Some(once(&p, &[], 10, 12)))
         .await;
     assert_eq!(r.json()["reason"], "targets_required", "{:?}", r.body);
-    // Editor on every named screen, and the playlist available on every one.
+    // Editor on every named screen. Playlist available on every one.
     let r = app
         .call_as(
             &o.le,
@@ -4838,7 +4838,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
     assert_eq!(r.json()["access"], "edit");
     assert_eq!(r.json()["playlist_name"], "P");
 
-    // Anyone who sees one of its screens sees it; changing it takes editor on all of them.
+    // Anyone seeing screen sees it. Change needs editor on all.
     let seen = app.call_as(&o.ke, "GET", "/v1/schedule", None).await.json();
     assert_eq!(seen["entries"][0]["id"], first.as_str());
     assert_eq!(seen["entries"][0]["access"], "view");
@@ -4858,7 +4858,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Preview shows the clash before saving.
+    // Preview shows clash before saving.
     let r = app
         .call_as(
             &o.ke,
@@ -4887,7 +4887,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
     assert_eq!(e["conflicts"][0]["entry_id"], first.as_str());
     assert_eq!(e["conflicts"][0]["kind"], "once");
     assert_eq!(e["conflicts"][0]["screen_ids"], json!([screen]));
-    // Back-to-back is fine, and a weekly entry sits under the one-offs.
+    // Back-to-back fine. Weekly under one-offs.
     assert_eq!(
         app.call_as(
             &o.ke,
@@ -4919,7 +4919,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
         .json();
     assert_eq!(kitchen_only["entries"].as_array().unwrap().len(), 3);
 
-    // Deleting a screen takes it off its entries; one left with none goes.
+    // Deleting screen removes it. Entry with none goes.
     app.call("DELETE", &format!("/v1/screens/{screen}"), None)
         .await;
     let left = app.call("GET", "/v1/schedule", None).await.json();
@@ -4941,7 +4941,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let kitchen_entry = r.json()["id"].as_str().unwrap().to_string();
 
-    // Kitchen's playlist stops being available, so Lobby may take the slot.
+    // Kitchen playlist stops. Lobby can take slot.
     app.put_screen(&screen, &[&o.lobby]).await;
     let r = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(once(&p, 10, 12)))
@@ -4949,7 +4949,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let lobby_entry = r.json()["id"].as_str().unwrap().to_string();
 
-    // The admin puts the screen back in Kitchen: both one-offs now play there at 11-12.
+    // Screen back in Kitchen. Both one-offs at 11-12.
     let r = app.put_screen(&screen, &[&o.lobby, &o.kitchen]).await;
     let clash = &r.json()["clashes"][0];
     assert_eq!(clash["entry_ids"], json!([kitchen_entry, lobby_entry]));
@@ -4980,7 +4980,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     assert_eq!(conflict(&o.ke).await, 1);
     assert_eq!(conflict(&app.token).await, 2);
 
-    // The newer entry plays while it's unresolved.
+    // Newer entry plays while unresolved.
     let from = format!("{}:00Z", at(1, 11));
     let to = format!("{}:00Z", at(1, 12));
     let t = app
@@ -4998,7 +4998,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     );
     assert_eq!(segs[0]["playlist_name"], "P");
 
-    // Saving it unchanged is still refused; moving it clear resolves both.
+    // Saving unchanged refused. Moving it clears both.
     let r = app
         .call_as(
             &o.le,
@@ -5055,7 +5055,7 @@ async fn file_as(app: &App, token: &str, folder: &str, name: &str, data: &[u8]) 
         .await
 }
 
-/// The bucket key of a media row (never in the API).
+/// Bucket key of media row. Never in API.
 async fn object_key(app: &App, media: &str) -> String {
     sqlx::query_scalar("SELECT object_key FROM media WHERE id = ?")
         .bind(media)
@@ -5064,7 +5064,7 @@ async fn object_key(app: &App, media: &str) -> String {
         .unwrap()
 }
 
-/// The bytes the fake S3 holds for a bucket key under the configured prefix.
+/// Bytes fake S3 holds for bucket key under prefix.
 fn stored(app: &App, key: &str) -> Option<Vec<u8>> {
     app.store
         .lock()
@@ -5133,7 +5133,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // A playlist uses only its own space's media, even for an org admin.
+    // Playlist uses only own-space media, even org admin.
     let item = json!([{ "kind": "image", "media_id": media }]);
     for token in [&o.ke, &app.token, &org_editor] {
         let r = app
@@ -5150,7 +5150,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         .playlist(&o.le, &o.lobby, "Lobby loop", item.clone())
         .await;
 
-    // Moving is refused while playlists of the old space use the file; copying shares the object.
+    // Move refused while old-space playlists use file. Copy shares.
     let r = app
         .call(
             "PATCH",
@@ -5173,7 +5173,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     let copied = id(&r);
     assert_eq!(object_key(app, &copied).await, key);
     assert_eq!(app.store.lock().unwrap().len(), 1, "no new object");
-    // A second copy into the same folder gets another name.
+    // Second copy in same folder gets another name.
     let r = app.call("POST", &copy, into).await;
     assert_eq!(r.json()["name"], "Welcome 2.png", "{:?}", r.body);
     let again = id(&r);
@@ -5186,7 +5186,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         );
     }
 
-    // Usage shows the playlists.
+    // Usage shows playlists.
     let u = app
         .call_as(
             &o.le,
@@ -5201,7 +5201,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     assert_eq!(u["playlists"][0]["space_id"], o.lobby.as_str());
     assert_eq!(u["playlists"][0]["member"], true);
 
-    // Renaming and moving folders moves the display path, not the object.
+    // Folder rename/move changes display path, not object.
     let r = app
         .call_as(
             &o.le,
@@ -5224,7 +5224,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         .await;
     assert_eq!(r.json()["reason"], "move_invalid");
 
-    // Deleting the Lobby folder leaves the file missing there; the copies keep the object.
+    // Deleting Lobby folder. File missing there. Copies keep object.
     let r = app
         .call_as(
             &org_editor,
@@ -5262,7 +5262,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         .await;
     assert!(stored(app, &key).is_none(), "the last row took it");
 
-    // Nothing in Lobby uses a newly added file, so it can move to Kitchen.
+    // Nothing in Lobby uses new file. Can move to Kitchen.
     let r = file_as(app, &o.le, &shared, "Free.png", b"free").await;
     let free = id(&r);
     let key = object_key(app, &free).await;
@@ -5334,7 +5334,7 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     let g = app.space().await;
     let (_screen_id, token) = pair(&app, &g, "Lobby", None).await;
 
-    // Default: org setting off.
+    // Default. Org off.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await;
@@ -5343,7 +5343,7 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     let m = r.json();
     assert_eq!(m["guest_remote_enabled"], false);
 
-    // ETag is stable while nothing changed.
+    // ETag stable while nothing changed.
     let r = app
         .send(
             "GET",
@@ -5356,7 +5356,7 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
 
-    // Turn org setting on => manifest reports true and ETag changes.
+    // Org on. Manifest true. ETag changes.
     let r = app
         .call(
             "PATCH",
@@ -5380,7 +5380,7 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     assert_ne!(etag_org_on, etag_off);
     assert_eq!(r.json()["guest_remote_enabled"], true);
 
-    // Space override false beats org default true.
+    // Space false beats org true.
     let r = app
         .call(
             "PATCH",
@@ -5404,7 +5404,7 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     assert_ne!(etag_space_off, etag_org_on);
     assert_eq!(r.json()["guest_remote_enabled"], false);
 
-    // Space override true beats org default off.
+    // Space true beats org false.
     let r = app
         .call(
             "PATCH",
@@ -5447,7 +5447,7 @@ async fn files_go_to_the_configured_storage_under_keys_of_their_own() {
     assert_eq!(stored(&app, &key).unwrap(), b"default storage");
 }
 
-/// Two people (or one person twice) uploading under the same name never write the same object.
+/// Two people, or one twice, same name. No shared object key.
 #[tokio::test]
 async fn uploads_never_share_a_key() {
     let o = org().await;
@@ -5473,7 +5473,7 @@ async fn uploads_never_share_a_key() {
         );
     }
     assert_ne!(urls[0], urls[1]);
-    // Asking again for the very same file reuses the key (the signature fixes the bytes).
+    // Same file again reuses key. Signature fixes bytes.
     let again = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
         .await
@@ -5487,7 +5487,7 @@ async fn uploads_never_share_a_key() {
         .json();
     assert!(!up["url"].as_str().unwrap().starts_with(&urls[0]));
 
-    // What one person uploaded is not another's to register.
+    // One person's upload isn't another's to register.
     let up = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
         .await
@@ -5606,7 +5606,7 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     let (a, sha) = app.media(&o.lobby, "image", "image/png", b"first").await;
     let (b, _) = app.media(&o.lobby, "image", "image/png", b"second").await;
     let (track, _) = app.media(&o.lobby, "audio", "audio/mp4", b"track").await;
-    // Kitchen already has the second file, as a copy.
+    // Kitchen already has second file, as copy.
     let theirs = app.folder(&o.kitchen).await;
     let held = id(&app
         .call(
@@ -5656,13 +5656,13 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     assert!(m["path"].as_str().unwrap().starts_with("Welcome/"), "{m}");
     assert_eq!(blob_status(app, &o.ke, &sha).await, StatusCode::FOUND);
 
-    // Within the same space everything is reused.
+    // Within space everything reused.
     let r = app
         .call_as(&o.le, "POST", &copy, Some(json!({ "space_id": o.lobby })))
         .await;
     assert_eq!(r.json()["items"][0]["media_id"], a.as_str(), "{:?}", r.body);
 
-    // A destination without room refuses the copy.
+    // Destination without room refuses copy.
     let small = app
         .new_space(json!({ "name": "Small", "quota_bytes": 3 }))
         .await;
@@ -5732,7 +5732,7 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     assert_ne!(made["id"], source["id"]);
     assert_eq!(made["loop"], false);
     assert_eq!(made["defaults"], source["defaults"]);
-    // Everything but the ids is the same, and a bed still covers the same item.
+    // Everything but ids same. Bed covers same item.
     let bare = |pl: &serde_json::Value, list: &str| {
         let mut v = pl[list].clone();
         for x in v.as_array_mut().unwrap() {
@@ -5751,7 +5751,7 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     assert_eq!(made["beds"][0]["start_item_id"], made["items"][1]["id"]);
     assert_eq!(made["beds"][0]["end_item_id"], made["items"][1]["id"]);
 
-    // Deleting the source leaves the copy whole.
+    // Deleting source leaves copy whole.
     let r = app.call_as(&o.le, "DELETE", &url, None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
     let r = app
@@ -5780,7 +5780,7 @@ async fn copying_a_playlist_never_hands_over_a_file_the_caller_cannot_see() {
         )
         .await;
     let source = id(&r);
-    // No route leaves a playlist holding another space's file; the copy must not rely on that.
+    // No route leaves foreign file. Copy can't rely on it.
     sqlx::query("UPDATE media SET space_id = ? WHERE id = ?")
         .bind(&o.kitchen)
         .bind(&a)
@@ -5808,7 +5808,7 @@ async fn without_storage_uploads_are_refused() {
     let r = app.call("GET", "/v1/settings", None).await;
     assert_eq!(r.json()["storage_configured"], false);
 
-    // Folders are only records, so they still work.
+    // Folders are records. They still work.
     let folder = id(&folder_as(&app, &app.token, "main", None, "Lobby").await);
     let r = app
         .call(
@@ -5853,7 +5853,7 @@ async fn without_storage_uploads_are_refused() {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
 }
 
-/// Changing the endpoint, bucket, prefix and credentials keeps media reachable once the objects are copied.
+/// Endpoint, bucket, prefix, credentials. Media stays after copy.
 #[tokio::test]
 async fn default_storage_moves_with_the_configuration() {
     let app = App::new().await;
@@ -5939,7 +5939,7 @@ async fn renames_moves_and_copies_never_touch_the_bucket() {
     assert!(before.iter().all(|k| after.contains(k)));
     assert_eq!(app.blob(&sha).await.unwrap(), b"stays put");
 
-    // The destination's quota still applies to a move.
+    // Destination quota applies to move.
     let full = app
         .new_space(json!({ "name": "Full", "quota_bytes": 3 }))
         .await;
@@ -6040,7 +6040,7 @@ async fn the_groups_migration_keeps_schedules() {
     assert_eq!(row, ("[\"s\"]".into(), "[]".into(), "[]".into()));
 }
 
-/// A database as the server left it at schema `version`.
+/// Database as server left it at schema `version`.
 async fn database_at(dir: &std::path::Path, version: usize) -> sqlx::SqlitePool {
     let db = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new()
@@ -6070,8 +6070,7 @@ async fn database_at(dir: &std::path::Path, version: usize) -> sqlx::SqlitePool 
     db
 }
 
-/// A tiny path-style S3: PUT (with checksum check and copy), GET, HEAD, DELETE, ListObjectsV2 and
-/// multipart uploads (with part checksums and part copies).
+/// Tiny S3. Checksums. Copies. Multipart. GET. HEAD. DELETE. ListObjectsV2.
 async fn fake_s3() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -6079,7 +6078,7 @@ async fn fake_s3() -> (
     fake_s3_with(false, false).await
 }
 
-/// Like R2: it returns no `x-amz-checksum-sha256` (as its local simulator) and refuses one on a multipart part.
+/// Like R2. No `x-amz-checksum-sha256`. Refuses it on parts.
 async fn fake_s3_r2() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -6087,7 +6086,7 @@ async fn fake_s3_r2() -> (
     fake_s3_with(true, false).await
 }
 
-/// Returns a checksum of the bytes it stored even when it differs from the metadata hash.
+/// Stored checksum returned even when metadata hash differs.
 async fn fake_s3_bad_checksum() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -6097,7 +6096,7 @@ async fn fake_s3_bad_checksum() -> (
 
 type S3Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A fake S3 that also records each request's method and whether it was a server-side copy.
+/// Fake S3 recording method and server-side copy.
 async fn fake_s3_logged() -> (String, S3Store, S3Log) {
     let log = S3Log::default();
     let (endpoint, store) = fake_s3_serve(false, false, log.clone()).await;
@@ -6196,7 +6195,7 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                             up.parts.insert(n, (part, etag.clone()));
                             return format!("<?xml version=\"1.0\"?><CopyPartResult {xml_ns}><ETag>{}</ETag></CopyPartResult>", etag.replace('"', "&quot;")).into_response();
                         }
-                        // R2 has no SHA-256 on parts; other stores want one when the upload named the algorithm.
+                        // R2 has no part SHA-256. Other stores want it when named.
                         if r2 && header("x-amz-checksum-sha256").is_some() {
                             return StatusCode::NOT_IMPLEMENTED.into_response();
                         }
@@ -6368,7 +6367,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// A server whose configured storage is this fake S3 with these settings, and a folder in `Main`.
+/// Server using this fake S3. Folder in `Main`.
 async fn app_on(storage: DefaultStorage) -> (App, String) {
     let app = App::with(|c| c.default_storage = Some(storage)).await;
     let folder = id(&folder_as(&app, &app.token, "main", None, "Lobby").await);
@@ -6405,7 +6404,7 @@ async fn uploads_redirect_to_storage_and_deletes_reach_it() {
     let key = object_key(app, &media).await;
     assert_eq!(stored(app, &key).unwrap(), b"sky bytes");
 
-    // A wrong checksum is refused by S3 before the server records anything.
+    // Wrong checksum refused by S3 before server records.
     let up = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(json!({ "folder_id": top, "name": "Bad.png", "sha256": sha, "size": 3, "mime": "image/png" })))
         .await
@@ -6415,7 +6414,7 @@ async fn uploads_redirect_to_storage_and_deletes_reach_it() {
         reqwest::StatusCode::BAD_REQUEST
     );
 
-    // Players are redirected to S3.
+    // Players redirected to S3.
     let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
     assert_eq!(r.status, StatusCode::FOUND);
     let loc = r.headers[header::LOCATION].to_str().unwrap().to_string();
@@ -6431,7 +6430,7 @@ async fn uploads_redirect_to_storage_and_deletes_reach_it() {
 
 #[tokio::test]
 async fn s3_multipart_uploads_copies_and_moves() {
-    // Behaves like R2, which refuses a SHA-256 on parts.
+    // R2-like. SHA-256 on parts refused.
     let (endpoint, store) = fake_s3_r2().await;
     let mut storage = default_storage(&endpoint);
     storage.s3.part_size_mib = Some(5);
@@ -6458,7 +6457,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
     );
     assert_eq!((part_size, count), (5 * mib, 3));
 
-    // Only the uploader can touch it.
+    // Only uploader can touch it.
     let r = app
         .call(
             "POST",
@@ -6548,7 +6547,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Joined but not registered: asking again for the same file finds it there.
+    // Joined but unregistered. Request again finds it.
     let r = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
         .await;
@@ -6566,7 +6565,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await;
     assert_eq!(code(r, StatusCode::CONFLICT).await, "name_taken");
 
-    // Aborting frees the upload.
+    // Aborting frees upload.
     let mut other = input.clone();
     other["name"] = json!("Other.mov");
     let up = app
@@ -6664,7 +6663,7 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
     .unwrap();
     assert_eq!(n, 0, "registering removes the target");
 
-    // A body of a different size is refused at registration, even when the store accepted the PUT.
+    // Wrong body size refused. Store accepted PUT.
     let other = b"other bytes";
     let other_sha = hex::encode(Sha256::digest(other));
     let up = s3_target(
@@ -6726,7 +6725,7 @@ async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum(
         data
     );
 
-    // The store reports a whole-object checksum that disagrees with the metadata.
+    // Store checksum disagrees with metadata.
     let (bad_endpoint, bad_store) = fake_s3_bad_checksum().await;
     let (app, folder) = app_on(default_storage(&bad_endpoint)).await;
     let declared = b"declared bytes";
@@ -6769,7 +6768,7 @@ async fn s3_upload_quota_counts_outstanding_targets() {
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
     assert_eq!(r.json()["free_bytes"], 40);
 
-    // Reissuing the same file replaces the target instead of counting it twice.
+    // Reissue replaces target. Not counted twice.
     let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let (n,): (i64,) =
@@ -6786,7 +6785,7 @@ async fn s3_upload_quota_counts_outstanding_targets() {
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
     assert_eq!(r.json()["free_bytes"], 0);
 
-    // Multipart rows that are signed but not completed count too.
+    // Signed incomplete multipart rows count.
     let (endpoint, _store) = fake_s3().await;
     let mut storage = default_storage(&endpoint);
     storage.s3.part_size_mib = Some(5);
@@ -6839,13 +6838,13 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
         }
     };
 
-    // An uploaded target that was never registered, and one never uploaded.
+    // Uploaded target unregistered. One target never uploaded.
     let up = sign("Keep.png", b"keep bytes").await;
     assert!(s3_put(&up, b"keep bytes").await.status().is_success());
     let keep = key_of("Keep.png").await;
     sign("Missing.png", b"missing bytes").await;
 
-    // A registered file still owns its object.
+    // Registered file still owns object.
     let up = sign("Registered.png", b"registered bytes").await;
     assert!(s3_put(&up, b"registered bytes").await.status().is_success());
     let registered_key = key_of("Registered.png").await;
@@ -6859,7 +6858,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let media_key = object_key(&app, &id(&r)).await;
-    // Put back a stale row for that key.
+    // Insert stale row for key.
     sqlx::query(
         "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, sha256, size, created_by, created_at)
          VALUES (?, 'main', ?, 'Registered.png', ?, 16, 'u-admin', '2020-01-01T00:00:00.000Z')",
@@ -6871,7 +6870,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
     .await
     .unwrap();
 
-    // An object the server never signed a target for.
+    // Bucket object with no server-issued target.
     store.lock().unwrap().insert(
         "signage/spaces/main/x/Stranger.png".into(),
         b"stranger".to_vec(),
@@ -6904,7 +6903,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
         .unwrap();
     assert_eq!(n, 0);
 
-    // If the bucket cannot be reached the row stays for the next pass.
+    // Unreachable bucket keeps row for next pass.
     let up = sign("Late.png", b"late bytes").await;
     assert!(s3_put(&up, b"late bytes").await.status().is_success());
     let late = key_of("Late.png").await;
@@ -6963,7 +6962,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     let key = format!("signage/.stillframe/blobs/{sha}");
     assert_eq!(store.lock().unwrap().get(&key).unwrap(), data);
 
-    // Media lookup comes first, then bucket blobs; both GET and HEAD redirect to the bucket.
+    // Media first. Bucket blobs next. GET and HEAD redirect.
     let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
     assert_eq!(r.status, StatusCode::FOUND);
     let loc = r.headers[header::LOCATION].to_str().unwrap().to_string();
@@ -6976,7 +6975,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     assert_eq!(r.status, StatusCode::FOUND);
     assert!(r.headers.contains_key(header::LOCATION));
 
-    // Asking again sees the object already in the bucket.
+    // Request again. Object already in bucket.
     let r = app
         .call(
             "POST",
@@ -6987,7 +6986,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["already_present"], true);
 
-    // 25 MiB is the limit; an invalid hash is refused.
+    // 25 MiB limit. Invalid hash refused.
     let r = app
         .call(
             "POST",
@@ -7005,7 +7004,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
-    // Without storage there is nowhere to put a blob.
+    // No storage. Nowhere to put blob.
     let app = App::bare().await;
     let r = app
         .call(
@@ -7026,7 +7025,7 @@ async fn blob_uploads_for_a_folder_need_edit_there() {
     let app = &o.app;
     let folder = app.folder(&o.lobby).await;
 
-    // An operator cannot sign a bucket upload, and Kitchen can't use Lobby's folder.
+    // Operator can't sign. Kitchen can't use Lobby folder.
     let data = b"folder blob";
     let sha = hex::encode(Sha256::digest(data));
     let body = json!({ "sha256": sha, "size": data.len(), "folder_id": folder });
@@ -7070,7 +7069,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     let body = |name: &str, thumbnail: &str| json!({ "folder_id": folder, "name": name, "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumbnail });
 
-    // A media file is not a bucket blob.
+    // Media file isn't bucket blob.
     let r = app
         .call("POST", "/v1/media", Some(body("One.png", &main_sha)))
         .await;
@@ -7079,7 +7078,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         "blob_missing"
     );
 
-    // Signing is not enough: the object must be in the bucket at the recorded size.
+    // Signing insufficient. Object must exist at recorded size.
     let thumb = b"thumbnail bytes";
     let thumb_sha = hex::encode(Sha256::digest(thumb));
     let sign = || {
@@ -7107,7 +7106,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .await;
     assert_eq!(r.status, StatusCode::FOUND);
 
-    // A recorded size that no longer matches the object refuses registration.
+    // Recorded size no longer matches. Registration refused.
     sqlx::query("UPDATE bucket_blobs SET size = size + 1 WHERE sha256 = ?")
         .bind(&thumb_sha)
         .execute(&app.state.db)
@@ -7126,7 +7125,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .await
         .unwrap();
 
-    // Replacing the file needs the new thumbnail in the bucket, and frees the old one.
+    // Replacement needs new thumbnail. Frees old.
     let new_thumb = b"new thumbnail";
     let new_thumb_sha = hex::encode(Sha256::digest(new_thumb));
     let replace_url = format!("/v1/media/{media}/replace");
@@ -7163,7 +7162,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .unwrap();
     assert_eq!(n, 0);
 
-    // Floor plan images follow the same rule.
+    // Floor plans follow same rule.
     let plan = b"plan image";
     let plan_sha = hex::encode(Sha256::digest(plan));
     let plan_body = |sha: &str| json!({ "name": "Ground", "image_sha256": sha });
@@ -7230,7 +7229,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let old_key = format!("signage/.stillframe/blobs/{plan_sha}");
     assert!(!store.lock().unwrap().contains_key(&old_key));
 
-    // A wrong recorded size refuses the update.
+    // Wrong recorded size refuses update.
     let bad = b"bad plan image";
     let bad_sha = hex::encode(Sha256::digest(bad));
     let up = app
@@ -7259,7 +7258,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         "blob_missing"
     );
 
-    // Deleting the plan frees its image.
+    // Deleting plan frees image.
     let r = app
         .call("DELETE", &format!("/v1/floor-plans/{plan_id}"), None)
         .await;
@@ -7294,7 +7293,7 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
         .json();
     assert!(s3_put(&up, orphan).await.status().is_success());
 
-    // Referenced by a media thumbnail.
+    // Referenced by media thumbnail.
     let thumb = b"kept thumbnail";
     let thumb_sha = app.upload_bucket(thumb).await;
     let main = b"cleanup main";
@@ -7479,7 +7478,7 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
         .unwrap()
         .to_string();
 
-    // Offline screens are reported, not failed.
+    // Offline screens reported. Not failed.
     let r = app
         .call(
             "POST",
@@ -7510,7 +7509,7 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
         );
     }
 
-    // Explicit blackout state: not forwarded when it already matches, and `on` never reaches the device.
+    // Explicit blackout not forwarded if matching. `on` never reaches device.
     let r = app
         .call(
             "POST",
@@ -7570,7 +7569,7 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     let _ = b;
 
-    // Bulk override accepts `all` and `until_next_change`.
+    // Bulk override accepts `all`. `until_next_change`.
     let r = app
         .call(
             "POST",
@@ -7672,7 +7671,7 @@ async fn device_start(app: &App) -> Value {
     r.json()
 }
 
-/// One poll of the token endpoint. Clears the throttle first so tests need not sleep.
+/// One token poll. Clears throttle. Tests need not sleep.
 async fn device_poll(app: &App, device_code: &str, unthrottled: bool) -> Resp {
     if unthrottled {
         sqlx::query("UPDATE device_authorizations SET last_polled_at = NULL")
@@ -7699,7 +7698,7 @@ async fn api_keys_and_device_code_claim() {
     let (s_front, _) = pair_into(app, "Front", json!([o.lobby])).await;
     let (s_back, _) = pair_into(app, "Back", json!([o.kitchen])).await;
 
-    // RFC 8628: the surface asks for a code and polls with the device code.
+    // RFC 8628. Surface asks. Polls with device code.
     let start = device_start(app).await;
     let user_code = start["user_code"].as_str().unwrap().to_string();
     let device_code = start["device_code"].as_str().unwrap().to_string();
@@ -7749,7 +7748,7 @@ async fn api_keys_and_device_code_claim() {
         .await;
     assert_eq!(r.json()["error"], "unsupported_grant_type");
 
-    // The approver can see what is asking before confirming, and a wrong code is refused (and counted).
+    // Approver sees requester. Wrong code refused. Counted.
     let r = app
         .call_as(
             &o.le,
@@ -7799,7 +7798,7 @@ async fn api_keys_and_device_code_claim() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // A lobby editor approves it (any case, dash optional). That records a grant; no key exists yet.
+    // Lobby editor approves. Any case. Dash optional. Grant recorded. No key.
     let typed = user_code.replace('-', " ").to_lowercase();
     let r = app
         .call_as(
@@ -7844,7 +7843,7 @@ async fn api_keys_and_device_code_claim() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "a code is approved once");
-    // No usable token is stored anywhere while the key waits to be collected.
+    // No usable token stored while key waits.
     let stored: Vec<(String,)> =
         sqlx::query_as("SELECT grant_json FROM device_authorizations WHERE grant_json IS NOT NULL")
             .fetch_all(&app.state.db)
@@ -7854,7 +7853,7 @@ async fn api_keys_and_device_code_claim() {
     let r = device_poll(app, &device_code, true).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
-    // The surface collected the key: once, with no-store headers, in RFC 6749 shape.
+    // Surface collected key once. No-store. RFC 6749 shape.
     assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
     assert_eq!(r.json()["token_type"], "Bearer");
     let key = r.json()["access_token"].as_str().unwrap().to_string();
@@ -7877,7 +7876,7 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(mine[0]["id"], key_id.as_str());
     assert_eq!(mine[0]["created_by"], "u-lobby");
 
-    // The key acts as an editor of the Lobby space, and nothing else.
+    // Key acts as Lobby editor. Nothing else.
     let me = app.call_as(&key, "GET", "/v1/me", None).await.json();
     assert_eq!(me["kind"], "api_key");
     assert!(me.get("org_role").is_none());
@@ -7928,7 +7927,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::FORBIDDEN
     );
 
-    // A key can't mint, list, renew or revoke keys, read the audit log, or change the profile.
+    // Key can't mint/list/renew/revoke. Audit/profile unavailable.
     assert_eq!(
         app.call_as(
             &key,
@@ -7967,7 +7966,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::FORBIDDEN
     );
 
-    // Minting is capped by what the creator holds.
+    // Minting capped by creator's rights.
     let r = app
         .call_as(
             &o.le,
@@ -8044,7 +8043,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::BAD_REQUEST
     );
 
-    // An operator key changes what is playing but edits nothing.
+    // Operator key changes what is playing. Edits nothing.
     let r = app
         .call_as(
             &o.lo,
@@ -8080,7 +8079,7 @@ async fn api_keys_and_device_code_claim() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Malformed and wrong keys never reach the database: a flipped checksum character is refused.
+    // Malformed/wrong keys rejected. Flipped checksum char refused.
     let mut bad = key.clone();
     let last = bad.pop().unwrap();
     bad.push(if last == '0' { '1' } else { '0' });
@@ -8101,7 +8100,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::UNAUTHORIZED
     );
 
-    // Expiry: an expired key stops working, and renewing it brings it back with the same token.
+    // Expired key stops. Renew restores same token.
     let r = app.call_as(&o.le, "POST", "/v1/api-keys", Some(json!({ "name": "Short", "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339() }))).await;
     let short_id = r.json()["key"]["id"].as_str().unwrap().to_string();
     let short = r.json()["token"].as_str().unwrap().to_string();
@@ -8144,7 +8143,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::OK
     );
 
-    // Listing: people see their own keys, admins see all, and no token or hash ever appears.
+    // People see own. Admins see all. No token/hash.
     let mine = app.call_as(&o.le, "GET", "/v1/api-keys", None).await.json();
     assert_eq!(mine.as_array().unwrap().len(), 2);
     assert!(mine
@@ -8169,7 +8168,7 @@ async fn api_keys_and_device_code_claim() {
         3
     );
 
-    // Revoking closes the key's open sockets at once, and the next request is refused.
+    // Revoking closes sockets. Next request refused.
     let principal = screen_server::auth::authenticate(&app.state, &key)
         .await
         .unwrap();
@@ -8201,7 +8200,7 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::NOT_FOUND
     );
 
-    // An org admin's keys: editor of every space (including later ones), never-expiring, or org admin.
+    // Org admin key. Editor everywhere. Never-expiring. Org admin.
     let r = app
         .call(
             "POST",
@@ -8252,7 +8251,7 @@ async fn api_keys_and_device_code_claim() {
         "admin"
     );
 
-    // The audit log records the lifecycle for server admins only.
+    // Audit log server admins only.
     assert_eq!(
         app.call_as(&o.le, "GET", "/v1/audit-log", None)
             .await
@@ -8310,7 +8309,7 @@ async fn claim_guessing_is_limited() {
     let o = org().await;
     let app = &o.app;
     let start = device_start(app).await;
-    // Eight wrong codes in a row lock that person out for a while, even for the right code.
+    // Eight wrong codes lock person. Even right code blocked.
     for _ in 0..8 {
         let r = app
             .call_as(
@@ -8333,7 +8332,7 @@ async fn claim_guessing_is_limited() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", r.body);
     assert_eq!(r.json()["code"], "too_many_attempts");
     assert!(r.json()["params"]["retry_after_secs"].as_u64().unwrap() > 0);
-    // Someone else is unaffected, and a success clears their own count.
+    // Other person unaffected. Success clears own count.
     let r = app
         .call_as(
             &o.ke,
@@ -8363,7 +8362,7 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
         device_poll(&app, &device_code, true).await.json()["error"],
         "expired_token"
     );
-    // An approved code that is never collected expires without minting anything.
+    // Approved code never collected. Expires. No mint.
     let start = device_start(&app).await;
     let r = app
         .call(
@@ -8427,7 +8426,7 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
 
 #[tokio::test]
 async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
-    // Without an audience or client id the server refuses to start: it could not tell its tokens from anyone's.
+    // No audience/client id. Server refuses. Can't identify tokens.
     let idp = Idp::start().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::defaults(dir.path().to_path_buf());
@@ -8463,7 +8462,7 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
         me(idp.token_for("screen-api", "u1", &["admins"])).await,
         StatusCode::OK
     );
-    // The same issuer's token for another application is refused, even from a real admin.
+    // Other app token refused. Real admin too.
     assert_eq!(
         me(idp.token_for("some-other-app", "u1", &["admins"])).await,
         StatusCode::UNAUTHORIZED
@@ -8472,7 +8471,7 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
         me(idp.token_for("screen-api-extra", "u1", &["admins"])).await,
         StatusCode::UNAUTHORIZED
     );
-    // A fractional NumericDate is valid; the principal's expiry (which ends its sockets) is the floor of it.
+    // Fractional NumericDate valid. Expiry floor. Sockets end.
     let at = chrono::Utc::now().timestamp() + 3600;
     let tok = idp.token_with_exp("screen-api", "u1", &["admins"], json!(at as f64 + 0.75));
     let p = screen_server::auth::authenticate(&app.state, &tok)
@@ -8534,7 +8533,7 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
             .headers["x-content-type-options"],
         "nosniff"
     );
-    // The metrics map can't be grown with invented methods.
+    // Metrics map can't grow with invented methods.
     for m in ["FOO", "BAR", "BAZ"] {
         app.send(m, "/healthz", None, &[], Body::empty(), false)
             .await;
@@ -8586,7 +8585,7 @@ async fn pairing_and_claims_are_bounded() {
     let o = org().await;
     let app = &o.app;
     let la = space_admin(&o).await;
-    // Wrong pairing codes are counted per person.
+    // Wrong pairing codes per person.
     for _ in 0..8 {
         let r = app
             .call_as(
@@ -8610,7 +8609,7 @@ async fn pairing_and_claims_are_bounded() {
         (r.status, r.json()["code"].as_str()),
         (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts"))
     );
-    // ...separately from key claims, and from other people.
+    // Separate from key claims. Other people unaffected.
     let r = app
         .call_as(
             &la,
@@ -8629,7 +8628,7 @@ async fn pairing_and_claims_are_bounded() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    // The unauthenticated start is capped.
+    // Unauthenticated start capped.
     for _ in 0..200 {
         let r = app
             .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
@@ -8654,7 +8653,7 @@ async fn a_socket_that_stops_reading_is_dropped() {
         app.state
             .hub
             .broadcast_all(&json!({ "type": "node_updated", "node_id": i }));
-        // The healthy socket keeps up.
+        // Healthy socket keeps up.
         while let Ok(Out::Msg(_)) = healthy.try_recv() {}
     }
     let mut got = 0;
@@ -8711,7 +8710,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .unwrap();
     assert_eq!(v, 29);
 
-    // A database from a newer server is refused, and left alone.
+    // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
         .execute(&again.db)
         .await
@@ -8730,9 +8729,8 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
 async fn text_shown_to_the_approver_cannot_spoof() {
     let o = org().await;
     let app = &o.app;
-    // A bidi override, a zero-width space, a newline and an over-long name.
-    // Also an Arabic letter mark, a soft hyphen, a tag character, a Braille blank, a line separator, deprecated format
-    // characters, a variation selector, wide spaces and a no-break space.
+    // Input has invisible, reordering, wide-space, no-break, over-long.
+    // Bidi overrides. Zero-width. Soft hyphen. Tag. Braille. Newline.
     let nasty = format!("Safe%E2%80%AEevil%E2%80%8Bname%D8%9C%C2%AD%F3%A0%81%81%E2%A0%80%E2%80%A8%E2%81%AA%E2%81%AF%EF%B8%8F%E3%80%80%E2%80%83%C2%A0%0Aline{}", "x".repeat(200));
     let start = device_start_as(app, &nasty).await;
     let r = app
@@ -8781,7 +8779,7 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
     let o = org().await;
     let app = &o.app;
     let start = device_start(app).await;
-    // 40 wrong guesses at once: exactly the budget gets through, the rest are refused.
+    // 40 wrong. Budget passes. Rest refused.
     let calls = many(40, |_| {
         app.call_as(
             &o.le,
@@ -8819,7 +8817,7 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
     );
     let _ = start;
 
-    // Getting one right does not buy the budget back: 7 wrong, 1 right, then the 8th wrong is the last.
+    // Right answer doesn't refund. 7 wrong. 1 right. 8th wrong.
     let o2 = org().await;
     let app2 = &o2.app;
     let start2 = device_start(app2).await;
@@ -8872,7 +8870,7 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
         StatusCode::TOO_MANY_REQUESTS,
         "so the person is locked out, even for a right code"
     );
-    // Previews draw on the same budget.
+    // Previews draw on budget.
     let r = app2
         .call_as(
             &o2.le,
@@ -8946,7 +8944,7 @@ async fn strongest_keys_are_not_made_through_a_code() {
             r.body
         );
     }
-    // The code is still unused, so the ordinary approval works.
+    // Code unused. Ordinary approval works.
     let r = app
         .call(
             "POST",
@@ -8955,7 +8953,7 @@ async fn strongest_keys_are_not_made_through_a_code() {
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    // Audit: previews are recorded too.
+    // Audit. Previews recorded.
     let start = device_start(app).await;
     app.call(
         "GET",
@@ -9036,7 +9034,7 @@ async fn monitor_keys_read_metrics_and_nothing_else() {
         app.call_as(&key, "GET", "/v1/me", None).await.json()["kind"],
         "api_key"
     );
-    // Only an org admin renews or keeps it.
+    // Org admin can renew it.
     let id = r.json()["key"]["id"].as_str().unwrap().to_string();
     let _ = id;
 }
@@ -9061,7 +9059,7 @@ async fn renewing_needs_the_rights_the_key_carries() {
             .status,
         StatusCode::OK
     );
-    // Lobby stops listing the lobby editors: the person no longer holds the role the key carries.
+    // Lobby editors removed. Person lost key's role.
     let r = app
         .call(
             "PATCH",
@@ -9079,12 +9077,12 @@ async fn renewing_needs_the_rights_the_key_carries() {
         "a person who lost the role cannot keep the key alive: {:?}",
         r.body
     );
-    // (the key itself still works until it expires or is revoked: rights are fixed when it is made)
+    // Key works until expiry/revocation. Rights fixed when made.
     assert_eq!(
         app.call_as(&key, "GET", "/v1/me", None).await.status,
         StatusCode::OK
     );
-    // An org admin can renew it, and can see who made it.
+    // Org admin can renew it. See who made it.
     assert_eq!(
         app.call("POST", &format!("/v1/api-keys/{id}/renew"), None)
             .await
@@ -9120,7 +9118,7 @@ async fn a_person_holds_a_limited_number_of_keys() {
         (r.status, r.json()["code"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_keys"))
     );
-    // Others are unaffected.
+    // Others unaffected.
     assert_eq!(
         app.call_as(
             &o.ke,
@@ -9164,12 +9162,12 @@ async fn one_address_cannot_take_every_pending_code() {
         StatusCode::OK,
         "and someone else still gets a code"
     );
-    // Only the last hop is believed: a client cannot invent an address by sending its own header ahead of the proxy's.
+    // Only last hop believed. Client can't invent earlier address.
     assert_eq!(
         from("1.2.3.4, 203.0.113.9").await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
-    // The same for pairing codes.
+    // Same for pairing.
     for _ in 0..10 {
         let r = app
             .send(
@@ -9194,7 +9192,7 @@ async fn one_address_cannot_take_every_pending_code() {
         )
         .await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
-    // The approver is shown the address.
+    // Approver shown address.
     let start = app
         .send(
             "POST",
@@ -9217,7 +9215,7 @@ async fn one_address_cannot_take_every_pending_code() {
         )
         .await;
     assert_eq!(r.json()["requester_ip"], "192.0.2.55");
-    // Without the setting, the header is ignored.
+    // Without setting, header ignored.
     let plain = App::new().await;
     let r = plain
         .send(
@@ -9276,7 +9274,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let node = r.json()["node_id"].as_str().unwrap().to_string();
-    // No token exists yet: the node's hash is a placeholder and nothing usable is stored.
+    // No token. Placeholder hash. Nothing usable stored.
     let hash: String = sqlx::query_scalar("SELECT token_hash FROM nodes WHERE id = ?")
         .bind(&node)
         .fetch_one(&app.state.db)
@@ -9293,7 +9291,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
         s["pairing_id"].as_str().unwrap(),
         s["secret"].as_str().unwrap()
     );
-    // Racing polls get one token between them.
+    // Racing polls. One token total.
     let polls = futures_util::future::join_all(many(8, |_| {
         app.send("GET", &poll, None, &[], Body::empty(), false)
     }))
@@ -9328,7 +9326,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
             .is_none(),
         "collected once"
     );
-    // The placeholder can never be presented as a token.
+    // Placeholder can't be presented as token.
     assert_eq!(
         app.call_as(&format!("pending:{node}"), "GET", "/v1/device/node", None)
             .await
@@ -9341,7 +9339,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
 async fn hub_drops_stuck_sockets_cleanly() {
     let app = App::new().await;
     let hub = &app.state.hub;
-    // A node that stops reading is dropped, and its reconnect is not reported offline when the old socket cleans up.
+    // Node stops reading. Dropped. Reconnect not offline.
     let (old, _held) = hub.register_node("n1");
     for i in 0..1100 {
         if !hub.send_node("n1", &json!({ "type": "x", "i": i })) {
@@ -9356,7 +9354,7 @@ async fn hub_drops_stuck_sockets_cleanly() {
     );
     assert!(hub.is_online("n1"));
 
-    // Closing a subject removes its sockets even when their queues are full.
+    // Closing subject removes sockets. Full queues okay.
     let principal = screen_server::auth::authenticate(&app.state, &app.token)
         .await
         .unwrap();
@@ -9402,7 +9400,7 @@ async fn old_audit_rows_are_pruned_at_start() {
 
 #[tokio::test]
 async fn round_two_limits_hold_under_concurrency() {
-    // Caps are counted and inserted under one lock, so a burst cannot all pass them.
+    // Caps locked. Burst can't all pass.
     let app = App::with(|c| c.trust_forwarded_for = true).await;
     let start = |ip: &'static str| {
         let app = &app;
@@ -9427,7 +9425,7 @@ async fn round_two_limits_hold_under_concurrency() {
         10,
         "one address, ten codes, even in a burst"
     );
-    // IPv6 clients count by /64: fresh addresses in the same prefix don't help.
+    // IPv6 by /64. Same prefix no help.
     for i in 0..10 {
         assert_eq!(
             app.send(
@@ -9470,7 +9468,7 @@ async fn round_two_limits_hold_under_concurrency() {
         StatusCode::OK,
         "a different /64 is a different source"
     );
-    // The proxy's entry is the last element of the last header line; whatever the client sent comes first.
+    // Last header line. Last element. Client entries first.
     let r = app
         .send(
             "POST",
@@ -9496,7 +9494,7 @@ async fn round_two_limits_hold_under_concurrency() {
         )
         .await;
     assert_eq!(seen.json()["requester_ip"], "198.51.100.77");
-    // The same for pairing codes.
+    // Same for pairing.
     let pairing = |ip: &'static str| {
         let app = &app;
         async move {
@@ -9525,7 +9523,7 @@ async fn round_two_limits_hold_under_concurrency() {
 async fn keys_stay_within_the_cap_under_concurrency_and_parallel_approvals() {
     let o = org().await;
     let app = &o.app;
-    // 60 direct creates at once by one person: exactly the cap.
+    // 60 creates. One person. Cap.
     let results = futures_util::future::join_all(many(60, |i| {
         app.call_as(
             &o.le,
@@ -9551,7 +9549,7 @@ async fn keys_stay_within_the_cap_under_concurrency_and_parallel_approvals() {
             .len(),
         25
     );
-    // Keys are minted at collection, so approvals made in parallel must not add up past the cap either.
+    // Collection. Parallel approvals can't exceed cap.
     let o = org().await;
     let app = &o.app;
     let mut starts = vec![];
@@ -9612,7 +9610,7 @@ async fn an_org_admin_approving_a_code_gets_named_spaces_and_a_bounded_expiry() 
         2,
         "the spaces that exist now, not \"every space, later ones too\""
     );
-    // Made directly, an admin may still choose every space and a distant expiry.
+    // Direct admin. Every space. Distant expiry.
     let r = app
         .call(
             "POST",
@@ -9654,7 +9652,7 @@ async fn previews_have_their_own_budget_and_are_audited_once() {
         1,
         "one audit row per code, however often it is previewed"
     );
-    // Someone else is unaffected, and a right code never used up the guess budget.
+    // Other person unaffected. Right code. Guess budget.
     assert_eq!(
         app.call_as(&o.ke, "GET", &uri, None).await.status,
         StatusCode::OK
@@ -9710,9 +9708,9 @@ async fn a_device_cannot_bloat_the_database_over_http() {
             .status,
         StatusCode::OK
     );
-    // And a device may own only so many screens.
+    // Device can own only so many screens.
     for i in 0..64 {
-        app.state.budgets.clear(); // the write budget has its own test
+        app.state.budgets.clear(); // Write budget has own test.
         let r = app
             .call_as(
                 &token,
@@ -9781,7 +9779,7 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
         )
         .await;
     let node = r.json()["node_id"].as_str().unwrap().to_string();
-    // Rewind to what the old code left behind: a real token hash on the node and the plaintext token in the row.
+    // Legacy. Real node token hash. Plaintext pairing token.
     sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ?")
         .bind(hex::encode(Sha256::digest(b"legacy-token")))
         .bind(&node)
@@ -9859,7 +9857,7 @@ async fn a_persons_keys_and_sessions_share_one_socket_cap() {
                 .unwrap(),
         );
     }
-    // The OIDC `sub` is stored verbatim as `api_keys.created_by`, so a key's owner is its maker's own subject.
+    // OIDC `sub`. `api_keys.created_by`. Key owner.
     assert!(person.owner.is_none());
     assert!(key_principals
         .iter()
@@ -9884,12 +9882,12 @@ async fn a_persons_keys_and_sessions_share_one_socket_cap() {
         "the keys' sockets count towards the person"
     );
 
-    // At the cap, every one of them is refused (the route turns this into 429 `too_many_sockets`).
+    // Cap. Everyone refused. Route 429 `too_many_sockets`.
     for p in std::iter::once(&person).chain(key_principals.iter()) {
         assert!(app.state.hub.try_register_user(p.clone(), cap).is_none());
     }
 
-    // Another person has their own cap; releasing one of mine lets one of my keys back in.
+    // Other person. Own cap. Release one. One key back.
     let other = screen_server::auth::authenticate(&app.state, &o.ke)
         .await
         .unwrap();
@@ -9928,7 +9926,7 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
         .as_i64()
         .unwrap();
     let off = |i: usize| json!({ "output_key": format!("o{i}"), "job": "off" });
-    // Too many entries, and an over-long key, are refused (off entries need no matching output).
+    // Too many. Over-long. Off no output.
     let many: Vec<Value> = (0..65).map(off).collect();
     let r = app
         .call_as(
@@ -9964,10 +9962,10 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
         r.body
     );
 
-    // A device makes at most 64 screens in its life: releasing one (an `off` assignment) does not free its place.
+    // 64 screens for life. Release doesn't free.
     let mut made = 0;
     for i in 0..70 {
-        app.state.budgets.clear(); // the write budget has its own test
+        app.state.budgets.clear(); // Write budget has own test.
         let r = app
             .call_as(
                 &token,
@@ -10005,7 +10003,7 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
 async fn key_operations_are_rate_limited_and_the_cap_ignores_expired_keys() {
     let o = org().await;
     let app = &o.app;
-    // 60 create/revoke operations per 15 minutes, then 429, instead of unlimited audit rows.
+    // 60 create/revoke per 15 minutes. Then 429. No unlimited audit.
     let mut ops = 0;
     loop {
         let r = app
@@ -10039,7 +10037,7 @@ async fn key_operations_are_rate_limited_and_the_cap_ignores_expired_keys() {
         assert!(ops <= 200, "no limit hit");
     }
     assert_eq!(ops, 60);
-    // Expired keys do not use up the cap on keys a person may hold.
+    // Expired keys don't use up key cap.
     for i in 0..25 {
         assert_eq!(
             app.call_as(
@@ -10096,7 +10094,7 @@ async fn ipv4_clients_on_a_dual_stack_bind_are_not_one_source() {
             .status
         }
     };
-    // Fourteen different IPv4 clients seen as IPv4-mapped IPv6 addresses: each is its own source.
+    // Fourteen IPv4. IPv4-mapped IPv6. Own source.
     for i in 1..=14 {
         assert_eq!(
             from(format!("::ffff:203.0.113.{i}")).await,
@@ -10104,7 +10102,7 @@ async fn ipv4_clients_on_a_dual_stack_bind_are_not_one_source() {
             "{i}"
         );
     }
-    // The two spellings of one address are one source.
+    // Two spellings. One address.
     for _ in 0..10 {
         assert_eq!(from("198.51.100.1".into()).await, StatusCode::OK);
     }
@@ -10153,8 +10151,7 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
         keys.push(r.json()["token"].as_str().unwrap().to_string());
     }
     app.state.budgets.clear();
-    // The limiter is called directly, not over HTTP: the allowance refills 40 a second, so a slow machine making slow
-    // requests never reaches the limit and the count would depend on how fast the machine is.
+    // Limiter direct. Refill 40/second. Slow requests can't trigger.
     let mut principals = vec![];
     for key in &keys {
         principals.push(
@@ -10196,7 +10193,7 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
 #[tokio::test]
 async fn heavy_requests_are_capped_per_principal() {
     let app = App::new().await;
-    app.state.heavy.add_permits(3); // this test does not depend on how many cores the machine has
+    app.state.heavy.add_permits(3); // Test independent of core count.
     let principal = |subject: &str, owner: Option<&str>| screen_server::auth::Principal {
         kind: if owner.is_some() {
             screen_server::auth::Kind::ApiKey
@@ -10230,7 +10227,7 @@ async fn heavy_requests_are_capped_per_principal() {
             Some("per_principal_limit")
         )
     );
-    // Someone else is still admitted while alice holds her permit.
+    // Other person admitted. Alice holds permit.
     let other = screen_server::limits::heavy(&app.state, &principal("bob", None))
         .await
         .unwrap();
@@ -10321,7 +10318,7 @@ async fn space_quotas_are_per_space_and_org_admins_keep_the_global_backstop() {
         1,
     );
     let _kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen one").await;
-    // An org admin is not held to the space cap, only the global one.
+    // Org admin. No space cap. Global only.
     let r = app
         .call(
             "POST",
@@ -10437,7 +10434,7 @@ async fn pairing_claims_are_capped_per_person() {
         1,
     );
     let la = space_admin(&o).await;
-    // Other people can still pair, and each claimed node records its claimer.
+    // Others can pair. Claimed node records claimer.
     let r = claim_single_as(app, &la, "Lobby screen", &o.lobby).await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let r = claim_single_as(
@@ -10473,8 +10470,8 @@ async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
             .await
             .unwrap();
     }
-    // 3000 recent events on one screen: 2500 must go, in more than one batch. Ten are past the 90-day cutoff and
-    // three on another screen show the cap is per screen.
+    // 3000 recent. 2500 removed. Batches. Ten expired.
+    // Three other-screen. Per-screen cap.
     for i in 0..3000 {
         sqlx::query("INSERT INTO screen_events (id, screen_id, kind, created_at) VALUES (?, 's', 'test', ?)")
             .bind(format!("ev-{i:04}"))
@@ -10499,7 +10496,7 @@ async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
             .await
             .unwrap();
     }
-    // Resolved notices older than 30 days go; open ones and recent resolutions stay.
+    // Old resolved/dismissed. Open/recent stay.
     for (id, at, resolved, dismissed) in [
         (
             "note-old-resolved",
@@ -10557,7 +10554,7 @@ async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
             .unwrap();
     }
 
-    // A writer racing the sweep gets through while the batches are split by yields.
+    // Writer racing sweep. Batches yield.
     let writer_db = db.clone();
     let writer_at = stamp(base + chrono::Duration::hours(1));
     let writer = tokio::spawn(async move {
@@ -10634,9 +10631,9 @@ async fn retention_sweep_deletes_in_batches_and_leaves_writers_room() {
     );
 }
 
-// MARK: Screen groups and the layered schedule
+// MARK: Screen groups and layered schedule
 
-/// Lobby screen, Kitchen screen, and a group in Lobby's space holding both (made by the org admin).
+/// Lobby/Kitchen screens. Group in Lobby holds both. Org admin.
 struct Grouped {
     o: Org,
     front: String,
@@ -10673,7 +10670,7 @@ async fn grouped() -> Grouped {
     }
 }
 
-/// A playlist of one image, and that image's sha.
+/// One-image playlist. Playlist id and sha.
 async fn one_image(app: &App, token: &str, space: &str, name: &str) -> (String, String) {
     let (media, sha) = app
         .media(space, "image", "image/png", name.as_bytes())
@@ -10689,7 +10686,7 @@ async fn one_image(app: &App, token: &str, space: &str, name: &str) -> (String, 
     (playlist, sha)
 }
 
-/// What the device's screen holds, and what it plays now.
+/// What screen holds and plays.
 async fn holds(app: &App, token: &str) -> (Vec<String>, Option<String>) {
     let m = app
         .call_as(token, "GET", "/v1/device/manifest", None)
@@ -10706,7 +10703,7 @@ async fn holds(app: &App, token: &str) -> (Vec<String>, Option<String>) {
     )
 }
 
-/// A weekly window every day, an hour either side of now (org zone is UTC in `org()`).
+/// Daily around now. Hour either side. UTC.
 fn around_now() -> (String, String) {
     let now = chrono::Utc::now();
     let clock = |d: chrono::DateTime<chrono::Utc>| d.format("%H:%M").to_string();
@@ -10737,7 +10734,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
     let la = space_admin(o).await;
     let editor = o.idp.token("u-org-editor", &["editors"]);
 
-    // Automatic groups: `all` for org roles, one per space for its people.
+    // Automatic. `all`. Per-space.
     let listed = |token: &str| {
         let token = token.to_string();
         async move {
@@ -10777,7 +10774,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
     assert_eq!(r["automatic"], false);
     assert_eq!(r["space_ids"], json!([o.lobby]));
     assert_eq!(r["screen_ids"].as_array().unwrap().len(), 2);
-    // A member they can't see: id and name, and nothing else.
+    // Invisible member. Id/name. Nothing else.
     assert!(r["screens"]
         .as_array()
         .unwrap()
@@ -10796,7 +10793,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
     want.sort();
     assert_eq!(screen["group_ids"], json!(want));
 
-    // Who makes groups: org admins, and space admins of every space of the group.
+    // Org admins or admins of every space can make groups.
     for token in [&o.le, &o.lo, &editor] {
         let r = make_group(app, token, "No", &[&o.lobby], &[]).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -10808,7 +10805,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
         "space_required"
     );
-    // A space admin adds only screens of their own spaces.
+    // Space admin adds own screens.
     let r = make_group(app, &la, "No", &[&o.lobby], &[&g.back]).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
     let r = make_group(app, &la, "Mine", &[&o.lobby], &[&g.front]).await;
@@ -10834,7 +10831,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    // Whoever manages a group may take any screen out of it, ones they couldn't add included.
+    // Managers can remove any screen.
     let both = format!("/v1/screen-groups/{}", g.group);
     let r = app
         .call_as(
@@ -10854,7 +10851,7 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
         let r = app.call_as(token, "DELETE", &both, None).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
     }
-    // The automatic ones stay as they are.
+    // Automatic unchanged.
     for method in ["PATCH", "DELETE"] {
         let r = app
             .call(
@@ -10891,14 +10888,14 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
     let (o, app) = (&g.o, &g.o.app);
     let (playlist, sha) = one_image(app, &o.le, &o.lobby, "Poster").await;
     let (start, end) = around_now();
-    // The back screen is not in Lobby: nothing of Lobby's is there.
+    // Back isn't in Lobby. No Lobby content reaches it.
     assert_eq!(holds(app, &g.back_token).await, (vec![], None));
     assert_eq!(
         blob_status(app, &g.back_token, &sha).await,
         StatusCode::NOT_FOUND
     );
 
-    // Named by itself the playlist is refused there; through the group it plays.
+    // Back can't take playlist alone. Group can.
     let r = app
         .call(
             "POST",
@@ -10925,7 +10922,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         )
         .await;
     assert_eq!(r.json()["reason"], "not_on_group", "{:?}", r.body);
-    // The group gives Lobby's editor control of the group, not of the screen in it.
+    // Lobby editor controls group, not screen inside it.
     let r = app
         .call_as(
             &o.le,
@@ -10955,11 +10952,11 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         );
         assert_eq!(blob_status(app, token, &sha).await, StatusCode::FOUND);
     }
-    // It is the screen's schedule too: Kitchen's people see it, and can't change it.
+    // Screen schedule shared. Kitchen can see. Can't change.
     let seen = app.call_as(&o.ke, "GET", "/v1/schedule", None).await.json();
     assert_eq!(seen["entries"][0]["id"], entry.as_str());
     assert_eq!(seen["entries"][0]["access"], "view");
-    // The picker on the TV offers only the screen's own playlists.
+    // TV picker offers only screen's own playlists.
     let picker = app
         .call_as(&g.back_token, "GET", "/v1/device/playlists", None)
         .await
@@ -10967,7 +10964,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         .to_string();
     assert!(!picker.contains(&playlist), "{picker}");
 
-    // Leaving the group ends it, and rejoining brings it back.
+    // Leaving ends. Rejoining restores.
     let both = format!("/v1/screen-groups/{}", g.group);
     app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
         .await;
@@ -10986,7 +10983,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         blob_status(app, &g.back_token, &sha).await,
         StatusCode::FOUND
     );
-    // So does switching the entry off, or deleting it.
+    // Switching off or deleting ends it.
     app.call(
         "PATCH",
         &format!("/v1/schedule/{entry}"),
@@ -11000,7 +10997,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
     app.call("DELETE", &format!("/v1/schedule/{entry}"), None)
         .await;
     assert!(!holds(app, &g.back_token).await.0.contains(&playlist));
-    // A one-off that is over brings nothing.
+    // One-off that is over brings nothing.
     let r = app
         .call(
             "POST",
@@ -11017,7 +11014,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         StatusCode::NOT_FOUND
     );
 
-    // A screen added later is covered by what is already there.
+    // Screen added later is covered.
     let (late, late_token) = pair_into(app, "Late", json!([o.kitchen])).await;
     app.call(
         "POST",
@@ -11042,7 +11039,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         Some(playlist.as_str())
     );
     assert_eq!(blob_status(app, &late_token, &sha).await, StatusCode::FOUND);
-    // Deleting the group takes the entries that had no other target.
+    // Deleting group removes entries with no target.
     app.call("DELETE", &both, None).await;
     assert_eq!(
         app.call("GET", "/v1/schedule", None).await.json()["entries"],
@@ -11076,7 +11073,7 @@ async fn automatic_groups_cover_screens_added_later() {
         Some(playlist.as_str())
     );
 
-    // `all` is the org's: its editors schedule it, with any space's playlist.
+    // `all`. Org editor. Any space playlist.
     let r = app
         .call_as(
             &o.le,
@@ -11108,7 +11105,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     let lobby = playlist_as(app, &o.le, &o.lobby, "Lobby loop").await;
     let kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen loop").await;
     let (other, _) = pair_into(app, "Other", json!([o.kitchen])).await;
-    // Kitchen's own schedule on its two screens.
+    // Kitchen's schedule on two screens.
     let mut theirs = daily(&kitchen, &[&g.back, &other], &[], "09:00", "11:00");
     theirs["title"] = json!("Breakfast");
     let r = app
@@ -11117,7 +11114,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let theirs = id(&r);
 
-    // The group's save meets it on the back screen: refused, with what is in the way, and nothing changes.
+    // Back conflict. Request refused. No changes.
     let mine = daily(&lobby, &[], &[&g.group], "10:00", "12:00");
     let preview = app
         .call_as(&o.le, "POST", "/v1/schedule/preview", Some(mine.clone()))
@@ -11154,7 +11151,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
         2
     );
 
-    // Skip: the new entry leaves that screen alone.
+    // Skip. New entry leaves screen alone.
     let mut skipping = mine.clone();
     skipping["resolution"] = json!("skip");
     let r = app
@@ -11167,7 +11164,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     app.call("DELETE", &format!("/v1/schedule/{skipped}"), None)
         .await;
 
-    // Replace: only the conflicting screen leaves the older entry.
+    // Replace. Only conflicting screen leaves older entry.
     let mut replacing = mine.clone();
     replacing["resolution"] = json!("replace");
     let r = app
@@ -11182,7 +11179,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
         "the screen outside the target keeps it"
     );
 
-    // Taking the other screen too leaves the older entry with nothing, so it goes.
+    // Other screen. Older entry with nothing goes.
     let r = app
         .call_as(
             &o.ke,
@@ -11198,7 +11195,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert!(entry_of(app, &theirs).await.is_none());
 
-    // A group entry replaced on one member keeps its group and skips the member.
+    // Group member replaced. Keeps group. Skips member.
     let mut over = daily(&kitchen, &[&g.back], &[], "11:00", "11:30");
     let r = app
         .call_as(&o.ke, "POST", "/v1/schedule", Some(over.clone()))
@@ -11211,7 +11208,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     assert_eq!(kept["group_ids"], json!([g.group]));
     assert_eq!(kept["skip_screen_ids"], json!([g.back]));
 
-    // Switching on, or moving, an entry into a taken slot is refused the same way.
+    // Switching on or moving into taken slot refused.
     let mut off = daily(&lobby, &[&g.front], &[], "10:00", "10:30");
     off["enabled"] = json!(false);
     let r = app.call_as(&o.le, "POST", "/v1/schedule", Some(off)).await;
@@ -11247,7 +11244,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
             .len(),
         2
     );
-    // One-offs sit above weekly entries without clashing with them.
+    // One-offs sit above weekly without clashing.
     let r = app
         .call_as(
             &o.le,
@@ -11295,7 +11292,7 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         blob_status(app, &g.back_token, &sha).await,
         StatusCode::FOUND
     );
-    // The screen's own wins.
+    // Screen's own wins.
     let r = app
         .call(
             "PATCH",
@@ -11309,7 +11306,7 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         Some(own.as_str())
     );
 
-    // Another group's background meets it: refused as a whole until resolved.
+    // Other group. Conflict. Whole request. Resolve.
     let r = make_group(app, &app.token, "Back only", &[&o.lobby], &[&g.back]).await;
     let second = format!("/v1/screen-groups/{}", id(&r));
     let set = json!({ "name": "Renamed", "fallback_playlist_id": newer });
@@ -11352,7 +11349,7 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         StatusCode::NOT_FOUND
     );
 
-    // A screen joining a second group never fails; it is flagged, and the newest background plays.
+    // Second group. Flagged. Newest plays.
     app.call("PATCH", &second, Some(json!({ "screen_ids": [] })))
         .await;
     let (late, late_token) = pair_into(app, "Late", json!([o.kitchen])).await;
@@ -11415,7 +11412,7 @@ async fn a_screen_joining_a_group_flags_clashes_and_the_screens_own_entry_wins()
             Some(daily(&kitchen, &[&g.back], &[], &start, &end)),
         )
         .await);
-    // The group's entry is newer, and does not clash while the screen is outside the group.
+    // Group newer. No clash. Screen outside.
     let group = id(&app
         .call_as(
             &o.le,
@@ -11465,7 +11462,7 @@ async fn operators_override_and_command_through_a_group() {
     let (o, app) = (&g.o, &g.o.app);
     let (playlist, sha) = one_image(app, &o.le, &o.lobby, "Urgent").await;
     let body = json!({ "group_ids": [g.group], "playlist_id": playlist });
-    // The screen outside Lobby can't be named by a Lobby operator, only reached as part of the group.
+    // Outside Lobby can't name. Group reaches.
     let r = app
         .call_as(
             &o.lo,
@@ -11506,7 +11503,7 @@ async fn operators_override_and_command_through_a_group() {
         .json();
     assert_eq!(back["override"]["group_id"], g.group.as_str());
 
-    // Commands go to the members too; the group doesn't make its screens the operator's.
+    // Members. Group. Operator.
     let r = app
         .call_as(
             &o.lo,
@@ -11531,7 +11528,7 @@ async fn operators_override_and_command_through_a_group() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Leaving the group ends the override made through it.
+    // Leaving. Group override.
     let both = format!("/v1/screen-groups/{}", g.group);
     app.call("PATCH", &both, Some(json!({ "screen_ids": [g.front] })))
         .await;
@@ -11575,7 +11572,7 @@ async fn deleted_screens_and_spaces_leave_groups_tidy() {
     let left = entry_of(app, &entry).await.unwrap();
     assert_eq!(left["screen_ids"], json!([]), "the group is still a target");
 
-    // A space going takes its own group and the groups that had no other space.
+    // Space. Own group. No other space.
     app.call("DELETE", &format!("/v1/playlists/{playlist}"), None)
         .await;
     let extra = app.new_space(json!({ "name": "Extra" })).await;
@@ -11592,7 +11589,7 @@ async fn deleted_screens_and_spaces_leave_groups_tidy() {
     }
 }
 
-// ---- Apple TV menus -----------------------------------------------------------------------------------------------
+// MARK: Apple TV menus
 
 async fn start_pairing(app: &App, body: Option<Value>) -> Value {
     let r = match body {
@@ -11616,7 +11613,7 @@ async fn start_pairing(app: &App, body: Option<Value>) -> Value {
     r.json()
 }
 
-/// The page with the per-response nonce taken out, so two pages can be compared.
+/// Removes per-response nonce. Pages can compare.
 fn page_text(r: &Resp) -> String {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     let mut out = String::new();
@@ -11652,7 +11649,7 @@ async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
         .chars()
         .all(|c| "23456789ABCDEFGHJKMNPRSTUVWXYZ".contains(c)));
 
-    // Shown as 3 + 3 by the apps: typed back with a space, a dash, or in lower case, it still claims.
+    // Apps show two triplets. Space. Dash. Lower case. Claims.
     let claim = |code: String, name: &str| {
         app.call(
             "POST",
@@ -11669,7 +11666,7 @@ async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
     let c = s["code"].as_str().unwrap();
     let r = claim(format!(" {}-{} ", &c[..3], &c[3..]), "Dashed").await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    // A code with a look-alike in it is simply unknown, and still counts as a wrong guess.
+    // Look-alike. Unknown. Wrong guess.
     let r = claim("H7K4P0".into(), "Nope").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
@@ -11753,7 +11750,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
     assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(r.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 
-    // Lower case, a space and a dash are tidied.
+    // Lower case. Space. Dash.
     for q in ["h7k4pw", "h7k+4pw", "H7K-4PW", "%20h7k%204pw"] {
         let r = get_page(&app, &format!("/claim?code={q}")).await;
         assert!(
@@ -11762,7 +11759,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
         );
     }
 
-    // Anything else gets one calm message, and nothing typed is repeated.
+    // Calm message. Nothing typed repeated.
     let generic = page_text(&get_page(&app, "/claim").await);
     assert!(generic.contains("doesn't carry a screen code"));
     for q in [
@@ -11783,7 +11780,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
         assert!(r.headers.contains_key(header::CONTENT_SECURITY_POLICY));
     }
 
-    // The page does not say whether a code exists: a pending code and one nobody made look the same.
+    // No existence check. Pending/invented match.
     let s = start_pairing(&app, None).await;
     let real = s["code"].as_str().unwrap().to_string();
     let other = if real == "H7K4PW" { "H7K4PX" } else { "H7K4PW" };
@@ -11793,7 +11790,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
         a.replace(&real[..3], "AAA").replace(&real[3..], "BBB"),
         b.replace(&other[..3], "AAA").replace(&other[3..], "BBB")
     );
-    // It signs nobody in and claims nothing.
+    // Signs nobody in. Claims nothing.
     let r = app
         .send(
             "GET",
@@ -11876,7 +11873,7 @@ async fn the_org_picks_one_of_the_themes() {
         "warm-dark"
     );
 
-    // Devices read it in the manifest, and a changed theme changes the manifest's ETag.
+    // Manifest theme. ETag changes.
     let (_screen, token) = pair_into(app, "Front", json!([o.lobby])).await;
     let m = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
@@ -11922,7 +11919,7 @@ async fn the_theme_survives_a_restart() {
         app.call("GET", "/v1/settings", None).await.json()["theme"],
         "cool-white"
     );
-    // A stored value that is not a theme falls back to the default.
+    // Invalid stored theme. Default.
     sqlx::query("UPDATE settings SET value = 'neon' WHERE key = 'org_theme'")
         .execute(&app.state.db)
         .await
@@ -11982,12 +11979,12 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     );
     assert_eq!(v["space_ids"], json!([o.lobby]));
     assert!(v["device_token"].is_string());
-    // Still there on the next poll, without a second token.
+    // Next poll. No second token.
     let v = get_page(app, &poll).await.json();
     assert_eq!(v["screen_name"], "Lobby TV");
     assert!(v.get("device_token").is_none());
 
-    // A control surface has no screen name.
+    // Control surface. No screen name.
     let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
     let poll = format!(
         "/v1/pairing/{}?secret={}",
@@ -12005,7 +12002,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     assert!(v.get("screen_name").is_none());
     assert_eq!(v["space_ids"], json!([]), "a node claimed into no space");
 
-    // A node claimed into two spaces, and a screen into the same two.
+    // Node. Two spaces. Screen. Same two.
     let mut want = vec![o.lobby.clone(), o.kitchen.clone()];
     want.sort();
     for kind in [json!({ "kind": "node" }), json!({})] {
@@ -12030,7 +12027,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     }
 }
 
-/// Signs a blob of `len` bytes (any content) and uploads it, as `token`.
+/// `len`-byte blob. Any content. `token`.
 async fn logo_blob(app: &App, token: &str, seed: &str, len: usize) -> String {
     let mut data = seed.as_bytes().to_vec();
     data.resize(len.max(data.len()), 0);
@@ -12065,7 +12062,7 @@ async fn the_org_logo_is_shown_before_sign_in() {
     assert_eq!(get("dark").await.status, StatusCode::NOT_FOUND);
     assert_eq!(get("other").await.status, StatusCode::NOT_FOUND);
 
-    // Only the logo: the blob itself still needs a token.
+    // Only logo. Blob needs token.
     let uri = format!("/v1/blobs/{light}");
     let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
@@ -12082,7 +12079,7 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
     let dark = logo_blob(app, &app.token, "dark", 64).await;
     let set = |v: Value| app.call("PATCH", "/v1/settings", Some(v));
 
-    // Unreadable until set, for a device; people may read any blob here only as the rules allow.
+    // Unset device can't read. People follow rules.
     assert_eq!(
         blob_status(app, &front_token, &light).await,
         StatusCode::NOT_FOUND
@@ -12136,7 +12133,7 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
         json!({ "org": { "light": light, "dark": dark }, "spaces": {} })
     );
 
-    // Checks: not a sha, not uploaded, too big, and a PATCH that changes nothing else leaves the rest alone.
+    // Invalid sha. Missing. Too big. Unrelated unchanged.
     for (bad, status) in [
         ("nope", StatusCode::BAD_REQUEST),
         (&"a".repeat(64), StatusCode::UNPROCESSABLE_ENTITY),
@@ -12158,7 +12155,7 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
         "the other side stays"
     );
 
-    // Clearing one side deletes its blob once nothing refers to it; the oversize upload is swept as unreferenced.
+    // Clear side. Unreferenced blob. Oversize swept.
     let before = blob_rows(app).await;
     let r = set(json!({ "logo_dark_sha256": "" })).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -12172,7 +12169,7 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
         blob_status(app, &front_token, &light).await,
         StatusCode::FOUND
     );
-    // Replacing collects the old file, and the whole pair can go.
+    // Replacement. Old file. Pair.
     let newer = logo_blob(app, &app.token, "newer", 64).await;
     set(json!({ "logo_light_sha256": newer })).await;
     assert_eq!(blob_status(app, &o.le, &light).await, StatusCode::NOT_FOUND);
@@ -12214,7 +12211,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
     };
     let both = json!({ "logo_light_sha256": light, "logo_dark_sha256": dark });
 
-    // An editor of the space, a space admin elsewhere, and a device may not; the space's own admin may.
+    // Editor. Admin elsewhere. Device. Own admin.
     assert_eq!(
         patch(&o.le, &o.lobby, both.clone()).await.status,
         StatusCode::FORBIDDEN,
@@ -12260,7 +12257,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json()["code"], "logo_too_large");
 
-    // Nobody but people and the space's own devices can read it before and after.
+    // People/own devices. Before/after.
     assert_eq!(
         blob_status(app, &studio_token, &light).await,
         StatusCode::NOT_FOUND,
@@ -12322,7 +12319,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
         "only the screen's own spaces"
     );
 
-    // Following the screen as a confidence monitor opens the logo; stopping closes it.
+    // Confidence. Logo. Stopping.
     let r = put_n(
         app,
         &node,
@@ -12348,7 +12345,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
         StatusCode::NOT_FOUND
     );
 
-    // Either side or the pair can be cleared, by null or an empty string; the org admin may too.
+    // Null/empty. Side/pair. Org admin.
     let r = patch(&sa, &studio, json!({ "logo_dark_sha256": null })).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.json().get("logo_dark_sha256").is_none());
@@ -12381,7 +12378,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
         StatusCode::NOT_FOUND
     );
 
-    // A deleted space takes its logos with it.
+    // Deleted space. Logos.
     let again = logo_blob(app, &app.token, "again", 64).await;
     let r = app
         .call(
@@ -12466,7 +12463,7 @@ async fn a_connected_device_is_told_it_was_removed() {
         StatusCode::UNAUTHORIZED
     );
 
-    // The device is deleted rather than its screen.
+    // Device deleted. Screen not.
     let (screen2, token2) = pair_into(&app, "Back", json!([g])).await;
     let node2 = app
         .call("GET", &format!("/v1/screens/{screen2}"), None)
@@ -12487,7 +12484,7 @@ async fn a_connected_device_is_told_it_was_removed() {
         "{m}"
     );
 
-    // One that was offline simply finds its token dead: a plain 401 with no reason.
+    // Offline. Token dead. Plain 401.
     let (screen3, token3) = pair_into(&app, "Side", json!([g])).await;
     let r = app
         .call("DELETE", &format!("/v1/screens/{screen3}"), None)
@@ -12497,7 +12494,7 @@ async fn a_connected_device_is_told_it_was_removed() {
         .call_as(&token3, "GET", "/v1/device/manifest", None)
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    // The device that was offline learns why on its next call.
+    // Next call. Reason.
     assert_eq!(r.json()["reason"], "device_unpaired");
     assert_eq!(r.json()["params"]["reason"], "removed");
     let _ = token2;
@@ -12544,7 +12541,7 @@ async fn a_confidence_device_may_only_move_the_show() {
         async move { app.call_as(&token, "POST", &uri, Some(cmd)).await }
     };
 
-    // The player is offline: an allowed command gets as far as the offline answer, which is not a refusal.
+    // Offline. Allowed command. Offline answer.
     for cmd in [
         json!({ "name": "next" }),
         json!({ "name": "prev" }),
@@ -12554,7 +12551,7 @@ async fn a_confidence_device_may_only_move_the_show() {
     }
     let (_c, mut rx) = app.state.hub.register_node(&owner);
 
-    // Allowed: next, prev and blackout, delivered to the player.
+    // `next`. `prev`. `blackout`.
     for name in ["next", "prev", "blackout"] {
         let r = send(&ct, &screen, json!({ "name": name })).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{name}: {:?}", r.body);
@@ -12567,7 +12564,7 @@ async fn a_confidence_device_may_only_move_the_show() {
     assert_eq!(r.status, StatusCode::ACCEPTED);
     assert_eq!(recv_json(&mut rx).await["command"]["name"], "blackout");
 
-    // Refused: everything else, with the reason.
+    // Refused. Reason.
     for cmd in [
         json!({ "name": "jump", "item_index": 2 }),
         json!({ "name": "go" }),
@@ -12583,14 +12580,14 @@ async fn a_confidence_device_may_only_move_the_show() {
     }
     assert!(rx.try_recv().is_err(), "nothing refused was sent");
 
-    // Refused: a screen it has no job on, allowed command or not.
+    // No job. Even allowed.
     for name in ["next", "jump"] {
         let r = send(&ct, &other, json!({ "name": name, "item_index": 1 })).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(r.json()["reason"], "screen_not_controlled");
     }
 
-    // A control assignment keeps its larger set.
+    // `control`. Larger set.
     let r = send(
         &cltoken,
         &screen,
@@ -12627,7 +12624,7 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
         .await
         .unwrap();
 
-    // On reconnect the watcher reads the watched screen's state.
+    // Reconnect. Watched state.
     let uri = format!("/v1/device/screens/{screen}/status");
     let r = app.call_as(&ct, "GET", &uri, None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
@@ -12635,13 +12632,13 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
         r.json(),
         json!({ "screen_id": screen, "name": "Stage", "online": false, "last_seen_at": seen })
     );
-    // Not for a device with no job on the screen.
+    // No job. Can't read.
     assert_eq!(
         app.call_as(&other_token, "GET", &uri, None).await.status,
         StatusCode::NOT_FOUND
     );
 
-    // Online, it also carries the last status the player reported.
+    // Online. Last player status.
     let owner = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await
@@ -12660,7 +12657,7 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
     assert_eq!(j["status"]["is_video"], true);
     assert_eq!(j["status"]["next_title"], "Closing");
 
-    // The offline message to watchers carries it: here the screen is deleted while the watcher is connected.
+    // `last_seen_at`. Watcher. Screen deleted.
     let (_wc, mut wrx) = app.state.hub.register_node(&conf);
     screen_server::assignments::refresh_subscriptions(&app.state, &conf).await;
     while wrx.try_recv().is_ok() {}
@@ -12736,7 +12733,7 @@ async fn the_picker_counts_items_and_playlists() {
     assert_eq!(count(f, "B"), 1);
     assert_eq!(count(space, "C"), 0);
     assert!(f["children"][0].get("playlist_count").is_none());
-    // The manifest's picker carries them too.
+    // Picker. Counts.
     let m = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await
@@ -12780,7 +12777,7 @@ async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
         .await
         .unwrap();
 
-    // Editors and operators read; they do not disconnect.
+    // Editors/operators read. Can't disconnect.
     let r = app
         .call_as(
             &o.le,
@@ -12791,7 +12788,7 @@ async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // A space admin of every space the screen is in may.
+    // Space admin in every screen space.
     let admin = space_admin(&o).await;
     let (_c, mut node_rx) = app.state.hub.register_node(&node);
     let r = app
@@ -12807,13 +12804,13 @@ async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
     assert_eq!(msg["type"], "unpaired");
     assert_eq!(msg["reason"], "disconnected");
 
-    // An offline device finds out on its next call, with the reason.
+    // Offline. Next call. Reason.
     let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(r.json()["reason"], "device_unpaired");
     assert_eq!(r.json()["params"]["reason"], "disconnected");
 
-    // The screen is still there with no device, and says what happened.
+    // Screen remains. No device. Says what happened.
     let s = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await
@@ -12838,7 +12835,7 @@ async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
         .json();
     assert_eq!(log.as_array().unwrap().len(), 1);
 
-    // A plain removal still says removed.
+    // Plain removal. `removed`.
     let (screen2, token2) = pair_into(app, "Other", json!([o.lobby])).await;
     let node2: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
         .bind(&screen2)
@@ -12863,7 +12860,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .unwrap();
     let (_c, mut old_rx) = app.state.hub.register_node(&old_node);
 
-    // An editor may not replace; a code that does not exist and one that timed out read the same.
+    // Editor can't. Unknown/expired match.
     let (code, pairing_id, secret) = raw_pairing(app, "single").await;
     let body = |c: &str| json!({ "code": c, "replace_screen_id": screen });
     let r = app
@@ -12885,7 +12882,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(expired.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.json(), expired.json(), "no probing");
 
-    // A Mac or iPad node is not an Apple TV.
+    // Mac/iPad node. Not Apple TV.
     let (ncode, _, _) = raw_pairing(app, "node").await;
     let r = app
         .call("POST", "/v1/pairing/claim", Some(body(&ncode)))
@@ -12893,7 +12890,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json()["code"], "replace_needs_screen_device");
 
-    // The check step shows what is behind a good code.
+    // Check. What's behind.
     let (code, pairing_id, secret2) = {
         let (c, i, s) = raw_pairing(app, "single").await;
         (c, i, s)
@@ -12909,7 +12906,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["model"], "Apple TV 4K");
 
-    // A different network needs the screen's name typed.
+    // Different network. Screen name.
     sqlx::query("UPDATE nodes SET last_ip = '203.0.113.5' WHERE id = ?")
         .bind(&old_node)
         .execute(&app.state.db)
@@ -12933,7 +12930,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json()["code"], "different_network");
-    // The old device is untouched until the claim succeeds.
+    // Old untouched. Claim succeeds.
     assert_eq!(
         app.call_as(&old_token, "GET", "/v1/device/node", None)
             .await
@@ -12947,7 +12944,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(r.json()["id"], json!(screen));
 
-    // Old device: told online, 401 with the reason when it comes back.
+    // Old. Online. 401. Reason.
     let msg = recv_json(&mut old_rx).await;
     assert_eq!(msg["reason"], "replaced");
     let r = app
@@ -12956,7 +12953,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(r.json()["params"]["reason"], "replaced");
 
-    // New device: claimed into the same screen, gets a token that works.
+    // New. Same screen. Token.
     let poll = format!("/v1/pairing/{pairing_id}?secret={secret2}");
     let v = app
         .send("GET", &poll, None, &[], Body::empty(), false)
@@ -12984,7 +12981,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .unwrap();
     assert_eq!(gone, 0);
 
-    // The same code cannot be used twice: that device belongs to a screen now.
+    // Same code. Can't reuse. Device. Screen.
     let r = app
         .call("POST", "/v1/pairing/claim", Some(body(&code)))
         .await;
@@ -13006,7 +13003,7 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .json();
     assert_eq!(log.as_array().unwrap().len(), 1);
 
-    // A screen with no device takes a new one the same way.
+    // No device. New one.
     let node: String = s["node_id"].as_str().unwrap().to_string();
     app.call(
         "DELETE",
@@ -13038,7 +13035,7 @@ async fn a_device_can_disconnect_itself_and_nothing_else() {
     let o = org().await;
     let app = &o.app;
     let (screen, token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
-    // People do not use the device endpoint.
+    // People can't use device endpoint.
     assert_eq!(
         app.call("DELETE", "/v1/device", None).await.status,
         StatusCode::FORBIDDEN
@@ -13077,14 +13074,14 @@ async fn node_outputs_list_and_assign_actions() {
     let g = app.space().await;
     let (screen_a, token) = pair(&app, &g, "Hall", None).await;
 
-    // Find the node that owns the paired screen.
+    // Find node owning paired screen.
     let screen = app
         .call("GET", &format!("/v1/screens/{screen_a}"), None)
         .await
         .json();
     let node_id = screen["node_id"].as_str().unwrap().to_string();
 
-    // Report outputs from the device. Keep any existing output keys so existing assignments remain valid.
+    // Report outputs. Keep keys. Assignments.
     let existing = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await
@@ -13102,7 +13099,6 @@ async fn node_outputs_list_and_assign_actions() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
-    // List outputs (all).
     let r = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await;
@@ -13112,7 +13108,7 @@ async fn node_outputs_list_and_assign_actions() {
     let keys: Vec<_> = list.iter().map(|o| o["key"].as_str().unwrap()).collect();
     assert!(keys.contains(&"hdmi-2") && keys.contains(&"v-1"));
 
-    // Unassigned filter returns only outputs with no active assignment.
+    // Unassigned. No active assignment.
     let r = app
         .call(
             "GET",
@@ -13122,7 +13118,7 @@ async fn node_outputs_list_and_assign_actions() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let unassigned = r.json().as_array().unwrap().clone();
-    // hdmi-2 and v-1 were just reported with no assignment.
+    // `hdmi-2`. `v-1`. No assignment.
     assert!(
         unassigned.iter().any(|o| o["key"] == "hdmi-2"),
         "{unassigned:?}"
@@ -13132,7 +13128,7 @@ async fn node_outputs_list_and_assign_actions() {
         "{unassigned:?}"
     );
 
-    // new_screen on hdmi-2.
+    // `new_screen`. `hdmi-2`.
     let r = app
         .call(
             "POST",
@@ -13145,7 +13141,7 @@ async fn node_outputs_list_and_assign_actions() {
     let screen_b = body["screen"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["screen"]["name"], "Lobby");
     assert_eq!(body["screen"]["node_id"], node_id);
-    // DB/body effect: screen exists and is assigned to hdmi-2.
+    // DB/response. Screen. `hdmi-2`.
     let sb = app
         .call("GET", &format!("/v1/screens/{screen_b}"), None)
         .await
@@ -13165,7 +13161,7 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(hdmi2["assignment"]["job"], "program");
     assert_eq!(hdmi2["assignment"]["screen_id"], screen_b);
 
-    // mirror on v-1 showing screen_a (same node) - success.
+    // `mirror`. `v-1`. `screen_a`. Same node.
     let r = app
         .call(
             "POST",
@@ -13187,7 +13183,7 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(v1["assignment"]["job"], "mirror");
     assert_eq!(v1["assignment"]["mirror_of"], screen_a);
 
-    // mirror target must be on the same node.
+    // Mirror target. Same node.
     let (other_screen, _other_token) = pair(&app, &g, "Other", None).await;
     let r = app
         .call(
@@ -13198,7 +13194,7 @@ async fn node_outputs_list_and_assign_actions() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
     assert_eq!(r.json()["code"], "screen_must_be_local");
-    // DB unchanged: still mirroring screen_a.
+    // DB. `screen_a`.
     let outs = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await
@@ -13211,7 +13207,7 @@ async fn node_outputs_list_and_assign_actions() {
         .unwrap();
     assert_eq!(v1["assignment"]["mirror_of"], screen_a);
 
-    // confidence on v-1 watching screen_b.
+    // `confidence`. `v-1`. `screen_b`.
     let r = app
         .call(
             "POST",
@@ -13233,7 +13229,7 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(v1["assignment"]["job"], "confidence");
     assert_eq!(v1["assignment"]["screen_id"], screen_b);
 
-    // off on v-1.
+    // `off`. `v-1`.
     let r = app
         .call(
             "POST",
@@ -13257,7 +13253,7 @@ async fn node_outputs_list_and_assign_actions() {
         "{v1}"
     );
 
-    // Unauthorised callers refused.
+    // Unauthorized callers refused.
     let r = app
         .send(
             "GET",
@@ -13281,7 +13277,7 @@ async fn node_outputs_list_and_assign_actions() {
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 
-    // A device token is not a Studio user.
+    // Device token. Not Studio user.
     let r = app
         .call_as(&token, "GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await;
@@ -13304,7 +13300,7 @@ async fn guest_link_lifecycle_and_scope() {
     let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
     let (screen_b, _device_b) = pair(&app, &g, "Lobby", None).await;
 
-    // Org setting off => refused.
+    // Requests are refused when org guest remote is disabled.
     let r = app
         .call_as(
             &device_a,
@@ -13316,7 +13312,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
     assert_eq!(r.json()["code"], "guest_remote_disabled");
 
-    // Enable at org level, then mint with device token.
+    // Org remote is enabled, and a device token mints a link.
     let r = app
         .call(
             "PATCH",
@@ -13341,7 +13337,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert!(created["expires_at"].as_str().is_some());
     assert!(guest_token.starts_with("sgr_"));
 
-    // Hashed at rest: raw token not stored, hash is.
+    // Token stored as hash. Plaintext token not stored.
     let hash = screen_server::util::sha256_hex(guest_token.as_bytes());
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT id, token_hash FROM guest_links WHERE id = ?")
@@ -13354,7 +13350,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(db_hash, hash);
     assert_ne!(db_hash, guest_token);
 
-    // Activity event written on create.
+    // Creation writes an activity event.
     let events = app
         .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
         .await
@@ -13367,7 +13363,7 @@ async fn guest_link_lifecycle_and_scope() {
         .expect("guest_link_created event");
     assert_eq!(created_ev["detail"]["guest_link_id"], link_id);
 
-    // List (Studio, screen editor/admin) shows the link.
+    // Studio screen editor or admin can list link.
     let r = app
         .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
         .await;
@@ -13380,7 +13376,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert!(list[0].get("token").is_none());
     assert!(list[0].get("token_hash").is_none());
 
-    // === Allowed guest endpoints (own screen) ===
+    // MARK: Allowed guest endpoints
     let r = app
         .call_as(
             &guest_token,
@@ -13413,7 +13409,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.json()["screen_id"], screen_a);
 
-    // Command is authorized for the guest's screen (screen is offline in this test, so the command fails after authz).
+    // Command passes auth. Screen offline in test.
     let r = app
         .call_as(
             &guest_token,
@@ -13425,8 +13421,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
     assert_eq!(r.json()["code"], "screen_offline");
 
-    // select playlist endpoint (screen-scoped). Use a missing playlist to get a clean 4xx/422 that still proves authz passed.
-    // Better: create a real playlist and select it.
+    // Select playlist on own screen.
     let r = app
         .call(
             "POST",
@@ -13446,7 +13441,7 @@ async fn guest_link_lifecycle_and_scope() {
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
 
-    // Extend (guest self).
+    // Guest extends own link.
     let r = app
         .call_as(
             &guest_token,
@@ -13461,7 +13456,7 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(extended["screen_id"], screen_a);
     let new_expires = extended["expires_at"].as_str().unwrap().to_string();
     assert!(new_expires.as_str() > created["expires_at"].as_str().unwrap());
-    // DB effect: expires_at updated.
+    // `expires_at` updated in database.
     let db_expires: (String,) = sqlx::query_as("SELECT expires_at FROM guest_links WHERE id = ?")
         .bind(&link_id)
         .fetch_one(&app.state.db)
@@ -13478,7 +13473,7 @@ async fn guest_link_lifecycle_and_scope() {
         .iter()
         .any(|e| e["kind"] == "guest_link_extended" && e["detail"]["guest_link_id"] == link_id));
 
-    // === Refused: other screen on allowed endpoint families ===
+    // MARK: Refused other screens
     let other_screen_status = app
         .call_as(
             &guest_token,
@@ -13530,8 +13525,8 @@ async fn guest_link_lifecycle_and_scope() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
 
-    // === Refused: every non-screen / non-guest endpoint family (representative, all families) ===
-    // Device endpoints not scoped to the guest screen.
+    // MARK: Refused non-guest endpoints
+    // Device endpoints can't use guest scope.
     let r = app
         .call_as(&guest_token, "GET", "/v1/device/node", None)
         .await;
@@ -13587,7 +13582,7 @@ async fn guest_link_lifecycle_and_scope() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
 
-    // Studio / admin / user endpoints.
+    // Studio, admin, user endpoints.
     let r = app.call_as(&guest_token, "GET", "/v1/screens", None).await;
     assert!(
         r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
@@ -13686,7 +13681,7 @@ async fn guest_link_lifecycle_and_scope() {
             Some(json!({})),
         )
         .await;
-    // no such POST route, but also must not be allowed; 405/404/403 are all refusals
+    // No POST route. Request still refused. 405, 404, 403.
     assert!(
         r.status == StatusCode::METHOD_NOT_ALLOWED
             || r.status == StatusCode::NOT_FOUND
@@ -13708,9 +13703,8 @@ async fn guest_link_lifecycle_and_scope() {
         r.body
     );
 
-    // Every other authenticated route family refuses a guest at the extractor, before any handler. (Public
-    // routes - health, metrics, info, auth config, the claim page, pairing, device authorization, the API-key
-    // claim and blob reads - do not read a principal, so there is no screen scope to leak there.)
+    // Other authenticated routes reject guests.
+    // Public routes read no principal. No leak.
     for (method, path, body) in [
         (
             "PATCH",
@@ -13767,7 +13761,7 @@ async fn guest_link_lifecycle_and_scope() {
         assert_eq!(r.json()["reason"], "guest_not_allowed", "{method} {path}");
     }
 
-    // Websocket refused for guest token: a guest link is for HTTP screen actions only.
+    // Websocket rejects guest. Only HTTP screen actions.
     let upgrade = [
         ("connection", "Upgrade"),
         ("upgrade", "websocket"),
@@ -13787,8 +13781,8 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
     assert_eq!(r.json()["code"], "forbidden");
     assert_eq!(r.json()["reason"], "guest_not_allowed");
-    // The same upgrade with a user token passes the guest check; the test harness has no real upgrade state,
-    // so it stops at 426 instead of 403.
+    // User token passes guest check. No real upgrade.
+    // Test stops at 426 instead of 403.
     let r = app
         .send(
             "GET",
@@ -13801,12 +13795,12 @@ async fn guest_link_lifecycle_and_scope() {
         .await;
     assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{:?}", r.body);
 
-    // Revoke by guest (self).
+    // Guest revokes own link.
     let r = app
         .call_as(&guest_token, "DELETE", "/v1/guest-link", None)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
-    // DB effect: revoked.
+    // `revoked_at` set in database.
     let revoked: (Option<String>,) =
         sqlx::query_as("SELECT revoked_at FROM guest_links WHERE id = ?")
             .bind(&link_id)
@@ -13852,7 +13846,7 @@ async fn guest_link_host_revoke_and_expiry() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
-    // Mint two links: one to revoke by host, one to expire.
+    // Mint two links. One for host revoke. One for expiry.
     let r = app
         .call_as(
             &device_a,
@@ -13879,7 +13873,7 @@ async fn guest_link_host_revoke_and_expiry() {
     let expiring_id = expiring["id"].as_str().unwrap().to_string();
     let expiring_token = expiring["token"].as_str().unwrap().to_string();
 
-    // Host (Studio screen editor/admin) revokes one link.
+    // Host screen editor or admin revokes link.
     let r = app
         .call(
             "DELETE",
@@ -13904,7 +13898,7 @@ async fn guest_link_host_revoke_and_expiry() {
         )
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
-    // Activity event written.
+    // Revocation writes activity event.
     let events = app
         .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
         .await
@@ -13913,7 +13907,7 @@ async fn guest_link_host_revoke_and_expiry() {
         e["kind"] == "guest_link_revoked" && e["detail"]["guest_link_id"] == host_link_id
     }));
 
-    // Expiry: force the link to be expired, then it is refused.
+    // Expired link refused.
     let past = "2000-01-01T00:00:00.000Z";
     sqlx::query("UPDATE guest_links SET expires_at = ? WHERE id = ?")
         .bind(past)
@@ -13930,7 +13924,7 @@ async fn guest_link_host_revoke_and_expiry() {
         )
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
-    // Extend also refuses an expired link.
+    // Extend rejects expired link.
     let r = app
         .call_as(
             &expiring_token,
@@ -13960,7 +13954,7 @@ async fn guest_link_endpoints_require_auth() {
     let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
     let (_screen_b, device_b) = pair(&app, &g, "Lobby", None).await;
 
-    // Enable and mint a link.
+    // Enable guest remote. Mint link.
     app.call(
         "PATCH",
         "/v1/settings",
@@ -13979,7 +13973,7 @@ async fn guest_link_endpoints_require_auth() {
     let link_id = r.json()["id"].as_str().unwrap().to_string();
     let guest_token = r.json()["token"].as_str().unwrap().to_string();
 
-    // Unauthenticated callers refused.
+    // Unauthenticated refused.
     for (method, path, body) in [
         (
             "POST",
@@ -14014,7 +14008,7 @@ async fn guest_link_endpoints_require_auth() {
         );
     }
 
-    // A device token that does not own the screen cannot mint a link for it.
+    // Device can't mint link for screen it doesn't own.
     let r = app
         .call_as(
             &device_b,
@@ -14025,7 +14019,7 @@ async fn guest_link_endpoints_require_auth() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
 
-    // Non-guest cannot use guest self endpoints.
+    // Non-guest can't use guest-self endpoints.
     let r = app
         .call("POST", "/v1/guest-link/extend", Some(json!({})))
         .await;
@@ -14033,7 +14027,7 @@ async fn guest_link_endpoints_require_auth() {
     let r = app.call("DELETE", "/v1/guest-link", None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
 
-    // The minted link still works (no side effects from refusals).
+    // Minted link still works. Refusals cause no side effects.
     let r = app
         .call_as(
             &guest_token,
@@ -14052,7 +14046,7 @@ async fn space_guest_remote_overrides_via_api() {
     let la = space_admin(&o).await;
     let path = format!("/v1/spaces/{}", o.lobby);
 
-    // Org admin sees the override fields (null by default).
+    // Org admin sees override fields. Null by default.
     let r = app.call("GET", &path, None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let body = r.json();
@@ -14060,7 +14054,7 @@ async fn space_guest_remote_overrides_via_api() {
     assert!(body["guest_remote_enabled"].is_null());
     assert!(body["guest_remote_duration_minutes"].is_null());
 
-    // The space admin sees them too; an editor and an operator of the space do not.
+    // Space admin can see. Editor/operator can't.
     let r = app.call_as(&la, "GET", &path, None).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert!(r.json().get("guest_remote_enabled").is_some());
@@ -14075,7 +14069,7 @@ async fn space_guest_remote_overrides_via_api() {
         assert!(r.json().get("guest_remote_duration_minutes").is_none());
     }
 
-    // A space admin sets the overrides.
+    // Space admin sets overrides.
     let r = app
         .call_as(
             &la,
@@ -14089,7 +14083,7 @@ async fn space_guest_remote_overrides_via_api() {
     assert_eq!(body["guest_remote_enabled"], true);
     assert_eq!(body["guest_remote_duration_minutes"], 120);
 
-    // DB effect.
+    // Overrides written to database.
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
     )
@@ -14100,7 +14094,7 @@ async fn space_guest_remote_overrides_via_api() {
     assert_eq!(row.0, Some(1));
     assert_eq!(row.1, Some(120));
 
-    // GET reflects it, for the space admin and the org admin.
+    // Space or org admin can read.
     for token in [&la, &app.token] {
         let r = app.call_as(token, "GET", &path, None).await;
         assert_eq!(r.status, StatusCode::OK);
@@ -14108,7 +14102,7 @@ async fn space_guest_remote_overrides_via_api() {
         assert_eq!(r.json()["guest_remote_duration_minutes"], 120);
     }
 
-    // An editor and an operator may not set either field.
+    // Editor/operator can't set.
     for token in [&o.le, &o.lo] {
         let r = app
             .call_as(
@@ -14122,7 +14116,7 @@ async fn space_guest_remote_overrides_via_api() {
         assert_eq!(r.json()["code"], "forbidden");
         assert_eq!(r.json()["reason"], "space_admin_required");
     }
-    // The fields stay as the space admin set them.
+    // Fields unchanged. Space admin.
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT guest_remote_enabled, guest_remote_duration_minutes FROM spaces WHERE id = ?",
     )
@@ -14132,7 +14126,7 @@ async fn space_guest_remote_overrides_via_api() {
     .unwrap();
     assert_eq!(row, (Some(1), Some(120)));
 
-    // A space admin cannot smuggle other space changes in with the override.
+    // Space admin can't make other changes.
     let r = app
         .call_as(
             &la,
@@ -14145,7 +14139,7 @@ async fn space_guest_remote_overrides_via_api() {
     assert_eq!(r.json()["code"], "forbidden");
     assert_eq!(r.json()["reason"], "admin_required");
 
-    // Clear the override with null.
+    // Clear overrides with null.
     let r = app
         .call_as(
             &la,
@@ -14166,7 +14160,7 @@ async fn space_guest_remote_overrides_via_api() {
     .unwrap();
     assert_eq!(row, (None, None));
 
-    // Validation: duration out of range.
+    // Duration out of range.
     let r = app
         .call_as(
             &la,
@@ -14178,14 +14172,14 @@ async fn space_guest_remote_overrides_via_api() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
     assert_eq!(r.json()["code"], "invalid_duration");
 
-    // The override decides whether a screen's device may mint a guest link.
+    // Override controls guest-link minting.
     let (screen, device) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
     let mint = |token: &str| {
         let path = format!("/v1/device/screens/{screen}/guest-link");
         let token = token.to_string();
         async move { app.call_as(&token, "POST", &path, Some(json!({}))).await }
     };
-    // Org off, space on: allowed.
+    // Org disabled but space enabled. Link allowed.
     app.call(
         "PATCH",
         "/v1/settings",
@@ -14205,7 +14199,7 @@ async fn space_guest_remote_overrides_via_api() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert!(r.json()["token"].as_str().unwrap().starts_with("sgr_"));
 
-    // Org on, space off: refused.
+    // Org enabled but space disabled. Link refused.
     app.call(
         "PATCH",
         "/v1/settings",
@@ -14289,7 +14283,7 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     assert_eq!(r.json()["theme"], "charcoal");
     assert_eq!(theme(token.clone()).await, "charcoal");
 
-    // In two spaces it is the org's again, as with the logo.
+    // With two spaces, org applies. Same as logo.
     app.put_screen(&screen, &[&kids, &other]).await;
     assert_eq!(theme(token.clone()).await, "gaff");
     app.put_screen(&screen, &[&kids]).await;

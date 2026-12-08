@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Smoke test against a live server. Usage: BASE=http://localhost:8420 TOKEN=<bootstrap> scripts/smoke.sh
-# With default storage configured it also uploads a file to the bucket; without, it checks that uploads are refused.
+# Smoke test a live server. Set `BASE`. Provide `TOKEN` or `DATA_DIR`.
+# With default storage, uploads a file. Without it, checks uploads are refused.
 set -euo pipefail
 
 BASE="${BASE:-http://localhost:8420}"
@@ -12,7 +12,7 @@ tmp="$(mktemp)"; file="$(mktemp)"; trap 'rm -f "$tmp" "$file"' EXIT
 auth=(-H "Authorization: Bearer $TOKEN")
 json=(-H "Content-Type: application/json")
 
-# req METHOD PATH EXPECTED_STATUS [curl args...]; prints body
+# `req` takes method, path, expected status, optional curl arguments. Prints body.
 req() {
   local method="$1" path="$2" want="$3"; shift 3
   local code

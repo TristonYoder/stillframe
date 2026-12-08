@@ -194,7 +194,6 @@ pub struct FolderPatch {
     position: Option<i64>,
 }
 
-/// A folder the caller may change.
 async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<Folder> {
     super::assignments::require_user(p)?;
     let folder = fetch(s, id).await?;

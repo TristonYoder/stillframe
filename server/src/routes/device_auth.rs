@@ -1,6 +1,4 @@
-//! OAuth 2.0 Device Authorization Grant (RFC 8628) for control surfaces. The surface asks for a code, shows it,
-//! and polls the token endpoint; a signed-in person claims the code with `POST /v1/api-keys/claim`, which mints
-//! the key the surface then receives (once). Errors on these two endpoints use the RFC's `{error, error_description}`.
+//! OAuth 2.0 Device Authorization Grant (RFC 8628). A person claims a key for the surface.
 
 use axum::{
     extract::State,
@@ -20,23 +18,19 @@ use crate::{
     util::{new_id, now, random_token, sha256_hex},
 };
 
-/// No vowels or lookalikes, as the RFC recommends for codes people type (20 letters, 8 of them: ~34 bits,
-/// and wrong guesses are limited per person).
+/// No vowels or look-alikes, as the RFC recommends. Eight letters give about 34 bits.
 const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 const LIFETIME_SECS: i64 = 600;
 const INTERVAL_SECS: i64 = 5;
 /// A flood of unauthenticated requests must not fill the table.
 const MAX_PENDING: i64 = 200;
-/// ...and one address may hold only a few of those slots, so a single source cannot take them all.
+/// One address may hold only a few slots so a single source can't take them all.
 const MAX_PENDING_PER_IP: i64 = 10;
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Printable, trimmed and short: text a requester supplies for the approver to read.
 fn display_text(raw: &str, max: usize) -> Option<String> {
-    // Characters that are invisible or can reorder or hide text, in any script: controls, format characters (bidi
-    // overrides and isolates, zero-width characters, joiners, variation selectors, annotation and interlinear marks,
-    // tag characters), and fillers. Real whitespace of every width is turned into one plain space and collapsed, so a
-    // label cannot be padded with wide spaces. (Look-alike letters from other scripts are not detected.)
+    // Remove invisible or reordering characters and collapse whitespace. Homoglyphs aren't detected.
     let invisible = |c: char| {
         c.is_control()
             || matches!(c,
@@ -65,9 +59,7 @@ fn display_text(raw: &str, max: usize) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// `POST /v1/auth/device_authorization` (no auth). RFC 8628 section 3.1 sends form fields `client_id` and
-/// `scope`. Control surfaces have no client registry, so `client_id` is only a label shown (as unverified text) to
-/// the person who approves the code, next to the User-Agent; `scope` is ignored.
+/// `POST /v1/auth/device_authorization`, no auth. `client_id` is unverified. `scope` is ignored.
 pub async fn authorize(
     State(s): State<AppState>,
     parts: Parts,
@@ -161,12 +153,10 @@ pub async fn authorize(
     Ok(no_store((StatusCode::OK, Json(body)).into_response()))
 }
 
-/// The requester's address: the connection's peer, or (only when configured to trust the proxy in front) the last
-/// `X-Forwarded-For` hop. None on a unix socket without a trusted header.
+/// Peer address, or last `X-Forwarded-For` hop when trusted. Returns `None` on unix sockets.
 pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
     if s.cfg.trust_forwarded_for {
-        // A proxy may append its own header line or extend the existing one: either way the closest proxy's entry is the
-        // last element of the last line. (The first line is whatever the client sent.)
+        // The last element of the last line is closest. Earlier entries may come from the client.
         if let Some(last) = parts
             .headers
             .get_all("x-forwarded-for")
@@ -178,7 +168,7 @@ pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
             if let Ok(ip) = last.trim().parse::<std::net::IpAddr>() {
                 return Some(ip.to_canonical().to_string());
             }
-            // A proxy that appends `ip:port` or a name: fall back to the peer address, and say so once.
+            // If `X-Forwarded-For` doesn't end in a plain IP, use peer and warn once.
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -192,11 +182,11 @@ pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
         .map(|c| c.0.ip().to_canonical().to_string())
 }
 
-/// Do two addresses count as one source? IPv4 by address, IPv6 by /64 (a client typically owns a whole /64).
+/// Same source? IPv4 by address, IPv6 by /64.
 pub fn same_source(a: &str, b: &str) -> bool {
     use std::net::{IpAddr, Ipv6Addr};
     let prefix = |ip: Ipv6Addr| ip.segments()[..4].to_vec();
-    // Compare canonical forms: an IPv4-mapped IPv6 address is the IPv4 address, not a member of one shared /64.
+    // Canonicalize addresses. IPv4-mapped IPv6 counts as IPv4, not a shared /64.
     match (
         a.parse::<IpAddr>().map(|i| i.to_canonical()),
         b.parse::<IpAddr>().map(|i| i.to_canonical()),
@@ -216,7 +206,7 @@ fn verification_uri(s: &AppState, headers: &axum::http::HeaderMap) -> String {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("localhost");
-    // Only http and https: this string is shown to people and may be rendered as a link.
+    // Only http and https are used because this string may be rendered as a link.
     let scheme = match headers
         .get("x-forwarded-proto")
         .and_then(|h| h.to_str().ok())
@@ -266,7 +256,7 @@ struct Row {
     api_key_id: Option<String>,
 }
 
-/// `POST /v1/auth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code` (form-encoded, no auth).
+/// `POST /v1/auth/token`, form-encoded, no auth. `grant_type` selects device_code.
 pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> ApiResult<Response> {
     if form.grant_type != GRANT_TYPE {
         return Ok(oauth_error(
@@ -287,7 +277,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         return Ok(oauth_error("invalid_grant", "unknown device_code"));
     };
 
-    // Handed over already: the code is spent (RFC 8628 section 3.5 leaves this to the server).
+    // Handed over already. The code is spent.
     if row.api_key_id.is_some() {
         return Ok(oauth_error(
             "invalid_grant",
@@ -300,7 +290,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
             "the code expired, request a new one",
         ));
     }
-    // Polling faster than `interval` is told to slow down, and the interval grows by 5 s each time (RFC 8628 section 3.5).
+    // Polling too fast returns `slow_down`. The interval grows by 5 seconds.
     let too_fast = row
         .last_polled_at
         .as_deref()
@@ -329,14 +319,13 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         ));
     };
 
-    // Approved: mint the key now. Marking the row first (in one transaction with the insert) makes the hand-over
-    // happen at most once even if two polls race; the token exists only in this response.
+    // Marking and insertion in one transaction hand over the key at most once.
+    // The token exists only in this response.
     let key_id = new_id();
     let token = generate_key();
-    // The per-person cap is checked again here (keys are minted now, not when approved, so approvals made in
-    // parallel must not add up to more than the cap) and the insert happens under the same lock.
+    // Re-check the per-person cap under `key_gate`. Parallel approvals can't exceed it.
     let _gate = s.key_gate.lock().await;
-    // Minting counts as a key operation of the approver too (it is the second half of approving).
+    // Minting counts as a key operation for the approver too.
     if s.budgets
         .admit(&format!("km\u{1f}{}", grant.created_by), 60.0 / 900.0, 60.0)
         .is_err()

@@ -87,10 +87,7 @@ pub async fn device_mode(
     Ok(Json(assignments::body(&s, &fresh).await?))
 }
 
-/// Remote control. A node holding a `control` assignment on a screen may send it any command. A node holding only a
-/// `confidence` assignment (a presenter's confidence monitor) may send `next`, `prev` and `blackout`, so the
-/// presenter can move the show; every other command is refused, and so is any screen the node has no job on.
-/// A guest remote link may control its one screen.
+/// `control` sends any command. `confidence` only `next`, `prev`, `blackout`. Guests own one.
 pub async fn device_command(
     State(s): State<AppState>,
     p: Principal,
@@ -126,9 +123,7 @@ pub async fn device_command(
     super::screens::send_command(&s, &row, &cmd)
 }
 
-/// What a confidence monitor needs about the screen it watches, when it (re)connects: whether the screen is online,
-/// when its device was last heard from, and the last reported status. A node may read its own screens and the screens
-/// it holds a control or confidence job on; any other screen is 404. A guest remote link may read its one screen.
+/// Screen status for reconnecting monitors. Callers can read only screens they can watch.
 pub async fn device_screen_status(
     State(s): State<AppState>,
     p: Principal,
@@ -172,7 +167,7 @@ pub async fn node_get(
     Ok(Json(assignments::body(&s, &node).await?))
 }
 
-/// Each changed output needs editor on every screen it touches; one touching none is org admin only.
+/// Each changed output needs editor on all affected screens. Outputs touching none are admin only.
 fn check_changes(
     p: &Principal,
     w: &World,
@@ -216,8 +211,7 @@ pub struct MoveInput {
     output_key: String,
 }
 
-/// Makes `output_key` of `node_id` the screen's only program output. Its old program outputs go to off,
-/// and the first one's settings (the audio one if any) move with it.
+/// Makes `output_key` on `node_id` the screen's only program output. Old outputs go off.
 pub async fn move_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -271,7 +265,7 @@ pub async fn move_screen(
     }
 
     let by = p.subject.clone();
-    // An unplaced screen starts from empty settings. It must not inherit the output it displaces.
+    // Unplaced screens start empty. They can't inherit displaced outputs.
     let mut settings = assignments::AssignmentSettings::default();
     let mut take = |set: &mut Vec<Assignment>| {
         let mut picked: Option<assignments::AssignmentSettings> = None;

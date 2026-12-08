@@ -45,12 +45,12 @@ async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Val
     if let Some(free) = library::free_bytes(s, space).await? {
         v["free_bytes"] = json!(free);
     }
-    // The guest remote override: the org default applies where the space has none, so an absent override is null.
+    // Per-space guest remote overrides replace org defaults when explicitly set.
     if p.is_org_admin() || p.role_in(&space.id) == Some(SpaceRole::Admin) {
         v["guest_remote_enabled"] = json!(space.guest_remote_enabled);
         v["guest_remote_duration_minutes"] = json!(space.guest_remote_duration_minutes);
     }
-    // Which sign-in groups lead here is the org admin's business.
+    // Only org admins see which sign-in groups lead here.
     if p.is_org_admin() {
         v["oidc_bindings"] = serde_json::from_str(&space.oidc_bindings).unwrap_or(json!([]));
     }
@@ -137,7 +137,7 @@ pub struct SpaceInput {
     position: Option<i64>,
 }
 
-/// Which screens are in which space changed: flag screens left in none, re-check clashes and refresh devices.
+/// Screen space membership changed. Flag screens left in none, recheck clashes, refresh devices.
 async fn reach_changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     notices::sync_all_spaceless(s).await?;
     schedule::refresh_clashes(s, Some(p)).await?;
@@ -204,17 +204,17 @@ pub struct SpacePatch {
     #[serde(default, deserialize_with = "double_option")]
     quota_bytes: Option<Option<i64>>,
     position: Option<i64>,
-    /// Bucket blobs: a transparent PNG for dark themes and one for light themes (at most 4096 px and 1 MiB, scaled to fit when shown; clients
-    /// check the PNG and its size). `null` or an empty string removes that side. A space admin may set these.
+    /// Bucket blobs: transparent PNGs for dark and light, max 4096 px and 1 MiB.
+    /// Null or empty removes a side. Space admins may set these.
     #[serde(default, deserialize_with = "double_option")]
     logo_light_sha256: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     logo_dark_sha256: Option<Option<String>>,
-    /// The theme of this space's screens. `null` or an empty string goes back to the org's. A space admin may set it.
+    /// Theme for this space. Null or empty uses the org's. Space admins may set it.
     #[serde(default, deserialize_with = "double_option")]
     theme: Option<Option<String>>,
-    /// The space's guest remote override: on/off, and how long a link lasts. Null clears the override and lets
-    /// the org default apply. A space admin or the org admin may set them.
+    /// Guest remote on/off override. Null uses org default. Space or org admins may set.
+    /// Guest remote duration override in minutes. Null uses org default.
     #[serde(default, deserialize_with = "double_option")]
     guest_remote_enabled: Option<Option<bool>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -228,7 +228,7 @@ pub async fn patch(
     ApiJson(mut input): ApiJson<SpacePatch>,
 ) -> ApiResult<Json<Value>> {
     let current = held(&s, &p, &id, SpaceRole::Operator).await?;
-    // The look (logo and theme) is the space admin's to change; everything else about a space is the org admin's.
+    // Space admins change logo, theme, and guest remote. Org admins change other fields.
     let logo_touched = input.logo_light_sha256.is_some()
         || input.logo_dark_sha256.is_some()
         || input.theme.is_some();
@@ -239,7 +239,7 @@ pub async fn patch(
         || input.position.is_some();
     let guest_touched = input.guest_remote_enabled.is_some() || input.guest_remote_duration_minutes.is_some();
     if logo_touched || guest_touched {
-        // The logo and the guest override are the space admin's to change; the rest of a space is the org admin's.
+        // Require space admin for logo, theme, or guest remote changes.
         access::require_space(&p, &id, SpaceRole::Admin)?;
     }
     if other_touched || (!logo_touched && !guest_touched) {
@@ -329,7 +329,7 @@ pub async fn patch(
     Ok(Json(to_json(&s, &p, &space).await?))
 }
 
-/// Gives up what was signed or half uploaded into a space that is going away.
+/// Cancels pending and partially uploaded content for a space being deleted.
 async fn drop_uploads(s: &AppState, space_id: &str) -> ApiResult<()> {
     let uploads: Vec<(String, String)> =
         sqlx::query_as("SELECT object_key, s3_upload_id FROM media_uploads WHERE space_id = ?")
@@ -384,7 +384,7 @@ pub async fn delete(
         ));
     }
     drop_uploads(&s, &id).await?;
-    // The space's own group goes, and any group that has no other space.
+    // Delete the space's own group and any group left with no other space.
     let groups: Vec<(String,)> = sqlx::query_as(
         "SELECT 'space:' || ?1 UNION SELECT group_id FROM screen_group_spaces WHERE group_id IN
             (SELECT group_id FROM screen_group_spaces WHERE space_id = ?1)
@@ -493,7 +493,7 @@ pub async fn put_member(
     .bind(now())
     .execute(&s.db)
     .await?;
-    // Their open sockets carry the old rights.
+    // Close sockets holding the member's old rights.
     s.hub.close_subject(&subject);
     audit::record(
         &s,
@@ -572,7 +572,7 @@ pub struct InviteInput {
     role: SpaceRole,
 }
 
-/// Records an invitation; no mail is sent. Inviting an address again changes the role it will get.
+/// Records an invitation without sending mail. Re-inviting an address changes its role.
 pub async fn create_invite(
     State(s): State<AppState>,
     p: Principal,

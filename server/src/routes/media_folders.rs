@@ -158,7 +158,7 @@ pub struct FolderPatch {
     parent_id: Option<Option<String>>,
 }
 
-/// Renames or moves a folder within its space. Only the database changes: bucket keys stay.
+/// Renames or moves a folder within its space. Only the database changes. Bucket keys stay.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,

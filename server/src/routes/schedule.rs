@@ -27,15 +27,15 @@ pub struct EntryInput {
     playlist_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
-    /// At least one screen or group.
+    /// At least one screen or group across `screen_ids` and `group_ids`.
     #[serde(default)]
     screen_ids: Vec<String>,
     #[serde(default)]
     group_ids: Vec<String>,
-    /// Screens named through a target that the entry leaves alone.
+    /// Screens reached through a target that this entry leaves alone.
     #[serde(default)]
     skip_screen_ids: Vec<String>,
-    /// What to do about what is already on some of those screens then.
+    /// How to handle existing entries on affected screens.
     resolution: Option<Resolution>,
     kind: EntryKind,
     #[serde(default = "yes")]
@@ -67,7 +67,7 @@ pub struct ScheduleList {
     entries: Vec<Entry>,
 }
 
-/// Adds what responses carry beyond the stored entry.
+/// Adds response-only fields to a stored entry.
 fn present(p: &Principal, w: &World, names: &HashMap<String, String>, mut e: Entry) -> Entry {
     e.access = Some(
         if access::can_edit_entry(p, w, &e.screen_ids, &e.group_ids) {
@@ -90,7 +90,7 @@ async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
     ))
 }
 
-/// Entries the caller can see; with `space_id`, those that name a screen or group of that space.
+/// Visible entries. `space_id` limits to entries in that space.
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
@@ -136,8 +136,7 @@ fn dedup(ids: &mut Vec<String>) {
     ids.retain(|id| seen.insert(id.clone()));
 }
 
-/// Everything named must be the caller's to schedule, and the playlist available on every screen and group named.
-/// `kept` is the playlist the entry already has, which stays without the caller having to see it.
+/// Checks scheduling rights and playlist availability. `kept` permits existing invisible playlist.
 fn check_targets(
     p: &Principal,
     w: &World,
@@ -190,7 +189,7 @@ fn check_targets(
     Ok(())
 }
 
-/// Normalizes the input in place: trims the title, drops fields that don't belong to `kind`.
+/// Normalizes input in place. Trims the title. Drops fields not used by `kind`.
 fn validate(input: &mut EntryInput) -> ApiResult<()> {
     input.title = input
         .title
@@ -299,7 +298,7 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
     }
 }
 
-/// What saving `cand` would meet.
+/// Returns conflicts that saving `cand` would encounter.
 async fn conflicts_with(s: &AppState, w: &World, cand: &Entry) -> ApiResult<Vec<Conflict>> {
     if !cand.enabled {
         return Ok(vec![]);
@@ -315,14 +314,14 @@ async fn conflicts_with(s: &AppState, w: &World, cand: &Entry) -> ApiResult<Vec<
     ))
 }
 
-/// What happens to an older entry when a newer one replaces it on some screens.
+/// An older entry changed when a newer one takes some screens.
 struct Replaced {
     entry: Entry,
     gone: bool,
 }
 
-/// Deals with what is in the way of `cand` as asked: refuse, leave those screens out of `cand`, or take them from
-/// the older entries. Only the conflicting screens change; what an older entry does elsewhere stays.
+/// Applies `resolution`: refusal, skipping screens, or taking screens from older entries.
+/// Only conflicting screens change. Older entries' other screens stay.
 async fn settle(
     s: &AppState,
     w: &World,
@@ -370,7 +369,7 @@ async fn settle(
                         entry.skip_screen_ids.push(screen.clone());
                     }
                 }
-                // Gone once it names no screen, and no group that could still bring it somewhere `cand` is not.
+                // Delete when no screens or groups can reach anywhere `cand` doesn't cover.
                 let gone = entry.screen_ids.is_empty()
                     && entry.group_ids.iter().all(|g| cand.group_ids.contains(g))
                     && w.named_screens(&entry)
@@ -422,7 +421,7 @@ async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-/// The per-space cap on entries, for every space the new entry's screens and groups are in.
+/// Checks per-space entry caps for every space touched by this entry.
 async fn check_caps(
     s: &AppState,
     p: &Principal,
@@ -465,7 +464,6 @@ async fn check_caps(
     Ok(())
 }
 
-/// An entry the caller may change.
 async fn editable(s: &AppState, p: &Principal, w: &World, id: &str) -> ApiResult<Entry> {
     super::assignments::require_user(p)?;
     let entry = fetch(s, id).await?;
@@ -479,7 +477,7 @@ pub async fn create(
     ApiJson(mut input): ApiJson<EntryInput>,
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
     super::assignments::require_user(&p)?;
-    // Held from looking for conflicts to writing, so two saves can't both find a free slot.
+    // Hold `schedule_gate` from conflict checks through writes. Prevents double-booking.
     let gate = s.schedule_gate.lock().await;
     let w = World::load(&s).await?;
     check_targets(&p, &w, &mut input, None)?;
@@ -576,13 +574,13 @@ pub struct EntryPatch {
     /// Dates (YYYY-MM-DD) to add to a weekly entry's `skip_dates`.
     #[serde(default)]
     skip_add: Vec<String>,
-    /// Dates to remove from `skip_dates`.
+    /// Dates (YYYY-MM-DD) to remove from `skip_dates`.
     #[serde(default)]
     skip_remove: Vec<String>,
     resolution: Option<Resolution>,
 }
 
-/// Quick toggles for control surfaces: enable or disable an entry, skip or unskip single dates.
+/// Enable or disable an entry. Skip or unskip individual dates.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
@@ -592,7 +590,7 @@ pub async fn patch(
     let gate = s.schedule_gate.lock().await;
     let w = World::load(&s).await?;
     let mut entry = editable(&s, &p, &w, &id).await?;
-    // Only switching on, or putting a date back, can make the entry want a slot it did not have.
+    // Only enabling or unskipping can make this entry need a new slot.
     let widens = (!entry.enabled && input.enabled == Some(true)) || !input.skip_remove.is_empty();
     if let Some(e) = input.enabled {
         entry.enabled = e;
@@ -734,7 +732,7 @@ pub async fn preview(
     let mut with = others.clone();
     with.push(cand.clone());
     let rows = schedule::all_screens(&s).await?;
-    // A group reaches screens the caller may not see: their schedules are not previewed.
+    // Screens reached through groups aren't previewed unless the caller can see them.
     let visible: HashSet<String> = rows
         .iter()
         .filter(|r| access::can_see_screen(&p, &w, &r.id))
@@ -742,7 +740,7 @@ pub async fn preview(
         .collect();
     let org = s.org_tz();
     let start = Utc::now();
-    // Resolution is CPU-bound and the inputs are owned: keep it off the async workers while the permit is held.
+    // Run CPU-bound resolution on a blocking thread while holding the permit.
     let out = tokio::task::spawn_blocking(move || {
         let clashes = if cand.enabled {
             schedule::find_clashes(&w, &rows, &with, &org, start, Some(&id))
@@ -869,7 +867,7 @@ pub async fn timeline(
     let rows = schedule::all_screens(&s).await?;
     let names = playlist_names(&s).await?;
     let timezone = tz.name().to_string();
-    // Segment resolution is CPU-bound; move the owned snapshot onto a blocking thread.
+    // Run CPU-bound segment resolution on a blocking thread with an owned snapshot.
     let screens = tokio::task::spawn_blocking(move || {
         rows.iter()
             .filter(|row| access::can_see_screen(&p, &w, &row.id))

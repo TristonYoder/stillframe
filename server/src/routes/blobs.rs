@@ -51,7 +51,7 @@ pub async fn upload(
         )
         .with("max_bytes", BLOB_MAX_BYTES));
     }
-    // A thumbnail belongs to the space of the folder it is for; floor plans and the org picture to none.
+    // A thumbnail belongs to its folder's space. Floor plans and org pictures belong to no space.
     let space_id = match &input.folder_id {
         Some(folder_id) => {
             let tree = Tree::load(&s).await?;

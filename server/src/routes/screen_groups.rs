@@ -1,4 +1,4 @@
-//! Screen groups: a target like a screen, with its own background.
+//! Screen groups: targets like screens, with their own background.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +34,7 @@ fn sorted<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<&'a String> {
     ids
 }
 
-/// A group as the caller sees it. Of members they can't otherwise see they learn the id and name only.
+/// Group view. Invisible members expose only id and name.
 fn to_json(p: &Principal, w: &World, names: &HashMap<String, String>, id: &str) -> Value {
     let g = &w.groups[id];
     let mut members: Vec<(&str, &String)> = g
@@ -74,7 +74,7 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let names = screen_names(&s).await?;
-    // `all`, then the space groups in space order, then the rest by name.
+    // Sort `all`, then space groups in space order, then the rest by name.
     let mut ids: Vec<&String> = w
         .groups
         .keys()
@@ -127,7 +127,7 @@ fn dedup(ids: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// The spaces a group may have: at least one, all real, and (unless an org admin) all administered by the caller.
+/// At least one real space. Non-admins must administer every space.
 async fn check_group_spaces(s: &AppState, p: &Principal, ids: &[String]) -> ApiResult<Vec<String>> {
     let ids = dedup(ids.to_vec());
     if ids.is_empty() {
@@ -144,7 +144,7 @@ async fn check_group_spaces(s: &AppState, p: &Principal, ids: &[String]) -> ApiR
     reach::check_spaces(s, &ids).await
 }
 
-/// Every one of `screens` may be put into a group of these spaces by the caller.
+/// Checks the caller can add every screen to a group in these spaces.
 fn check_members(p: &Principal, w: &World, spaces: &[String], screens: &[String]) -> ApiResult<()> {
     for screen in screens {
         if access::may_group_screen(p, w, spaces, screen) {
@@ -161,7 +161,7 @@ fn check_members(p: &Principal, w: &World, spaces: &[String], screens: &[String]
     Ok(())
 }
 
-/// Members, spaces or a background changed: flag what now clashes, and have devices and apps refetch.
+/// Rechecks clashes and refreshes devices and apps after group changes.
 async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     schedule::refresh_clashes(s, Some(p)).await?;
     schedule::notify_screens(s).await;
@@ -271,13 +271,12 @@ pub struct GroupPatch {
     screen_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "double_option")]
     fallback_playlist_id: Option<Option<String>>,
-    /// What to do about members another group already gives a background to.
+    /// How to resolve members another group already gives a background to.
     resolution: Option<Resolution>,
 }
 
-/// Name, spaces and members are for whoever manages the group; the background is for its editors. Membership never
-/// fails on clashes (they are flagged); a background that would meet another group's is refused until resolved, and
-/// then nothing in the request is applied.
+/// Managers change name, spaces, and members. Editors change background.
+/// Background conflicts need resolution before anything in the request is applied.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
@@ -329,7 +328,7 @@ pub async fn patch(
         .collect();
     let new_spaces = spaces.iter().any(|sp| !old.spaces.contains(sp));
     if members {
-        // A new space brings its people to every member, so then every member must be the caller's to give.
+        // Adding a space requires permission to give every member to it.
         check_members(&p, &w, &spaces, if new_spaces { &screens } else { &added })?;
     }
     if let Some(g) = w.groups.get_mut(&id) {
@@ -338,7 +337,7 @@ pub async fn patch(
         g.screens = screens.iter().cloned().collect();
     }
 
-    // The background, worked out against the members as they will be.
+    // Check background conflicts against members as they will be.
     let mut others: Vec<(String, Vec<String>)> = vec![];
     if let Some(fallback) = &input.fallback_playlist_id {
         if let Some(playlist) = fallback {
@@ -375,7 +374,7 @@ pub async fn patch(
     }
 
     let mut tx = s.db.begin().await?;
-    // The automatic groups are stored only for what is set on them.
+    // Automatic groups are stored only for what is set on them.
     sqlx::query("INSERT OR IGNORE INTO screen_groups (id, name, created_at) VALUES (?, ?, ?)")
         .bind(&id)
         .bind(&name)
@@ -434,7 +433,7 @@ pub async fn patch(
     Ok(Json(presented(&s, &p, &id).await?))
 }
 
-/// Removes a group and every trace of it as a target. Returns the entries that had no other target and went too.
+/// Removes a group as a target. Returns entries deleted for having no targets left.
 pub async fn drop_group(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: &str,

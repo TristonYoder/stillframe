@@ -9,10 +9,10 @@ let
   });
   local = cfg.localStorage;
   storageName = "${slug}-storage";
-  # The bundled store's secret: the one given, else one generated on first start.
+  # Bundled store secret. Use supplied key, or generate one on first start.
   generatedSecret = "/var/lib/${storageName}-secret/secret";
   localSecret = if local.secretAccessKeyFile != null then toString local.secretAccessKeyFile else generatedSecret;
-  # What the server is told: the bundled store when it is on, else `storage`.
+  # Server storage. Use bundled store when enabled, otherwise `storage`.
   s3 = if local.enable then {
     endpoint = local.publicUrl;
     region = "us-east-1";
@@ -256,7 +256,7 @@ in
       serviceConfig = {
         ExecStart = lib.getExe cfg.package;
         DynamicUser = true;
-        # With Litestream both units must resolve to one dynamic user, so name it (the default is the unit name).
+        # With Litestream, name one dynamic user shared by both units.
         User = lib.mkIf ls.enable slug;
         StateDirectory = lib.mkIf (cfg.dataDir == "/var/lib/${slug}") slug;
         RuntimeDirectory = slug;
@@ -268,7 +268,7 @@ in
         Restart = "on-failure";
         RestartSec = 2;
         LimitNOFILE = 1048576;
-        # Ceilings so a runaway request cannot take the whole host; generous for a screen server.
+        # Resource ceilings keep a runaway request from taking the host.
         TasksMax = 4096;
         MemoryMax = "2G";
         NoNewPrivileges = true;
@@ -293,7 +293,7 @@ in
         CapabilityBoundingSet = "";
         SystemCallArchitectures = "native";
         SystemCallFilter = [ "@system-service" "~@privileged" ];
-        # The state directory (database, tokens) is the service's own: nobody else on the host reads it.
+        # Service-owned state directory. No one else on the host reads database or tokens.
         StateDirectoryMode = lib.mkIf (cfg.dataDir == "/var/lib/${slug}") "0700";
       };
     };
@@ -381,7 +381,7 @@ in
         RestartSec = 5;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
-        # ProtectSystem makes the rest of the filesystem read-only: a replica on a local path needs it listed.
+        # `ProtectSystem`. Local-path replicas need `ReadWritePaths`.
         ReadWritePaths = map (r: r.path) (lib.filter (r: (r.type or "") == "file" && r ? path) ls.replicas);
         ProtectHome = true;
         PrivateTmp = true;

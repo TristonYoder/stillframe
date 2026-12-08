@@ -40,7 +40,7 @@ pub(super) async fn enabled_for_screen(s: &AppState, screen_id: &str) -> ApiResu
 }
 
 async fn effective_enabled_duration(s: &AppState, screen_id: &str) -> ApiResult<(bool, i64)> {
-    // Per-space override: if any screen space has an explicit setting, prefer a non-null one.
+    // Per-space overrides replace org defaults when explicitly set.
     let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT sp.guest_remote_enabled, sp.guest_remote_duration_minutes
          FROM screen_spaces ss JOIN spaces sp ON sp.id = ss.space_id
@@ -88,16 +88,15 @@ pub async fn create_for_device_screen(
     p: Principal,
     Path(screen_id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    // requested by the screen/Mac (device token)
     if let Some(gid) = &p.guest_screen_id {
-        // a guest cannot mint more guest links
+        // Guests can't mint more guest links.
         let _ = gid;
         return Err(ApiError::forbidden());
     }
     let node_id = super::device::device_node(&p)?;
     let screen = super::screens::fetch_row(&s, &screen_id).await?;
     if screen.node_id.as_deref() != Some(node_id) {
-        // also allow a node that holds control/confidence assignment? "requested by the screen/Mac..." - screen means the screen's device.
+        // Nodes with control/confidence on this screen are accepted too.
         if !crate::assignments::targets(&s, node_id, &screen_id, true).await? {
             return Err(ApiError::not_found());
         }

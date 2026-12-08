@@ -1,5 +1,4 @@
-//! API keys for control surfaces. A key is minted by a signed-in person, directly or by claiming a code that
-//! the surface displayed (RFC 8628, see `device_auth`). It never exceeds what its creator held when it was minted.
+//! API keys for control surfaces. A key never exceeds what its creator held when minted.
 
 use std::time::{Duration, Instant};
 
@@ -21,21 +20,19 @@ use crate::{
     util::{new_id, now, sha256_hex},
 };
 
-/// A key lasts a year unless told otherwise; only org admins may mint one that never expires, and others
-/// may not ask for more than two years.
+/// Default key lifetime. Only org admins can mint keys that never expire.
+/// Non-admins can't request expiry more than two years out.
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
 /// Active keys one person may hold.
 pub const MAX_KEYS_PER_PERSON: i64 = 25;
 
-/// Wrong codes allowed per person per window. Only signed-in people can guess, so the limit is per person; a
-/// global lockout would let one account deny everyone else (and ~200 pending codes in a 34-bit space make a
-/// few guesses per account worthless).
+/// Per-person window for wrong-code attempts. `CLAIM_MAX_PER_PERSON` caps attempts.
+/// Per-person limits avoid letting one account deny everyone else.
 const CLAIM_WINDOW: Duration = Duration::from_secs(15 * 60);
 const CLAIM_MAX_PER_PERSON: u32 = 8;
 
-/// What a key may be: a space role (in chosen spaces, or `admin` of every space = org admin), or a `monitor` that
-/// can read metrics and nothing else.
+/// Key role: space role in chosen spaces, org admin, or metrics-only `monitor`.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyRole {
@@ -48,10 +45,10 @@ pub enum KeyRole {
 #[derive(Deserialize)]
 pub struct KeyInput {
     name: String,
-    /// operator, editor (default), admin or monitor (monitor: org admins only).
+    /// `operator`, `editor` (default), `admin`, or `monitor`. `monitor` requires org admin.
     role: Option<KeyRole>,
-    /// Spaces the key acts in. Absent: every space the creator holds the role in (all spaces, later ones too, for
-    /// an org admin).
+    /// Spaces the key acts in. Absent means every space the creator holds it in.
+    /// Org admins with no list get all spaces, including ones made later.
     space_ids: Option<Vec<String>>,
     /// Default: one year from now.
     expires_at: Option<DateTime<Utc>>,
@@ -89,7 +86,7 @@ impl ApiKey {
     }
 }
 
-/// Only a signed-in person (or the bootstrap token) mints and manages keys. A key can't mint more keys.
+/// Only a signed-in person or bootstrap token mints and manages keys. Keys can't mint keys.
 fn require_person(p: &Principal) -> ApiResult<()> {
     if matches!(p.kind, Kind::Device | Kind::ApiKey) {
         Err(ApiError::forbidden())
@@ -102,9 +99,8 @@ fn iso(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// The expiry to store: the requested one within the caller's limits, or the default.
-/// `capped`: apply the two-year limit to everyone (the device-code path, where an unauthenticated requester started
-/// the request), not only to non-admins.
+/// Returns expiry within caller limits, or default. `capped` applies two-year limit to all.
+/// `capped` is used when an unauthenticated requester started a device-code request.
 fn expiry_for(
     p: &Principal,
     expires_at: Option<DateTime<Utc>>,
@@ -139,8 +135,7 @@ fn expiry_for(
     }
 }
 
-/// What a person approved: validated against what they hold, stored with a pending device code (or minted at once
-/// for a direct create). The key itself is generated only when it is handed over.
+/// Approved key request. No key token exists until hand-over.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Grant {
     pub name: String,
@@ -152,9 +147,8 @@ pub struct Grant {
     pub client_name: Option<String>,
 }
 
-/// Validates the request against what `p` holds.
-/// `via_claim`: the request came through a device code. There an approving org admin gets an explicit list of the
-/// spaces that exist now (not "every space, including later ones") and the expiry limit applies to them too.
+/// Validates `p`. `via_claim` applies expiry limits.
+/// Claims name currently existing spaces. Admin keys for every space are refused.
 async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) -> ApiResult<Grant> {
     require_person(p)?;
     let name = input.name.trim();
@@ -166,7 +160,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     }
     let expires_at = expiry_for(p, input.expires_at, input.never, via_claim)?;
     let wanted_role = input.role.unwrap_or(KeyRole::Editor);
-    // Keys are credentials that outlive sessions: no one gets an unlimited supply.
+    // Keys are credentials that outlive sessions. No one gets an unlimited supply.
     let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
     if held >= MAX_KEYS_PER_PERSON {
         return Err(ApiError::unprocessable(
@@ -224,8 +218,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
                 .collect(),
         ),
     };
-    // Through a code there is no "every space": the approver names what exists now (and an admin key for every
-    // space is refused before this).
+    // Claims name currently existing spaces. Admin keys for every space are refused.
     let space_ids = match space_ids {
         None if via_claim => Some(all_spaces),
         other => other,
@@ -239,7 +232,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     Ok(grant(role.as_str(), space_ids))
 }
 
-/// Inserts the key row for a grant. Only the SHA-256 of the token is stored.
+/// Inserts a key row for a grant. Only the token's SHA-256 hash is stored.
 pub async fn insert_key<'e>(
     ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     id: &str,
@@ -263,9 +256,9 @@ pub async fn insert_key<'e>(
     Ok(())
 }
 
-/// Direct create: validates, mints and returns the key with its token (shown once).
+/// Validates, mints, and returns the key with its token. The token is shown once.
 async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKey, String)> {
-    // The per-person cap is checked in `plan` and the row inserted below: hold one lock across both.
+    // Hold `key_gate` across `plan` and insert. `plan` checks the per-person cap.
     reserve(s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let _gate = s.key_gate.lock().await;
     let grant = plan(s, p, input, false).await?;
@@ -298,7 +291,7 @@ pub async fn create(
     ))
 }
 
-/// Org admins see every key; everyone else sees their own.
+/// Org admins see every key. Everyone else sees their own.
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
     let rows: Vec<ApiKey> = if p.is_org_admin() {
@@ -318,7 +311,7 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
 
-/// A key the caller may manage: an org admin any, otherwise their own (404 for the rest).
+/// Key the caller may manage. Org admins can manage any. Others only their own.
 async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> {
     require_person(p)?;
     let key = fetch(s, id).await?;
@@ -328,7 +321,7 @@ async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> 
     Ok(key)
 }
 
-/// Revokes a key. Its open sockets close at once and its next request is refused.
+/// Revokes a key. Open sockets close at once. The next request is refused.
 pub async fn delete(
     State(s): State<AppState>,
     p: Principal,
@@ -353,8 +346,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Does `p` currently hold at least the key's role in every space the key covers? Org admins always do; keys for
-/// every space and monitor keys can only be renewed by one.
+/// Whether `p` still holds the key's role everywhere it applies. Org admins always do.
+/// Keys for every space and monitor keys can only be renewed by org admins.
 fn still_holds(p: &Principal, key: &ApiKey) -> bool {
     if p.is_org_admin() {
         return true;
@@ -372,7 +365,7 @@ pub struct RenewInput {
     never: bool,
 }
 
-/// Sets a new expiry (default: a year from now) without changing the token.
+/// Sets a new expiry, defaulting to one year from now, without changing the token.
 pub async fn renew(
     State(s): State<AppState>,
     p: Principal,
@@ -387,8 +380,7 @@ pub async fn renew(
     };
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
-    // Renewing is exercising the key's rights again: whoever does it must still hold them. Otherwise a person
-    // removed from a space could keep their key alive forever.
+    // Renewal re-checks rights. Users removed from a space can't keep keys alive.
     if !still_holds(&p, &key) {
         return Err(ApiError::forbidden().because("rights_lost"));
     }
@@ -411,7 +403,7 @@ pub async fn renew(
 
 #[derive(Deserialize)]
 pub struct ClaimInput {
-    /// What the surface displays (`user_code` of RFC 8628). Case, dashes and spaces don't matter.
+    /// What the surface displays (`user_code` of RFC 8628). Case, dashes, and spaces don't matter.
     user_code: String,
     #[serde(flatten)]
     key: KeyInput,
@@ -424,22 +416,19 @@ pub fn normalize_code(code: &str) -> String {
         .collect()
 }
 
-/// Takes one guess from this person's budget, before the lookup. Check and count happen under one lock, so a burst
-/// of concurrent guesses cannot all pass the check before the first failure is recorded. A guess that turns out to
-/// be right is given back with `release_attempt`; wrong ones stay counted.
+/// Takes one attempt. Correct guesses are returned with `release_attempt`.
+/// Checks and counts under one lock. Concurrent attempts can't bypass it.
 pub(super) fn reserve_attempt(s: &AppState, kind: &str, person: &str) -> ApiResult<()> {
     reserve(s, kind, person, CLAIM_MAX_PER_PERSON)
 }
 
-/// Previews are cheaper than guesses (a right code is the common case) but not free: a person may look at a code at
-/// most this often, so previewing cannot be used to write the audit log or hammer the database.
+/// Per-person preview rate limit. Previewing can't write audit logs or hammer the database.
 const PREVIEW_MAX_PER_PERSON: u32 = 30;
 
-/// Creating, renewing and revoking keys each write an audit row: one person may do this only so often.
+/// Creating, renewing, and revoking keys each write audit rows. Per-person rate limit.
 const KEY_OPS_MAX_PER_PERSON: u32 = 60;
 
-/// Budgets live in one map, keyed by kind and subject with a separator that cannot appear in a kind, so a person
-/// whose subject looks like another kind's key can never spend someone else's budget.
+/// Budget keys separate kind and subject with a separator kinds can't contain.
 fn budget_key(kind: &str, subject: &str) -> String {
     format!("{kind}\u{1f}{subject}")
 }
@@ -482,7 +471,7 @@ struct Pending {
     expires_at: String,
 }
 
-/// The unclaimed, unexpired request for a code the person typed. A miss counts against them.
+/// Finds an unclaimed, unexpired request for a code. A miss counts against the person.
 async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult<Pending> {
     reserve_attempt(s, "guess", &p.subject)?;
     let code = normalize_code(user_code);
@@ -522,9 +511,8 @@ pub struct PreviewQuery {
     user_code: String,
 }
 
-/// What is asking for a key, so the approver can confirm it is the device in front of them (RFC 8628 section 5.4).
-/// `client_name` and `user_agent` are whatever the requester sent: show them as unverified. A wrong code counts
-/// as a failed attempt, like a claim.
+/// Requester info helps confirm the device. Client fields are unverified.
+/// A wrong code counts as a failed attempt.
 pub async fn claim_preview(
     State(s): State<AppState>,
     p: Principal,
@@ -533,7 +521,7 @@ pub async fn claim_preview(
     require_person(&p)?;
     reserve(&s, "preview", &p.subject, PREVIEW_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &q.user_code).await?;
-    // A probing approver shows up in the log, once per code (so it cannot be made to write without limit).
+    // Logged once per code. Probing can't write the audit log without limit.
     audit::record_once(
         &s,
         &p,
@@ -551,22 +539,19 @@ pub async fn claim_preview(
     })))
 }
 
-/// Approves the code a control surface is displaying. This only records what the person approved; the surface
-/// collects the key by polling the token endpoint with its `device_code`, and the key is minted then, so no
-/// usable token is stored. The approver never sees the token.
+/// Records approval. No token is stored. The surface polls to claim it.
+/// The key is minted at that poll. The approver never sees it.
 pub async fn claim(
     State(s): State<AppState>,
     p: Principal,
     ApiJson(input): ApiJson<ClaimInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_person(&p)?;
-    // An unauthenticated requester chose the label and the code, and the approver sees only text: this path never
-    // hands out the strongest credentials. Admin keys and keys that never expire are made with the direct,
-    // authenticated create call.
+    // Admin, monitor, and never-expiring keys require direct, authenticated creation.
     if input.key.never || matches!(input.key.role, Some(KeyRole::Admin | KeyRole::Monitor)) {
         return Err(ApiError::unprocessable("not_via_code", "admin, monitor and never-expiring keys are created directly, not through a device code").because("direct_create_only"));
     }
-    // Approving a code is making a key: it draws on the same budget as creating one, and is never refunded.
+    // Approving a code creates a key. It uses the creation budget and isn't refunded.
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &input.user_code).await?;
     let mut grant = plan(&s, &p, &input.key, true).await?;

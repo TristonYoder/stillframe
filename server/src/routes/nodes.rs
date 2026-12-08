@@ -48,8 +48,7 @@ async fn paired_spaces(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Whether the caller can see the device: through a screen it plays, controls or watches, or a space it was paired
-/// into.
+/// Caller can see the device through a used or watched screen, or a paired space.
 pub async fn can_see(s: &AppState, p: &Principal, w: &World, node_id: &str) -> bool {
     if p.is_org_admin() {
         return true;
@@ -58,7 +57,7 @@ pub async fn can_see(s: &AppState, p: &Principal, w: &World, node_id: &str) -> b
     access::can_see_node(p, w, [], &spaces)
 }
 
-/// A device the caller can see; 404 otherwise.
+/// A device the caller can see. 404 otherwise.
 pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<NodeRow> {
     super::assignments::require_user(p)?;
     let row = fetch_row(s, node_id).await?;
@@ -68,8 +67,7 @@ pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<No
     Ok(row)
 }
 
-/// Remembers why a node's token stops working, so the device can be told on its next call. Run before the node row
-/// goes (or its token changes), in the same transaction.
+/// Remembers why a token stopped working. Run in-transaction before removing or changing it.
 pub async fn tombstone(
     tx: &mut sqlx::SqliteConnection,
     node_id: &str,
@@ -229,13 +227,12 @@ impl UnpairReason {
 pub struct DeleteQuery {
     #[serde(default)]
     screens: ScreensMode,
-    /// What the device is told: `removed` (the default) or `disconnected` (Studio's Disconnect).
+    /// What the device is told: `removed` (default) or `disconnected`.
     #[serde(default)]
     reason: UnpairReason,
 }
 
-/// Org admin deletion of a device. `screens=keep` leaves its screens unplaced; `screens=delete`
-/// deletes them through the same code path as `DELETE /v1/screens/{id}`.
+/// Deletes a device. Screens can remain unplaced or be deleted.
 pub async fn delete(
     State(s): State<AppState>,
     p: Principal,
@@ -279,7 +276,7 @@ pub async fn delete(
             .is_some()
     };
 
-    // The screen-deletion helper has already done this when it unpairs the node as part of `screens=delete`.
+    // Skip this when screen deletion already unpaired the node for `screens` `delete`.
     if !removed_by_helper {
         s.forget_device_tokens(&id);
         s.node_statuses.lock().remove(&id);
@@ -333,8 +330,7 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /v1/device`: the device drops itself (the TV's Screen Options). Its screens stay as No device; the token
-/// stops working and is remembered as `disconnected`. A device can only detach, never delete a screen.
+/// `DELETE /v1/device`. Screens stay unplaced. Token stops working as `disconnected`.
 pub async fn device_disconnect(State(s): State<AppState>, p: Principal) -> ApiResult<StatusCode> {
     let Some(id) = p.node_id.clone().filter(|_| p.is_device()) else {
         return Err(ApiError::forbidden());
@@ -462,8 +458,7 @@ pub struct AssignOutputInput {
     pub mirror_of: Option<String>,
 }
 
-/// Assigns one output: new screen, mirror, confidence, or off. New screen is created under the
-/// device's existing authorisation (no extra code).
+/// Assigns one output: `new_screen`, `mirror`, `confidence`, or `off`.
 pub async fn assign_output(
     State(s): State<AppState>,
     p: Principal,
@@ -531,7 +526,7 @@ pub async fn assign_output(
             } else {
                 set.push(new_a);
             }
-            // permission check like node_put: each changed output needs editor on affected screens.
+            // Permission check like `node_put`. Each changed output needs editor on affected screens.
             for (_, screens) in crate::assignments::changes(&current, &set) {
                 if screens.is_empty() {
                     p.require_admin()?;

@@ -30,8 +30,7 @@ pub async fn info(State(s): State<AppState>) -> Json<Value> {
     Json(v)
 }
 
-/// The org's logo, for the sign-in screen: readable without a token, like the server's name. `light` is the artwork
-/// for dark backgrounds, `dark` for light ones.
+/// Public org logo for sign-in. `light` is for dark backgrounds, `dark` for light ones.
 pub async fn logo(State(s): State<AppState>, Path(variant): Path<String>) -> ApiResult<Response> {
     let (light, dark) = s.org_logos();
     let sha = match variant.as_str() {
@@ -174,15 +173,13 @@ pub async fn healthz(State(s): State<AppState>) -> (axum::http::StatusCode, Json
     }
 }
 
-/// Counts every response by method and status for `/v1/metrics`, and sets headers that keep a browser from
-/// treating API output as a page. A blob URL may carry a `?token=`, which must not travel on to storage as a referrer.
+/// Counts responses by method and status. Sets `nosniff` and `no-referrer`.
 pub async fn count_requests(
     State(s): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    // Only the standard methods get their own label: the method string is client input, and an unbounded label set
-    // would let anyone grow this map without limit.
+    // Unknown methods share one label so client input can't grow the set.
     let method = match req.method().as_str() {
         m @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") => m.to_string(),
         _ => "OTHER".to_string(),
@@ -198,7 +195,7 @@ pub async fn count_requests(
     resp
 }
 
-/// Prometheus text exposition. Org admins and `monitor` keys only (give a scraper a monitor key). Gauges are read at scrape time.
+/// Prometheus exposition. Org admins and `monitor` keys only.
 pub async fn metrics(
     State(s): State<AppState>,
     p: Principal,
