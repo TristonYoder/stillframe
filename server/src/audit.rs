@@ -1,4 +1,4 @@
-//! The audit log: who did what to security-relevant things (API keys so far).
+//! Audit log of security-relevant actions.
 
 use serde_json::Value;
 
@@ -8,7 +8,7 @@ use crate::{
     util::{new_id, now},
 };
 
-/// Records an event. A failure to write is logged, never propagated: auditing must not break the action.
+/// Records an event; write failures are logged, never propagated.
 pub async fn record(
     s: &AppState,
     actor: Option<&Principal>,
@@ -22,7 +22,7 @@ pub async fn record(
     record_as(s, sub, name, action, target, detail).await
 }
 
-/// Like `record`, for an actor known only by subject (a key minted later on someone's behalf).
+/// Like `record`, but the actor is known only by subject.
 pub async fn record_as(
     s: &AppState,
     sub: Option<&str>,
@@ -32,7 +32,7 @@ pub async fn record_as(
     detail: Value,
 ) {
     tracing::info!(target: "audit", action, actor = sub, target, %detail, "audit");
-    // Keep the log bounded without a timer: every thousand writes, drop rows older than the retention.
+    // Prune periodically every 1000 writes to keep the log bounded.
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000 == 999 {
         let _ = prune(s).await;
@@ -52,7 +52,7 @@ pub async fn record_as(
     }
 }
 
-/// Days the audit log is kept, and the most rows it may hold (whichever bites first).
+/// Retention days; `MAX_ROWS` caps rows; whichever bites first.
 pub const RETENTION_DAYS: i64 = 400;
 pub const MAX_ROWS: i64 = 200_000;
 
@@ -65,8 +65,7 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
             .bind(limit)
     })
     .await?;
-    // Over the cap the oldest rows go, except the creation of keys that can administer or monitor the server: churn
-    // by an ordinary account must not be able to push those out of the record.
+    // Over cap, evict oldest except admin/monitor key creation; churn can't.
     crate::limits::delete_batches(&s.db, |limit| {
         sqlx::query(
             "DELETE FROM audit_log WHERE rowid IN (SELECT rowid FROM audit_log \
@@ -80,8 +79,7 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Records an event unless one with the same action and target exists (one atomic statement, so concurrent callers
-/// cannot each add one).
+/// Records an event only if no event with same action and target exists; atomic.
 pub async fn record_once(
     s: &AppState,
     actor: &Principal,

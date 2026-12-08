@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use crate::{storage::S3Settings, BRAND_DEFAULT_PORT, BRAND_SLUG};
 
-/// The server's S3 storage, from settings. Nothing about storage is kept in the database.
+/// S3 storage settings; nothing about storage is kept in the database.
 #[derive(Clone)]
 pub struct DefaultStorage {
     pub s3: S3Settings,
@@ -45,21 +45,17 @@ pub struct Config {
     pub public_url: Option<String>,
     /// The S3 storage every space uses (`<SLUG>_S3_*`).
     pub default_storage: Option<DefaultStorage>,
-    /// Finer quota caps, defaulting to the constants in `limits`. Tests lower them to exercise the per-space and
-    /// per-person caps without filling thousands of rows.
+    /// Finer quota caps; default to `limits`; tests lower them.
     pub max_playlists_per_space: i64,
     pub max_playlist_folders_per_space: i64,
     pub max_schedule_entries_per_space: i64,
     pub max_media_per_person: i64,
     pub max_nodes_per_person: i64,
-    /// Open user sockets for one person, shared by their sessions and all their API keys. Tests lower it to exercise
-    /// the cap without opening twenty sockets.
+    /// Open sockets per person, shared across sessions + keys; tests lower it.
     pub max_user_sockets: usize,
-    /// Permission bits of the unix socket (`<SLUG>_LISTEN_MODE`, octal). Default 666: a proxy running as another user must be
-    /// able to connect, and every request still needs a token. Use 660 with a shared group to restrict it.
+    /// Unix socket permission bits (`<SLUG>_LISTEN_MODE`, octal); default 666.
     pub listen_mode: u32,
-    /// Trust the last `X-Forwarded-For` hop as the client address (`<SLUG>_TRUST_FORWARDED_FOR`). Only turn this on behind
-    /// a proxy you control that sets the header; otherwise anyone could claim any address.
+    /// Trust last `X-Forwarded-For` hop (`<SLUG>_TRUST_FORWARDED_FOR`); only behind a controlled proxy.
     pub trust_forwarded_for: bool,
 }
 

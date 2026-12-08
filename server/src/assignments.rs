@@ -107,13 +107,13 @@ pub struct AssignmentSettings {
     pub clock: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    /// Hardware outputs that are shared with other software (DeckLink): the output is only opened while this is true. Absent means off.
+    /// Shared hardware output (DeckLink); only opened while true; absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// DeckLink: `v210` (10-bit), `2vuy` (8-bit) or `BGRA`. Absent means the node's default.
+    /// DeckLink `v210` (10-bit), `2vuy` (8-bit), `BGRA`; absent = node default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixel_format: Option<String>,
-    /// DeckLink, what the output shows when no job plays: `black`, `hold` or `off`. Absent means black.
+    /// DeckLink idle `black`/`hold`/`off`; absent = black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<String>,
 }
@@ -242,7 +242,7 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
     })
 }
 
-/// A node that has not reported capabilities (or has an unreadable report) keeps allowing every job.
+/// Nodes without readable capabilities allow every job.
 pub fn capabilities_of(node: &NodeRow) -> Option<Capabilities> {
     node.capabilities
         .as_deref()
@@ -324,7 +324,7 @@ pub async fn body(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> 
     }))
 }
 
-/// Does `node_id` hold a control assignment targeting `screen_id`? (`read` also accepts confidence.)
+/// Whether `node_id` targets `screen_id`; `read` also accepts confidence.
 pub async fn targets(s: &AppState, node_id: &str, screen_id: &str, read: bool) -> ApiResult<bool> {
     let jobs = if read {
         "('control', 'confidence')"
@@ -353,7 +353,7 @@ pub async fn validate(s: &AppState, node: &NodeRow, set: &[Assignment]) -> ApiRe
     check(s, node, set, &[], &HashSet::new()).await
 }
 
-/// Like `validate`, for a move that releases `releasing` and replaces `ignore_nodes` in the same transaction.
+/// Validate move; `releasing` + `ignore_nodes` changed in same tx.
 pub async fn validate_move(
     s: &AppState,
     node: &NodeRow,
@@ -375,8 +375,7 @@ async fn check(
     let outputs = crate::routes::nodes::outputs_of(node);
     check_capabilities(node, set)?;
 
-    // Bounded input: a player is untrusted, and these lists are stored and sent to every viewer. Off entries need no
-    // matching output, so without limits they would take any amount of data.
+    // Bound untrusted lists; off entries need no output but still need size cap.
     if set.len() > MAX_ASSIGNMENTS {
         return Err(invalid("too many assignments")
             .because("too_many_assignments")
@@ -493,7 +492,7 @@ async fn check(
         }
         let Some(screen_id) = a.screen_id.as_deref() else {
             if a.job == Job::Program {
-                continue; // the device creates the screen through POST /v1/device/screens
+                continue; // device creates screen through POST /v1/device/screens
             }
             return Err(ApiError::unprocessable(
                 "screen_required",
@@ -562,8 +561,7 @@ async fn check(
     Ok(())
 }
 
-/// The outputs whose job, screen or settings differ between `old` and `new`, each with every screen it
-/// targeted before or after.
+/// Outputs changed between `old`/`new`, with every screen targeted before/after.
 pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<String>)> {
     let shape = |a: Option<&Assignment>| {
         a.filter(|a| a.job != Job::Off).map(|a| {
@@ -614,7 +612,7 @@ pub async fn assigned_screens(s: &AppState, node_id: &str) -> ApiResult<HashSet<
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Copies each output's job and screen onto the reported hardware. Client-sent role and screen_id are ignored.
+/// Copy job + screen onto hardware; client `role` + `screen_id` ignored.
 pub fn overlay_outputs(outputs: &mut [Output], set: &[Assignment]) {
     for o in outputs {
         let a = set.iter().find(|a| a.output_key == o.key);
@@ -633,8 +631,7 @@ pub struct Applied {
     pub claimed: Vec<String>,
 }
 
-/// Replaces a node's assignments inside `tx` and makes screen ownership follow the program jobs.
-/// Screens the node no longer plays become unplaced; they are never deleted.
+/// Replace assignments; program jobs set ownership; removed screens unplaced, not deleted.
 pub async fn apply_set(
     tx: &mut Transaction<'_, Sqlite>,
     node: &NodeRow,
@@ -734,7 +731,7 @@ pub async fn apply_set(
     })
 }
 
-/// Pushes the consequences of a committed change to the device, Studio and watching nodes.
+/// Push changes to device, Studio + watchers.
 pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
     s.hub.send_node(
         &node.id,
@@ -900,7 +897,7 @@ pub async fn replace(
     body(s, &node).await
 }
 
-/// Changes what a device is for. Leaving player releases its screens (unplaced) and drops its program jobs.
+/// Change device mode; leaving player unplaces screens + drops program jobs.
 pub async fn set_mode(
     s: &AppState,
     node: NodeRow,
@@ -913,7 +910,7 @@ pub async fn set_mode(
     if mode != Mode::Player {
         set.retain(|a| matches!(a.job, Job::Control | Job::Confidence | Job::Off));
     }
-    // A mode change re-saves every job it keeps; unsupported ones are refused rather than silently dropped.
+    // Mode change re-saves kept jobs; reject unsupported, don't drop.
     check_capabilities(&node, &set)?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")

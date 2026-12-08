@@ -41,7 +41,7 @@ type Span = (DateTime<Utc>, DateTime<Utc>);
 pub struct Entry {
     pub id: String,
     pub playlist_id: Option<String>,
-    /// Filled in for responses: someone may see a screen's schedule without seeing the playlist's space.
+    /// Response-only; schedule visibility doesn't imply playlist space.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playlist_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,7 +216,7 @@ pub fn parse_local(s: &str) -> Option<NaiveDateTime> {
         .or_else(|| NaiveDateTime::parse_from_str(s, LOCAL_FORMAT).ok())
 }
 
-/// Wall clock to instant; a time skipped by a DST jump moves forward an hour, a repeated one takes the first.
+/// Local time to UTC; DST gap moves forward; repeated time picks first.
 pub fn local_to_utc(tz: &Tz, dt: NaiveDateTime) -> DateTime<Utc> {
     let local = match tz.from_local_datetime(&dt) {
         LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => Some(t),
@@ -301,8 +301,7 @@ struct Candidate<'a> {
     space_id: Option<String>,
 }
 
-/// Contiguous segments covering `[from, to)` for one screen. `entries` must already apply to the screen, each with
-/// how it gets there; within a layer an entry naming the screen beats one naming a group, then the newest wins. `fallback` plays when nothing is scheduled; without one the home menu shows.
+/// Segments; once beats weekly; screen beats group; newest wins; override.
 pub fn resolve(
     entries: &[(&Entry, Reach)],
     fallback: Option<&str>,
@@ -451,8 +450,7 @@ pub fn screen_tz(row: &ScreenRow, org: &Tz) -> Tz {
     row.timezone.as_deref().and_then(parse_tz).unwrap_or(*org)
 }
 
-/// What applies to one screen: entries that reach it, its background (own, else a group's), and its override while
-/// that holds.
+/// Applying entries + background + active override for one screen.
 pub fn screen_segments(
     w: &World,
     row: &ScreenRow,
@@ -518,8 +516,7 @@ fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// The playlists a screen gets only through groups: group entries still to come, the group background it would play,
-/// and an override made through a group while it holds. Never wider than what brings them.
+/// Group-only playlists: scheduled, background + override; excludes space-available.
 pub fn group_playlists(
     w: &World,
     row: &ScreenRow,
@@ -561,7 +558,7 @@ pub fn playable(
     ids
 }
 
-/// The playlists groups are bringing to the screens a node may read: those it plays, controls or watches.
+/// Group-brought playlists for screens node plays/controls/watches.
 pub async fn group_brought(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
     let rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SCREEN_COLUMNS} FROM screens WHERE node_id = ?1 OR id IN
@@ -680,8 +677,7 @@ fn once_span(e: &Entry, tz: &Tz) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     Some((local_to_utc(tz, a), local_to_utc(tz, b)))
 }
 
-/// The first time two entries of one layer would both want a screen in `tz`, from `now` on. Weekly entries are
-/// compared however far ahead they first meet: after their last skipped date the weeks repeat.
+/// First overlap in `tz`; same layer/kind; weekly compared arbitrarily far; `now`.
 pub fn overlap(
     a: &Entry,
     b: &Entry,
@@ -726,7 +722,7 @@ pub fn overlap(
     anchors.push(first);
     anchors.sort();
     anchors.dedup();
-    // Windows run from two days before each anchor (an occurrence may spill past midnight) to ten after.
+    // Scan two days before to ten after each anchor; occurrences spill.
     let mut done: Option<NaiveDate> = None;
     for anchor in anchors {
         if done.is_some_and(|d| anchor + Duration::days(8) <= d) {
@@ -742,8 +738,7 @@ pub fn overlap(
     None
 }
 
-/// Entries of one layer that play on the same screen at the same time and haven't ended. With `only`, just
-/// the clashes involving that entry.
+/// Same-screen clashes in one layer; `only` filters.
 pub fn find_clashes(
     w: &World,
     screens: &[ScreenRow],
@@ -923,7 +918,7 @@ pub fn conflict_error(conflicts: &[Conflict]) -> ApiError {
     e
 }
 
-/// Tells org admins about screens two groups give a background to (a screen joined a group, say). The newest plays.
+/// Notify org admins when multiple groups provide background; newest wins.
 async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow]) -> ApiResult<()> {
     let open: Vec<(String,)> = sqlx::query_as(
         "SELECT screen_id FROM notices WHERE kind = 'background_conflict' AND resolved_at IS NULL",
@@ -958,9 +953,7 @@ async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow])
     Ok(())
 }
 
-/// Re-flags entries that clash (after screens change spaces or groups, or the schedule changes). Newly
-/// flagged entries notify their creators and `actor`; entries no longer clashing resolve their notices.
-/// Returns the clashes involving a newly flagged entry.
+/// Re-flag clashes; notify newly flagged; resolve recovered; returns new clashes.
 pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResult<Vec<Clash>> {
     let w = World::load(s).await?;
     let screens = all_screens(s).await?;

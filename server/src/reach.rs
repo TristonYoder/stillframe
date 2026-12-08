@@ -1,4 +1,4 @@
-//! A snapshot of spaces, screen groups and what is in them: which screens are where, and what plays there.
+//! Snapshot of spaces, groups, members + playlists; what plays where.
 
 use std::collections::{HashMap, HashSet};
 
@@ -241,8 +241,7 @@ impl World {
         out
     }
 
-    /// Whether an entry plays on a screen, and how it got there. The screen must be in a space and not skipped.
-    /// Named by itself it needs the playlist available on the screen; through a group, available on the group.
+    /// Whether entry plays + `Reach`; unspaced/skipped no; playlist checks.
     pub fn applies(&self, e: &Entry, screen: &str) -> Option<Reach> {
         if self.spaceless(screen) || e.skip_screen_ids.iter().any(|s| s == screen) {
             return None;
@@ -296,8 +295,7 @@ impl World {
             })
     }
 
-    /// Whether a screen's override still holds. One made through a group holds only while the screen is in the
-    /// group and the playlist is available there.
+    /// Override holds; group overrides need membership + playlist on group.
     pub fn override_holds(
         &self,
         screen: &str,
@@ -316,8 +314,7 @@ impl World {
     }
 }
 
-/// The spaces a screen is in, straight from the database (for broadcasts outside a request).
-/// `ids` without the Everyone spaces, which hold every screen and so say nothing about who looks after one.
+/// Non-Everyone spaces for `ids`, from DB; for outside-request broadcasts.
 pub async fn without_everyone(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM spaces WHERE NOT everyone AND id IN (SELECT value FROM json_each(?))",

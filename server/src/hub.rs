@@ -14,12 +14,12 @@ pub enum Out {
     Close,
 }
 
-/// Messages a socket may have queued. A client that stops reading is dropped rather than letting its queue grow.
+/// Per-socket queue size; clients that stop reading are dropped.
 const QUEUE: usize = 1024;
 
 type Tx = mpsc::Sender<Out>;
 
-/// Queues `msg`; false when the connection is gone or too far behind (the caller then drops it).
+/// Queue `msg`; false if gone or too far behind; caller drops it.
 fn push(tx: &Tx, msg: Out) -> bool {
     tx.try_send(msg).is_ok()
 }
@@ -27,7 +27,7 @@ fn push(tx: &Tx, msg: Out) -> bool {
 struct Device {
     conn: u64,
     tx: Tx,
-    /// Screens this node watches through control/confidence assignments (it does not play them).
+    /// Screens watched via control/confidence, not played.
     subs: HashSet<String>,
 }
 
@@ -41,7 +41,7 @@ pub struct Hub {
     devices: Mutex<HashMap<String, Device>>,
     users: Mutex<HashMap<u64, UserConn>>,
     next: AtomicU64,
-    /// Node connections dropped for falling behind; their socket task still has to unregister.
+    /// Connections dropped for falling behind; socket tasks still must unregister.
     overflowed: Mutex<HashSet<u64>>,
 }
 
@@ -65,8 +65,7 @@ impl Hub {
     }
 
     pub fn unregister_node(&self, node_id: &str, conn: u64) -> bool {
-        // A connection dropped for falling behind is already out of the map. Its node is offline only if it has not
-        // reconnected since; a newer socket must not be reported offline.
+        // Overflowed connections need no removal; node is offline only if not reconnected.
         if self.overflowed.lock().remove(&conn) {
             return !self.devices.lock().contains_key(node_id);
         }
@@ -104,7 +103,7 @@ impl Hub {
         ok
     }
 
-    /// Removes a node connection that is gone or hopelessly behind. Dropping its sender ends its socket task.
+    /// Remove gone/behind node; dropping sender ends socket.
     fn drop_node(&self, devices: &mut HashMap<String, Device>, node_id: &str) {
         if let Some(d) = devices.remove(node_id) {
             tracing::warn!(node_id, "dropping a node socket that stopped reading");
@@ -112,7 +111,7 @@ impl Hub {
         }
     }
 
-    /// Replaces the screens a node watches. Returns the previous set, or `None` when the node is offline.
+    /// Replace watched screens; return previous set or `None` if offline.
     pub fn set_subscriptions(
         &self,
         node_id: &str,
@@ -124,7 +123,7 @@ impl Hub {
             .map(|d| std::mem::replace(&mut d.subs, screens))
     }
 
-    /// Sends `msg` to every online node watching `screen_id`, except `except` (the node that plays it).
+    /// Send `msg` to online watchers of `screen_id`, except `except`.
     pub fn send_subscribers(&self, screen_id: &str, except: Option<&str>, msg: &Value) {
         let text = msg.to_string();
         let mut devices = self.devices.lock();
@@ -155,8 +154,7 @@ impl Hub {
         (conn, rx)
     }
 
-    /// Registers a user socket unless the person already holds `max` (count and insert under one lock). An API key
-    /// counts towards its maker, so a person's own sessions and all their keys share this cap.
+    /// Register if under `max`; atomic; API keys count towards maker.
     pub fn try_register_user(
         &self,
         principal: Principal,
@@ -182,8 +180,7 @@ impl Hub {
         self.users.lock().remove(&conn);
     }
 
-    /// Closes every socket of one subject (a revoked API key). A socket whose queue is full cannot take the Close
-    /// message, so it is dropped outright, which ends it too.
+    /// Close all sockets for `subject`; full queues are dropped.
     pub fn close_subject(&self, subject: &str) {
         self.users.lock().retain(|_, u| {
             if u.principal.subject == subject {
@@ -195,8 +192,7 @@ impl Hub {
         });
     }
 
-    /// Open user sockets counted against one cap key: a person's subject includes the sockets of every API key they
-    /// made, since a key is counted under its owner.
+    /// Sockets counted against `subject`; API keys count towards maker.
     pub fn user_sockets(&self, subject: &str) -> usize {
         self.users
             .lock()

@@ -1,13 +1,4 @@
-//! Limits that apply across the API, so a new route is bounded by default instead of by someone remembering to bound
-//! it. Three mechanisms live here:
-//!
-//! * `check_json`: every JSON request body is scanned for over-long strings, over-long lists and absurd nesting before
-//!   it is deserialised, with limits chosen by field name (see `string_cap` and `array_cap`);
-//! * a write budget per principal (a token bucket), so no credential can write at unbounded speed, and a connect budget
-//!   for sockets;
-//! * a semaphore for the few requests that are expensive by nature, and `quota` for caps on how many rows of a kind
-//!   may exist;
-//! * `sweep`, the retention rules for append-only tables.
+//! Shared API limits: JSON checks, budgets, heavy permits, quotas + retention.
 
 use std::time::{Duration, Instant};
 
@@ -19,9 +10,7 @@ use crate::{
 };
 use axum::http::StatusCode;
 
-// ---- body limits --------------------------------------------------------------------------------------------------
-
-/// The longest string a field may hold, by its JSON key. Names and labels reach every viewer, so they are short.
+/// Longest string per JSON key; names/labels reach every viewer, so short.
 fn string_cap(key: Option<&str>) -> usize {
     match key {
         Some(
@@ -58,9 +47,7 @@ fn too_big(code: &'static str, msg: String, field: Option<&str>, max: usize) -> 
         .with("max", max)
 }
 
-/// Validates a JSON body while it is read, without building a tree: a hostile body is refused at its first violation
-/// and costs no more memory than its own bytes. Also refuses an object that repeats a key, so a parser further up the
-/// line and this one cannot disagree about which value counted.
+/// Streaming JSON checks; no tree; rejects first violation + duplicate keys.
 struct Check<'a> {
     key: Option<String>,
     depth: usize,
@@ -126,7 +113,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
         self.tick()?;
         let cap = string_cap(self.key.as_deref());
-        // Bytes bound characters, so only count characters when the byte length could exceed the cap.
+        // Byte length bound; only count chars when byte len could exceed cap.
         if v.len() > cap && v.chars().count() > cap {
             let k = self.key.as_deref();
             return Err(self.bad(too_big(
@@ -182,8 +169,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
     }
 }
 
-/// Rejects a JSON body with a string, list or nesting beyond the limits above, or a repeated key. Applied to every
-/// `ApiJson` body before it is deserialised into its type.
+/// Reject oversized/deep JSON or repeated keys; applied to every `ApiJson`.
 pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
     let (nodes, fail) = (std::cell::Cell::new(0), std::cell::RefCell::new(None));
     let mut de = serde_json::Deserializer::from_slice(bytes);
@@ -203,9 +189,7 @@ pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
     r.map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")).because("invalid_body"))
 }
 
-// ---- budgets ------------------------------------------------------------------------------------------------------
-
-/// The slowest bucket (key operations) takes 15 minutes to refill; nothing idle for less is forgotten.
+/// Slowest bucket takes 15 minutes to refill; idle buckets can be dropped.
 const IDLE_BUCKET: Duration = Duration::from_secs(900);
 
 /// A token bucket per key. `admit` takes one token or says how many seconds until one is available.
@@ -223,8 +207,6 @@ impl Budgets {
     pub fn admit(&self, key: &str, rate: f64, burst: f64) -> Result<(), u64> {
         let mut map = self.map.lock();
         if map.len() > 20_000 {
-            // Forget buckets idle long enough to be full again.
-            // The slowest bucket (key operations) takes 15 minutes to refill, so nothing younger is dropped.
             map.retain(|_, (_, at)| at.elapsed() < IDLE_BUCKET);
         }
         let now = Instant::now();
@@ -245,8 +227,7 @@ fn limited(wait: u64) -> ApiError {
         .with("retry_after_secs", wait)
 }
 
-/// Writes (anything but GET, HEAD and OPTIONS) per principal: a paired player is the least trusted and gets the
-/// tightest allowance, people and keys a roomier one that still stops a loop from writing thousands of rows a second.
+/// Writes per principal; paired players strictest; people/keys stop runaway loops.
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device {
         (5.0, 20.0)
@@ -256,8 +237,7 @@ pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     s.budgets
         .admit(&format!("w\u{1f}{}", p.subject), rate, burst)
         .map_err(limited)?;
-    // A person's keys share one allowance between them, kept apart from the person's own so a key cannot be used to
-    // starve its maker.
+    // Keys share `wk`; owners have separate `w`; key can't starve maker.
     if let Some(o) = &p.owner {
         s.budgets
             .admit(&format!("wk\u{1f}{o}"), 40.0, 200.0)
@@ -266,8 +246,7 @@ pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-/// A request that writes one row per target costs one extra token per ten targets, so a bulk call is paid for by the
-/// rows it makes and not only by being one request.
+/// Bulk writes cost one extra token per ten targets.
 pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
     for _ in 0..(rows / 10).min(600) {
         admit_write(s, p)?;
@@ -275,7 +254,7 @@ pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
     Ok(())
 }
 
-/// Opening sockets, per principal: a connect and disconnect loop costs a broadcast to every viewer each time.
+/// Socket connects per principal; disconnect loops broadcast repeatedly.
 pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device {
         (0.5, 5.0)
@@ -293,23 +272,17 @@ pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-// ---- expensive requests -------------------------------------------------------------------------------------------
-
-/// Permits for requests that cost a lot by nature (usage reports, timelines, previews): a few at once, the rest are
-/// told to come back, instead of every worker being pinned by whoever asks most.
-/// Heavy reads run on the same threads as everything else, so leave at least one core free.
+/// Heavy-request permits; few at once; protect workers; leave one core free.
 pub fn heavy_permits() -> usize {
     std::thread::available_parallelism()
         .map_or(2, |n| n.get().saturating_sub(1))
         .clamp(1, 4)
 }
 
-/// One principal may hold only this many heavy permits at once, so a requester with a loop cannot take every permit
-/// from everyone else.
+/// Max heavy permits per principal; prevents one requester taking all.
 pub const HEAVY_PER_PRINCIPAL: usize = 1;
 
-/// Open user sockets one person may hold, across their own sessions and every API key they made. Lowered in tests
-/// through `Config::max_user_sockets`.
+/// Open sockets per person across sessions + keys; tests lower it.
 pub const MAX_USER_SOCKETS: usize = 20;
 
 fn busy() -> ApiError {
@@ -320,7 +293,7 @@ fn busy() -> ApiError {
     )
 }
 
-/// A principal's slots: its own subject, plus (for an API key) its owner, so all keys of one person share that cap.
+/// Slots: `subject`, plus API-key `owner`; keys share owner's cap.
 fn heavy_slots(p: &Principal) -> Vec<String> {
     let mut slots = vec![format!("h\u{1f}{}", p.subject)];
     if let Some(owner) = &p.owner {
@@ -344,7 +317,7 @@ fn release_slots(slots: &HeavySlots, keys: &[String]) {
     }
 }
 
-/// Holds a global permit and the caller's slot(s). Dropping it releases them, including on early returns and panics.
+/// Holds global permit + slots; `Drop` releases on returns/panics.
 pub struct HeavyGuard<'a> {
     _permit: tokio::sync::SemaphorePermit<'a>,
     slots: &'a HeavySlots,
@@ -389,14 +362,12 @@ async fn heavy_with<'a>(
     })
 }
 
-/// Takes a heavy permit for `p`, refusing a principal that already has one before waiting on the global semaphore.
+/// Take heavy permit; reject over-limit caller before waiting.
 pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'a>> {
     heavy_with(&s.heavy, &s.heavy_active, p).await
 }
 
-// ---- caps on how many rows exist ---------------------------------------------------------------------------------
-
-/// Fails with 422 `quota_exceeded` when `count_sql` (a `SELECT COUNT(*)`) already reaches `max`.
+/// Fail 422 `quota_exceeded` when `count_sql` count reaches `max`.
 pub async fn quota(
     s: &AppState,
     count_sql: &'static str,
@@ -427,7 +398,7 @@ pub const MAX_SCREEN_GROUPS: i64 = 1000;
 pub const MAX_SCREEN_GROUPS_PER_SPACE: i64 = 200;
 pub const MAX_MEDIA: i64 = 200_000;
 
-// Finer caps alongside the global backstops: a busy space or one person must not fill a global cap for everyone.
+// Finer caps; busy space/person can't fill global cap.
 pub const MAX_PLAYLISTS_PER_SPACE: i64 = 500;
 pub const MAX_PLAYLIST_FOLDERS_PER_SPACE: i64 = 200;
 pub const MAX_SCHEDULE_ENTRIES_PER_SPACE: i64 = 500;
@@ -454,7 +425,7 @@ async fn scoped_quota(
     Ok(())
 }
 
-/// Per-space cap, checked in addition to the global `quota`. An org admin is subject only to the global backstop.
+/// Per-space cap + global `quota`; org admins only global backstop.
 pub async fn quota_for_space(
     s: &AppState,
     p: &Principal,
@@ -469,8 +440,7 @@ pub async fn quota_for_space(
     scoped_quota(s, count_sql, space_id, max, what, "this space").await
 }
 
-/// Per-person cap on rows the person created or claimed. Applies to org admins too. A key's rows belong to its
-/// owner, so making another key does not give someone else's allowance.
+/// Per-person created/claimed rows; org admins too; API keys use `owner`.
 pub async fn quota_for_person(
     s: &AppState,
     p: &Principal,
@@ -489,15 +459,13 @@ pub async fn quota_for_person(
     .await
 }
 
-// ---- retention ---------------------------------------------------------------------------------------------------
-
 const EVENTS_PER_SCREEN: i64 = 500;
 const EVENT_DAYS: i64 = 90;
 const NOTICE_DAYS: i64 = 30;
 const NOTICES_PER_PERSON: i64 = 200;
 const EXPIRED_KEY_DAYS: i64 = 30;
 
-/// Rows removed per statement: small enough that a sweep never holds SQLite's write lock for a long time.
+/// Rows per delete; short lock holds.
 const SWEEP_BATCH: i64 = 2000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -506,8 +474,7 @@ fn days_ago(d: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Runs one bounded delete until fewer than a batch's worth of rows are left, yielding between batches so writers
-/// can get the lock. The query is rebuilt each time because `execute` consumes its arguments.
+/// Batched delete; yield; rebuild query because `execute` consumes args.
 pub(crate) async fn delete_batches<'q>(
     db: &sqlx::SqlitePool,
     mut query: impl FnMut(i64) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
@@ -523,7 +490,7 @@ pub(crate) async fn delete_batches<'q>(
     }
 }
 
-/// Retention for every table that only grows: activity events, notices, expired keys, the audit log.
+/// Retention for append-only tables: events, notices, expired keys + audit.
 pub async fn sweep(s: &AppState) -> Result<(), sqlx::Error> {
     let cutoff = days_ago(EVENT_DAYS);
     delete_batches(&s.db, |limit| {
@@ -575,7 +542,7 @@ pub async fn run(s: AppState) {
     }
 }
 
-/// Seconds since the epoch of `now()`, for tests of retention.
+/// Test helper returning `now()`.
 pub fn _now() -> String {
     now()
 }

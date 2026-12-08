@@ -48,15 +48,14 @@ pub struct S3 {
 
 pub struct ObjectInfo {
     pub size: i64,
-    /// `x-amz-checksum-sha256`: the object's hash, or `<hash of part hashes>-<parts>` after a multipart upload.
+    /// `x-amz-checksum-sha256`: object hash, or `<part hashes>-<parts>` after multipart.
     pub checksum: Option<String>,
-    /// `x-amz-meta-sha256`, set on objects assembled from parts.
+    /// `x-amz-meta-sha256`, set on assembled objects.
     pub meta_sha: Option<String>,
 }
 
 impl ObjectInfo {
-    /// SHA-256 (hex) of the whole object, if known. The metadata wins: some stores report a
-    /// joined object's composite checksum without the `-<parts>` suffix.
+    /// Whole-object SHA-256, if known; `meta_sha` wins.
     pub fn sha(&self) -> Option<String> {
         self.meta_sha.clone().or_else(|| {
             self.checksum
@@ -67,8 +66,7 @@ impl ObjectInfo {
         })
     }
 
-    /// Whether this is the whole object a single PUT was signed for: the size must match when known,
-    /// the metadata hash is authoritative, and a different whole-object checksum means a mismatch.
+    /// Checks size + hashes for single-PUT object; `meta_sha` authoritative.
     pub fn matches_single(&self, sha: &str, size: Option<i64>) -> bool {
         if size.is_some_and(|s| s != self.size) {
             return false;
@@ -87,8 +85,7 @@ impl ObjectInfo {
     }
 }
 
-/// Text of the first `<tag>` element in an S3 XML response (entities decoded), or None. Parsed, not searched, so
-/// attributes, namespaces, CDATA and escaped text in other S3-compatible stores' responses all work.
+/// First `<tag>` element's text, entities decoded; parsed, not searched.
 fn xml_field(body: &str, tag: &str) -> Option<String> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(body);
@@ -127,7 +124,7 @@ fn xml_field(body: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// True when the response's root element is `<name>` (S3 reports some failures as an `<Error>` body with a 200).
+/// True if root element is `<name>`; S3 may report failure in a 200 body.
 fn xml_root_is(body: &str, name: &str) -> bool {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(body);
@@ -143,8 +140,7 @@ fn xml_root_is(body: &str, name: &str) -> bool {
 /// The `CompleteMultipartUpload` request body.
 fn complete_body(parts: &[(u16, String)]) -> ApiResult<String> {
     use quick_xml::{escape::partial_escape, events::BytesText, Writer};
-    // ETags keep their literal double quotes (only `&`, `<` and `>` are escaped): that is what S3 itself and the
-    // AWS SDKs send, and not every S3-compatible store decodes `&quot;`.
+    // Keep literal quotes in ETags; not every S3-compatible store decodes `&quot;`.
     let text = |t: &str| BytesText::from_escaped(partial_escape(t).into_owned());
     let mut w = Writer::new(Vec::new());
     w.create_element("CompleteMultipartUpload")
@@ -164,8 +160,7 @@ fn complete_body(parts: &[(u16, String)]) -> ApiResult<String> {
     String::from_utf8(w.into_inner()).map_err(|e| ApiError::internal(e))
 }
 
-/// Removes `http(s)://...` from error text. A failed request's error names its URL, and a presigned URL carries the
-/// access key id and a signature, which must not reach whoever triggered the call.
+/// Strip URLs from errors; presigned URLs contain access key id + signature.
 fn scrub_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -227,11 +222,10 @@ impl S3 {
                 .as_ref()
                 .map(|c| c.trim_end_matches('/').to_string()),
             part_size: cfg.part_size_mib.unwrap_or(DEFAULT_PART_SIZE_MIB) * MIB,
-            // Bounded and without redirects: a bucket endpoint is configuration, and a slow or hostile one must not hold
-            // requests forever or bounce them elsewhere.
+            // No redirects + bounded timeouts; slow/hostile bucket endpoint can't hang requests.
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                // Idle time, not total time: a large object may legitimately take long, a stalled peer may not.
+                // Idle timeout, not total; large objects may take long but stalled peers may not.
                 .read_timeout(std::time::Duration::from_secs(120))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -259,8 +253,7 @@ impl S3 {
         }
     }
 
-    /// A presigned PUT that S3 only accepts with exactly this size and SHA-256. The signed length is not
-    /// returned: the client's HTTP stack sends `Content-Length` itself.
+    /// Presigned PUT requiring exactly this size + SHA-256; client sends Content-Length.
     pub fn put_url(
         &self,
         path: &str,
@@ -298,8 +291,7 @@ impl S3 {
         Some((part, (size + part - 1) / part))
     }
 
-    /// Starts a multipart upload of an object whose SHA-256 is `sha`, kept as metadata. No checksum
-    /// algorithm: R2 does not accept SHA-256 on parts.
+    /// Start multipart; `sha` in metadata; no part checksums (R2 rejects SHA-256).
     pub async fn create_multipart(&self, path: &str, sha: &str) -> ApiResult<String> {
         let key = self.key(path);
         let mut action = CreateMultipartUpload::new(&self.bucket, Some(&self.creds), &key);
@@ -479,7 +471,7 @@ mod tests {
 
     #[test]
     fn s3_xml_is_parsed_and_written_properly() {
-        // Entities, namespaces, attributes and CDATA, as other S3-compatible stores send them.
+        // Entities, namespaces, attributes + CDATA as other stores send them.
         let body = r#"<?xml version="1.0"?><CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>&quot;ab&amp;cd&#34;</ETag><Other a="1"><ETag>second</ETag></Other></CopyPartResult>"#;
         assert_eq!(xml_field(body, "ETag").as_deref(), Some("\"ab&cd\""));
         assert_eq!(

@@ -26,11 +26,10 @@ pub struct Inner {
     pub oidc: Option<Oidc>,
     pub devices: Mutex<HashMap<String, DeviceInfo>>,
     pub touched: Mutex<HashMap<String, std::time::Instant>>,
-    /// Failed API-key claims per person: (count, window start). Slows down guessing of codes.
-    /// Responses by (method, status), for `/v1/metrics`. Labels stay coarse on purpose: no paths, no ids.
+    /// Responses by (method, status), for `/v1/metrics`; coarse labels, no paths or ids.
     pub requests: Mutex<HashMap<(String, u16), u64>>,
     pub started: std::time::Instant,
-    /// Serialises "count, then insert" for unauthenticated codes, so a burst cannot all pass the cap together.
+    /// Serialises count + insert for unauthenticated codes so bursts can't all pass the cap.
     pub code_gate: tokio::sync::Mutex<()>,
     /// Token buckets per principal for writes and socket connects (see `limits`).
     pub budgets: crate::limits::Budgets,
@@ -38,20 +37,20 @@ pub struct Inner {
     pub heavy: tokio::sync::Semaphore,
     /// Heavy requests in flight per principal slot (see `limits::heavy`).
     pub heavy_active: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
-    /// The same for API keys: the per-person cap is checked and the row inserted under this lock.
+    /// API keys: check per-person cap + insert row under this lock.
     pub key_gate: tokio::sync::Mutex<()>,
+    /// Failed API-key claims per person: (count, window start); slows code guessing.
     pub claim_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     pub statuses: Mutex<HashMap<String, ScreenStatus>>,
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
     pub shutdown: watch::Sender<bool>,
     pub schedule_wake: Notify,
     pub org: Mutex<StoredOrg>,
-    /// Serialises what decides whether a bucket object is still referenced: deleting, copying, moving and replacing
-    /// media, and saving playlists.
+    /// Serialises checks for unreferenced bucket objects across media changes + playlist saves.
     pub media_gate: tokio::sync::Mutex<()>,
-    /// Serialises "look for conflicts, then write" for schedule entries and group backgrounds.
+    /// Serialises conflict check + write for schedule entries + group backgrounds.
     pub schedule_gate: tokio::sync::Mutex<()>,
-    /// Serializes `PATCH /v1/settings` across the read, the write, and the in-memory update.
+    /// Serializes `PATCH /v1/settings` across read, write + in-memory update.
     pub settings_write: tokio::sync::Mutex<()>,
 }
 
@@ -60,14 +59,14 @@ pub struct Inner {
 pub struct StoredOrg {
     pub name: Option<String>,
     pub timezone: Option<String>,
-    /// SHA-256 of the org's picture, a bucket blob.
+    /// SHA-256 of org picture bucket blob.
     pub image: Option<String>,
-    /// One of `org::THEMES`; unset means the default.
+    /// Theme id; unset uses default.
     pub theme: Option<String>,
-    /// SHA-256 of the org logo files (bucket blobs): `light` is shown on dark themes, `dark` on light themes.
+    /// Logo SHA-256s (bucket blobs); `light` for dark themes, `dark` for light.
     pub logo_light: Option<String>,
     pub logo_dark: Option<String>,
-    /// Guest remote links (screen-scoped, expiring). Default off, 48 hours.
+    /// Guest remote links, screen-scoped + expiring; default off, 48 hours.
     pub guest_remote_enabled: Option<bool>,
     pub guest_remote_duration_minutes: Option<i64>,
 }
@@ -87,7 +86,7 @@ impl AppState {
         self.cfg.data_dir.join("tmp")
     }
 
-    /// The configured bucket, or `storage_not_configured`. All files live under its key prefix.
+    /// Configured bucket; files share key prefix; `storage_not_configured`.
     pub fn storage(&self) -> ApiResult<S3> {
         let d = self
             .cfg
@@ -114,7 +113,7 @@ impl AppState {
         self.org.lock().image.clone()
     }
 
-    /// The org's theme id (`crate::routes::DEFAULT_THEME` until an admin picks another).
+    /// Org theme id; `routes::DEFAULT_THEME` until admin picks.
     pub fn org_theme(&self) -> String {
         self.org
             .lock()
@@ -160,8 +159,7 @@ impl AppState {
         self.devices.lock().retain(|_, d| d.node_id != node_id);
     }
 
-    /// Notifies every screen that has the playlist, whether through its spaces or a group; devices refetch with
-    /// If-None-Match.
+    /// Notify all screens with playlist; devices refetch with If-None-Match.
     pub async fn notify_screens_for_playlist(&self, playlist_id: &str, version: i64) {
         for (id, node_id) in crate::schedule::screens_playing(self, playlist_id)
             .await
@@ -179,8 +177,7 @@ impl AppState {
         }
     }
 
-    /// The spaces through which people see a device: those it was paired into, and those of the screens it plays,
-    /// controls or watches.
+    /// Spaces through which people see device: paired + screens played/controlled/watched.
     pub async fn node_spaces(&self, node_id: &str) -> Vec<String> {
         let rows: Vec<(String,)> = sqlx::query_as(
             "WITH seen(id) AS (
@@ -233,7 +230,6 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .connect_with(opts)
         .await?;
     migrate(&db, &cfg.data_dir).await?;
-    // The audit log is kept for 400 days, not forever.
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(400))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query("DELETE FROM audit_log WHERE at < ?")
@@ -383,9 +379,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0029_space_theme.sql"),
 ];
 
-/// Applies pending migrations. Refuses a database written by a newer server (silently running old code against a
-/// newer schema corrupts data), and takes a snapshot with `VACUUM INTO` before changing the schema of an existing
-/// database, keeping the last three in `<data dir>/backups`.
+/// Apply pending migrations; refuse newer schemas; snapshot existing DBs.
 async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<()> {
     let (current,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(db).await?;
     let latest = MIGRATIONS.len() as i64;
@@ -436,7 +430,7 @@ async fn snapshot(
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
         .collect();
-    // Oldest first by modification time (names carry unpadded version numbers, which sort wrongly as text).
+    // Sort by modification time; version numbers don't sort as text.
     old.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     while old.len() > 3 {
         let _ = std::fs::remove_file(old.remove(0).path());
@@ -444,7 +438,7 @@ async fn snapshot(
     Ok(())
 }
 
-/// The database holds token hashes: owner-only, whatever the umask was.
+/// Make db files owner-only; db contains token hashes.
 fn restrict_db_files(data_dir: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     for name in ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm"] {

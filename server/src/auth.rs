@@ -76,10 +76,9 @@ pub enum Kind {
 pub const KEY_PREFIX: &str = "sfk_";
 
 const KEY_BODY_LEN: usize = 48; // 24 random bytes, hex
-const KEY_CHECK_LEN: usize = 8; // 4 bytes of SHA-256 over prefix + body, hex
+const KEY_CHECK_LEN: usize = 8; // 4 SHA-256 bytes over prefix + body, hex
 
-/// A new key: `sfk_` + 192 random bits (hex) + an 8 hex checksum. The checksum lets a typo or a scanner's false
-/// positive be refused (and recognised by secret scanners) without a database lookup; it adds no secrecy.
+/// Key: `sfk_` + 192-bit hex + checksum; checksum catches typos/scanners, no secrecy.
 pub fn generate_key() -> String {
     let mut raw = [0u8; KEY_BODY_LEN / 2];
     rand::fill(&mut raw[..]);
@@ -109,7 +108,7 @@ pub fn key_well_formed(token: &str) -> bool {
     bool::from(key_checksum(body).as_bytes().ct_eq(check.as_bytes()))
 }
 
-/// A guest remote link token: `sgr_` + 192 random bits (hex) + an 8 hex checksum. Hashed at rest.
+/// Guest link token: `sgr_` + 192-bit hex + checksum; hashed at rest.
 pub const GUEST_PREFIX: &str = "sgr_";
 const GUEST_BODY_LEN: usize = 48;
 const GUEST_CHECK_LEN: usize = 8;
@@ -171,9 +170,9 @@ pub struct Principal {
     pub node_id: Option<String>,
     /// A key that may read metrics and nothing else (the `monitor` key role).
     pub monitor: bool,
-    /// When the token this principal was built from expires (unix seconds), for OIDC users: their open sockets end then.
+    /// Token expiry (unix seconds); OIDC sockets end then.
     pub token_exp: Option<i64>,
-    /// For an API key, the person who made it: budgets are shared with them so many keys are not many allowances.
+    /// API key creator; shares per-person budgets.
     pub owner: Option<String>,
     /// A guest remote link is scoped to this one screen.
     pub guest_screen_id: Option<String>,
@@ -203,7 +202,7 @@ impl Principal {
         self.org_role.is_some() || self.memberships.iter().any(|m| m.role >= SpaceRole::Editor)
     }
 
-    /// The space someone acts through on a screen (for the activity log): the one they hold the most in.
+    /// Space acted through on screen; highest held role. For activity log.
     pub fn acting_space(&self, w: &World, screen: &str) -> Option<String> {
         self.memberships
             .iter()
@@ -232,9 +231,7 @@ impl Principal {
         self.kind == Kind::Guest
     }
 
-    /// The identity a per-person limit counts. A key's `owner` is the subject of the person who made it
-    /// (`api_keys.created_by`, verbatim from their OIDC `sub`), so the key and that person's own sessions share one
-    /// allowance. Everyone else is counted by their own subject.
+    /// Per-person key; API keys use `owner` (creator `sub`), else `subject`.
     pub fn person(&self) -> &str {
         self.owner.as_deref().unwrap_or(&self.subject)
     }
@@ -274,7 +271,7 @@ where
             &p.node_id,
             crate::routes::device_auth::requester_ip(&state, parts),
         ) {
-            // The address the device last called from: only a hint, for telling whether a new TV is on the same network.
+            // Last device address; hint for same-network checks.
             let _ =
                 sqlx::query("UPDATE nodes SET last_ip = ?1 WHERE id = ?2 AND last_ip IS NOT ?1")
                     .bind(ip)
@@ -286,8 +283,7 @@ where
     }
 }
 
-/// A principal for calls that are not scoped to one org (`/v1/me/organizations` and friends):
-/// `X-Organization` is not checked.
+/// Principal for unscoped calls; `X-Organization` not checked.
 pub struct Unscoped(pub Principal);
 
 impl<S> FromRequestParts<S> for Unscoped
@@ -310,15 +306,15 @@ async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Princip
         .or_else(|| query_token(parts))
         .ok_or_else(ApiError::unauthorized)?;
     let p = authenticate(state, &token).await?;
-    // A guest remote link reaches only the screen-scoped routes it was made for, whichever extractor asks.
+    // Guest links reach only their screen-scoped routes, whichever extractor asks.
     if p.is_guest() && !guest_path_allowed(&parts.method, parts.uri.path()) {
         return Err(ApiError::forbidden().because("guest_not_allowed"));
     }
-    // A monitor key reads metrics and nothing else, whatever a handler would otherwise let any signed-in caller do.
+    // Monitor keys read metrics + `/v1/me`, nothing else.
     if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
         return Err(ApiError::forbidden());
     }
-    // Every write draws on its principal's budget, so no credential can write at unbounded speed.
+    // Every write draws on caller budget; no unbounded writes.
     if !matches!(
         parts.method,
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -351,8 +347,7 @@ fn bearer(parts: &Parts) -> Option<String> {
         .then(|| token.trim().to_string())
 }
 
-/// `?token=` exists for clients that cannot set headers: a media player fetching a blob, and a WebSocket upgrade.
-/// Anywhere else a token in a URL would only leak into proxy logs and referrers, so it is ignored there.
+/// `?token=` for header-less clients/blobs/WS; ignored elsewhere to avoid logs/referrers.
 fn query_token_allowed(parts: &Parts) -> bool {
     let path = parts.uri.path();
     path == "/v1/ws"
@@ -439,7 +434,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
     }
 
     if token.matches('.').count() != 2 {
-        // A device token that was revoked says why, so a TV that was offline at the time can show the right notice.
+        // Revoked device token returns reason for TV notice.
         let gone: Option<(String,)> =
             sqlx::query_as("SELECT reason FROM revoked_tokens WHERE token_hash = ?")
                 .bind(&hash)
@@ -460,7 +455,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
     Err(ApiError::unauthorized())
 }
 
-/// The principal for an API key: its role on its spaces, at the key's own pace (no identity provider involved).
+/// API key principal; space roles only; no identity provider.
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
     #[allow(clippy::type_complexity)]
     let row: Option<(String, String, String, Option<String>, Option<String>, String)> =
@@ -477,7 +472,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         (role == Some(SpaceRole::Admin) && space_ids.is_none()).then_some(OrgRole::Admin);
     let mut memberships = vec![];
     if let (Some(role), None) = (role, org_role) {
-        // NULL means every space. A value that is present but unreadable must not widen into "every space": it means none.
+        // NULL = every space; unreadable value = none, never widen.
         let wanted: Option<Vec<String>> = space_ids
             .as_deref()
             .map(|j| serde_json::from_str(j).unwrap_or_default());
@@ -644,7 +639,7 @@ async fn user_principal(
         memberships,
         node_id: None,
         monitor: false,
-        // A NumericDate may be fractional (RFC 7519): floor it, so a socket still ends at the token's expiry.
+        // RFC 7519 NumericDate may be fractional; floor for expiry.
         token_exp: claims["exp"]
             .as_i64()
             .or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
@@ -653,7 +648,7 @@ async fn user_principal(
     })
 }
 
-/// Turns every invitation for this address into membership. The higher of the two roles wins.
+/// Turn invitations for address into membership; higher role wins.
 async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(), ApiError> {
     let email = email.trim().to_lowercase();
     let (waiting,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM space_invites WHERE email = ?")
@@ -695,7 +690,7 @@ async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(
     Ok(())
 }
 
-/// A person's space roles: sign-in group bindings and membership (the highest wins), then the Everyone rule.
+/// Space roles: sign-in + membership (highest wins), then Everyone.
 async fn memberships_of(
     state: &AppState,
     subject: &str,
@@ -744,7 +739,7 @@ async fn memberships_of(
 pub struct Oidc {
     pub issuer: String,
     pub client_id: Option<String>,
-    /// What `aud` must contain: `audience`, else `client_id`. Never absent: the server refuses to start without one.
+    /// `aud` target: `audience`, else `client_id`; required.
     expected_aud: String,
     pub groups_claim: String,
     pub admin_groups: Vec<String>,
@@ -763,8 +758,7 @@ struct KeyCache {
 }
 
 impl Oidc {
-    /// Fails when neither `audience` nor `client_id` is given: without one, any token the issuer signed for some
-    /// other application would be accepted here.
+    /// Require `audience` or `client_id`; otherwise other apps' tokens are accepted.
     pub fn new(
         issuer: String,
         client_id: Option<String>,
@@ -796,7 +790,7 @@ impl Oidc {
         })
     }
 
-    /// GET with a size cap: discovery and key documents are small, and a misbehaving endpoint must not make us buffer more.
+    /// GET with size cap; discovery/keys are small; don't buffer unbounded.
     async fn get_limited(&self, url: &str) -> anyhow::Result<Vec<u8>> {
         let bytes = self
             .http
@@ -859,8 +853,7 @@ impl Oidc {
         }
     }
 
-    /// The signing key for `kid`. A miss refreshes the key set, at most once a minute, with a single fetch in
-    /// flight; the cache lock is never held across the network call.
+    /// Fetch `kid`; refresh once/min; single fetch; no lock across network.
     async fn key_for(&self, kid: Option<&str>) -> Option<DecodingKey> {
         if let Some(k) = self.lookup(kid) {
             return Some(k);
@@ -883,7 +876,7 @@ impl Oidc {
         match self.fetch_keys(uri).await {
             Ok((uri, keys)) => {
                 let mut c = self.cache.lock();
-                // An empty key set (a bad answer, not a real rotation) must not lock everyone out: keep what we had.
+                // Empty key set isn't rotation; keep old keys.
                 if uri.is_some() && !keys.is_empty() {
                     c.jwks_uri = uri;
                     c.keys = keys.into_iter().collect();

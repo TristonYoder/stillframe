@@ -396,8 +396,7 @@ pub struct ScreenStatus {
     pub duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackout: Option<bool>,
-    /// For the confidence monitor, all reported by the player and left out when it does not know: the current step is
-    /// a video; the next one is, and how long it plays; the current step is the last of the show; the next step's title.
+    /// Confidence: current/next video, next duration, last, next title; omitted if unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_video: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,8 +411,7 @@ pub struct ScreenStatus {
     pub updated_at: Option<String>,
 }
 
-/// Longest device-supplied text kept. A player is a device in a public place holding a long-lived token, so what it
-/// reports is untrusted: it is stored, and sent to every viewer.
+/// Max device-supplied text; untrusted output is stored + broadcast.
 pub const MAX_DEVICE_TEXT: usize = 256;
 
 fn clip(s: &mut Option<String>) {
@@ -469,7 +467,7 @@ impl ScreenStatus {
 
 #[derive(Serialize)]
 pub struct Screen {
-    /// Set while the screen's own single-output device is doing another job, so nothing plays the screen.
+    /// Set while screen's own device is busy; nothing plays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<ScreenMonitoring>,
     pub id: String,
@@ -630,8 +628,7 @@ pub struct ScreenCommand {
     pub item_index: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_index: Option<i64>,
-    /// With `blackout`: the wanted state. The player only toggles, so the server sends the command only when the
-    /// screen's reported state differs. Never forwarded to the device.
+    /// With `blackout`, desired state; send only if reported differs; not forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
 }
@@ -671,8 +668,7 @@ pub struct Output {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_device: Option<String>,
-    /// Display modes the hardware can take (e.g. "1920x1080@59.94"); the node's own labels, for a settings screen.
-    /// Absent means the node did not say.
+    /// Hardware display modes (e.g. "1920x1080@59.94"); node labels; absent if unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_formats: Option<Vec<String>>,
 }
@@ -709,7 +705,7 @@ pub struct OutputStatus {
     pub dropped_frames: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_frames: Option<i64>,
-    /// The output's last problem in plain words (no signal lock, mode refused, device busy); absent when healthy.
+    /// Last output problem in plain words; absent when healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

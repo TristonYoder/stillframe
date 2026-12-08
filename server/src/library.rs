@@ -1,4 +1,4 @@
-//! Spaces' storage: the media folder tree, quota, bucket objects and who may fetch them, and missing media.
+//! Spaces' storage: media tree, quota, bucket objects, read access + missing media.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,7 +50,7 @@ pub async fn space(s: &AppState, id: &str) -> ApiResult<SpaceRow> {
     .ok_or_else(ApiError::not_found)
 }
 
-/// A new key for one upload or copy of `name` in a space. Random, so two uploads never write the same object.
+/// New random key for one upload/copy; two uploads never share an object.
 pub fn new_object_key(space_id: &str, name: &str) -> String {
     format!("spaces/{space_id}/{}/{name}", new_id())
 }
@@ -105,7 +105,7 @@ pub async fn ensure_space(s: &AppState, space: &SpaceRow, size: i64) -> ApiResul
     }
 }
 
-/// Bytes signed for but not registered yet, other than the single-PUT target `exclude_key` that is being reissued.
+/// Bytes signed but not registered, except reissued single-PUT `exclude_key`.
 pub async fn pending_bytes(
     s: &AppState,
     space_id: &str,
@@ -144,7 +144,7 @@ pub async fn ensure_space_for_upload(
     }
 }
 
-/// File and folder names: one path component, not hidden, no separators.
+/// File/folder names: one component, not hidden, no separators.
 pub fn check_name(name: &str) -> ApiResult<String> {
     let n = name.trim();
     if n.is_empty() || n.len() > 255 || n.starts_with('.') || n.contains(['/', '\\', '\0']) {
@@ -258,14 +258,7 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
     .ok_or_else(ApiError::not_found)
 }
 
-/// The bucket key of `sha`, if `p` may fetch those bytes. Written as plain queries because it runs on every file
-/// request.
-///
-/// People and keys: the file or thumbnail of media in spaces they have a role in, any floor plan image, the org
-/// picture, and every logo (the org's and any space's). Devices (logos too: the org's, and those of the spaces of a
-/// screen whose manifest they may read; nothing else that is not media): the file or thumbnail of media in a playlist available (`access::playlist_available`) on a
-/// screen whose manifest they may read (their own, or one they hold a control or confidence job on), or one a
-/// group is bringing to such a screen (`schedule::group_playlists`).
+/// Bucket key of `sha` if `p` may read it; hot path, plain queries.
 pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
     // Which media rows the caller may read; ?2 is the device's node id or the person's space ids.
     let (scope, who) = if p.is_device() {
@@ -296,7 +289,7 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
     if logo_readable(s, p, sha).await? {
         return Ok(Some(bucket_blob_key(sha)));
     }
-    // What only a group brings is worked out when the quick answer is no.
+    // Check group-brought content only when quick answer is no.
     if let Some(node) = p.node_id.as_deref().filter(|_| p.is_device()) {
         let brought = crate::schedule::group_brought(s, node).await?;
         if !brought.is_empty() {
@@ -315,7 +308,7 @@ async fn blob_in_scope(
     scope: &str,
     who: &str,
 ) -> ApiResult<Option<String>> {
-    // The oldest readable row, so the answer is stable and never another space's upload claiming the same hash.
+    // Oldest readable row; stable, never another space's same-hash upload.
     let file: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
          ORDER BY m.created_at, m.rowid LIMIT 1"
@@ -330,7 +323,7 @@ async fn blob_in_scope(
     if !bucket_blob_known(s, sha).await? {
         return Ok(None);
     }
-    // Floor plans and the org picture are for people, not for devices (logos are read in `logo_readable`).
+    // Floor plans + org picture are people-only; logos use `logo_readable`.
     let org_wide = if p.is_device() {
         "0"
     } else {
@@ -347,9 +340,7 @@ async fn blob_in_scope(
     Ok((found || p.is_org_admin()).then(|| bucket_blob_key(sha)))
 }
 
-/// Whether `p` may read `sha` because it is a logo. People read any logo. A device reads the org's, and the logos of
-/// the spaces of the screens it plays, or holds a control or confidence job on (the screens whose manifest it may
-/// read): a space's logo is not for a device that plays in no such space.
+/// Whether `p` may read `sha` as a logo; devices only read relevant org/space logos.
 async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
     if !bucket_blob_known(s, sha).await? {
         return Ok(false);
@@ -382,11 +373,10 @@ async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool
     Ok(found)
 }
 
-/// Largest logo file a space or the org may set, in bytes. Clients check that it is a PNG of at most 4096 px.
+/// Max logo file size in bytes; clients check PNG format + pixels.
 pub const LOGO_MAX_BYTES: i64 = 1024 * 1024;
 
-/// A logo must be a bucket blob that is really in the bucket, and small. The server cannot look inside the file, so
-/// the format (transparent PNG) and the pixel size (at most 512) are the uploading client's to check.
+/// Logo must exist + be small; transparent PNG + <=4096px checked client-side.
 pub async fn check_logo(s: &AppState, sha: &str, field: &'static str) -> ApiResult<()> {
     if !crate::util::is_sha256(sha) {
         return Err(
@@ -446,7 +436,7 @@ pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
         .is_some_and(|(actual, _)| actual == size))
 }
 
-/// Deletes the object and row of a bucket blob. A failure keeps the row for a later try.
+/// Delete bucket blob object + row; failure keeps row for retry.
 async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let result = async { s.storage()?.delete(&bucket_blob_key(sha)).await }.await;
     if let Err(e) = result {
@@ -460,7 +450,7 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Deletes a thumbnail, floor plan image, org picture or logo once nothing refers to its sha any more.
+/// Delete thumbnail/floor-plan/org-picture/logo once sha is unreferenced.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
@@ -477,7 +467,7 @@ pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Removes bucket-blob rows older than 24 hours that nothing refers to.
+/// Remove unreferenced bucket blobs older than 24 hours.
 pub async fn sweep_bucket_blobs_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -501,7 +491,7 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
     }
 }
 
-/// Deletes a media object unless a file other than `except` still uses it. Call with `media_gate` held.
+/// Delete object unless another file uses it; caller holds `media_gate`.
 pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {
     let (shared,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND missing_at IS NULL)",
@@ -516,7 +506,7 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
     Ok(())
 }
 
-/// Removes a file's bytes (unless a copy shares them) and then its record, or marks it missing when playlists use it.
+/// Remove file bytes if unshared + record; mark missing if playlists use it.
 pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
     let m = fetch_media(s, id).await?;
@@ -675,12 +665,11 @@ pub async fn usage(
         .map(|(id, (_, space, _, _))| (id.clone(), p.role_in(space).is_some()))
         .collect();
     let count = media_ids.len();
-    // Counting tokens in every playlist body is CPU-bound; the rows are owned, so run it on a blocking thread.
+    // CPU-bound token counting on owned rows; run on blocking thread.
     Ok(tokio::task::spawn_blocking(move || {
         for (id, entry) in by_playlist.iter_mut() {
             let text = &items_json[id];
-            // One pass over the text: every UUID-shaped token that is one of the media ids counts once. (Counting each id's
-            // occurrences separately is O(media x text), and one request could burn many seconds of CPU.)
+            // One pass; count matching UUIDs once; per-id scans are O(media x text).
             entry.3 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).filter(|t| t.len() == 36 && ids.contains(*t)).count() as i64;
         }
         let mut list: Vec<serde_json::Value> = by_playlist

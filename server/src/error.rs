@@ -16,9 +16,9 @@ pub struct ApiError {
     pub conflicts: Option<Value>,
     /// Extra top-level fields for the body.
     pub extra: Option<Value>,
-    /// Finer-grained machine reason within `code`, for clients that word their own messages.
+    /// Machine reason within `code`, for clients wording their own messages.
     pub reason: Option<&'static str>,
-    /// Values the message mentions (item index, space id, output key...).
+    /// Values referenced in `message` (item index, space id, output key...).
     pub params: serde_json::Map<String, Value>,
 }
 
@@ -135,7 +135,7 @@ pub struct ApiJson<T>(pub T);
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        // Check the raw bytes against the limits in `limits` (no tree is built), then parse into the target type.
+        // Check raw-byte limits before parsing JSON.
         let json = req
             .headers()
             .get(axum::http::header::CONTENT_TYPE)

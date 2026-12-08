@@ -1,7 +1,4 @@
-//! Access decisions in one place. Routes call these instead of reaching for tables or assembling rules.
-//! Every denial names the rule and, where useful, what fixes it.
-//!
-//! What you can't see is 404; what you can see but not change is 403.
+//! Centralized access checks; 404 if invisible, 403 if insufficient; denials name reasons.
 
 use crate::{
     auth::{Kind, Principal, SpaceRole},
@@ -37,8 +34,7 @@ pub fn require_space(p: &Principal, space: &str, min: SpaceRole) -> ApiResult<()
     }
 }
 
-/// The caller's role on a screen: the highest in any of its spaces. An org admin administers every screen,
-/// including one in no space.
+/// Highest role in any screen space; org admins administer all screens.
 pub fn screen_role(p: &Principal, w: &World, screen: &str) -> Option<SpaceRole> {
     if !w.screen_spaces.contains_key(screen) {
         return None;
@@ -53,8 +49,7 @@ pub fn screen_role(p: &Principal, w: &World, screen: &str) -> Option<SpaceRole> 
         .max()
 }
 
-/// The caller may see this screen. A guest remote link is scoped to the one screen its token was minted for,
-/// so that screen and no other is visible to it.
+/// Visible screens; guest links see only their scoped screen.
 pub fn can_see_screen(p: &Principal, w: &World, screen: &str) -> bool {
     if p.kind == Kind::Guest {
         return p.guest_screen_id.as_deref().is_some_and(|g| g == screen);
@@ -62,8 +57,7 @@ pub fn can_see_screen(p: &Principal, w: &World, screen: &str) -> bool {
     screen_role(p, w, screen).is_some()
 }
 
-/// At least `min` on the screen: operator changes what is playing, editor schedules, sets the background and
-/// renames.
+/// At least `min`; operator changes playing, editor schedules + background + renames.
 pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) -> ApiResult<()> {
     match screen_role(p, w, screen) {
         None => Err(ApiError::not_found()),
@@ -79,8 +73,7 @@ pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) ->
     }
 }
 
-/// The caller's role on a screen group: the highest in any of its spaces. The group of every screen is for org
-/// roles. A role on a group is a role on the group, not on its members one by one.
+/// Highest role in any group space; `all` for org roles; group roles don't cascade.
 pub fn group_role(p: &Principal, w: &World, group: &str) -> Option<SpaceRole> {
     let g = w.groups.get(group)?;
     if p.is_org_admin() {
@@ -110,8 +103,7 @@ pub fn require_group(p: &Principal, w: &World, group: &str, min: SpaceRole) -> A
     }
 }
 
-/// Renaming, members, spaces and deleting: an org admin, or an admin of every one of the group's spaces. The
-/// automatic groups are nobody's to manage.
+/// Manage rename/members/spaces/delete; org admin or all-space admin; automatic no.
 pub fn can_manage_group<'a>(
     p: &Principal,
     automatic: bool,
@@ -125,9 +117,7 @@ pub fn can_manage_group<'a>(
         || (spaces.peek().is_some() && spaces.all(|s| p.role_in(s) == Some(SpaceRole::Admin)))
 }
 
-/// Whether the caller may put a screen into a group of `group_spaces`: an org admin any screen; a space admin a
-/// screen of a space they administer, so a group can't be used to take control of someone else's. Every screen is in
-/// an Everyone space, so that membership counts only for a group made of Everyone spaces.
+/// Can add screen to group; org admin any; space admin owned; Everyone-space caveat.
 pub fn may_group_screen<'a>(
     p: &Principal,
     w: &World,
@@ -146,7 +136,7 @@ pub fn may_group_screen<'a>(
     })
 }
 
-/// A playlist is usable on a group when its space is one of the group's; it then plays on every member.
+/// Playlist usable on group when its space is one of group's; plays on all.
 pub fn playlist_on_group(w: &World, playlist: &str, group: &str) -> bool {
     match (w.playlist_space.get(playlist), w.groups.get(group)) {
         (Some(space), Some(g)) => g.spaces.contains(space),
@@ -168,8 +158,7 @@ pub fn playlist_not_on_group(w: &World, playlist: &str, group: &str) -> ApiError
     .with("group_space_ids", spaces)
 }
 
-/// A schedule entry is seen by whoever sees any screen or group it names, or any member of those groups: a screen's
-/// schedule is all of it.
+/// Seen if caller can see any named screen/group or any member screen.
 pub fn can_see_entry(p: &Principal, w: &World, screens: &[String], groups: &[String]) -> bool {
     p.is_org_admin()
         || screens.iter().any(|s| can_see_screen(p, w, s))
@@ -346,8 +335,7 @@ pub fn require_folder(p: &Principal, tree: &Tree, folder: &str, min: Access) -> 
     }
 }
 
-/// Pairing a new device: an org admin into any spaces (or none), a space admin only into spaces they administer.
-/// `None` for `spaces` asks only whether the caller may pair at all.
+/// Pair device: org admin any; space admin only administered; `None` checks any.
 pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     if p.is_org_admin() {
         return Ok(());
@@ -370,8 +358,7 @@ pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     Ok(())
 }
 
-/// Disconnecting or replacing a screen's device: an org admin, or someone who administers every space the screen is
-/// in. A screen in no space is the org admins' alone. Editors and operators only read.
+/// Org admin or admins of all screen spaces; unspaced screen org-only; read-only lower.
 pub fn require_device_admin(p: &Principal, spaces: &[String]) -> ApiResult<()> {
     if p.is_org_admin() {
         return Ok(());
