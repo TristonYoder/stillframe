@@ -12,6 +12,7 @@ use screen_server::{
     storage::S3Settings,
     AppState,
 };
+use screen_server::util::sha256_hex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -238,7 +239,7 @@ impl App {
 
     /// Signs a bucket blob, uploads it, and returns its sha.
     async fn upload_bucket_in(&self, token: &str, folder: Option<&str>, data: &[u8]) -> String {
-        let sha = hex::encode(Sha256::digest(data));
+        let sha = sha256_hex(data);
         let mut body = json!({ "sha256": sha, "size": data.len() });
         if let Some(folder) = folder {
             body["folder_id"] = json!(folder);
@@ -288,7 +289,7 @@ impl App {
 
     /// Uploads bytes ready to register under `name`. Returns sha.
     async fn put_file(&self, folder: &str, name: &str, data: &[u8]) -> String {
-        let sha = hex::encode(Sha256::digest(data));
+        let sha = sha256_hex(data);
         let r = s3_target(self, folder, name, &sha, data.len() as i64).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
         assert!(s3_put(&r.json(), data).await.status().is_success());
@@ -430,7 +431,7 @@ async fn spaces_are_made_changed_and_removed() {
             .lock()
             .unwrap()
             .values()
-            .any(|v| hex::encode(Sha256::digest(v)) == pending),
+            .any(|v| sha256_hex(v) == pending),
         "the unregistered object is removed"
     );
     assert_eq!(
@@ -683,7 +684,7 @@ async fn org_picture_is_set_shown_and_removed() {
     let o = org().await;
     let app = &o.app;
     let picture = b"a picture";
-    let sha = hex::encode(Sha256::digest(picture));
+    let sha = sha256_hex(picture);
     let set = |sha: &str| Some(json!({ "image_sha256": sha }));
 
     let r = app.call("PATCH", "/v1/settings", set(&sha)).await;
@@ -1031,22 +1032,22 @@ async fn playlists() {
     assert!(r.json()[0]["total_bytes"].as_i64().unwrap() > 0);
 }
 
+fn pairing_poll(s: &Value) -> String {
+    format!(
+        "/v1/pairing/{}?secret={}",
+        s["pairing_id"].as_str().unwrap(),
+        s["secret"].as_str().unwrap()
+    )
+}
+
 async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (String, String) {
-    let r = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let s = r.json();
+    let s = start_pairing(app, None).await;
     let code = s["code"].as_str().unwrap();
     assert_eq!(code.len(), 6);
     assert!(code
         .chars()
         .all(|c| "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(c)));
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
 
     let r = app
         .send("GET", &poll, None, &[], Body::empty(), false)
@@ -1674,23 +1675,8 @@ async fn a_screen_whose_device_turns_monitor_says_so() {
 }
 
 async fn pair_node(app: &App, _team: &str, name: &str) -> (String, String) {
-    let r = app
-        .send(
-            "POST",
-            "/v1/pairing",
-            None,
-            &[],
-            Body::from(json!({ "kind": "node" }).to_string()),
-            true,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let s = r.json();
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
+    let poll = pairing_poll(&s);
     let r = app
         .call(
             "POST",
@@ -2349,11 +2335,7 @@ async fn pair_mode(app: &App, team: &str, name: &str, mode: &str) -> (String, St
         .await;
     assert_eq!(r.status, StatusCode::CREATED);
     let s = r.json();
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     let _ = team;
     let r = app
         .call(
@@ -3889,11 +3871,7 @@ async fn pair_into(app: &App, name: &str, spaces: Value) -> (String, String) {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let screen = r.json()["id"].as_str().unwrap().to_string();
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     let token = app
         .send("GET", &poll, None, &[], Body::empty(), false)
         .await
@@ -4366,11 +4344,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(r.json()["space_ids"], json!([o.lobby]));
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     let token = app
         .send("GET", &poll, None, &[], Body::empty(), false)
         .await
@@ -5040,7 +5014,7 @@ async fn folder_as(app: &App, token: &str, space: &str, parent: Option<&str>, na
 }
 
 async fn file_as(app: &App, token: &str, folder: &str, name: &str, data: &[u8]) -> Resp {
-    let sha = hex::encode(Sha256::digest(data));
+    let sha = sha256_hex(data);
     let up = app
         .call_as(token, "POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": name, "sha256": sha, "size": data.len(), "mime": "image/png" })))
         .await;
@@ -5454,7 +5428,7 @@ async fn uploads_never_share_a_key() {
     let app = &o.app;
     let folder = app.folder(&o.lobby).await;
     let other = o.idp.token("u-second", &["lobby-ed"]);
-    let sha = hex::encode(Sha256::digest(b"same name"));
+    let sha = sha256_hex(b"same name");
     let input = json!({ "folder_id": folder, "name": "Same.png", "sha256": sha, "size": 9, "mime": "image/png" });
     let mut urls = vec![];
     for token in [&o.le, &other] {
@@ -5480,7 +5454,7 @@ async fn uploads_never_share_a_key() {
         .json();
     assert!(again["url"].as_str().unwrap().starts_with(&urls[0]));
     let mut different = input.clone();
-    different["sha256"] = json!(hex::encode(Sha256::digest(b"different")));
+    different["sha256"] = json!(sha256_hex(b"different"));
     let up = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(different))
         .await
@@ -5522,7 +5496,7 @@ async fn replacing_one_copy_leaves_the_other_its_bytes() {
         )
         .await);
     let shared = object_key(&app, &media).await;
-    let new_sha = hex::encode(Sha256::digest(b"second"));
+    let new_sha = sha256_hex(b"second");
     let up = app
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": "New.png", "sha256": new_sha, "size": 6, "mime": "image/png", "replaces": media })))
         .await;
@@ -5819,7 +5793,7 @@ async fn without_storage_uploads_are_refused() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
-    let sha = hex::encode(Sha256::digest(b"x"));
+    let sha = sha256_hex(b"x");
     let r = s3_target(&app, &folder, "One.png", &sha, 1).await;
     assert_eq!(
         code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
@@ -6441,7 +6415,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
 
     let mib = 1024 * 1024;
     let data: Vec<u8> = (0..11 * mib + 7).map(|i| (i % 251) as u8).collect();
-    let sha = hex::encode(Sha256::digest(&data));
+    let sha = sha256_hex(&data);
     let input = json!({ "folder_id": top, "name": "Big.mov", "sha256": sha, "size": data.len(), "mime": "video/quicktime" });
     let up = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
@@ -6480,7 +6454,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
     let parts: Vec<Value> = chunks
         .iter()
         .enumerate()
-        .map(|(i, c)| json!({ "number": i + 1, "sha256": hex::encode(Sha256::digest(c)) }))
+        .map(|(i, c)| json!({ "number": i + 1, "sha256": sha256_hex(c) }))
         .collect();
     let signed = app
         .call_as(
@@ -6601,7 +6575,7 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
     let folder = id(&folder_as(&app, &app.token, "main", None, "Lobby").await);
 
     let data = b"single put bytes";
-    let sha = hex::encode(Sha256::digest(data));
+    let sha = sha256_hex(data);
     let up = s3_target(&app, &folder, "One.png", &sha, data.len() as i64).await;
     assert_eq!(up.status, StatusCode::OK, "{:?}", up.body);
     let up = up.json();
@@ -6665,7 +6639,7 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
 
     // Wrong body size refused. Store accepted PUT.
     let other = b"other bytes";
-    let other_sha = hex::encode(Sha256::digest(other));
+    let other_sha = sha256_hex(other);
     let up = s3_target(
         &app,
         &folder,
@@ -6701,7 +6675,7 @@ async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum(
     let (app, folder) = app_on(default_storage(&r2_endpoint)).await;
 
     let data = b"r2 metadata bytes";
-    let sha = hex::encode(Sha256::digest(data));
+    let sha = sha256_hex(data);
     let up = s3_target(&app, &folder, "R2.png", &sha, data.len() as i64)
         .await
         .json();
@@ -6731,7 +6705,7 @@ async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum(
     let declared = b"declared bytes";
     let wrong = b"different byte";
     assert_eq!(declared.len(), wrong.len());
-    let sha = hex::encode(Sha256::digest(declared));
+    let sha = sha256_hex(declared);
     let up = s3_target(&app, &folder, "Bad.png", &sha, declared.len() as i64)
         .await
         .json();
@@ -6757,10 +6731,10 @@ async fn s3_upload_quota_counts_outstanding_targets() {
         .new_space(json!({ "name": "Q", "quota_bytes": 100 }))
         .await;
     let folder = app.folder(&space).await;
-    let sha_a = hex::encode(Sha256::digest(b"a"));
-    let sha_b = hex::encode(Sha256::digest(b"b"));
-    let sha_c = hex::encode(Sha256::digest(b"c"));
-    let sha_d = hex::encode(Sha256::digest(b"d"));
+    let sha_a = sha256_hex(b"a");
+    let sha_b = sha256_hex(b"b");
+    let sha_c = sha256_hex(b"c");
+    let sha_d = sha256_hex(b"d");
 
     let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
@@ -6795,7 +6769,7 @@ async fn s3_upload_quota_counts_outstanding_targets() {
         .new_space(json!({ "name": "Big", "quota_bytes": quota }))
         .await;
     let folder = app.folder(&space).await;
-    let big_sha = hex::encode(Sha256::digest(b"big"));
+    let big_sha = sha256_hex(b"big");
     let r = s3_target(&app, &folder, "Big.mov", &big_sha, 5_500_000).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert!(r.json().get("multipart").is_some(), "{}", r.json());
@@ -6803,7 +6777,7 @@ async fn s3_upload_quota_counts_outstanding_targets() {
         &app,
         &folder,
         "Later.png",
-        &hex::encode(Sha256::digest(b"later")),
+        &sha256_hex(b"later"),
         1_000_000,
     )
     .await;
@@ -6831,7 +6805,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
     let sign = |name: &'static str, data: &'static [u8]| {
         let (app, folder) = (&app, &folder);
         async move {
-            let sha = hex::encode(Sha256::digest(data));
+            let sha = sha256_hex(data);
             let r = s3_target(app, folder, name, &sha, data.len() as i64).await;
             assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
             r.json()
@@ -6848,7 +6822,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
     let up = sign("Registered.png", b"registered bytes").await;
     assert!(s3_put(&up, b"registered bytes").await.status().is_success());
     let registered_key = key_of("Registered.png").await;
-    let registered_sha = hex::encode(Sha256::digest(b"registered bytes"));
+    let registered_sha = sha256_hex(b"registered bytes");
     let r = app
         .call(
             "POST",
@@ -6924,7 +6898,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     let app = App::new().await;
     let (endpoint, store) = (app.endpoint.clone(), app.store.clone());
     let data = b"thumbnail bytes";
-    let sha = hex::encode(Sha256::digest(data));
+    let sha = sha256_hex(data);
 
     let r = app
         .call(
@@ -7027,7 +7001,7 @@ async fn blob_uploads_for_a_folder_need_edit_there() {
 
     // Operator can't sign. Kitchen can't use Lobby folder.
     let data = b"folder blob";
-    let sha = hex::encode(Sha256::digest(data));
+    let sha = sha256_hex(data);
     let body = json!({ "sha256": sha, "size": data.len(), "folder_id": folder });
     for (token, status) in [
         (&o.lo, StatusCode::FORBIDDEN),
@@ -7061,7 +7035,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let folder = app.folder(&g).await;
 
     let main = b"main bytes";
-    let main_sha = hex::encode(Sha256::digest(main));
+    let main_sha = sha256_hex(main);
     let up = s3_target(&app, &folder, "Main.png", &main_sha, main.len() as i64)
         .await
         .json();
@@ -7080,7 +7054,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     // Signing insufficient. Object must exist at recorded size.
     let thumb = b"thumbnail bytes";
-    let thumb_sha = hex::encode(Sha256::digest(thumb));
+    let thumb_sha = sha256_hex(thumb);
     let sign = || {
         app.call(
             "POST",
@@ -7127,7 +7101,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     // Replacement needs new thumbnail. Frees old.
     let new_thumb = b"new thumbnail";
-    let new_thumb_sha = hex::encode(Sha256::digest(new_thumb));
+    let new_thumb_sha = sha256_hex(new_thumb);
     let replace_url = format!("/v1/media/{media}/replace");
     let replace = |thumbnail: &str| {
         app.call(
@@ -7164,7 +7138,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     // Floor plans follow same rule.
     let plan = b"plan image";
-    let plan_sha = hex::encode(Sha256::digest(plan));
+    let plan_sha = sha256_hex(plan);
     let plan_body = |sha: &str| json!({ "name": "Ground", "image_sha256": sha });
     let r = app
         .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
@@ -7196,7 +7170,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let plan_id = id(&r);
 
     let new_plan = b"new plan image";
-    let new_plan_sha = hex::encode(Sha256::digest(new_plan));
+    let new_plan_sha = sha256_hex(new_plan);
     let r = app
         .call(
             "PUT",
@@ -7231,7 +7205,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
 
     // Wrong recorded size refuses update.
     let bad = b"bad plan image";
-    let bad_sha = hex::encode(Sha256::digest(bad));
+    let bad_sha = sha256_hex(bad);
     let up = app
         .call(
             "POST",
@@ -7282,7 +7256,7 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
 
     // Never referenced.
     let orphan = b"orphan blob";
-    let orphan_sha = hex::encode(Sha256::digest(orphan));
+    let orphan_sha = sha256_hex(orphan);
     let up = app
         .call(
             "POST",
@@ -7297,7 +7271,7 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
     let thumb = b"kept thumbnail";
     let thumb_sha = app.upload_bucket(thumb).await;
     let main = b"cleanup main";
-    let main_sha = hex::encode(Sha256::digest(main));
+    let main_sha = sha256_hex(main);
     let up = s3_target(&app, &folder, "Main.png", &main_sha, main.len() as i64)
         .await
         .json();
@@ -7352,7 +7326,7 @@ async fn media_source_sha256_lookup() {
     assert_eq!(r.json()[0]["id"], passthrough.as_str());
     assert_eq!(r.json()[0]["source_sha256"], sha.as_str());
 
-    let original = hex::encode(Sha256::digest(b"original-prores"));
+    let original = sha256_hex(b"original-prores");
     let transcoded = app.put_file(&folder, "t.mov", b"hevc-bytes").await;
     let r = app
         .call(
@@ -7400,7 +7374,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
         .await;
     let pid = r.json()["id"].as_str().unwrap().to_string();
 
-    let new_sha = hex::encode(Sha256::digest(b"second-cut"));
+    let new_sha = sha256_hex(b"second-cut");
     let r = app
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": "Cut.mov", "sha256": new_sha, "size": 10, "mime": "video/quicktime", "replaces": media_id })))
         .await;
@@ -9286,11 +9260,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
         .await
         .unwrap();
     assert!(stored.iter().all(|(t,)| t.is_none()));
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     // Racing polls. One token total.
     let polls = futures_util::future::join_all(many(8, |_| {
         app.send("GET", &poll, None, &[], Body::empty(), false)
@@ -9309,7 +9279,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
         .unwrap();
     assert_eq!(
         hash,
-        hex::encode(Sha256::digest(tokens[0].as_bytes())),
+        sha256_hex(tokens[0].as_bytes()),
         "only the hash is stored"
     );
     assert_eq!(
@@ -9781,7 +9751,7 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
     let node = r.json()["node_id"].as_str().unwrap().to_string();
     // Legacy. Real node token hash. Plaintext pairing token.
     sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ?")
-        .bind(hex::encode(Sha256::digest(b"legacy-token")))
+        .bind(sha256_hex(b"legacy-token"))
         .bind(&node)
         .execute(&app.state.db)
         .await
@@ -9790,11 +9760,7 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     assert_eq!(
         app.send("GET", &poll, None, &[], Body::empty(), false)
             .await
@@ -11794,11 +11760,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
     let r = app
         .send(
             "GET",
-            &format!(
-                "/v1/pairing/{}?secret={}",
-                s["pairing_id"].as_str().unwrap(),
-                s["secret"].as_str().unwrap()
-            ),
+            &pairing_poll(&s),
             None,
             &[],
             Body::empty(),
@@ -11952,11 +11914,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 
     let s = start_pairing(app, None).await;
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     let v = get_page(app, &poll).await.json();
     assert_eq!(v, json!({ "status": "pending" }));
     let r = app
@@ -11986,11 +11944,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
 
     // Control surface. No screen name.
     let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
-    let poll = format!(
-        "/v1/pairing/{}?secret={}",
-        s["pairing_id"].as_str().unwrap(),
-        s["secret"].as_str().unwrap()
-    );
+    let poll = pairing_poll(&s);
     app.call(
         "POST",
         "/v1/pairing/claim",
@@ -12007,11 +11961,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     want.sort();
     for kind in [json!({ "kind": "node" }), json!({})] {
         let s = start_pairing(app, Some(kind)).await;
-        let poll = format!(
-            "/v1/pairing/{}?secret={}",
-            s["pairing_id"].as_str().unwrap(),
-            s["secret"].as_str().unwrap()
-        );
+        let poll = pairing_poll(&s);
         let r = app
             .call(
                 "POST",
