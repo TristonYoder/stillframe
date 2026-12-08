@@ -373,7 +373,7 @@ pub async fn claim(
             // The new screen joins automatic groups and may match their schedules.
             crate::schedule::refresh_clashes(&s, Some(&p)).await?;
             let row = super::screens::fetch_row(&s, &sid).await?;
-            serde_json::to_value(super::screens::to_screen(&s, Some(&p), row).await?)?
+            serde_json::to_value(super::screens::screen_from_row(&s, Some(&p), row).await?)?
         }
         None => serde_json::to_value(
             super::nodes::to_node(&s, super::nodes::fetch_row(&s, &node_id).await?).await?,
@@ -633,7 +633,7 @@ async fn claim_replace(
     super::screens::node_updated(s, &node_id).await;
     let offline = super::screens::offline_message(s, &screen_id).await;
     s.broadcast_screen(&screen_id, &offline).await;
-    super::screens::broadcast_updated(s, &screen_id).await;
+    super::screens::broadcast_screen_updated(s, &screen_id).await;
     let detail =
         serde_json::json!({ "old_node_id": old_node, "new_node_id": node_id, "by": "studio" });
     let w = World::load(s).await?;
@@ -657,7 +657,7 @@ async fn claim_replace(
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(
-            super::screens::to_screen(s, Some(p), row).await?,
+            super::screens::screen_from_row(s, Some(p), row).await?,
         )?),
     ))
 }

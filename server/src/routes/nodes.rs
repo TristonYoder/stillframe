@@ -291,7 +291,7 @@ pub async fn delete(
             let offline = crate::routes::screens::offline_message(&s, screen_id).await;
             s.broadcast_screen(screen_id, &offline).await;
             s.hub.send_subscribers(screen_id, Some(&id), &offline);
-            crate::routes::screens::broadcast_updated(&s, screen_id).await;
+            crate::routes::screens::broadcast_screen_updated(&s, screen_id).await;
         }
     }
     let (action, kind) = match q.reason {
@@ -362,7 +362,7 @@ pub async fn device_disconnect(State(s): State<AppState>, p: Principal) -> ApiRe
         s.statuses.lock().remove(screen_id);
         let offline = crate::routes::screens::offline_message(&s, screen_id).await;
         s.broadcast_screen(screen_id, &offline).await;
-        crate::routes::screens::broadcast_updated(&s, screen_id).await;
+        crate::routes::screens::broadcast_screen_updated(&s, screen_id).await;
         crate::notices::log(
             &s,
             screen_id,
@@ -682,7 +682,7 @@ pub async fn assign_output(
             .await;
             crate::notices::sync_spaceless(&s, &screen_id).await?;
             crate::schedule::refresh_clashes(&s, None).await?;
-            super::screens::broadcast_updated(&s, &screen_id).await;
+            super::screens::broadcast_screen_updated(&s, &screen_id).await;
             super::screens::node_updated(&s, &id).await;
             s.hub.send_node(
                 &id,
@@ -692,7 +692,7 @@ pub async fn assign_output(
             s.notify_manifest(Some(&id), &screen_id, 0);
 
             let row = super::screens::fetch_row(&s, &screen_id).await?;
-            let screen = super::screens::to_screen(&s, Some(&p), row).await?;
+            let screen = super::screens::screen_from_row(&s, Some(&p), row).await?;
             Ok((
                 StatusCode::CREATED,
                 Json(

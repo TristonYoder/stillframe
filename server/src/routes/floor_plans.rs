@@ -82,7 +82,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<FloorPlan> {
     .ok_or_else(ApiError::not_found)
 }
 
-fn broadcast(s: &AppState) {
+fn broadcast_floor_plans_changed(s: &AppState) {
     s.hub
         .broadcast_all(&json!({ "type": "floor_plans_changed" }));
 }
@@ -128,7 +128,7 @@ pub async fn create(
     .bind(now())
     .execute(&s.db)
     .await?;
-    broadcast(&s);
+    broadcast_floor_plans_changed(&s);
     Ok((StatusCode::CREATED, Json(fetch(&s, &id).await?)))
 }
 
@@ -158,7 +158,7 @@ pub async fn update(
     {
         library::remove_unreferenced_bucket_blob(&s, old).await?;
     }
-    broadcast(&s);
+    broadcast_floor_plans_changed(&s);
     Ok(Json(fetch(&s, &id).await?))
 }
 
@@ -182,6 +182,6 @@ pub async fn delete(
     if let Some(sha) = &existing.image_sha256 {
         library::remove_unreferenced_bucket_blob(&s, sha).await?;
     }
-    broadcast(&s);
+    broadcast_floor_plans_changed(&s);
     Ok(StatusCode::NO_CONTENT)
 }

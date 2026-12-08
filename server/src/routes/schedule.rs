@@ -63,7 +63,12 @@ pub struct ScheduleList {
 }
 
 /// Adds response-only fields to a stored entry.
-fn present(p: &Principal, w: &World, names: &HashMap<String, String>, mut e: Entry) -> Entry {
+fn entry_for_caller(
+    p: &Principal,
+    w: &World,
+    names: &HashMap<String, String>,
+    mut e: Entry,
+) -> Entry {
     e.access = Some(
         if access::can_edit_entry(p, w, &e.screen_ids, &e.group_ids) {
             "edit"
@@ -75,9 +80,9 @@ fn present(p: &Principal, w: &World, names: &HashMap<String, String>, mut e: Ent
     e
 }
 
-async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
+async fn fetch_entry_for_caller(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
     let w = World::load(s).await?;
-    Ok(present(
+    Ok(entry_for_caller(
         p,
         &w,
         &playlist_names(s).await?,
@@ -108,7 +113,7 @@ pub async fn list(
         .into_iter()
         .filter(|e| access::can_see_entry(&p, &w, &e.screen_ids, &e.group_ids))
         .filter(|e| q.space_id.as_ref().is_none_or(|space| in_space(e, space)))
-        .map(|e| present(&p, &w, &names, e))
+        .map(|e| entry_for_caller(&p, &w, &names, e))
         .collect();
     Ok(Json(ScheduleList {
         timezone: s.org_tz().name().to_string(),
@@ -317,7 +322,7 @@ struct Replaced {
 
 /// Applies `resolution`: refusal, skipping screens, or taking screens from older entries.
 /// Only conflicting screens change. Older entries' other screens stay.
-async fn settle(
+async fn resolve_conflicts(
     s: &AppState,
     w: &World,
     cand: &mut Entry,
@@ -409,7 +414,7 @@ async fn resolve_gone(s: &AppState, replaced: &[Replaced]) -> ApiResult<()> {
     Ok(())
 }
 
-async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
+async fn notify_schedule_changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     schedule::refresh_clashes(s, Some(p)).await?;
     schedule::notify_screens(s).await;
     schedule::broadcast_changed(s);
@@ -481,7 +486,7 @@ pub async fn create(
     let id = new_id();
     let stamp = now();
     let mut cand = candidate(&input, &id, &stamp, Some(p.subject.clone()));
-    let replaced = settle(&s, &w, &mut cand, input.resolution).await?;
+    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
     let mut tx = s.db.begin().await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
@@ -513,8 +518,11 @@ pub async fn create(
     tx.commit().await?;
     drop(gate);
     resolve_gone(&s, &replaced).await?;
-    changed(&s, &p).await?;
-    Ok((StatusCode::CREATED, Json(presented(&s, &p, &id).await?)))
+    notify_schedule_changed(&s, &p).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(fetch_entry_for_caller(&s, &p, &id).await?),
+    ))
 }
 
 pub async fn update(
@@ -529,7 +537,7 @@ pub async fn update(
     check_targets(&p, &w, &mut input, current.playlist_id.as_deref())?;
     validate(&mut input)?;
     let mut cand = candidate(&input, &id, &current.created_at, current.created_by.clone());
-    let replaced = settle(&s, &w, &mut cand, input.resolution).await?;
+    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
     let mut tx = s.db.begin().await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
@@ -559,8 +567,8 @@ pub async fn update(
     tx.commit().await?;
     drop(gate);
     resolve_gone(&s, &replaced).await?;
-    changed(&s, &p).await?;
-    Ok(Json(presented(&s, &p, &id).await?))
+    notify_schedule_changed(&s, &p).await?;
+    Ok(Json(fetch_entry_for_caller(&s, &p, &id).await?))
 }
 
 #[derive(Deserialize)]
@@ -607,7 +615,7 @@ pub async fn patch(
         entry.skip_dates.dedup();
     }
     let replaced = if widens {
-        settle(&s, &w, &mut entry, input.resolution).await?
+        resolve_conflicts(&s, &w, &mut entry, input.resolution).await?
     } else {
         vec![]
     };
@@ -626,8 +634,8 @@ pub async fn patch(
     tx.commit().await?;
     drop(gate);
     resolve_gone(&s, &replaced).await?;
-    changed(&s, &p).await?;
-    Ok(Json(presented(&s, &p, &id).await?))
+    notify_schedule_changed(&s, &p).await?;
+    Ok(Json(fetch_entry_for_caller(&s, &p, &id).await?))
 }
 
 pub async fn delete(
@@ -642,7 +650,7 @@ pub async fn delete(
         .execute(&s.db)
         .await?;
     crate::notices::resolve_entry(&s, &id).await?;
-    changed(&s, &p).await?;
+    notify_schedule_changed(&s, &p).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

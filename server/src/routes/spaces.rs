@@ -137,7 +137,7 @@ async fn reach_changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-fn announce(s: &AppState) {
+fn broadcast_spaces_changed(s: &AppState) {
     s.hub.broadcast_all(&json!({ "type": "spaces_changed" }));
 }
 
@@ -182,7 +182,7 @@ pub async fn create(
     if input.everyone {
         reach_changed(&s, &p).await?;
     }
-    announce(&s);
+    broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
     Ok((StatusCode::CREATED, Json(to_json(&s, &p, &space).await?)))
 }
@@ -311,7 +311,7 @@ pub async fn patch(
         // Devices show the space's name in their playlist picker.
         schedule::notify_screens(&s).await;
     }
-    announce(&s);
+    broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
     Ok(Json(to_json(&s, &p, &space).await?))
 }
@@ -403,7 +403,7 @@ pub async fn delete(
         library::remove_unreferenced_bucket_blob(&s, sha).await?;
     }
     reach_changed(&s, &p).await?;
-    announce(&s);
+    broadcast_spaces_changed(&s);
     audit::record(
         &s,
         Some(&p),

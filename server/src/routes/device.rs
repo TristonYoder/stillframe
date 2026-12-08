@@ -368,7 +368,7 @@ pub async fn select_playlist(
         if screen.override_set {
             super::screens::clear_override_row(&s, &w, &p, &screen).await?;
         } else {
-            super::screens::changed(&s, &screen, 0).await;
+            super::screens::notify_screen_changed(&s, &screen, 0).await;
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -643,7 +643,7 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
     .fetch_all(&s.db)
     .await?;
     let w = World::load(&s).await?;
-    let screens: Vec<Screen> = super::screens::views(&s, &w, None, rows).await?;
+    let screens: Vec<Screen> = super::screens::screens_from_rows(&s, &w, None, rows).await?;
     Ok(Json(
         json!({ "node": super::nodes::to_node(&s, row).await?, "screens": screens }),
     ))
@@ -880,7 +880,7 @@ pub async fn create_screen(
     crate::notices::sync_spaceless(&s, &id).await?;
     // The new screen joins automatic groups and may match their schedules.
     schedule::refresh_clashes(&s, None).await?;
-    super::screens::broadcast_updated(&s, &id).await;
+    super::screens::broadcast_screen_updated(&s, &id).await;
     super::screens::node_updated(&s, &node_id).await;
     if s.hub.is_online(&node_id) {
         s.broadcast_screen(&id, &json!({ "type": "screen_online", "screen_id": id }))
@@ -888,6 +888,6 @@ pub async fn create_screen(
     }
     Ok((
         StatusCode::CREATED,
-        Json(super::screens::to_screen(&s, None, row).await?),
+        Json(super::screens::screen_from_row(&s, None, row).await?),
     ))
 }

@@ -53,7 +53,7 @@ fn invalid(msg: &str) -> ApiError {
 }
 
 /// Folders shape the device picker, so devices refetch their manifests.
-async fn changed(s: &AppState) {
+async fn notify_folders_changed(s: &AppState) {
     crate::schedule::notify_screens(s).await;
 }
 
@@ -166,7 +166,7 @@ pub async fn create(
         .bind(now())
         .execute(&s.db)
         .await?;
-    changed(&s).await;
+    notify_folders_changed(&s).await;
     Ok((
         StatusCode::CREATED,
         Json(fetch(&s, &id).await?.for_caller(&p)),
@@ -208,7 +208,7 @@ pub async fn patch(
         .bind(&id)
         .execute(&s.db)
         .await?;
-    changed(&s).await;
+    notify_folders_changed(&s).await;
     Ok(Json(fetch(&s, &id).await?.for_caller(&p)))
 }
 
@@ -234,6 +234,6 @@ pub async fn delete(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    changed(&s).await;
+    notify_folders_changed(&s).await;
     Ok(StatusCode::NO_CONTENT)
 }

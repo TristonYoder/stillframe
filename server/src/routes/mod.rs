@@ -1,27 +1,28 @@
 mod api_keys;
+mod assignments;
 mod blobs;
 mod claim;
 mod device;
 pub(crate) mod device_auth;
 mod floor_plans;
 mod folders;
+mod guest_links;
 mod media;
-mod notices;
-mod spaces;
-pub use media::{sweep_uploads, sweep_uploads_once};
-mod assignments;
 mod media_folders;
 pub mod nodes;
+mod notices;
 mod org;
-pub use org::{DEFAULT_THEME, THEMES};
-mod guest_links;
 mod pairing;
 mod playlists;
 mod schedule;
 mod screen_groups;
 mod screens;
+mod spaces;
 mod system;
 mod ws;
+
+pub use media::{sweep_uploads, sweep_uploads_once};
+pub use org::{DEFAULT_THEME, THEMES};
 
 use axum::{
     http::Request,
@@ -29,15 +30,15 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
+use tower_http::trace::TraceLayer;
 
-/// `space_id` filter shared by list routes.
+use crate::{error::ApiError, state::AppState};
+
+/// Query for list routes that can filter by space.
 #[derive(Deserialize)]
 pub struct ListQuery {
     space_id: Option<String>,
 }
-use tower_http::trace::TraceLayer;
-
-use crate::{error::ApiError, state::AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()

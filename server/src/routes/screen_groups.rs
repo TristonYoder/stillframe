@@ -154,7 +154,7 @@ fn check_members(p: &Principal, w: &World, spaces: &[String], screens: &[String]
 }
 
 /// Rechecks clashes and refreshes devices and apps after group changes.
-async fn changed(s: &AppState, p: &Principal) -> ApiResult<()> {
+async fn notify_screen_groups_changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     schedule::refresh_clashes(s, Some(p)).await?;
     schedule::notify_screens(s).await;
     s.hub
@@ -221,7 +221,7 @@ pub async fn create(
         json!({ "name": name, "space_ids": spaces, "screen_ids": screens }),
     )
     .await;
-    changed(&s, &p).await?;
+    notify_screen_groups_changed(&s, &p).await?;
     Ok((StatusCode::CREATED, Json(presented(&s, &p, &id).await?)))
 }
 
@@ -421,7 +421,7 @@ pub async fn patch(
         )
         .await;
     }
-    changed(&s, &p).await?;
+    notify_screen_groups_changed(&s, &p).await?;
     Ok(Json(presented(&s, &p, &id).await?))
 }
 
@@ -492,6 +492,6 @@ pub async fn delete(
         json!({ "name": g.name, "entry_ids": emptied }),
     )
     .await;
-    changed(&s, &p).await?;
+    notify_screen_groups_changed(&s, &p).await?;
     Ok(StatusCode::NO_CONTENT)
 }

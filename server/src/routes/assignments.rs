@@ -250,7 +250,9 @@ pub async fn move_screen(
             .map(|a| a.output_key.as_str())
             .eq([input.output_key.as_str()])
     {
-        return Ok(Json(super::screens::to_screen(&s, Some(&p), screen).await?));
+        return Ok(Json(
+            super::screens::screen_from_row(&s, Some(&p), screen).await?,
+        ));
     }
     if let Some(displaced) = target_set
         .iter()
@@ -380,7 +382,8 @@ pub async fn move_screen(
     }
     assignments::announce(&s, &target, &applied).await;
     Ok(Json(
-        super::screens::to_screen(&s, Some(&p), super::screens::fetch_row(&s, &id).await?).await?,
+        super::screens::screen_from_row(&s, Some(&p), super::screens::fetch_row(&s, &id).await?)
+            .await?,
     ))
 }
 

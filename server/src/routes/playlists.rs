@@ -726,7 +726,7 @@ pub async fn delete(
     schedule::notify_screens(&s).await;
     schedule::broadcast_changed(&s);
     for (screen, _) in affected {
-        super::screens::broadcast_updated(&s, &screen).await;
+        super::screens::broadcast_screen_updated(&s, &screen).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

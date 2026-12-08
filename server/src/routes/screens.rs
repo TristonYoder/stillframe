@@ -36,7 +36,7 @@ pub struct Warning {
     pub playlist_id: Option<String>,
 }
 
-fn view(
+fn build_screen(
     s: &AppState,
     w: &World,
     p: Option<&Principal>,
@@ -116,7 +116,7 @@ fn view(
 }
 
 /// Screens as `p` sees them. `None` means a device, which holds no role.
-pub async fn views(
+pub async fn screens_from_rows(
     s: &AppState,
     w: &World,
     p: Option<&Principal>,
@@ -148,13 +148,17 @@ pub async fn views(
         .collect();
     Ok(rows
         .into_iter()
-        .map(|r| view(s, w, p, r, &outputs, &monitors))
+        .map(|r| build_screen(s, w, p, r, &outputs, &monitors))
         .collect())
 }
 
-pub async fn to_screen(s: &AppState, p: Option<&Principal>, row: ScreenRow) -> ApiResult<Screen> {
+pub async fn screen_from_row(
+    s: &AppState,
+    p: Option<&Principal>,
+    row: ScreenRow,
+) -> ApiResult<Screen> {
     let w = World::load(s).await?;
-    Ok(views(s, &w, p, vec![row]).await?.remove(0))
+    Ok(screens_from_rows(s, &w, p, vec![row]).await?.remove(0))
 }
 
 pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
@@ -187,7 +191,7 @@ pub async fn list(
                 .is_none_or(|space| w.screen_in(&r.id, space))
         })
         .collect();
-    Ok(Json(views(&s, &w, Some(&p), rows).await?))
+    Ok(Json(screens_from_rows(&s, &w, Some(&p), rows).await?))
 }
 
 /// The screen and a snapshot, for a caller holding at least `min` on it.
@@ -210,7 +214,11 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Screen>> {
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
-    Ok(Json(views(&s, &w, Some(&p), vec![row]).await?.remove(0)))
+    Ok(Json(
+        screens_from_rows(&s, &w, Some(&p), vec![row])
+            .await?
+            .remove(0),
+    ))
 }
 
 /// Checks playlist visibility and availability on `screen` or `group`. Returns its version.
@@ -342,12 +350,12 @@ pub async fn patch(
         schedule::refresh_clashes(&s, Some(&p)).await?;
     }
     if patch.fallback_playlist_id.is_some() || timezone.is_some() || name.is_some() {
-        changed(&s, &row, version).await;
+        notify_screen_changed(&s, &row, version).await;
     } else {
-        broadcast_updated(&s, &id).await;
+        broadcast_screen_updated(&s, &id).await;
     }
     Ok(Json(
-        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+        screen_from_row(&s, Some(&p), fetch_row(&s, &id).await?).await?,
     ))
 }
 
@@ -461,9 +469,9 @@ pub async fn put_spaces(
         &before,
         &json!({ "type": "screen_updated", "screen_id": id }),
     );
-    changed(&s, &row, 0).await;
+    notify_screen_changed(&s, &row, 0).await;
     schedule::broadcast_changed(&s);
-    let screen = views(&s, &w, Some(&p), vec![fetch_row(&s, &id).await?])
+    let screen = screens_from_rows(&s, &w, Some(&p), vec![fetch_row(&s, &id).await?])
         .await?
         .remove(0);
     Ok(Json(
@@ -565,7 +573,7 @@ pub async fn set_override_row(
         json!({ "playlist_id": playlist, "until": until }),
     )
     .await;
-    changed(s, row, version).await;
+    notify_screen_changed(s, row, version).await;
     Ok(())
 }
 
@@ -589,14 +597,14 @@ pub async fn clear_override_row(
         json!({}),
     )
     .await;
-    changed(s, row, 0).await;
+    notify_screen_changed(s, row, 0).await;
     Ok(())
 }
 
-pub async fn changed(s: &AppState, row: &ScreenRow, version: i64) {
+pub async fn notify_screen_changed(s: &AppState, row: &ScreenRow, version: i64) {
     s.notify_manifest(row.node_id.as_deref(), &row.id, version);
     s.schedule_wake.notify_one();
-    broadcast_updated(s, &row.id).await;
+    broadcast_screen_updated(s, &row.id).await;
 }
 
 /// Override expiry: explicit `until`, or the schedule's next change when `next_change`.
@@ -625,7 +633,7 @@ pub async fn set_override(
     let until = override_until(&s, &row, input.until, input.until_next_change).await?;
     set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until, None).await?;
     Ok(Json(
-        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+        screen_from_row(&s, Some(&p), fetch_row(&s, &id).await?).await?,
     ))
 }
 
@@ -637,7 +645,7 @@ pub async fn clear_override(
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     clear_override_row(&s, &w, &p, &row).await?;
     Ok(Json(
-        to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
+        screen_from_row(&s, Some(&p), fetch_row(&s, &id).await?).await?,
     ))
 }
 
@@ -790,7 +798,7 @@ pub async fn bulk_override(
             done.push(fetch_row(&s, &id).await?);
         }
     }
-    let screens = views(&s, &w, Some(&p), done).await?;
+    let screens = screens_from_rows(&s, &w, Some(&p), done).await?;
     Ok(Json(
         json!({ "screens": screens, "screen_ids": applied, "warnings": warnings }),
     ))
@@ -816,7 +824,7 @@ fn offline_message_at(screen_id: &str, last_seen_at: Option<String>) -> serde_js
     msg
 }
 
-pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
+pub async fn broadcast_screen_updated(s: &AppState, screen_id: &str) {
     s.broadcast_screen(
         screen_id,
         &json!({ "type": "screen_updated", "screen_id": screen_id }),
