@@ -91,6 +91,24 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ServerInfo' }
 
+  /v1/info/logo/{variant}:
+    get:
+      operationId: getInfoLogo
+      tags: [system]
+      security: []
+      description: >-
+        The organization's logo for sign-in screens, without a token. `light` is the artwork for dark backgrounds,
+        `dark` for light ones.
+      parameters:
+        - { name: variant, in: path, required: true, schema: { type: string, enum: [light, dark] } }
+      responses:
+        '302':
+          description: Redirect to the PNG
+          headers:
+            Location: { schema: { type: string } }
+        '404':
+          description: No logo set for this variant
+
   /v1/auth/config:
     get:
       operationId: getAuthConfig

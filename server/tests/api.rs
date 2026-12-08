@@ -12046,6 +12046,32 @@ async fn blob_rows(app: &App) -> i64 {
 }
 
 #[tokio::test]
+async fn the_org_logo_is_shown_before_sign_in() {
+    let app = App::new().await;
+    let get = |variant: &str| {
+        let uri = format!("/v1/info/logo/{variant}");
+        let app = &app;
+        async move { app.send("GET", &uri, None, &[], Body::empty(), false).await }
+    };
+    assert_eq!(get("light").await.status, StatusCode::NOT_FOUND);
+
+    let light = logo_blob(&app, &app.token, "light", 64).await;
+    app.call("PATCH", "/v1/settings", Some(json!({ "logo_light_sha256": light })))
+        .await;
+    let r = get("light").await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    let url = r.headers[header::LOCATION].to_str().unwrap();
+    assert!(url.starts_with(&app.endpoint) && url.contains(&light));
+    assert_eq!(get("dark").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(get("other").await.status, StatusCode::NOT_FOUND);
+
+    // Only the logo: the blob itself still needs a token.
+    let uri = format!("/v1/blobs/{light}");
+    let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn the_org_logo_is_a_pair_that_devices_may_read() {
     let o = org().await;
     let app = &o.app;

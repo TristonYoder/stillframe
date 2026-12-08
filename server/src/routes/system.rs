@@ -1,4 +1,9 @@
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{
+    extract::{Path, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -23,6 +28,27 @@ pub async fn info(State(s): State<AppState>) -> Json<Value> {
         v["public_claim_url"] = json!(format!("{u}/claim"));
     }
     Json(v)
+}
+
+/// The org's logo, for the sign-in screen: readable without a token, like the server's name. `light` is the artwork
+/// for dark backgrounds, `dark` for light ones.
+pub async fn logo(State(s): State<AppState>, Path(variant): Path<String>) -> ApiResult<Response> {
+    let (light, dark) = s.org_logos();
+    let sha = match variant.as_str() {
+        "light" => light,
+        "dark" => dark,
+        _ => None,
+    }
+    .ok_or_else(ApiError::not_found)?;
+    let bucket = s.storage().map_err(|_| ApiError::not_found())?;
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, bucket.get_url(&crate::library::bucket_blob_key(&sha))),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response())
 }
 
 pub async fn auth_config(State(s): State<AppState>) -> Json<Value> {

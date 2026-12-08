@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(system::healthz))
         .route("/v1/metrics", get(system::metrics))
         .route("/v1/info", get(system::info))
+        .route("/v1/info/logo/{variant}", get(system::logo))
         .route("/v1/auth/config", get(system::auth_config))
         .route("/v1/me", get(system::me).patch(system::patch_me))
         .route("/v1/me/organizations", get(org::mine))
