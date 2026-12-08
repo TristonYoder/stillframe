@@ -57,7 +57,7 @@ pub fn new_object_key(space_id: &str, name: &str) -> String {
 
 /// Bytes a space's files take. Rows sharing an object count once.
 pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
-    let (n,): (Option<i64>,) = sqlx::query_as(
+    let n: Option<i64> = sqlx::query_scalar(
         "SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media WHERE space_id = ? AND missing_at IS NULL
          GROUP BY object_key)",
     )
@@ -69,7 +69,7 @@ pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
 
 /// Whether the space already holds a file with this object.
 pub async fn space_holds_object(s: &AppState, space_id: &str, object_key: &str) -> ApiResult<bool> {
-    let (found,): (bool,) = sqlx::query_as(
+    let found: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL)",
     )
     .bind(space_id)
@@ -111,7 +111,7 @@ pub async fn pending_bytes(
     space_id: &str,
     exclude_key: Option<&str>,
 ) -> ApiResult<i64> {
-    let (n,): (i64,) = sqlx::query_as(
+    let n: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT SUM(size) FROM media_upload_targets WHERE space_id = ?1 AND object_key IS NOT ?2), 0)
               + COALESCE((SELECT SUM(size) FROM media_uploads WHERE space_id = ?1), 0)",
     )
@@ -309,7 +309,7 @@ async fn blob_in_scope(
     who: &str,
 ) -> ApiResult<Option<String>> {
     // Oldest readable row; stable, never another space's same-hash upload.
-    let file: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let file: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
          ORDER BY m.created_at, m.rowid LIMIT 1"
     )))
@@ -317,7 +317,7 @@ async fn blob_in_scope(
     .bind(who)
     .fetch_optional(&s.db)
     .await?;
-    if let Some((key,)) = file {
+    if let Some(key) = file {
         return Ok(Some(key));
     }
     if !bucket_blob_known(s, sha).await? {
@@ -411,11 +411,10 @@ pub fn bucket_blob_key(sha: &str) -> String {
 }
 
 async fn bucket_blob_size(s: &AppState, sha: &str) -> ApiResult<Option<i64>> {
-    let row: Option<(i64,)> = sqlx::query_as("SELECT size FROM bucket_blobs WHERE sha256 = ?")
+    Ok(sqlx::query_scalar("SELECT size FROM bucket_blobs WHERE sha256 = ?")
         .bind(sha)
         .fetch_optional(&s.db)
-        .await?;
-    Ok(row.map(|(n,)| n))
+        .await?)
 }
 
 async fn bucket_blob_known(s: &AppState, sha: &str) -> ApiResult<bool> {
@@ -452,7 +451,7 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
 
 /// Delete thumbnail/floor-plan/org-picture/logo once sha is unreferenced.
 pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
-    let (n,): (i64,) = sqlx::query_as(
+    let n: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
               + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)
               + (SELECT COUNT(*) FROM settings WHERE key IN ('org_image', 'org_logo_light', 'org_logo_dark') AND value = ?1)
@@ -469,9 +468,8 @@ pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
 
 /// Remove unreferenced bucket blobs older than 24 hours.
 pub async fn sweep_bucket_blobs_once(s: &AppState) {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let stale: Vec<(String,)> = match sqlx::query_as(
+    let cutoff = crate::limits::days_ago(1);
+    let stale: Vec<String> = match sqlx::query_scalar(
         "SELECT b.sha256 FROM bucket_blobs b
          WHERE b.created_at < ?
            AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
@@ -486,14 +484,14 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
         Ok(rows) => rows,
         Err(_) => return,
     };
-    for (sha,) in stale {
+    for sha in stale {
         let _ = delete_bucket_blob(s, &sha).await;
     }
 }
 
 /// Delete object unless another file uses it; caller holds `media_gate`.
 pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {
-    let (shared,): (bool,) = sqlx::query_as(
+    let shared: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND missing_at IS NULL)",
     )
     .bind(object_key)
@@ -556,19 +554,25 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
             .await?;
         }
         for (pl, space, _) in &users {
-            let (version,): (i64,) = sqlx::query_as(
-                "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
-            )
-            .bind(pl)
-            .fetch_one(&s.db)
-            .await?;
-            s.notify_screens_for_playlist(pl, version).await;
-            s.hub.broadcast_space(
-                space,
-                &json!({ "type": "schedule_changed", "space_id": space }),
-            );
+            bump_playlist(s, pl, space).await?;
         }
     }
+    Ok(())
+}
+
+/// Bump one playlist's version and tell its screens + space.
+async fn bump_playlist(s: &AppState, playlist: &str, space: &str) -> Result<(), sqlx::Error> {
+    let (version,): (i64,) = sqlx::query_as(
+        "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
+    )
+    .bind(playlist)
+    .fetch_one(&s.db)
+    .await?;
+    s.notify_screens_for_playlist(playlist, version).await;
+    s.hub.broadcast_space(
+        space,
+        &json!({ "type": "schedule_changed", "space_id": space }),
+    );
     Ok(())
 }
 
@@ -582,17 +586,7 @@ pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()>
     .fetch_all(&s.db)
     .await?;
     for (pl, space) in &users {
-        let (version,): (i64,) = sqlx::query_as(
-            "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
-        )
-        .bind(pl)
-        .fetch_one(&s.db)
-        .await?;
-        s.notify_screens_for_playlist(pl, version).await;
-        s.hub.broadcast_space(
-            space,
-            &json!({ "type": "schedule_changed", "space_id": space }),
-        );
+        bump_playlist(s, pl, space).await?;
     }
     Ok(())
 }
@@ -666,7 +660,7 @@ pub async fn usage(
         .collect();
     let count = media_ids.len();
     // CPU-bound token counting on owned rows; run on blocking thread.
-    Ok(tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         for (id, entry) in by_playlist.iter_mut() {
             let text = &items_json[id];
             // One pass; count matching UUIDs once; per-id scans are O(media x text).
@@ -684,5 +678,5 @@ pub async fn usage(
         json!({ "media_count": count, "playlists": list })
     })
     .await
-    .map_err(ApiError::internal)?)
+    .map_err(ApiError::internal)
 }

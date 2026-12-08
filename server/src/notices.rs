@@ -60,10 +60,16 @@ pub async fn create(
         .bind(now())
         .execute(&s.db)
         .await?;
+    emit(s, user_sub, &id).await?;
+    Ok(())
+}
+
+/// Fetch a new notice and send it to `user_sub`.
+async fn emit(s: &AppState, user_sub: Option<&str>, id: &str) -> Result<(), sqlx::Error> {
     let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"
     )))
-    .bind(&id)
+    .bind(id)
     .fetch_one(&s.db)
     .await?;
     s.hub.send_user(
@@ -89,16 +95,7 @@ pub async fn create_media(
         .bind(now())
         .execute(&s.db)
         .await?;
-    let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"
-    )))
-    .bind(&id)
-    .fetch_one(&s.db)
-    .await?;
-    s.hub.send_user(
-        Some(user_sub),
-        &json!({ "type": "notice", "notice": n.to_json() }),
-    );
+    emit(s, Some(user_sub), &id).await?;
     Ok(())
 }
 
@@ -114,18 +111,18 @@ pub async fn resolve_entry(s: &AppState, entry_id: &str) -> ApiResult<()> {
 /// Keeps the org admins' `spaceless_screen` notice in step with the screen's spaces.
 pub async fn sync_spaceless(s: &AppState, screen_id: &str) -> ApiResult<()> {
     let spaces = crate::reach::screen_space_ids(s, screen_id).await?.len();
-    let open: Option<(String,)> = sqlx::query_as(
+    let open: Option<String> = sqlx::query_scalar(
         "SELECT id FROM notices WHERE kind = 'spaceless_screen' AND screen_id = ? AND resolved_at IS NULL LIMIT 1",
     )
     .bind(screen_id)
     .fetch_optional(&s.db)
     .await?;
-    let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
+    let exists: Option<String> = sqlx::query_scalar("SELECT name FROM screens WHERE id = ?")
         .bind(screen_id)
         .fetch_optional(&s.db)
         .await?;
     match (exists, spaces, open) {
-        (Some((name,)), 0, None) => {
+        (Some(name), 0, None) => {
             create(
                 s,
                 None,
@@ -150,10 +147,10 @@ pub async fn sync_spaceless(s: &AppState, screen_id: &str) -> ApiResult<()> {
 
 /// `sync_spaceless` for every screen, after a space changed under them.
 pub async fn sync_all_spaceless(s: &AppState) -> ApiResult<()> {
-    let screens: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens")
+    let screens: Vec<String> = sqlx::query_scalar("SELECT id FROM screens")
         .fetch_all(&s.db)
         .await?;
-    for (id,) in screens {
+    for id in screens {
         sync_spaceless(s, &id).await?;
     }
     Ok(())

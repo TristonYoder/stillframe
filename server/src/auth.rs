@@ -75,70 +75,56 @@ pub enum Kind {
 /// Every API key token starts with this, so it is never mistaken for a device token or a JWT.
 pub const KEY_PREFIX: &str = "sfk_";
 
-const KEY_BODY_LEN: usize = 48; // 24 random bytes, hex
-const KEY_CHECK_LEN: usize = 8; // 4 SHA-256 bytes over prefix + body, hex
+/// Guest link token: `sgr_` + 192-bit hex + checksum; hashed at rest.
+pub const GUEST_PREFIX: &str = "sgr_";
+
+const TOKEN_BODY_LEN: usize = 48; // 24 random bytes, hex
+const TOKEN_CHECK_LEN: usize = 8; // 4 SHA-256 bytes over prefix + body, hex
+
+fn token_checksum(prefix: &str, body: &str) -> String {
+    hex::encode(
+        &sha2::Sha256::digest(format!("{prefix}{body}").as_bytes())[..TOKEN_CHECK_LEN / 2],
+    )
+}
+
+fn generate_token(prefix: &str) -> String {
+    let mut raw = [0u8; TOKEN_BODY_LEN / 2];
+    rand::fill(&mut raw[..]);
+    let body = hex::encode(raw);
+    format!("{prefix}{body}{}", token_checksum(prefix, &body))
+}
+
+fn token_well_formed(token: &str, prefix: &str) -> bool {
+    let Some(rest) = token.strip_prefix(prefix) else {
+        return false;
+    };
+    if rest.len() != TOKEN_BODY_LEN + TOKEN_CHECK_LEN
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let (body, check) = rest.split_at(TOKEN_BODY_LEN);
+    bool::from(token_checksum(prefix, body).as_bytes().ct_eq(check.as_bytes()))
+}
 
 /// Key: `sfk_` + 192-bit hex + checksum; checksum catches typos/scanners, no secrecy.
 pub fn generate_key() -> String {
-    let mut raw = [0u8; KEY_BODY_LEN / 2];
-    rand::fill(&mut raw[..]);
-    let body = hex::encode(raw);
-    format!("{KEY_PREFIX}{body}{}", key_checksum(&body))
-}
-
-fn key_checksum(body: &str) -> String {
-    hex::encode(
-        &sha2::Sha256::digest(format!("{KEY_PREFIX}{body}").as_bytes())[..KEY_CHECK_LEN / 2],
-    )
+    generate_token(KEY_PREFIX)
 }
 
 /// True when `token` has the key shape and its checksum matches.
 pub fn key_well_formed(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix(KEY_PREFIX) else {
-        return false;
-    };
-    if rest.len() != KEY_BODY_LEN + KEY_CHECK_LEN
-        || !rest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return false;
-    }
-    let (body, check) = rest.split_at(KEY_BODY_LEN);
-    bool::from(key_checksum(body).as_bytes().ct_eq(check.as_bytes()))
+    token_well_formed(token, KEY_PREFIX)
 }
-
-/// Guest link token: `sgr_` + 192-bit hex + checksum; hashed at rest.
-pub const GUEST_PREFIX: &str = "sgr_";
-const GUEST_BODY_LEN: usize = 48;
-const GUEST_CHECK_LEN: usize = 8;
 
 pub fn generate_guest_token() -> String {
-    let mut raw = [0u8; GUEST_BODY_LEN / 2];
-    rand::fill(&mut raw[..]);
-    let body = hex::encode(raw);
-    format!("{GUEST_PREFIX}{body}{}", guest_checksum(&body))
-}
-
-fn guest_checksum(body: &str) -> String {
-    hex::encode(
-        &sha2::Sha256::digest(format!("{GUEST_PREFIX}{body}").as_bytes())[..GUEST_CHECK_LEN / 2],
-    )
+    generate_token(GUEST_PREFIX)
 }
 
 pub fn guest_well_formed(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix(GUEST_PREFIX) else {
-        return false;
-    };
-    if rest.len() != GUEST_BODY_LEN + GUEST_CHECK_LEN
-        || !rest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return false;
-    }
-    let (body, check) = rest.split_at(GUEST_BODY_LEN);
-    bool::from(guest_checksum(body).as_bytes().ct_eq(check.as_bytes()))
+    token_well_formed(token, GUEST_PREFIX)
 }
 
 /// Whether the key behind a socket still exists and hasn't expired.
@@ -455,6 +441,18 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
     Err(ApiError::unauthorized())
 }
 
+/// True at most once a minute per key; marks key as touched.
+fn claim_touch(state: &AppState, key: &str) -> bool {
+    let mut touched = state.touched.lock();
+    let due = touched
+        .get(key)
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+    if due {
+        touched.insert(key.to_string(), Instant::now());
+    }
+    due
+}
+
 /// API key principal; space roles only; no identity provider.
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
     #[allow(clippy::type_complexity)]
@@ -490,17 +488,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
             })
             .collect();
     }
-    let due = {
-        let mut touched = state.touched.lock();
-        let due = touched
-            .get(&subject)
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
-        if due {
-            touched.insert(subject.clone(), Instant::now());
-        }
-        due
-    };
-    if due {
+    if claim_touch(state, &subject) {
         let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
             .bind(now())
             .bind(&id)
@@ -534,17 +522,7 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         return Err(ApiError::unauthorized());
     }
     let subject = format!("guest:{id}");
-    let due = {
-        let mut touched = state.touched.lock();
-        let due = touched
-            .get(&subject)
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
-        if due {
-            touched.insert(subject.clone(), Instant::now());
-        }
-        due
-    };
-    if due {
+    if claim_touch(state, &subject) {
         let _ = sqlx::query("UPDATE guest_links SET last_used_at = ? WHERE id = ?")
             .bind(now())
             .bind(&id)
@@ -604,17 +582,7 @@ async fn user_principal(
     }
     let memberships = memberships_of(state, &subject, &idp_groups).await?;
 
-    let due = {
-        let mut touched = state.touched.lock();
-        let due = touched
-            .get(&subject)
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
-        if due {
-            touched.insert(subject.clone(), Instant::now());
-        }
-        due
-    };
-    if due {
+    if claim_touch(state, &subject) {
         let res = sqlx::query(
             "INSERT INTO users (subject, display_name, email, last_seen_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(subject) DO UPDATE SET display_name = ?2, email = ?3, last_seen_at = ?4",

@@ -156,8 +156,8 @@ fn complete_body(parts: &[(u16, String)]) -> ApiResult<String> {
             }
             Ok(())
         })
-        .map_err(|e| ApiError::internal(e))?;
-    String::from_utf8(w.into_inner()).map_err(|e| ApiError::internal(e))
+        .map_err(ApiError::internal)?;
+    String::from_utf8(w.into_inner()).map_err(ApiError::internal)
 }
 
 /// Strip URLs from errors; presigned URLs contain access key id + signature.
@@ -243,7 +243,7 @@ impl S3 {
             Some(base) => format!(
                 "{base}/{}",
                 key.split('/')
-                    .map(|c| urlencode(c))
+                    .map(urlencode)
                     .collect::<Vec<_>>()
                     .join("/")
             ),

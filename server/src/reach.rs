@@ -71,10 +71,10 @@ impl World {
                 },
             );
         }
-        let screens: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens")
+        let screens: Vec<String> = sqlx::query_scalar("SELECT id FROM screens")
             .fetch_all(&s.db)
             .await?;
-        for (id,) in screens {
+        for id in screens {
             w.add_screen(&id, std::iter::empty());
         }
         let rows: Vec<(String, String)> =
@@ -212,15 +212,6 @@ impl World {
         ids
     }
 
-    /// Screens a playlist is available on.
-    pub fn playlist_screens(&self, playlist: &str) -> Vec<String> {
-        self.screen_spaces
-            .keys()
-            .filter(|s| crate::access::playlist_available(self, playlist, s))
-            .cloned()
-            .collect()
-    }
-
     pub fn in_group(&self, screen: &str, group: &str) -> bool {
         self.groups
             .get(group)
@@ -316,24 +307,22 @@ impl World {
 
 /// Non-Everyone spaces for `ids`, from DB; for outside-request broadcasts.
 pub async fn without_everyone(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    Ok(sqlx::query_scalar(
         "SELECT id FROM spaces WHERE NOT everyone AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(serde_json::to_string(ids)?)
     .fetch_all(&s.db)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    .await?)
 }
 
 pub async fn screen_space_ids(s: &AppState, screen: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    Ok(sqlx::query_scalar(
         "SELECT space_id FROM screen_spaces WHERE screen_id = ?1
          UNION SELECT id FROM spaces WHERE everyone AND EXISTS (SELECT 1 FROM screens WHERE id = ?1)",
     )
     .bind(screen)
     .fetch_all(&s.db)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    .await?)
 }
 
 /// Validates space ids: all must exist. Returns them deduplicated.
@@ -343,7 +332,7 @@ pub async fn check_spaces(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>
         if out.contains(id) {
             continue;
         }
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM spaces WHERE id = ?")
+        let found: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
             .bind(id)
             .fetch_optional(&s.db)
             .await?;

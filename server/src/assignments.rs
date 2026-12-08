@@ -331,7 +331,7 @@ pub async fn targets(s: &AppState, node_id: &str, screen_id: &str, read: bool) -
     } else {
         "('control')"
     };
-    let found: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let found: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM assignments WHERE node_id = ? AND screen_id = ? AND job IN {jobs} LIMIT 1"
     )))
     .bind(node_id)
@@ -346,6 +346,18 @@ const MAX_ASSIGNMENTS: usize = 64;
 
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_assignments", msg)
+}
+
+fn unknown_screen() -> ApiError {
+    ApiError::unprocessable("unknown_screen", "screen does not exist")
+}
+
+/// `None` if no screen `id`; inner `None` if it plays no node.
+async fn screen_owner(s: &AppState, id: &str) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&s.db)
+        .await
 }
 
 /// The rules shared by the device and editor endpoints. `set` is the complete new assignment list.
@@ -467,16 +479,8 @@ async fn check(
                     "mirror_of is required for a mirror job",
                 ));
             };
-            let row: Option<(Option<String>,)> =
-                sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
-                    .bind(target)
-                    .fetch_optional(&s.db)
-                    .await?;
-            let Some((owner,)) = row else {
-                return Err(ApiError::unprocessable(
-                    "unknown_screen",
-                    "screen does not exist",
-                ));
+            let Some(owner) = screen_owner(s, target).await? else {
+                return Err(unknown_screen());
             };
             let claimed_here = set.iter().any(|x| {
                 x.job == Job::Program && x.screen_id.as_deref() == Some(target)
@@ -499,16 +503,8 @@ async fn check(
                 "screen_id is required for this job",
             ));
         };
-        let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
-                .bind(screen_id)
-                .fetch_optional(&s.db)
-                .await?;
-        let Some((owner,)) = row else {
-            return Err(ApiError::unprocessable(
-                "unknown_screen",
-                "screen does not exist",
-            ));
+        let Some(owner) = screen_owner(s, screen_id).await? else {
+            return Err(unknown_screen());
         };
         // Every program output of a screen is on one node.
         if a.job == Job::Program
@@ -602,14 +598,14 @@ pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<S
 
 /// Screens a node is assigned to (any job): all a change made on the device may reference.
 pub async fn assigned_screens(s: &AppState, node_id: &str) -> ApiResult<HashSet<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    let rows: Vec<String> = sqlx::query_scalar(
         "SELECT screen_id FROM assignments WHERE node_id = ?1 AND screen_id IS NOT NULL AND job != 'off' \
          UNION SELECT id FROM screens WHERE node_id = ?1",
     )
     .bind(node_id)
     .fetch_all(&s.db)
     .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    Ok(rows.into_iter().collect())
 }
 
 /// Copy job + screen onto hardware; client `role` + `screen_id` ignored.
@@ -640,7 +636,7 @@ pub async fn apply_set(
     applied: bool,
 ) -> ApiResult<Applied> {
     let stamp = now();
-    let before: Vec<(String,)> = sqlx::query_as("SELECT id FROM screens WHERE node_id = ?")
+    let before: Vec<String> = sqlx::query_scalar("SELECT id FROM screens WHERE node_id = ?")
         .bind(&node.id)
         .fetch_all(&mut **tx)
         .await?;
@@ -703,11 +699,11 @@ pub async fn apply_set(
             }
         }
     }
-    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?")
+    let current: String = sqlx::query_scalar("SELECT outputs FROM nodes WHERE id = ?")
         .bind(&node.id)
         .fetch_one(&mut **tx)
         .await?;
-    let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
+    let mut outputs: Vec<Output> = serde_json::from_str(&current).unwrap_or_default();
     overlay_outputs(&mut outputs, set);
     let version: i64 = sqlx::query_scalar(
         "UPDATE nodes SET assignments_version = assignments_version + 1, outputs = ?, \
@@ -721,7 +717,6 @@ pub async fn apply_set(
     .await?;
     let released = before
         .into_iter()
-        .map(|(id,)| id)
         .filter(|id| !claimed.contains(id))
         .collect();
     Ok(Applied {
@@ -747,17 +742,11 @@ pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
             .await;
     }
     for id in &applied.released {
-        let owner: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&s.db)
-                .await
-                .ok()
-                .flatten();
-        let unplaced = match owner {
-            Some((node_id,)) => node_id.is_none(),
-            None => true,
-        };
+        let unplaced = screen_owner(s, id)
+            .await
+            .ok()
+            .flatten()
+            .is_none_or(|node_id| node_id.is_none());
         if unplaced {
             s.statuses.lock().remove(id);
             let msg = json!({ "type": "screen_offline", "screen_id": id });
@@ -773,7 +762,7 @@ pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
 
 /// Recomputes which screens a node watches and sends it their current status.
 pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
-    let rows: Vec<(String,)> = match sqlx::query_as(
+    let rows: Vec<String> = match sqlx::query_scalar(
         "SELECT DISTINCT screen_id FROM assignments WHERE node_id = ? AND job IN ('control', 'confidence') AND screen_id IS NOT NULL",
     )
     .bind(node_id)
@@ -784,7 +773,7 @@ pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
         // Keep the watches the socket already has. An empty set would drop a live controller.
         Err(_) => return,
     };
-    let set: HashSet<String> = rows.into_iter().map(|(id,)| id).collect();
+    let set: HashSet<String> = rows.into_iter().collect();
     let Some(previous) = s.hub.set_subscriptions(node_id, set.clone()) else {
         return;
     };
@@ -797,16 +786,8 @@ pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
             );
             continue;
         }
-        let owner: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&s.db)
-                .await
-                .ok()
-                .flatten();
-        if owner
-            .and_then(|(n,)| n)
-            .is_some_and(|n| s.hub.is_online(&n))
+        let owner = screen_owner(s, id).await.ok().flatten();
+        if owner.flatten().is_some_and(|n| s.hub.is_online(&n))
         {
             s.hub.send_node(
                 node_id,
@@ -821,11 +802,11 @@ pub async fn sync_reported_outputs(
     tx: &mut Transaction<'_, Sqlite>,
     node_id: &str,
 ) -> ApiResult<()> {
-    let current: (String,) = sqlx::query_as("SELECT outputs FROM nodes WHERE id = ?")
+    let current: String = sqlx::query_scalar("SELECT outputs FROM nodes WHERE id = ?")
         .bind(node_id)
         .fetch_one(&mut **tx)
         .await?;
-    let mut outputs: Vec<Output> = serde_json::from_str(&current.0).unwrap_or_default();
+    let mut outputs: Vec<Output> = serde_json::from_str(&current).unwrap_or_default();
     let rows: Vec<AssignmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM assignments WHERE node_id = ? ORDER BY output_key"
     )))
@@ -877,11 +858,11 @@ pub async fn replace(
     }
     validate(s, &node, &input.assignments).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+    let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
         .bind(&node.id)
         .fetch_one(&mut *tx)
         .await?;
-    if current.0 != input.base_version {
+    if current != input.base_version {
         drop(tx);
         return Err(version_conflict(body(s, &node).await?));
     }
@@ -913,11 +894,11 @@ pub async fn set_mode(
     // Mode change re-saves kept jobs; reject unsupported, don't drop.
     check_capabilities(&node, &set)?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+    let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
         .bind(&node.id)
         .fetch_one(&mut *tx)
         .await?;
-    if current.0 != version {
+    if current != version {
         drop(tx);
         return Err(version_conflict(body(s, &node).await?));
     }

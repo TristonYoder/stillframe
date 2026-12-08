@@ -242,13 +242,9 @@ pub fn occurrences(
     let overlaps = |s: DateTime<Utc>, t: DateTime<Utc>| s < to && t > from;
     match e.kind {
         EntryKind::Once => {
-            let (Some(s), Some(t)) = (
-                e.starts_at.as_deref().and_then(parse_local),
-                e.ends_at.as_deref().and_then(parse_local),
-            ) else {
+            let Some((s, t)) = once_span(e, tz) else {
                 return vec![];
             };
-            let (s, t) = (local_to_utc(tz, s), local_to_utc(tz, t));
             if overlaps(s, t) {
                 vec![(s, t)]
             } else {
@@ -606,25 +602,6 @@ pub async fn screens_playing(
         .collect())
 }
 
-pub async fn screen_timeline(
-    s: &AppState,
-    row: &ScreenRow,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> ApiResult<Vec<Segment>> {
-    let w = World::load(s).await?;
-    let entries = all_entries(s).await?;
-    Ok(screen_segments(
-        &w,
-        row,
-        &entries,
-        &s.org_tz(),
-        true,
-        from,
-        to,
-    ))
-}
-
 /// Schedule without the override for the next 14 days.
 pub async fn base_timeline(
     s: &AppState,
@@ -659,7 +636,7 @@ pub async fn notify_screens(s: &AppState) {
 /// Re-resolves every schedule (after an org timezone change): devices refetch, user sockets reload.
 pub async fn notify_all(s: &AppState) {
     notify_screens(s).await;
-    s.hub.broadcast_all(&json!({ "type": "schedule_changed" }));
+    broadcast_changed(s);
 }
 
 pub fn broadcast_changed(s: &AppState) {
@@ -930,12 +907,12 @@ pub fn conflict_error(conflicts: &[Conflict]) -> ApiError {
 
 /// Notify org admins when multiple groups provide background; newest wins.
 async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow]) -> ApiResult<()> {
-    let open: Vec<(String,)> = sqlx::query_as(
+    let open: Vec<String> = sqlx::query_scalar(
         "SELECT screen_id FROM notices WHERE kind = 'background_conflict' AND resolved_at IS NULL",
     )
     .fetch_all(&s.db)
     .await?;
-    let mut open: HashSet<String> = open.into_iter().map(|(id,)| id).collect();
+    let mut open: HashSet<String> = open.into_iter().collect();
     for row in screens {
         let groups = w.background_groups(&row.id);
         if groups.len() < 2 {
@@ -1020,8 +997,7 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
         }
     }
     if !newly.is_empty() {
-        notify_screens(s).await;
-        s.hub.broadcast_all(&json!({ "type": "schedule_changed" }));
+        notify_all(s).await;
     }
     Ok(caused)
 }
@@ -1059,12 +1035,12 @@ async fn tick(
     next: &mut DateTime<Utc>,
 ) -> ApiResult<()> {
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let expired: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM screens WHERE override_set = 1 AND override_until IS NOT NULL AND override_until <= ?")
+    let expired: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM screens WHERE override_set = 1 AND override_until IS NOT NULL AND override_until <= ?")
             .bind(&stamp)
             .fetch_all(&s.db)
             .await?;
-    for (id,) in &expired {
+    for id in &expired {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE screens SET {CLEAR_OVERRIDE} WHERE id = ?"
         )))

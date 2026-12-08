@@ -6,7 +6,6 @@ use crate::{
     auth::{Kind, Principal},
     error::{ApiError, ApiResult},
     state::AppState,
-    util::now,
 };
 use axum::http::StatusCode;
 
@@ -367,6 +366,15 @@ pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'
     heavy_with(&s.heavy, &s.heavy_active, p).await
 }
 
+fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
+    ApiError::unprocessable(
+        "quota_exceeded",
+        format!("{owner} already holds the maximum number of {what}"),
+    )
+    .with("what", what)
+    .with("max", max)
+}
+
 /// Fail 422 `quota_exceeded` when `count_sql` count reaches `max`.
 pub async fn quota(
     s: &AppState,
@@ -376,12 +384,7 @@ pub async fn quota(
 ) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(count_sql).fetch_one(&s.db).await?;
     if n >= max {
-        return Err(ApiError::unprocessable(
-            "quota_exceeded",
-            format!("this server already holds the maximum number of {what}"),
-        )
-        .with("what", what)
-        .with("max", max));
+        return Err(quota_exceeded("this server", max, what));
     }
     Ok(())
 }
@@ -415,12 +418,7 @@ async fn scoped_quota(
 ) -> ApiResult<()> {
     let (n,): (i64,) = sqlx::query_as(count_sql).bind(key).fetch_one(&s.db).await?;
     if n >= max {
-        return Err(ApiError::unprocessable(
-            "quota_exceeded",
-            format!("{owner} already holds the maximum number of {what}"),
-        )
-        .with("what", what)
-        .with("max", max));
+        return Err(quota_exceeded(owner, max, what));
     }
     Ok(())
 }
@@ -469,7 +467,7 @@ const EXPIRED_KEY_DAYS: i64 = 30;
 const SWEEP_BATCH: i64 = 2000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
-fn days_ago(d: i64) -> String {
+pub(crate) fn days_ago(d: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::days(d))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -540,11 +538,6 @@ pub async fn run(s: AppState) {
             tracing::warn!("retention sweep failed: {e}");
         }
     }
-}
-
-/// Test helper returning `now()`.
-pub fn _now() -> String {
-    now()
 }
 
 #[cfg(test)]
@@ -621,7 +614,7 @@ mod tests {
         for i in 0..20_100 {
             let _ = b.admit(&format!("k{i}"), 1000.0, 1.0);
         }
-        for (_, (_, at)) in b.map.lock().iter_mut() {
+        for (_, at) in b.map.lock().values_mut() {
             *at = Instant::now() - IDLE_BUCKET - Duration::from_secs(1);
         }
         let _ = b.admit("again", 1000.0, 1.0);

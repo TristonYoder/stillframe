@@ -2,6 +2,11 @@ use std::{collections::HashMap, path::PathBuf};
 
 use crate::{storage::S3Settings, BRAND_DEFAULT_PORT, BRAND_SLUG};
 
+/// `1`, `true`, `yes`, `on` (any case); everything else false.
+fn truthy(v: &str) -> bool {
+    matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
 /// S3 storage settings; nothing about storage is kept in the database.
 #[derive(Clone)]
 pub struct DefaultStorage {
@@ -160,7 +165,7 @@ impl Config {
             cfg.oidc_token_type = t;
         }
         if let Some(b) = get("bonjour") {
-            cfg.bonjour = matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            cfg.bonjour = truthy(&b);
         }
         cfg.org_name = get("org_name")
             .map(|n| n.trim().to_string())
@@ -238,7 +243,7 @@ impl Config {
                 None => secret.unwrap_or_default(),
             };
             let path_style = get("s3_path_style")
-                .map(|b| matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .map(|b| truthy(&b))
                 .unwrap_or(true);
             cfg.default_storage = Some(DefaultStorage {
                 s3: S3Settings {
@@ -255,8 +260,7 @@ impl Config {
             });
         }
         if let Some(b) = get("trust_forwarded_for") {
-            cfg.trust_forwarded_for =
-                matches!(b.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+cfg.trust_forwarded_for = truthy(&b);
         }
         if let Some(v) = get("listen_mode") {
             cfg.listen_mode = u32::from_str_radix(v.trim_start_matches("0o"), 8)?;

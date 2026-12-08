@@ -133,8 +133,7 @@ pub struct SpaceInput {
 async fn reach_changed(s: &AppState, p: &Principal) -> ApiResult<()> {
     notices::sync_all_spaceless(s).await?;
     schedule::refresh_clashes(s, Some(p)).await?;
-    schedule::notify_screens(s).await;
-    s.hub.broadcast_all(&json!({ "type": "schedule_changed" }));
+    schedule::notify_all(s).await;
     Ok(())
 }
 

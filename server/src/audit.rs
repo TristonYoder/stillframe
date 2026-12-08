@@ -57,8 +57,7 @@ pub const RETENTION_DAYS: i64 = 400;
 pub const MAX_ROWS: i64 = 200_000;
 
 pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = crate::limits::days_ago(RETENTION_DAYS);
     crate::limits::delete_batches(&s.db, |limit| {
         sqlx::query("DELETE FROM audit_log WHERE rowid IN (SELECT rowid FROM audit_log WHERE at < ? LIMIT ?)")
             .bind(cutoff.clone())

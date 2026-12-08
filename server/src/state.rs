@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, ops::Deref, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use sqlx::{
@@ -82,10 +82,6 @@ impl Deref for AppState {
 }
 
 impl AppState {
-    pub fn tmp_dir(&self) -> PathBuf {
-        self.cfg.data_dir.join("tmp")
-    }
-
     /// Configured bucket; files share key prefix; `storage_not_configured`.
     pub fn storage(&self) -> ApiResult<S3> {
         let d = self
@@ -179,7 +175,7 @@ impl AppState {
 
     /// Spaces through which people see device: paired + screens played/controlled/watched.
     pub async fn node_spaces(&self, node_id: &str) -> Vec<String> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        sqlx::query_scalar(
             "WITH seen(id) AS (
                 SELECT id FROM screens WHERE node_id = ?1
                 UNION SELECT screen_id FROM assignments WHERE node_id = ?1 AND job != 'off' AND screen_id IS NOT NULL)
@@ -190,8 +186,7 @@ impl AppState {
         .bind(node_id)
         .fetch_all(&self.db)
         .await
-        .unwrap_or_default();
-        rows.into_iter().map(|(id,)| id).collect()
+        .unwrap_or_default()
     }
 
     /// Sends to org admins and everyone who can see the device.
@@ -230,19 +225,18 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         .connect_with(opts)
         .await?;
     migrate(&db, &cfg.data_dir).await?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(400))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = crate::limits::days_ago(crate::audit::RETENTION_DAYS);
     sqlx::query("DELETE FROM audit_log WHERE at < ?")
         .bind(cutoff)
         .execute(&db)
         .await?;
 
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = 'server_id'")
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'server_id'")
             .fetch_optional(&db)
             .await?;
     let server_id = match existing {
-        Some((v,)) => v,
+        Some(v) => v,
         None => {
             let id = new_id();
             sqlx::query("INSERT INTO settings (key, value) VALUES ('server_id', ?)")
