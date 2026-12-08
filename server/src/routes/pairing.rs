@@ -108,11 +108,12 @@ pub async fn start(
         .execute(&s.db)
         .await?;
     // Unauthenticated, so bounded. A flood must not fill the table.
-    let pending: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL")
-            .bind(now())
-            .fetch_one(&s.db)
-            .await?;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL",
+    )
+    .bind(now())
+    .fetch_one(&s.db)
+    .await?;
     if pending >= MAX_PENDING_PAIRINGS {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,

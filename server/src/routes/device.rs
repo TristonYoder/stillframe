@@ -120,10 +120,11 @@ fn logo_pair(light: Option<&String>, dark: Option<&String>) -> Option<serde_json
 /// Theme for a screen. One space uses its own if set. Several spaces use the org's.
 pub async fn theme_for(s: &AppState, space_ids: &[String]) -> ApiResult<String> {
     if let [only] = space_ids {
-        let own: Option<Option<String>> = sqlx::query_scalar("SELECT theme FROM spaces WHERE id = ?")
-            .bind(only)
-            .fetch_optional(&s.db)
-            .await?;
+        let own: Option<Option<String>> =
+            sqlx::query_scalar("SELECT theme FROM spaces WHERE id = ?")
+                .bind(only)
+                .fetch_optional(&s.db)
+                .await?;
         if let Some(theme) = own.flatten() {
             return Ok(theme);
         }

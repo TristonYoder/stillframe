@@ -82,7 +82,8 @@ impl Deref for AppState {
 }
 
 impl AppState {
-    /// Configured bucket; files share key prefix; `storage_not_configured`.
+    /// Returns the configured storage bucket.
+    /// Returns an error when storage is not configured.
     pub fn storage(&self) -> ApiResult<S3> {
         let d = self
             .cfg
@@ -136,7 +137,7 @@ impl AppState {
             .clamp(GUEST_REMOTE_MIN_MINUTES, GUEST_REMOTE_MAX_MINUTES)
     }
 
-    /// Whether the org name has been set by env or setup.
+    /// Returns whether the organization name was set by environment or setup.
     pub fn org_configured(&self) -> bool {
         self.cfg.org_name.is_some() || self.org.lock().name.is_some()
     }

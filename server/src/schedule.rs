@@ -297,7 +297,8 @@ struct Candidate<'a> {
     space_id: Option<String>,
 }
 
-/// Segments; once beats weekly; screen beats group; newest wins; override.
+/// Resolves the active playlist for each time segment.
+/// One-time entries beat weekly entries. A screen entry beats a group entry. Newer entries beat older ones. An override beats everything.
 pub fn resolve(
     entries: &[(&Entry, Reach)],
     fallback: Option<&str>,
@@ -456,7 +457,8 @@ pub fn screen_tz(row: &ScreenRow, org: &Tz) -> Tz {
     row.timezone.as_deref().and_then(parse_tz).unwrap_or(*org)
 }
 
-/// Applying entries + background + active override for one screen.
+/// Builds the schedule segments for one screen.
+/// This includes scheduled entries, the screen background, and the active override.
 pub fn screen_segments(
     w: &World,
     row: &ScreenRow,
@@ -522,7 +524,8 @@ fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Group-only playlists: scheduled, background + override; excludes space-available.
+/// Returns playlists that come to the screen through groups only.
+/// This includes scheduled, background, and override playlists. It excludes playlists already available through the screen's spaces.
 pub fn group_playlists(
     w: &World,
     row: &ScreenRow,
@@ -940,7 +943,8 @@ async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow])
     Ok(())
 }
 
-/// Re-flag clashes; notify newly flagged; resolve recovered; returns new clashes.
+/// Recalculates schedule clashes and updates notices.
+/// Returns clashes that were newly flagged.
 pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResult<Vec<Clash>> {
     let w = World::load(s).await?;
     let screens = all_screens(s).await?;

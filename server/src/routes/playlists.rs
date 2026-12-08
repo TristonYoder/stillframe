@@ -585,7 +585,7 @@ pub async fn copy(
             by_key.insert(&m.object_key, new.clone());
             map.insert(m.id.clone(), new);
         }
-        library::changed(&s, &space.id, Some(&folder));
+        library::notify_media_changed(&s, &space.id, Some(&folder));
     }
     let swap = |id: &mut Uuid| {
         if let Some(new) = map

@@ -82,9 +82,7 @@ const TOKEN_BODY_LEN: usize = 48; // 24 random bytes, hex
 const TOKEN_CHECK_LEN: usize = 8; // 4 SHA-256 bytes over prefix + body, hex
 
 fn token_checksum(prefix: &str, body: &str) -> String {
-    hex::encode(
-        &sha2::Sha256::digest(format!("{prefix}{body}").as_bytes())[..TOKEN_CHECK_LEN / 2],
-    )
+    hex::encode(&sha2::Sha256::digest(format!("{prefix}{body}").as_bytes())[..TOKEN_CHECK_LEN / 2])
 }
 
 fn generate_token(prefix: &str) -> String {
@@ -106,7 +104,11 @@ fn token_well_formed(token: &str, prefix: &str) -> bool {
         return false;
     }
     let (body, check) = rest.split_at(TOKEN_BODY_LEN);
-    bool::from(token_checksum(prefix, body).as_bytes().ct_eq(check.as_bytes()))
+    bool::from(
+        token_checksum(prefix, body)
+            .as_bytes()
+            .ct_eq(check.as_bytes()),
+    )
 }
 
 /// Key: `sfk_` + 192-bit hex + checksum; checksum catches typos/scanners, no secrecy.

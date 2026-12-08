@@ -19,7 +19,8 @@ const QUEUE: usize = 1024;
 
 type Tx = mpsc::Sender<Out>;
 
-/// Queue `msg`; false if gone or too far behind; caller drops it.
+/// Sends a message to a socket queue.
+/// Returns false when the socket is gone or too far behind.
 fn push(tx: &Tx, msg: Out) -> bool {
     tx.try_send(msg).is_ok()
 }

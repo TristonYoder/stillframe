@@ -8,7 +8,8 @@ use crate::{
     util::{new_id, now},
 };
 
-/// Records an event; write failures are logged, never propagated.
+/// Records an audit event.
+/// Write failures are logged and not returned to the caller.
 pub async fn record(
     s: &AppState,
     actor: Option<&Principal>,
@@ -52,7 +53,7 @@ pub async fn record_as(
     }
 }
 
-/// Retention days; `MAX_ROWS` caps rows; whichever bites first.
+/// Retention window in days. Rows are also capped by `MAX_ROWS`.
 pub const RETENTION_DAYS: i64 = 400;
 pub const MAX_ROWS: i64 = 200_000;
 
@@ -64,7 +65,8 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
             .bind(limit)
     })
     .await?;
-    // Over cap, evict oldest except admin/monitor key creation; churn can't.
+    // When over the cap, remove the oldest rows.
+    // Keep admin and monitor key creation records so important history remains.
     crate::limits::delete_batches(&s.db, |limit| {
         sqlx::query(
             "DELETE FROM audit_log WHERE rowid IN (SELECT rowid FROM audit_log \
@@ -78,7 +80,8 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Records an event only if no event with same action and target exists; atomic.
+/// Records an event only when no event with the same action and target exists.
+/// The insert is atomic.
 pub async fn record_once(
     s: &AppState,
     actor: &Principal,

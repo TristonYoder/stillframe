@@ -1,4 +1,4 @@
-//! Per-output jobs (assignments), device modes, validation and the side effects of changing either.
+//! Per-output jobs, device modes, validation, and the side effects of changing them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -213,7 +213,8 @@ pub struct CapabilitiesInput {
     pub max_virtual_outputs: i64,
 }
 
-/// Checks the subset of jobs and the virtual-output cap before a device's report is stored.
+/// Validates a device capabilities report before it is stored.
+/// This checks the allowed jobs and the virtual output limit.
 pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities> {
     let mut seen = HashSet::new();
     for job in &input.jobs {
@@ -315,7 +316,7 @@ pub async fn load(s: &AppState, node_id: &str) -> ApiResult<Vec<Assignment>> {
     Ok(rows.into_iter().map(to_assignment).collect())
 }
 
-pub async fn body(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> {
+pub async fn snapshot(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> {
     let fresh = crate::routes::nodes::fetch_row(s, &node.id).await?;
     Ok(json!({
         "version": fresh.assignments_version,
@@ -365,7 +366,8 @@ pub async fn validate(s: &AppState, node: &NodeRow, set: &[Assignment]) -> ApiRe
     check(s, node, set, &[], &HashSet::new()).await
 }
 
-/// Validate move; `releasing` + `ignore_nodes` changed in same tx.
+/// Validates an assignment set during a screen move.
+/// The move may release some screens and ignore changes from specific nodes in the same transaction.
 pub async fn validate_move(
     s: &AppState,
     node: &NodeRow,
@@ -387,21 +389,21 @@ async fn check(
     let outputs = crate::routes::nodes::outputs_of(node);
     check_capabilities(node, set)?;
 
-    // Bound untrusted lists; off entries need no output but still need size cap.
+    // Limit untrusted input size. Even off assignments need a size cap.
     if set.len() > MAX_ASSIGNMENTS {
         return Err(invalid("too many assignments")
             .because("too_many_assignments")
             .with("max", MAX_ASSIGNMENTS));
     }
-    let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
+    let too_long = |text: &str| text.chars().count() > crate::models::MAX_DEVICE_TEXT;
     if set.iter().any(|a| {
-        long(&a.output_key)
-            || a.settings.format.as_deref().is_some_and(long)
+        too_long(&a.output_key)
+            || a.settings.format.as_deref().is_some_and(too_long)
             || a.settings
                 .audio
                 .as_ref()
-                .and_then(|x| x.device.as_deref())
-                .is_some_and(long)
+                .and_then(|audio| audio.device.as_deref())
+                .is_some_and(too_long)
     }) {
         return Err(invalid("an assignment field is too long")
             .because("assignment_too_long")
@@ -482,11 +484,10 @@ async fn check(
             let Some(owner) = screen_owner(s, target).await? else {
                 return Err(unknown_screen());
             };
-            let claimed_here = set.iter().any(|x| {
-                x.job == Job::Program && x.screen_id.as_deref() == Some(target)
-            });
-            if owner.as_deref() != Some(&node.id) && !claimed_here && !releasing.contains(target)
-            {
+            let claimed_here = set
+                .iter()
+                .any(|x| x.job == Job::Program && x.screen_id.as_deref() == Some(target));
+            if owner.as_deref() != Some(&node.id) && !claimed_here && !releasing.contains(target) {
                 return Err(ApiError::unprocessable(
                     "screen_must_be_local",
                     "a mirror can only show a screen played by this node",
@@ -539,13 +540,17 @@ async fn check(
         .bind(&node.id)
         .fetch_all(&s.db)
         .await?;
-        for (id, settings, other_node) in others {
+        for (screen_id, settings, other_node) in others {
             if ignore_nodes.contains(&other_node.as_str()) {
                 continue;
             }
-            let on =
-                serde_json::from_str::<AssignmentSettings>(&settings).is_ok_and(|x| x.audio_on());
-            if on && id.as_deref().is_some_and(|id| audio.contains_key(id)) {
+            let audio_enabled = serde_json::from_str::<AssignmentSettings>(&settings)
+                .is_ok_and(|value| value.audio_on());
+            if audio_enabled
+                && screen_id
+                    .as_deref()
+                    .is_some_and(|id| audio.contains_key(id))
+            {
                 return Err(ApiError::unprocessable(
                     "audio_conflict",
                     "another device already plays audio for that screen",
@@ -608,7 +613,8 @@ pub async fn assigned_screens(s: &AppState, node_id: &str) -> ApiResult<HashSet<
     Ok(rows.into_iter().collect())
 }
 
-/// Copy job + screen onto hardware; client `role` + `screen_id` ignored.
+/// Copies the assignment job and screen onto reported hardware outputs.
+/// The client's reported role and screen id are ignored.
 pub fn overlay_outputs(outputs: &mut [Output], set: &[Assignment]) {
     for o in outputs {
         let a = set.iter().find(|a| a.output_key == o.key);
@@ -627,7 +633,8 @@ pub struct Applied {
     pub claimed: Vec<String>,
 }
 
-/// Replace assignments; program jobs set ownership; removed screens unplaced, not deleted.
+/// Replaces all assignments for a node.
+/// Program jobs claim screen ownership. Removed program screens are unplaced but not deleted.
 pub async fn apply_set(
     tx: &mut Transaction<'_, Sqlite>,
     node: &NodeRow,
@@ -726,7 +733,7 @@ pub async fn apply_set(
     })
 }
 
-/// Push changes to device, Studio + watchers.
+/// Sends assignment and screen changes to the device, Studio, and watchers.
 pub async fn announce(s: &AppState, node: &NodeRow, applied: &Applied) {
     s.hub.send_node(
         &node.id,
@@ -787,8 +794,7 @@ pub async fn refresh_subscriptions(s: &AppState, node_id: &str) {
             continue;
         }
         let owner = screen_owner(s, id).await.ok().flatten();
-        if owner.flatten().is_some_and(|n| s.hub.is_online(&n))
-        {
+        if owner.flatten().is_some_and(|n| s.hub.is_online(&n)) {
             s.hub.send_node(
                 node_id,
                 &json!({ "type": "screen_online", "screen_id": id }),
@@ -842,7 +848,7 @@ pub async fn replace(
     by_device: bool,
 ) -> ApiResult<serde_json::Value> {
     if input.base_version != node.assignments_version {
-        return Err(version_conflict(body(s, &node).await?));
+        return Err(version_conflict(snapshot(s, &node).await?));
     }
     for a in &mut input.assignments {
         if a.job == Job::Off {
@@ -864,21 +870,22 @@ pub async fn replace(
         .await?;
     if current != input.base_version {
         drop(tx);
-        return Err(version_conflict(body(s, &node).await?));
+        return Err(version_conflict(snapshot(s, &node).await?));
     }
     let applied = match apply_set(&mut tx, &node, &input.assignments, updated_by, by_device).await {
         Err(e) if e.code == "version_conflict" => {
             drop(tx);
-            return Err(version_conflict(body(s, &node).await?));
+            return Err(version_conflict(snapshot(s, &node).await?));
         }
         other => other?,
     };
     tx.commit().await?;
     announce(s, &node, &applied).await;
-    body(s, &node).await
+    snapshot(s, &node).await
 }
 
-/// Change device mode; leaving player unplaces screens + drops program jobs.
+/// Changes a device mode.
+/// Leaving player mode unplaces screens and removes program jobs.
 pub async fn set_mode(
     s: &AppState,
     node: NodeRow,
@@ -900,7 +907,7 @@ pub async fn set_mode(
         .await?;
     if current != version {
         drop(tx);
-        return Err(version_conflict(body(s, &node).await?));
+        return Err(version_conflict(snapshot(s, &node).await?));
     }
     sqlx::query("UPDATE nodes SET mode = ? WHERE id = ?")
         .bind(mode.as_str())
@@ -910,7 +917,7 @@ pub async fn set_mode(
     let applied = match apply_set(&mut tx, &node, &set, updated_by, by_device).await {
         Err(e) if e.code == "version_conflict" => {
             drop(tx);
-            return Err(version_conflict(body(s, &node).await?));
+            return Err(version_conflict(snapshot(s, &node).await?));
         }
         other => other?,
     };

@@ -156,7 +156,7 @@ pub async fn update(
         .as_deref()
         .filter(|old| Some(*old) != input.image_sha256.as_deref())
     {
-        library::gc_blob(&s, old).await?;
+        library::remove_unreferenced_bucket_blob(&s, old).await?;
     }
     broadcast(&s);
     Ok(Json(fetch(&s, &id).await?))
@@ -180,7 +180,7 @@ pub async fn delete(
         .await?;
     tx.commit().await?;
     if let Some(sha) = &existing.image_sha256 {
-        library::gc_blob(&s, sha).await?;
+        library::remove_unreferenced_bucket_blob(&s, sha).await?;
     }
     broadcast(&s);
     Ok(StatusCode::NO_CONTENT)

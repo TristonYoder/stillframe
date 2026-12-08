@@ -474,7 +474,10 @@ pub async fn assign_output(
                 "off" => crate::assignments::Assignment::off(&output_key),
                 "confidence" => {
                     let sid = input.screen_id.as_deref().ok_or_else(|| {
-                        ApiError::unprocessable("screen_required", "screen_id is required for confidence")
+                        ApiError::unprocessable(
+                            "screen_required",
+                            "screen_id is required for confidence",
+                        )
                     })?;
                     super::screens::fetch_row(&s, sid).await?;
                     crate::assignments::Assignment {
@@ -482,15 +485,25 @@ pub async fn assign_output(
                         job: crate::assignments::Job::Confidence,
                         screen_id: Some(sid.to_string()),
                         mirror_of: None,
-                        settings: existing.as_ref().map(|e| e.settings.clone()).unwrap_or_default(),
+                        settings: existing
+                            .as_ref()
+                            .map(|e| e.settings.clone())
+                            .unwrap_or_default(),
                         updated_by: None,
                         updated_at: None,
                     }
                 }
                 "mirror" => {
-                    let target = input.mirror_of.as_deref().or(input.screen_id.as_deref()).ok_or_else(|| {
-                        ApiError::unprocessable("screen_required", "mirror_of is required for a mirror")
-                    })?;
+                    let target = input
+                        .mirror_of
+                        .as_deref()
+                        .or(input.screen_id.as_deref())
+                        .ok_or_else(|| {
+                            ApiError::unprocessable(
+                                "screen_required",
+                                "mirror_of is required for a mirror",
+                            )
+                        })?;
                     let screen = super::screens::fetch_row(&s, target).await?;
                     if screen.node_id.as_deref() != Some(id.as_str()) {
                         return Err(ApiError::unprocessable(
@@ -503,7 +516,10 @@ pub async fn assign_output(
                         job: crate::assignments::Job::Mirror,
                         screen_id: Some(target.to_string()),
                         mirror_of: Some(target.to_string()),
-                        settings: existing.as_ref().map(|e| e.settings.clone()).unwrap_or_default(),
+                        settings: existing
+                            .as_ref()
+                            .map(|e| e.settings.clone())
+                            .unwrap_or_default(),
                         updated_by: None,
                         updated_at: None,
                     }
@@ -521,7 +537,10 @@ pub async fn assign_output(
             let body = crate::assignments::replace(
                 &s,
                 node,
-                crate::assignments::AssignmentsInput { base_version: version, assignments: set },
+                crate::assignments::AssignmentsInput {
+                    base_version: version,
+                    assignments: set,
+                },
                 &p.subject,
                 false,
             )
@@ -529,9 +548,12 @@ pub async fn assign_output(
             Ok((StatusCode::OK, Json(body)))
         }
         "new_screen" => {
-            let name = input.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| {
-                ApiError::bad_request("name is required for a new screen")
-            })?;
+            let name = input
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| ApiError::bad_request("name is required for a new screen"))?;
             if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
                 return Err(ApiError::bad_request("name is too long").because("name_too_long"));
             }
@@ -554,12 +576,16 @@ pub async fn assign_output(
                 }
             }
             for sp in &space_ids {
-                let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
-                    .bind(sp)
-                    .fetch_optional(&s.db)
-                    .await?;
+                let exists: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
+                        .bind(sp)
+                        .fetch_optional(&s.db)
+                        .await?;
                 if exists.is_none() {
-                    return Err(ApiError::unprocessable("unknown_space", "space does not exist"));
+                    return Err(ApiError::unprocessable(
+                        "unknown_space",
+                        "space does not exist",
+                    ));
                 }
             }
             if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
@@ -569,33 +595,66 @@ pub async fn assign_output(
                 )
                 .because("screens_need_player"));
             }
-            if existing.as_ref().is_some_and(|a| a.job == crate::assignments::Job::Program && a.screen_id.is_some()) {
-                return Err(ApiError::conflict("output_has_screen", "that output already has a screen"));
+            if existing
+                .as_ref()
+                .is_some_and(|a| a.job == crate::assignments::Job::Program && a.screen_id.is_some())
+            {
+                return Err(ApiError::conflict(
+                    "output_has_screen",
+                    "that output already has a screen",
+                ));
             }
 
             let screen_id = crate::util::new_id();
             let stamp = crate::util::now();
             let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-            let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
-                .bind(&id).bind(&id).fetch_one(&mut *tx).await?;
+            let made: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?",
+            )
+            .bind(&id)
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
             if made >= 64 {
-                return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", 64));
+                return Err(ApiError::unprocessable(
+                    "too_many_screens",
+                    "this device already has the maximum number of screens",
+                )
+                .with("max", 64));
             }
             let taken: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
             )
             .bind(&id).bind(&output_key).fetch_optional(&mut *tx).await?;
             if taken.is_some() {
-                return Err(ApiError::conflict("output_has_screen", "that output already has a screen"));
+                return Err(ApiError::conflict(
+                    "output_has_screen",
+                    "that output already has a screen",
+                ));
             }
             sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
                 .bind(&screen_id).bind(name).bind(&id).bind(&id).bind(&stamp).execute(&mut *tx).await?;
             for sp in &space_ids {
-                let everyone: Option<i64> = sqlx::query_scalar("SELECT everyone FROM spaces WHERE id = ?").bind(sp).fetch_optional(&mut *tx).await?;
-                if everyone.is_some_and(|e| e == 1) { continue; }
-                sqlx::query("INSERT OR IGNORE INTO screen_spaces (screen_id, space_id) VALUES (?, ?)").bind(&screen_id).bind(sp).execute(&mut *tx).await?;
+                let everyone: Option<i64> =
+                    sqlx::query_scalar("SELECT everyone FROM spaces WHERE id = ?")
+                        .bind(sp)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if everyone.is_some_and(|e| e == 1) {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO screen_spaces (screen_id, space_id) VALUES (?, ?)",
+                )
+                .bind(&screen_id)
+                .bind(sp)
+                .execute(&mut *tx)
+                .await?;
             }
-            let settings = existing.as_ref().map(|e| serde_json::to_string(&e.settings).unwrap_or_else(|_| "{}".into())).unwrap_or_else(|| "{}".into());
+            let settings = existing
+                .as_ref()
+                .map(|e| serde_json::to_string(&e.settings).unwrap_or_else(|_| "{}".into()))
+                .unwrap_or_else(|| "{}".into());
             sqlx::query(
                 "INSERT INTO assignments (node_id, output_key, job, screen_id, settings, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?4, ?5, ?6) \
                  ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?5, updated_at = ?6",
@@ -613,19 +672,36 @@ pub async fn assign_output(
             .bind(&id).fetch_one(&mut *tx).await?;
             tx.commit().await?;
             let actor = crate::notices::Actor::of(&p, &w, &screen_id);
-            crate::notices::log(&s, &screen_id, "created", &actor, json!({ "name": name, "node_id": id, "output_key": output_key })).await;
+            crate::notices::log(
+                &s,
+                &screen_id,
+                "created",
+                &actor,
+                json!({ "name": name, "node_id": id, "output_key": output_key }),
+            )
+            .await;
             crate::notices::sync_spaceless(&s, &screen_id).await?;
             crate::schedule::refresh_clashes(&s, None).await?;
             super::screens::broadcast_updated(&s, &screen_id).await;
             super::screens::node_updated(&s, &id).await;
-            s.hub.send_node(&id, &json!({ "type": "assignments_changed", "version": version }));
+            s.hub.send_node(
+                &id,
+                &json!({ "type": "assignments_changed", "version": version }),
+            );
             crate::assignments::refresh_subscriptions(&s, &id).await;
             s.notify_manifest(Some(&id), &screen_id, 0);
 
             let row = super::screens::fetch_row(&s, &screen_id).await?;
             let screen = super::screens::to_screen(&s, Some(&p), row).await?;
-            Ok((StatusCode::CREATED, Json(json!({ "screen": screen, "assignments": crate::assignments::body(&s, &fetch_row(&s, &id).await?).await? }))))
+            Ok((
+                StatusCode::CREATED,
+                Json(
+                    json!({ "screen": screen, "assignments": crate::assignments::snapshot(&s, &fetch_row(&s, &id).await?).await? }),
+                ),
+            ))
         }
-        other => Err(ApiError::bad_request(format!("unknown action {other}")).because("unknown_action")),
+        other => {
+            Err(ApiError::bad_request(format!("unknown action {other}")).because("unknown_action"))
+        }
     }
 }

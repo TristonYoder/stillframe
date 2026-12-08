@@ -85,7 +85,8 @@ impl ObjectInfo {
     }
 }
 
-/// First `<tag>` element's text, entities decoded; parsed, not searched.
+/// Returns the text of the first matching XML tag.
+/// XML entities are decoded while parsing.
 fn xml_field(body: &str, tag: &str) -> Option<String> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(body);
@@ -124,7 +125,8 @@ fn xml_field(body: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// True if root element is `<name>`; S3 may report failure in a 200 body.
+/// Returns true when the XML root element matches `name`.
+/// S3-compatible stores may report an error inside a 200 response body.
 fn xml_root_is(body: &str, name: &str) -> bool {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(body);
@@ -160,7 +162,8 @@ fn complete_body(parts: &[(u16, String)]) -> ApiResult<String> {
     String::from_utf8(w.into_inner()).map_err(ApiError::internal)
 }
 
-/// Strip URLs from errors; presigned URLs contain access key id + signature.
+/// Removes URLs from error text.
+/// Presigned URLs can contain access key ids and signatures.
 fn scrub_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -242,10 +245,7 @@ impl S3 {
         match &self.cdn {
             Some(base) => format!(
                 "{base}/{}",
-                key.split('/')
-                    .map(urlencode)
-                    .collect::<Vec<_>>()
-                    .join("/")
+                key.split('/').map(urlencode).collect::<Vec<_>>().join("/")
             ),
             None => GetObject::new(&self.bucket, Some(&self.creds), &key)
                 .sign(PRESIGN_TTL)

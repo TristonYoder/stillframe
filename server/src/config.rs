@@ -242,9 +242,7 @@ impl Config {
                 }
                 None => secret.unwrap_or_default(),
             };
-            let path_style = get("s3_path_style")
-                .map(|b| truthy(&b))
-                .unwrap_or(true);
+            let path_style = get("s3_path_style").map(|b| truthy(&b)).unwrap_or(true);
             cfg.default_storage = Some(DefaultStorage {
                 s3: S3Settings {
                     endpoint,
@@ -260,7 +258,7 @@ impl Config {
             });
         }
         if let Some(b) = get("trust_forwarded_for") {
-cfg.trust_forwarded_for = truthy(&b);
+            cfg.trust_forwarded_for = truthy(&b);
         }
         if let Some(v) = get("listen_mode") {
             cfg.listen_mode = u32::from_str_radix(v.trim_start_matches("0o"), 8)?;

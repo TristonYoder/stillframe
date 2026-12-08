@@ -226,7 +226,8 @@ fn limited(wait: u64) -> ApiError {
         .with("retry_after_secs", wait)
 }
 
-/// Writes per principal; paired players strictest; people/keys stop runaway loops.
+/// Applies write rate limits per principal.
+/// Paired players are limited most strictly. People and keys are limited to stop runaway loops.
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device {
         (5.0, 20.0)
@@ -253,7 +254,8 @@ pub fn charge_rows(s: &AppState, p: &Principal, rows: usize) -> ApiResult<()> {
     Ok(())
 }
 
-/// Socket connects per principal; disconnect loops broadcast repeatedly.
+/// Applies connect rate limits per principal.
+/// This limits reconnect loops that would otherwise create repeated broadcasts.
 pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     let (rate, burst) = if p.kind == Kind::Device {
         (0.5, 5.0)
@@ -271,17 +273,18 @@ pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-/// Heavy-request permits; few at once; protect workers; leave one core free.
+/// Returns how many heavy requests may run at once.
+/// This leaves one core free when possible.
 pub fn heavy_permits() -> usize {
     std::thread::available_parallelism()
         .map_or(2, |n| n.get().saturating_sub(1))
         .clamp(1, 4)
 }
 
-/// Max heavy permits per principal; prevents one requester taking all.
+/// Maximum heavy requests one principal may hold at the same time.
 pub const HEAVY_PER_PRINCIPAL: usize = 1;
 
-/// Open sockets per person across sessions + keys; tests lower it.
+/// Maximum open sockets per person across sessions and keys. Tests may lower this.
 pub const MAX_USER_SOCKETS: usize = 20;
 
 fn busy() -> ApiError {
@@ -292,7 +295,8 @@ fn busy() -> ApiError {
     )
 }
 
-/// Slots: `subject`, plus API-key `owner`; keys share owner's cap.
+/// Returns the heavy-request slots for a principal.
+/// API keys use both their own subject and their owner's slot.
 fn heavy_slots(p: &Principal) -> Vec<String> {
     let mut slots = vec![format!("h\u{1f}{}", p.subject)];
     if let Some(owner) = &p.owner {
@@ -423,7 +427,8 @@ async fn scoped_quota(
     Ok(())
 }
 
-/// Per-space cap + global `quota`; org admins only global backstop.
+/// Applies a per-space quota for non-admin users.
+/// Organization admins skip the per-space cap.
 pub async fn quota_for_space(
     s: &AppState,
     p: &Principal,
@@ -438,7 +443,7 @@ pub async fn quota_for_space(
     scoped_quota(s, count_sql, space_id, max, what, "this space").await
 }
 
-/// Per-person created/claimed rows; org admins too; API keys use `owner`.
+/// Applies a per-person quota. API keys count against their owner.
 pub async fn quota_for_person(
     s: &AppState,
     p: &Principal,
@@ -463,7 +468,7 @@ const NOTICE_DAYS: i64 = 30;
 const NOTICES_PER_PERSON: i64 = 200;
 const EXPIRED_KEY_DAYS: i64 = 30;
 
-/// Rows per delete; short lock holds.
+/// Number of rows deleted per batch to keep database locks short.
 const SWEEP_BATCH: i64 = 2000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -472,7 +477,8 @@ pub(crate) fn days_ago(d: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Batched delete; yield; rebuild query because `execute` consumes args.
+/// Deletes rows in batches and yields between batches.
+/// The query is rebuilt each time because `execute` consumes its arguments.
 pub(crate) async fn delete_batches<'q>(
     db: &sqlx::SqlitePool,
     mut query: impl FnMut(i64) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
@@ -530,7 +536,7 @@ pub async fn sweep(s: &AppState) -> Result<(), sqlx::Error> {
     crate::audit::prune(s).await
 }
 
-/// Runs `sweep` ten minutes after start and every ten minutes after that.
+/// Runs the retention sweep every ten minutes after an initial ten minute delay.
 pub async fn run(s: AppState) {
     loop {
         tokio::time::sleep(SWEEP_INTERVAL).await;

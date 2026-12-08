@@ -373,7 +373,7 @@ async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool
     Ok(found)
 }
 
-/// Max logo file size in bytes; clients check PNG format + pixels.
+/// Maximum logo file size in bytes. Clients validate PNG format and dimensions.
 pub const LOGO_MAX_BYTES: i64 = 1024 * 1024;
 
 /// Logo must exist + be small; transparent PNG + <=4096px checked client-side.
@@ -411,10 +411,12 @@ pub fn bucket_blob_key(sha: &str) -> String {
 }
 
 async fn bucket_blob_size(s: &AppState, sha: &str) -> ApiResult<Option<i64>> {
-    Ok(sqlx::query_scalar("SELECT size FROM bucket_blobs WHERE sha256 = ?")
-        .bind(sha)
-        .fetch_optional(&s.db)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT size FROM bucket_blobs WHERE sha256 = ?")
+            .bind(sha)
+            .fetch_optional(&s.db)
+            .await?,
+    )
 }
 
 async fn bucket_blob_known(s: &AppState, sha: &str) -> ApiResult<bool> {
@@ -435,7 +437,8 @@ pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
         .is_some_and(|(actual, _)| actual == size))
 }
 
-/// Delete bucket blob object + row; failure keeps row for retry.
+/// Deletes a bucket blob object and its database row.
+/// If object deletion fails, the row is kept for a later retry.
 async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let result = async { s.storage()?.delete(&bucket_blob_key(sha)).await }.await;
     if let Err(e) = result {
@@ -449,8 +452,8 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Delete thumbnail/floor-plan/org-picture/logo once sha is unreferenced.
-pub async fn gc_blob(s: &AppState, sha: &str) -> ApiResult<()> {
+/// Removes a bucket blob when no record references it anymore.
+pub async fn remove_unreferenced_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     let n: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
               + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)
@@ -489,7 +492,8 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
     }
 }
 
-/// Delete object unless another file uses it; caller holds `media_gate`.
+/// Deletes a storage object unless another media row still uses it.
+/// The caller must hold `media_gate`.
 pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {
     let shared: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND missing_at IS NULL)",
@@ -504,7 +508,8 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
     Ok(())
 }
 
-/// Remove file bytes if unshared + record; mark missing if playlists use it.
+/// Deletes a media file's bytes and record when possible.
+/// If playlists still use the file, the record is marked missing instead.
 pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
     let m = fetch_media(s, id).await?;
@@ -524,7 +529,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
             .await?;
         drop(gate);
         if let Some(t) = &m.thumbnail_sha256 {
-            gc_blob(s, t).await?;
+            remove_unreferenced_bucket_blob(s, t).await?;
         }
     } else if m.missing_at.is_none() {
         sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?")
@@ -562,12 +567,11 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
 
 /// Bump one playlist's version and tell its screens + space.
 async fn bump_playlist(s: &AppState, playlist: &str, space: &str) -> Result<(), sqlx::Error> {
-    let (version,): (i64,) = sqlx::query_as(
-        "UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version",
-    )
-    .bind(playlist)
-    .fetch_one(&s.db)
-    .await?;
+    let (version,): (i64,) =
+        sqlx::query_as("UPDATE playlists SET version = version + 1 WHERE id = ? RETURNING version")
+            .bind(playlist)
+            .fetch_one(&s.db)
+            .await?;
     s.notify_screens_for_playlist(playlist, version).await;
     s.hub.broadcast_space(
         space,
@@ -606,14 +610,14 @@ pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
             .execute(&s.db)
             .await?;
         if let Some(t) = thumb {
-            gc_blob(s, &t).await?;
+            remove_unreferenced_bucket_blob(s, &t).await?;
         }
     }
     Ok(())
 }
 
-/// Tells the space's people that its files or folders changed.
-pub fn changed(s: &AppState, space_id: &str, folder_id: Option<&str>) {
+/// Notifies people in the space that its files or folders changed.
+pub fn notify_media_changed(s: &AppState, space_id: &str, folder_id: Option<&str>) {
     let mut msg = json!({ "type": "media_changed", "space_id": space_id });
     if let Some(f) = folder_id {
         msg["folder_id"] = json!(f);

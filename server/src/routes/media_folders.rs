@@ -134,7 +134,7 @@ pub async fn create(
         .execute(&s.db)
         .await
         .map_err(name_taken)?;
-    library::changed(&s, &input.space_id, input.parent_id.as_deref());
+    library::notify_media_changed(&s, &input.space_id, input.parent_id.as_deref());
     let tree = Tree::load(&s).await?;
     Ok((
         StatusCode::CREATED,
@@ -212,7 +212,7 @@ pub async fn patch(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    library::changed(&s, &folder.space_id, None);
+    library::notify_media_changed(&s, &folder.space_id, None);
     let tree = Tree::load(&s).await?;
     Ok(Json(folder_json(
         &tree,
@@ -229,11 +229,12 @@ pub async fn delete(
     let tree = held(&s, &p, &id, Access::Edit).await?;
     let space_id = tree.get(&id)?.space_id.clone();
     let sub = tree.subtree(&id);
-    let files: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
-            .bind(serde_json::to_string(&sub)?)
-            .fetch_all(&s.db)
-            .await?;
+    let files: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(&sub)?)
+    .fetch_all(&s.db)
+    .await?;
     for file in &files {
         library::delete_media(&s, &p, file).await?;
     }
@@ -243,7 +244,7 @@ pub async fn delete(
             .execute(&s.db)
             .await?;
     }
-    library::changed(&s, &space_id, None);
+    library::notify_media_changed(&s, &space_id, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -254,10 +255,11 @@ pub async fn usage(
 ) -> ApiResult<Json<Value>> {
     let _heavy = crate::limits::heavy(&s, &p).await?;
     let tree = held(&s, &p, &id, Access::View).await?;
-    let ids: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
-            .bind(serde_json::to_string(&tree.subtree(&id))?)
-            .fetch_all(&s.db)
-            .await?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(&tree.subtree(&id))?)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(library::usage(&s, &p, &ids).await?))
 }

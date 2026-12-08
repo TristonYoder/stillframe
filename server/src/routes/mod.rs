@@ -14,6 +14,7 @@ mod media_folders;
 pub mod nodes;
 mod org;
 pub use org::{DEFAULT_THEME, THEMES};
+mod guest_links;
 mod pairing;
 mod playlists;
 mod schedule;
@@ -21,7 +22,6 @@ mod screen_groups;
 mod screens;
 mod system;
 mod ws;
-mod guest_links;
 
 use axum::{
     http::Request,

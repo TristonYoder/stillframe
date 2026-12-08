@@ -1,4 +1,5 @@
-//! Centralized access checks; 404 if invisible, 403 if insufficient; denials name reasons.
+//! Access checks for spaces, screens, groups, playlists, and media.
+//! A hidden resource returns 404. A visible one with too little access returns 403.
 
 use crate::{
     auth::{Kind, Principal, SpaceRole},
@@ -20,7 +21,8 @@ fn space_denial(min: SpaceRole) -> &'static str {
     }
 }
 
-/// At least `min` in the space: 404 without any role there, 403 with a lower one.
+/// Requires at least `min` role in the space.
+/// Returns 404 when the caller has no role there, or 403 when the role is too low.
 pub fn require_space(p: &Principal, space: &str, min: SpaceRole) -> ApiResult<()> {
     match p.role_in(space) {
         None => Err(ApiError::not_found()
@@ -34,7 +36,8 @@ pub fn require_space(p: &Principal, space: &str, min: SpaceRole) -> ApiResult<()
     }
 }
 
-/// Highest role in any screen space; org admins administer all screens.
+/// Returns the caller's highest role across the screen's spaces.
+/// Organization admins can administer every screen.
 pub fn screen_role(p: &Principal, w: &World, screen: &str) -> Option<SpaceRole> {
     if !w.screen_spaces.contains_key(screen) {
         return None;
@@ -57,7 +60,8 @@ pub fn can_see_screen(p: &Principal, w: &World, screen: &str) -> bool {
     screen_role(p, w, screen).is_some()
 }
 
-/// At least `min`; operator changes playing, editor schedules + background + renames.
+/// Requires at least `min` role on the screen.
+/// Operators can change playback. Editors can change schedules, backgrounds, and names.
 pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) -> ApiResult<()> {
     match screen_role(p, w, screen) {
         None => Err(ApiError::not_found()),
@@ -73,7 +77,8 @@ pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) ->
     }
 }
 
-/// Highest role in any group space; `all` for org roles; group roles don't cascade.
+/// Returns the caller's highest role across the group's spaces.
+/// The `all` group is visible to organization roles. Group roles do not cascade.
 pub fn group_role(p: &Principal, w: &World, group: &str) -> Option<SpaceRole> {
     let g = w.groups.get(group)?;
     if p.is_org_admin() {
@@ -85,7 +90,8 @@ pub fn group_role(p: &Principal, w: &World, group: &str) -> Option<SpaceRole> {
     g.spaces.iter().filter_map(|s| p.role_in(s)).max()
 }
 
-/// At least `min` on the group: 404 without any role, 403 with a lower one.
+/// Requires at least `min` role on the group.
+/// Returns 404 when the caller has no role there, or 403 when the role is too low.
 pub fn require_group(p: &Principal, w: &World, group: &str, min: SpaceRole) -> ApiResult<()> {
     match group_role(p, w, group) {
         None => Err(ApiError::not_found()
@@ -103,7 +109,8 @@ pub fn require_group(p: &Principal, w: &World, group: &str, min: SpaceRole) -> A
     }
 }
 
-/// Manage rename/members/spaces/delete; org admin or all-space admin; automatic no.
+/// Whether the caller can rename, edit members, change spaces, or delete the group.
+/// Organization admins can manage groups. A space admin must manage every group space. Automatic groups cannot be managed.
 pub fn can_manage_group<'a>(
     p: &Principal,
     automatic: bool,
@@ -117,7 +124,9 @@ pub fn can_manage_group<'a>(
         || (spaces.peek().is_some() && spaces.all(|s| p.role_in(s) == Some(SpaceRole::Admin)))
 }
 
-/// Can add screen to group; org admin any; space admin owned; Everyone-space caveat.
+/// Whether the caller can add a screen to a group.
+/// Organization admins can add any existing screen. Space admins can add screens they administer.
+/// A group limited to Everyone spaces can only receive screens through a shared Everyone space.
 pub fn may_group_screen<'a>(
     p: &Principal,
     w: &World,
@@ -136,7 +145,8 @@ pub fn may_group_screen<'a>(
     })
 }
 
-/// Playlist usable on group when its space is one of group's; plays on all.
+/// Whether a playlist can be used on a group.
+/// This is true when the playlist's space is one of the group's spaces.
 pub fn playlist_on_group(w: &World, playlist: &str, group: &str) -> bool {
     match (w.playlist_space.get(playlist), w.groups.get(group)) {
         (Some(space), Some(g)) => g.spaces.contains(space),
@@ -158,7 +168,8 @@ pub fn playlist_not_on_group(w: &World, playlist: &str, group: &str) -> ApiError
     .with("group_space_ids", spaces)
 }
 
-/// Seen if caller can see any named screen/group or any member screen.
+/// Whether the caller can see a schedule entry.
+/// An entry is visible when the caller can see any named screen, any named group, or a screen in a named group.
 pub fn can_see_entry(p: &Principal, w: &World, screens: &[String], groups: &[String]) -> bool {
     p.is_org_admin()
         || screens.iter().any(|s| can_see_screen(p, w, s))
@@ -170,7 +181,8 @@ pub fn can_see_entry(p: &Principal, w: &World, screens: &[String], groups: &[Str
         })
 }
 
-/// Editing or deleting an entry needs editor on every screen and group it names.
+/// Whether the caller can edit or delete a schedule entry.
+/// Editing requires an editor role on every screen and group the entry names.
 pub fn can_edit_entry(p: &Principal, w: &World, screens: &[String], groups: &[String]) -> bool {
     let editor = |r: Option<SpaceRole>| r.is_some_and(|r| r >= SpaceRole::Editor);
     p.is_org_admin()
@@ -179,7 +191,8 @@ pub fn can_edit_entry(p: &Principal, w: &World, screens: &[String], groups: &[St
             && groups.iter().all(|g| editor(group_role(p, w, g))))
 }
 
-/// 404 for an entry the caller can't see, 403 when they can't edit everything it names.
+/// Requires permission to edit a schedule entry.
+/// Returns 404 when the caller cannot see the entry. Returns 403 when the caller can see it but cannot edit every target.
 pub fn require_edit_entry(
     p: &Principal,
     w: &World,
@@ -192,19 +205,23 @@ pub fn require_edit_entry(
     if !can_see_entry(p, w, screens, groups) {
         return Err(ApiError::not_found());
     }
-    let short = |r: Option<SpaceRole>| r.is_none_or(|r| r < SpaceRole::Editor);
-    let mut e = ApiError::forbidden()
+
+    let lacks_editor_role = |role: Option<SpaceRole>| role.is_none_or(|r| r < SpaceRole::Editor);
+    let mut error = ApiError::forbidden()
         .because("screen_editor_required")
         .with("role", SpaceRole::Editor);
     if let Some(screen) = screens
         .iter()
-        .find(|s| short(screen_role(p, w, s)) && can_see_screen(p, w, s))
+        .find(|screen| lacks_editor_role(screen_role(p, w, screen)) && can_see_screen(p, w, screen))
     {
-        e = e.with("screen", screen);
-    } else if let Some(group) = groups.iter().find(|g| short(group_role(p, w, g))) {
-        e = e.because("group_editor_required").with("group", group);
+        error = error.with("screen", screen);
+    } else if let Some(group) = groups
+        .iter()
+        .find(|group| lacks_editor_role(group_role(p, w, group)))
+    {
+        error = error.because("group_editor_required").with("group", group);
     }
-    Err(e)
+    Err(error)
 }
 
 /// A device is seen through its screens, or through the spaces it was paired into.
@@ -269,7 +286,8 @@ pub fn require_see_playlist(p: &Principal, w: &World, playlist: &str) -> ApiResu
     }
 }
 
-/// Changing a playlist of `space`: 404 without a role there, 403 below editor.
+/// Requires permission to change a playlist in `space`.
+/// Returns 404 without a role there, or 403 when the role is below editor.
 pub fn require_edit_playlist(p: &Principal, space: &str, playlist: &str) -> ApiResult<()> {
     match p.role_in(space) {
         None => Err(playlist_not_visible(playlist)),
@@ -282,7 +300,7 @@ pub fn require_edit_playlist(p: &Principal, space: &str, playlist: &str) -> ApiR
     }
 }
 
-/// What the caller may do with a space's playlists and playlist folders.
+/// Returns the access level for playlists and playlist folders in a space.
 pub fn content_access(p: &Principal, space: &str) -> Access {
     match p.role_in(space) {
         None => Access::None,
@@ -291,7 +309,8 @@ pub fn content_access(p: &Principal, space: &str) -> Access {
     }
 }
 
-/// What the caller may do with media of `space`. A deleted file can only be looked at.
+/// Returns the access level for media in a space.
+/// A deleted file can only be viewed.
 pub fn media_access(p: &Principal, space: &str, missing: bool) -> Option<&'static str> {
     match content_access(p, space) {
         Access::None => None,
@@ -300,7 +319,8 @@ pub fn media_access(p: &Principal, space: &str, missing: bool) -> Option<&'stati
     }
 }
 
-/// A playlist uses only media of its own space; anything it already holds stays allowed.
+/// Whether media can be used by a playlist.
+/// Media must belong to the same space, unless the playlist already uses it.
 pub fn media_usable(playlist_space: &str, media_space: &str, already_used: bool) -> bool {
     already_used || playlist_space == media_space
 }
@@ -316,7 +336,7 @@ pub fn media_not_addable(media_id: &str, space: &str) -> ApiError {
     .with("space", space)
 }
 
-/// A folder is its space's.
+/// Returns the access level for a media folder. Access comes from the folder's space.
 pub fn folder_access(p: &Principal, tree: &Tree, folder: &str) -> Access {
     tree.folders
         .get(folder)
@@ -335,7 +355,9 @@ pub fn require_folder(p: &Principal, tree: &Tree, folder: &str, min: Access) -> 
     }
 }
 
-/// Pair device: org admin any; space admin only administered; `None` checks any.
+/// Requires permission to pair a device.
+/// Organization admins may pair into any space. Space admins may pair only into spaces they administer.
+/// When `spaces` is `None`, the check only confirms the caller is some kind of admin.
 pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     if p.is_org_admin() {
         return Ok(());
@@ -358,7 +380,9 @@ pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     Ok(())
 }
 
-/// Org admin or admins of all screen spaces; unspaced screen org-only; read-only lower.
+/// Requires permission to manage a device.
+/// Organization admins can manage any device. Otherwise the caller must administer every screen space.
+/// A device with no screen spaces is limited to organization admins.
 pub fn require_device_admin(p: &Principal, spaces: &[String]) -> ApiResult<()> {
     if p.is_org_admin() {
         return Ok(());
@@ -373,7 +397,8 @@ pub fn require_device_admin(p: &Principal, spaces: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
-/// A key never exceeds its creator: they hold at least `role` in every space it names.
+/// Finds a space where the caller does not hold at least `role`.
+/// This is used to keep an API key within its creator's access.
 pub fn spaces_not_held<'a>(
     p: &Principal,
     role: SpaceRole,

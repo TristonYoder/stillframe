@@ -228,7 +228,8 @@ pub async fn patch(
         || input.oidc_bindings.is_some()
         || input.quota_bytes.is_some()
         || input.position.is_some();
-    let guest_touched = input.guest_remote_enabled.is_some() || input.guest_remote_duration_minutes.is_some();
+    let guest_touched =
+        input.guest_remote_enabled.is_some() || input.guest_remote_duration_minutes.is_some();
     if logo_touched || guest_touched {
         // Require space admin for logo, theme, or guest remote changes.
         access::require_space(&p, &id, SpaceRole::Admin)?;
@@ -302,7 +303,7 @@ pub async fn patch(
         .into_iter()
         .flatten()
     {
-        library::gc_blob(&s, old).await?;
+        library::remove_unreferenced_bucket_blob(&s, old).await?;
     }
     if everyone != current.everyone {
         reach_changed(&s, &p).await?;
@@ -399,7 +400,7 @@ pub async fn delete(
         .into_iter()
         .flatten()
     {
-        library::gc_blob(&s, sha).await?;
+        library::remove_unreferenced_bucket_blob(&s, sha).await?;
     }
     reach_changed(&s, &p).await?;
     announce(&s);

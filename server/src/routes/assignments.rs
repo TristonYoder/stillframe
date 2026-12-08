@@ -37,7 +37,7 @@ pub(super) fn require_user(p: &Principal) -> ApiResult<()> {
 
 pub async fn device_get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
     let node = device_row(&s, &p).await?;
-    Ok(Json(assignments::body(&s, &node).await?))
+    Ok(Json(assignments::snapshot(&s, &node).await?))
 }
 
 /// A change made on the device can only rearrange the screens the node is already assigned to.
@@ -84,7 +84,7 @@ pub async fn device_mode(
     let id = node.id.clone();
     assignments::set_mode(&s, node, input.mode, &by, true).await?;
     let fresh = nodes::fetch_row(&s, &id).await?;
-    Ok(Json(assignments::body(&s, &fresh).await?))
+    Ok(Json(assignments::snapshot(&s, &fresh).await?))
 }
 
 /// `control` sends any command. `confidence` only `next`, `prev`, `blackout`. Guests own one.
@@ -164,7 +164,7 @@ pub async fn node_get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let node = nodes::visible(&s, &p, &id).await?;
-    Ok(Json(assignments::body(&s, &node).await?))
+    Ok(Json(assignments::snapshot(&s, &node).await?))
 }
 
 /// Each changed output needs editor on all affected screens. Outputs touching none are admin only.
@@ -385,7 +385,7 @@ pub async fn move_screen(
 }
 
 async fn stale(s: &AppState, target: &NodeRow) -> ApiError {
-    match assignments::body(s, target).await {
+    match assignments::snapshot(s, target).await {
         Ok(body) => assignments::version_conflict(body),
         Err(e) => e,
     }

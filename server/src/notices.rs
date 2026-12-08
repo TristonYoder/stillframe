@@ -40,7 +40,7 @@ impl Notice {
     }
 }
 
-/// `user_sub` None addresses every admin.
+/// Creates a notice. When `user_sub` is `None`, the notice is sent to every admin.
 pub async fn create(
     s: &AppState,
     user_sub: Option<&str>,

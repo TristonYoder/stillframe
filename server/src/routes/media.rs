@@ -215,11 +215,12 @@ async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
 
 /// Target is still pending. Nothing registered or swept it since lookup.
 async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
-    let waiting: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)")
-            .bind(object_key)
-            .fetch_one(&s.db)
-            .await?;
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)",
+    )
+    .bind(object_key)
+    .fetch_one(&s.db)
+    .await?;
     if waiting {
         Ok(())
     } else {
@@ -561,11 +562,12 @@ pub async fn sweep_uploads_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let stale: Vec<String> = sqlx::query_scalar("SELECT id FROM media_uploads WHERE created_at < ?")
-        .bind(&cutoff)
-        .fetch_all(&s.db)
-        .await
-        .unwrap_or_default();
+    let stale: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM media_uploads WHERE created_at < ?")
+            .bind(&cutoff)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
     for id in stale {
         let Ok(Some(row)) = upload_row(s, &id).await else {
             continue;
@@ -579,15 +581,16 @@ pub async fn sweep_uploads_once(s: &AppState) {
         let _ = forget_upload(s, &id).await;
     }
 
-    let stale: Vec<String> =
-        match sqlx::query_scalar("SELECT object_key FROM media_upload_targets WHERE created_at < ?")
-            .bind(&cutoff)
-            .fetch_all(&s.db)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(_) => return,
-        };
+    let stale: Vec<String> = match sqlx::query_scalar(
+        "SELECT object_key FROM media_upload_targets WHERE created_at < ?",
+    )
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
     for key in stale {
         let _gate = s.media_gate.lock().await;
         // A media row owns its object, so never touch it.
@@ -718,7 +721,7 @@ pub async fn create(
     .map_err(taken_or)?;
     forget_target(&s, &key).await?;
     drop(gate);
-    library::changed(&s, &space.id, Some(&input.folder_id));
+    library::notify_media_changed(&s, &space.id, Some(&input.folder_id));
     Ok((
         StatusCode::CREATED,
         Json(library::fetch_media(&s, &id).await?.with_access("edit")),
@@ -798,9 +801,9 @@ pub async fn patch(
         .execute(&s.db)
         .await
         .map_err(taken_or)?;
-    library::changed(&s, &m.space_id, Some(&old_folder));
+    library::notify_media_changed(&s, &m.space_id, Some(&old_folder));
     if folder != old_folder {
-        library::changed(&s, &dest.space_id, Some(&folder));
+        library::notify_media_changed(&s, &dest.space_id, Some(&folder));
     }
     Ok(Json(
         library::fetch_media(&s, &id).await?.with_access("edit"),
@@ -903,7 +906,7 @@ pub async fn copy(
     )
     .await?;
     drop(gate);
-    library::changed(&s, &dest.space_id, Some(&input.folder_id));
+    library::notify_media_changed(&s, &dest.space_id, Some(&input.folder_id));
     Ok((
         StatusCode::CREATED,
         Json(library::fetch_media(&s, &new).await?.with_access("edit")),
@@ -917,7 +920,7 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let (m, _) = editable(&s, &p, &id).await?;
     library::delete_media(&s, &p, &m.id).await?;
-    library::changed(&s, &m.space_id, m.folder_id.as_deref());
+    library::notify_media_changed(&s, &m.space_id, m.folder_id.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1039,10 +1042,10 @@ pub async fn replace(
         .as_deref()
         .filter(|t| Some(*t) != input.thumbnail_sha256.as_deref())
     {
-        library::gc_blob(&s, t).await?;
+        library::remove_unreferenced_bucket_blob(&s, t).await?;
     }
     library::bump_playlists_using(&s, &m.id).await?;
-    library::changed(&s, &m.space_id, Some(&folder));
+    library::notify_media_changed(&s, &m.space_id, Some(&folder));
     Ok(Json(
         library::fetch_media(&s, &id).await?.with_access("edit"),
     ))

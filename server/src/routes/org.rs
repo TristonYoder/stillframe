@@ -299,7 +299,7 @@ pub async fn patch_settings(
         }
     }
     if let Some(old) = before_image.filter(|old| s.org_image().as_ref() != Some(old)) {
-        library::gc_blob(&s, &old).await?;
+        library::remove_unreferenced_bucket_blob(&s, &old).await?;
     }
     let after_logos = s.org_logos();
     for old in [before_logos.0.clone(), before_logos.1.clone()]
@@ -307,7 +307,7 @@ pub async fn patch_settings(
         .flatten()
     {
         if after_logos.0.as_ref() != Some(&old) && after_logos.1.as_ref() != Some(&old) {
-            library::gc_blob(&s, &old).await?;
+            library::remove_unreferenced_bucket_blob(&s, &old).await?;
         }
     }
     if s.org_tz() != before_tz

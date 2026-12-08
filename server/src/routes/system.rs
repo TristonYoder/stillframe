@@ -43,7 +43,10 @@ pub async fn logo(State(s): State<AppState>, Path(variant): Path<String>) -> Api
     Ok((
         StatusCode::FOUND,
         [
-            (header::LOCATION, bucket.get_url(&crate::library::bucket_blob_key(&sha))),
+            (
+                header::LOCATION,
+                bucket.get_url(&crate::library::bucket_blob_key(&sha)),
+            ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
     )

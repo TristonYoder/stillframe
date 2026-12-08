@@ -61,7 +61,7 @@ pub fn clean_name(name: &str) -> ApiResult<String> {
 pub const GUEST_REMOTE_MIN_MINUTES: i64 = 5;
 pub const GUEST_REMOTE_MAX_MINUTES: i64 = 60 * 24 * 30;
 
-/// Presigned PUT response: method, URL, headers, expiry, `already_present`.
+/// Builds the JSON response for a presigned PUT upload.
 pub fn presigned_put(
     url: String,
     headers: Vec<(String, String)>,
