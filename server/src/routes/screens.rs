@@ -23,7 +23,7 @@ use crate::{
     reach::{self, World},
     schedule::{self, Clash, CLEAR_OVERRIDE},
     state::AppState,
-    util::now,
+    util::{clean_name, now},
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -167,15 +167,10 @@ pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
     .ok_or_else(ApiError::not_found)
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    space_id: Option<String>,
-}
-
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Screen>>> {
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
@@ -231,12 +226,11 @@ async fn check_playlist(
     if !p.is_device() {
         access::require_see_playlist(p, w, pid)?;
     }
-    let found: Option<(i64,)> = sqlx::query_as("SELECT version FROM playlists WHERE id = ?")
+    let version = sqlx::query_scalar::<_, i64>("SELECT version FROM playlists WHERE id = ?")
         .bind(pid)
         .fetch_optional(&s.db)
-        .await?;
-    let (version,) =
-        found.ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
+        .await?
+        .ok_or_else(|| access::playlist_unavailable(w, pid, screen, "playlist_unknown"))?;
     if !w.override_holds(screen, Some(pid), group) {
         return Err(access::playlist_unavailable(
             w,
@@ -261,20 +255,16 @@ pub async fn patch(
     }
     let actor = Actor::of(&p, &w, &id);
     let name = match &patch.name {
-        Some(n) if n.trim().is_empty() => {
-            return Err(ApiError::bad_request("name must not be empty").because("name_empty"))
-        }
-        Some(n) => Some(n.trim().to_string()),
+        Some(n) => Some(clean_name(n)?),
         None => None,
     };
     let timezone = match &patch.timezone {
-        Some(Some(t)) if schedule::parse_tz(t.trim()).is_none() => {
-            return Err(ApiError::unprocessable(
-                "invalid_timezone",
-                "timezone must be an IANA zone name",
-            ))
+        Some(t) => {
+            if let Some(tz) = t {
+                schedule::check_timezone(tz)?;
+            }
+            Some(t.as_ref().map(|t| t.trim().to_string()))
         }
-        Some(t) => Some(t.as_ref().map(|t| t.trim().to_string())),
         None => None,
     };
     let mut version = 0;
@@ -294,7 +284,7 @@ pub async fn patch(
                     .because("placement_invalid"),
             );
         }
-        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM floor_plans WHERE id = ?")
+        let found: Option<String> = sqlx::query_scalar("SELECT id FROM floor_plans WHERE id = ?")
             .bind(&pl.floor_plan_id)
             .fetch_optional(&s.db)
             .await?;
@@ -609,6 +599,22 @@ pub async fn changed(s: &AppState, row: &ScreenRow, version: i64) {
     broadcast_updated(s, &row.id).await;
 }
 
+/// Override expiry: explicit `until`, or the schedule's next change when `next_change`.
+async fn override_until(
+    s: &AppState,
+    row: &ScreenRow,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    next_change: bool,
+) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+    Ok(match (until, next_change) {
+        (Some(u), _) => Some(u),
+        (None, true) => {
+            schedule::next_change(&schedule::base_timeline(s, row, chrono::Utc::now()).await?)
+        }
+        (None, false) => None,
+    })
+}
+
 pub async fn set_override(
     State(s): State<AppState>,
     p: Principal,
@@ -616,13 +622,7 @@ pub async fn set_override(
     ApiJson(input): ApiJson<ScreenOverrideInput>,
 ) -> ApiResult<Json<Screen>> {
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
-    let until = match (input.until, input.until_next_change) {
-        (Some(u), _) => Some(u),
-        (None, true) => {
-            schedule::next_change(&schedule::base_timeline(&s, &row, chrono::Utc::now()).await?)
-        }
-        (None, false) => None,
-    };
+    let until = override_until(&s, &row, input.until, input.until_next_change).await?;
     set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until, None).await?;
     Ok(Json(
         to_screen(&s, Some(&p), fetch_row(&s, &id).await?).await?,
@@ -781,13 +781,7 @@ pub async fn bulk_override(
             });
             continue;
         } else {
-            let until = match (input.until, input.until_next_change) {
-                (Some(u), _) => Some(u),
-                (None, true) => schedule::next_change(
-                    &schedule::base_timeline(&s, &row, chrono::Utc::now()).await?,
-                ),
-                (None, false) => None,
-            };
+            let until = override_until(&s, &row, input.until, input.until_next_change).await?;
             set_override_row(&s, &w, &p, &row, playlist, until, group.as_deref()).await?;
         }
         applied.push(id.clone());
@@ -826,6 +820,14 @@ pub async fn broadcast_updated(s: &AppState, screen_id: &str) {
     s.broadcast_screen(
         screen_id,
         &json!({ "type": "screen_updated", "screen_id": screen_id }),
+    )
+    .await;
+}
+
+pub async fn node_updated(s: &AppState, node_id: &str) {
+    s.broadcast_node(
+        node_id,
+        &json!({ "type": "node_updated", "node_id": node_id }),
     )
     .await;
 }
@@ -871,7 +873,7 @@ pub async fn delete_rows_because(
 
     // Record audiences for every device involved.
     let mut audiences: HashMap<String, Vec<String>> = HashMap::new();
-    let involved: Vec<(String,)> = sqlx::query_as(
+    let involved: Vec<String> = sqlx::query_scalar(
         "SELECT node_id FROM assignments WHERE screen_id IN (SELECT value FROM json_each(?1))
          UNION SELECT node_id FROM screens WHERE node_id IS NOT NULL AND id IN (SELECT value FROM json_each(?1))
          UNION SELECT ?2 WHERE ?2 IS NOT NULL",
@@ -880,7 +882,7 @@ pub async fn delete_rows_because(
     .bind(remove_node)
     .fetch_all(&s.db)
     .await?;
-    for (node_id,) in involved {
+    for node_id in involved {
         let spaces = s.node_spaces(&node_id).await;
         audiences.insert(node_id, spaces);
     }
@@ -888,12 +890,12 @@ pub async fn delete_rows_because(
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let mut node_ids: Vec<String> = vec![];
     for row in &rows {
-        let pointing: Vec<(String,)> =
-            sqlx::query_as("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?")
+        let pointing: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT node_id FROM assignments WHERE screen_id = ?")
                 .bind(&row.id)
                 .fetch_all(&mut *tx)
                 .await?;
-        for (node_id,) in pointing {
+        for node_id in pointing {
             if !node_ids.iter().any(|n| n == &node_id) {
                 node_ids.push(node_id);
             }
@@ -927,7 +929,7 @@ pub async fn delete_rows_because(
     let mut versions = Vec::new();
     let mut removed_node = None;
     for node_id in &node_ids {
-        let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM nodes WHERE id = ?")
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE id = ?")
             .bind(node_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -983,13 +985,13 @@ pub async fn delete_rows_because(
         .execute(&mut *tx)
         .await?;
     }
-    let emptied: Vec<(String,)> = sqlx::query_as(
+    let emptied: Vec<String> = sqlx::query_scalar(
         "DELETE FROM schedule_entries WHERE json_array_length(screen_ids) = 0 AND json_array_length(group_ids) = 0 RETURNING id",
     )
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    for (entry,) in &emptied {
+    for entry in &emptied {
         notices::resolve_entry(s, entry).await?;
     }
 
@@ -1080,9 +1082,10 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
     if cmd.on.is_some() && !matches!(cmd.name, CommandName::Blackout) {
         return Err(ApiError::bad_request("on only applies to blackout").because("on_invalid"));
     }
+    let offline = || ApiError::conflict("screen_offline", "screen is offline");
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     if !online {
-        return Err(ApiError::conflict("screen_offline", "screen is offline"));
+        return Err(offline());
     }
     // The player toggles blackout. Skip sending an explicit state that already matches.
     if let (CommandName::Blackout, Some(want)) = (cmd.name, cmd.on) {
@@ -1107,7 +1110,7 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
         )
     });
     if !delivered {
-        return Err(ApiError::conflict("screen_offline", "screen is offline"));
+        return Err(offline());
     }
     Ok(StatusCode::ACCEPTED)
 }

@@ -16,7 +16,7 @@ use crate::{
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
     state::AppState,
     storage::{S3, S3_MAX_OBJECT},
-    util::{is_sha256, new_id, now},
+    util::{check_sha, new_id, now},
 };
 
 #[derive(Deserialize)]
@@ -98,8 +98,8 @@ async fn name_free(
     name: &str,
     except: Option<&str>,
 ) -> ApiResult<()> {
-    let taken: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM media WHERE folder_id = ? AND name = ? COLLATE NOCASE AND id != COALESCE(?, '')")
+    let taken: Option<String> =
+        sqlx::query_scalar("SELECT id FROM media WHERE folder_id = ? AND name = ? COLLATE NOCASE AND id != COALESCE(?, '')")
             .bind(folder_id)
             .bind(name)
             .bind(except)
@@ -112,17 +112,6 @@ async fn name_free(
         )
         .because("file")),
         None => Ok(()),
-    }
-}
-
-fn check_sha(sha: &str) -> ApiResult<()> {
-    if is_sha256(sha) {
-        Ok(())
-    } else {
-        Err(
-            ApiError::bad_request("sha256 must be 64 lowercase hex characters")
-                .because("sha256_invalid"),
-        )
     }
 }
 
@@ -226,8 +215,8 @@ async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
 
 /// Target is still pending. Nothing registered or swept it since lookup.
 async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
-    let (waiting,): (bool,) =
-        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)")
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?)")
             .bind(object_key)
             .fetch_one(&s.db)
             .await?;
@@ -365,13 +354,7 @@ pub async fn upload(
         },
     )
     .await?;
-    let headers: serde_json::Map<String, Value> =
-        headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
-    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
-    Ok(Json(json!({
-        "already_present": present, "method": "PUT", "url": url, "headers": headers,
-        "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    })))
+    Ok(Json(crate::util::presigned_put(url, headers, present)))
 }
 
 #[derive(sqlx::FromRow)]
@@ -578,12 +561,12 @@ pub async fn sweep_uploads_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let stale: Vec<(String,)> = sqlx::query_as("SELECT id FROM media_uploads WHERE created_at < ?")
+    let stale: Vec<String> = sqlx::query_scalar("SELECT id FROM media_uploads WHERE created_at < ?")
         .bind(&cutoff)
         .fetch_all(&s.db)
         .await
         .unwrap_or_default();
-    for (id,) in stale {
+    for id in stale {
         let Ok(Some(row)) = upload_row(s, &id).await else {
             continue;
         };
@@ -596,8 +579,8 @@ pub async fn sweep_uploads_once(s: &AppState) {
         let _ = forget_upload(s, &id).await;
     }
 
-    let stale: Vec<(String,)> =
-        match sqlx::query_as("SELECT object_key FROM media_upload_targets WHERE created_at < ?")
+    let stale: Vec<String> =
+        match sqlx::query_scalar("SELECT object_key FROM media_upload_targets WHERE created_at < ?")
             .bind(&cutoff)
             .fetch_all(&s.db)
             .await
@@ -605,11 +588,11 @@ pub async fn sweep_uploads_once(s: &AppState) {
             Ok(rows) => rows,
             Err(_) => return,
         };
-    for (key,) in stale {
+    for key in stale {
         let _gate = s.media_gate.lock().await;
         // A media row owns its object, so never touch it.
-        let used: Option<(String,)> =
-            match sqlx::query_as("SELECT id FROM media WHERE object_key = ? LIMIT 1")
+        let used: Option<String> =
+            match sqlx::query_scalar("SELECT id FROM media WHERE object_key = ? LIMIT 1")
                 .bind(&key)
                 .fetch_optional(&s.db)
                 .await
@@ -785,7 +768,7 @@ pub async fn patch(
     access::require_folder(&p, &tree, &folder, Access::Edit)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     if dest.space_id != m.space_id {
-        let users: Vec<(String,)> = sqlx::query_as(
+        let users: Vec<String> = sqlx::query_scalar(
             "SELECT pl.id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
              WHERE pm.media_id = ? AND pl.space_id = ? ORDER BY pl.id",
         )
@@ -798,10 +781,7 @@ pub async fn patch(
                 "media_in_use",
                 "playlists in this space use the file; copy it instead",
             )
-            .with(
-                "playlist_ids",
-                users.into_iter().map(|(i,)| i).collect::<Vec<_>>(),
-            ));
+            .with("playlist_ids", users));
         }
         if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
             let space = library::space(&s, &dest.space_id).await?;

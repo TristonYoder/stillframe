@@ -19,7 +19,7 @@ use crate::{
     models::{double_option, OidcBinding},
     notices, schedule,
     state::AppState,
-    util::{new_id, now},
+    util::{check_guest_remote_duration, clean_name, new_id, now},
 };
 
 async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Value> {
@@ -85,14 +85,6 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     let space = held(&s, &p, &id, SpaceRole::Operator).await?;
     Ok(Json(to_json(&s, &p, &space).await?))
-}
-
-fn clean_name(name: &str) -> ApiResult<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
-    Ok(n.to_string())
 }
 
 fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
@@ -169,7 +161,7 @@ pub async fn create(
     let position = match input.position {
         Some(n) => n,
         None => {
-            let (max,): (Option<i64>,) = sqlx::query_as("SELECT MAX(position) FROM spaces")
+            let max: Option<i64> = sqlx::query_scalar("SELECT MAX(position) FROM spaces")
                 .fetch_one(&s.db)
                 .await?;
             max.map_or(0, |m| m + 1)
@@ -288,12 +280,7 @@ pub async fn patch(
         Some(v) => v,
     };
     if let Some(v) = input.guest_remote_duration_minutes.and_then(|v| v) {
-        if !(5..=60 * 24 * 30).contains(&v) {
-            return Err(ApiError::unprocessable(
-                "invalid_duration",
-                "guest_remote_duration_minutes must be between 5 and 43200",
-            ));
-        }
+        check_guest_remote_duration(v)?;
     }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
@@ -306,8 +293,8 @@ pub async fn patch(
     .bind(input.position.unwrap_or(current.position))
     .bind(&logo_light)
     .bind(&logo_dark)
-    .bind(&guest_enabled)
-    .bind(&guest_duration)
+    .bind(guest_enabled)
+    .bind(guest_duration)
     .bind(&theme)
     .bind(&id)
     .execute(&s.db)
@@ -336,8 +323,8 @@ async fn drop_uploads(s: &AppState, space_id: &str) -> ApiResult<()> {
             .bind(space_id)
             .fetch_all(&s.db)
             .await?;
-    let targets: Vec<(String,)> =
-        sqlx::query_as("SELECT object_key FROM media_upload_targets WHERE space_id = ?")
+    let targets: Vec<String> =
+        sqlx::query_scalar("SELECT object_key FROM media_upload_targets WHERE space_id = ?")
             .bind(space_id)
             .fetch_all(&s.db)
             .await?;
@@ -348,7 +335,7 @@ async fn drop_uploads(s: &AppState, space_id: &str) -> ApiResult<()> {
     for (key, upload_id) in uploads {
         bucket.abort_multipart(&key, &upload_id).await?;
     }
-    for (key,) in targets {
+    for key in targets {
         bucket.delete(&key).await?;
     }
     Ok(())
@@ -385,7 +372,7 @@ pub async fn delete(
     }
     drop_uploads(&s, &id).await?;
     // Delete the space's own group and any group left with no other space.
-    let groups: Vec<(String,)> = sqlx::query_as(
+    let groups: Vec<String> = sqlx::query_scalar(
         "SELECT 'space:' || ?1 UNION SELECT group_id FROM screen_group_spaces WHERE group_id IN
             (SELECT group_id FROM screen_group_spaces WHERE space_id = ?1)
          GROUP BY group_id HAVING COUNT(*) = 1",
@@ -395,7 +382,7 @@ pub async fn delete(
     .await?;
     let mut tx = s.db.begin().await?;
     let mut emptied = vec![];
-    for (group,) in &groups {
+    for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
     }
     for sql in [
@@ -422,7 +409,7 @@ pub async fn delete(
         Some(&p),
         "space.deleted",
         Some(&id),
-        json!({ "screen_groups": groups.iter().map(|(g,)| g).collect::<Vec<_>>() }),
+        json!({ "screen_groups": groups }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -473,7 +460,7 @@ pub async fn put_member(
     ApiJson(input): ApiJson<RoleInput>,
 ) -> ApiResult<Json<Member>> {
     held(&s, &p, &id, SpaceRole::Admin).await?;
-    let known: Option<(String,)> = sqlx::query_as("SELECT subject FROM users WHERE subject = ?")
+    let known: Option<String> = sqlx::query_scalar("SELECT subject FROM users WHERE subject = ?")
         .bind(&subject)
         .fetch_optional(&s.db)
         .await?;

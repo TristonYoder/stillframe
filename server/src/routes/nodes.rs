@@ -31,21 +31,21 @@ pub fn outputs_of(row: &NodeRow) -> Vec<Output> {
 }
 
 pub async fn screen_ids(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM screens WHERE node_id = ? ORDER BY name, id")
+    Ok(
+        sqlx::query_scalar("SELECT id FROM screens WHERE node_id = ? ORDER BY name, id")
             .bind(node_id)
             .fetch_all(&s.db)
-            .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+            .await?,
+    )
 }
 
 async fn paired_spaces(s: &AppState, node_id: &str) -> ApiResult<Vec<String>> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id")
+    Ok(
+        sqlx::query_scalar("SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id")
             .bind(node_id)
             .fetch_all(&s.db)
-            .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+            .await?,
+    )
 }
 
 /// Caller can see the device through a used or watched screen, or a paired space.
@@ -169,12 +169,10 @@ pub async fn patch(
 ) -> ApiResult<Json<Node>> {
     p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
-    if let Some(name) = &input.name {
-        if name.trim().is_empty() {
-            return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-        }
+    if let Some(raw) = &input.name {
+        let name = crate::util::clean_name(raw)?;
         sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
-            .bind(name.trim())
+            .bind(name)
             .bind(&id)
             .execute(&s.db)
             .await?;
@@ -183,8 +181,7 @@ pub async fn patch(
         let by = p.subject.clone();
         crate::assignments::set_mode(&s, row, mode, &by, false).await?;
     } else {
-        s.broadcast_node(&id, &json!({ "type": "node_updated", "node_id": id }))
-            .await;
+        super::screens::node_updated(&s, &id).await;
     }
     Ok(Json(to_node(&s, fetch_row(&s, &id).await?).await?))
 }
@@ -294,11 +291,7 @@ pub async fn delete(
             let offline = crate::routes::screens::offline_message(&s, screen_id).await;
             s.broadcast_screen(screen_id, &offline).await;
             s.hub.send_subscribers(screen_id, Some(&id), &offline);
-            s.broadcast_screen(
-                screen_id,
-                &json!({ "type": "screen_updated", "screen_id": screen_id }),
-            )
-            .await;
+            crate::routes::screens::broadcast_updated(&s, screen_id).await;
         }
     }
     let (action, kind) = match q.reason {
@@ -369,11 +362,7 @@ pub async fn device_disconnect(State(s): State<AppState>, p: Principal) -> ApiRe
         s.statuses.lock().remove(screen_id);
         let offline = crate::routes::screens::offline_message(&s, screen_id).await;
         s.broadcast_screen(screen_id, &offline).await;
-        s.broadcast_screen(
-            screen_id,
-            &json!({ "type": "screen_updated", "screen_id": screen_id }),
-        )
-        .await;
+        crate::routes::screens::broadcast_updated(&s, screen_id).await;
         crate::notices::log(
             &s,
             screen_id,
@@ -527,16 +516,7 @@ pub async fn assign_output(
                 set.push(new_a);
             }
             // Permission check like `node_put`. Each changed output needs editor on affected screens.
-            for (_, screens) in crate::assignments::changes(&current, &set) {
-                if screens.is_empty() {
-                    p.require_admin()?;
-                }
-                for screen in &screens {
-                    if w.screen_spaces.contains_key(screen) {
-                        access::require_screen(&p, &w, screen, crate::auth::SpaceRole::Editor)?;
-                    }
-                }
-            }
+            super::assignments::check_changes(&p, &w, &current, &set)?;
             let version = node.assignments_version;
             let body = crate::assignments::replace(
                 &s,
@@ -559,13 +539,12 @@ pub async fn assign_output(
             space_ids.sort();
             space_ids.dedup();
             if space_ids.is_empty() {
-                let rows: Vec<(String,)> = sqlx::query_as(
+                space_ids = sqlx::query_scalar(
                     "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
                 )
                 .bind(&id)
                 .fetch_all(&s.db)
                 .await?;
-                space_ids = rows.into_iter().map(|(x,)| x).collect();
             }
             if space_ids.is_empty() {
                 p.require_admin()?;
@@ -575,7 +554,7 @@ pub async fn assign_output(
                 }
             }
             for sp in &space_ids {
-                let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM spaces WHERE id = ?")
+                let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
                     .bind(sp)
                     .fetch_optional(&s.db)
                     .await?;
@@ -597,12 +576,12 @@ pub async fn assign_output(
             let screen_id = crate::util::new_id();
             let stamp = crate::util::now();
             let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-            let (made,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
+            let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
                 .bind(&id).bind(&id).fetch_one(&mut *tx).await?;
             if made >= 64 {
                 return Err(ApiError::unprocessable("too_many_screens", "this device already has the maximum number of screens").with("max", 64));
             }
-            let taken: Option<(i64,)> = sqlx::query_as(
+            let taken: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
             )
             .bind(&id).bind(&output_key).fetch_optional(&mut *tx).await?;
@@ -612,8 +591,8 @@ pub async fn assign_output(
             sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
                 .bind(&screen_id).bind(name).bind(&id).bind(&id).bind(&stamp).execute(&mut *tx).await?;
             for sp in &space_ids {
-                let everyone: Option<(i64,)> = sqlx::query_as("SELECT everyone FROM spaces WHERE id = ?").bind(sp).fetch_optional(&mut *tx).await?;
-                if everyone.is_some_and(|(e,)| e == 1) { continue; }
+                let everyone: Option<i64> = sqlx::query_scalar("SELECT everyone FROM spaces WHERE id = ?").bind(sp).fetch_optional(&mut *tx).await?;
+                if everyone.is_some_and(|e| e == 1) { continue; }
                 sqlx::query("INSERT OR IGNORE INTO screen_spaces (screen_id, space_id) VALUES (?, ?)").bind(&screen_id).bind(sp).execute(&mut *tx).await?;
             }
             let settings = existing.as_ref().map(|e| serde_json::to_string(&e.settings).unwrap_or_else(|_| "{}".into())).unwrap_or_else(|| "{}".into());
@@ -638,7 +617,7 @@ pub async fn assign_output(
             crate::notices::sync_spaceless(&s, &screen_id).await?;
             crate::schedule::refresh_clashes(&s, None).await?;
             super::screens::broadcast_updated(&s, &screen_id).await;
-            s.broadcast_node(&id, &json!({ "type": "node_updated", "node_id": id })).await;
+            super::screens::node_updated(&s, &id).await;
             s.hub.send_node(&id, &json!({ "type": "assignments_changed", "version": version }));
             crate::assignments::refresh_subscriptions(&s, &id).await;
             s.notify_manifest(Some(&id), &screen_id, 0);

@@ -7,7 +7,7 @@ use crate::{
     auth::{self, Principal},
     error::{ApiError, ApiResult},
     state::AppState,
-    util::{new_id, now, sha256_hex},
+    util::{new_id, now, sha256_hex, GUEST_REMOTE_MAX_MINUTES, GUEST_REMOTE_MIN_MINUTES},
 };
 
 #[derive(Serialize)]
@@ -53,7 +53,7 @@ async fn effective_enabled_duration(s: &AppState, screen_id: &str) -> ApiResult<
     let mut duration = s.org_guest_remote_duration_minutes();
     for (en, dur) in rows {
         if let Some(e) = en { enabled = e != 0; }
-        if let Some(d) = dur { duration = d.clamp(5, 60 * 24 * 30); }
+        if let Some(d) = dur { duration = d.clamp(GUEST_REMOTE_MIN_MINUTES, GUEST_REMOTE_MAX_MINUTES); }
     }
     Ok((enabled, duration))
 }

@@ -14,7 +14,7 @@ use crate::{
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Access, Tree},
     state::AppState,
-    util::{is_sha256, now},
+    util::{check_sha, now},
 };
 
 const BLOB_MAX_BYTES: i64 = 25 * 1024 * 1024;
@@ -34,12 +34,7 @@ pub async fn upload(
     if !p.is_editor_anywhere() {
         return Err(ApiError::forbidden());
     }
-    if !is_sha256(&input.sha256) {
-        return Err(
-            ApiError::bad_request("sha256 must be 64 lowercase hex characters")
-                .because("sha256_invalid"),
-        );
-    }
+    check_sha(&input.sha256)?;
     if input.size < 0 {
         return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
     }
@@ -81,13 +76,7 @@ pub async fn upload(
         return Ok(Json(json!({ "already_present": true })));
     }
     let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
-    let headers: serde_json::Map<String, serde_json::Value> =
-        headers.into_iter().map(|(k, v)| (k, json!(v))).collect();
-    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
-    Ok(Json(json!({
-        "already_present": false, "method": "PUT", "url": url, "headers": headers,
-        "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    })))
+    Ok(Json(crate::util::presigned_put(url, headers, false)))
 }
 
 pub async fn get(
@@ -96,7 +85,7 @@ pub async fn get(
     Path(sha): Path<String>,
 ) -> ApiResult<Response> {
     // A file the caller may not see answers like one that doesn't exist.
-    if !is_sha256(&sha) {
+    if !crate::util::is_sha256(&sha) {
         return Err(ApiError::not_found());
     }
     let key = library::blob_readable(&s, &p, &sha)

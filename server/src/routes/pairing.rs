@@ -17,7 +17,7 @@ use crate::{
     notices::{self, Actor},
     reach::{self, World},
     state::AppState,
-    util::{new_id, now, random_token, sha256_hex},
+    util::{clean_name, new_id, now, random_token, sha256_hex},
 };
 
 /// Pairing codes include 30 characters and omit 0, O, 1, I, L, and Q.
@@ -108,8 +108,8 @@ pub async fn start(
         .execute(&s.db)
         .await?;
     // Unauthenticated, so bounded. A flood must not fill the table.
-    let (pending,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL")
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pairings WHERE expires_at > ? AND node_id IS NULL")
             .bind(now())
             .fetch_one(&s.db)
             .await?;
@@ -121,10 +121,10 @@ pub async fn start(
         ));
     }
     if let Some(ip) = &ip {
-        let others: Vec<(String,)> = sqlx::query_as("SELECT requester_ip FROM pairings WHERE requester_ip IS NOT NULL AND expires_at > ? AND node_id IS NULL").bind(now()).fetch_all(&s.db).await?;
+        let others: Vec<String> = sqlx::query_scalar("SELECT requester_ip FROM pairings WHERE requester_ip IS NOT NULL AND expires_at > ? AND node_id IS NULL").bind(now()).fetch_all(&s.db).await?;
         let mine = others
             .iter()
-            .filter(|(o,)| super::device_auth::same_source(o, ip))
+            .filter(|o| super::device_auth::same_source(o, ip))
             .count() as i64;
         if mine >= MAX_PENDING_PER_IP {
             return Err(ApiError::new(
@@ -141,8 +141,8 @@ pub async fn start(
                 .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
                 .collect()
         };
-        let (taken,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM pairings WHERE code = ? AND expires_at > ?")
+        let taken: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pairings WHERE code = ? AND expires_at > ?")
                 .bind(&code)
                 .bind(now())
                 .fetch_one(&s.db)
@@ -216,9 +216,7 @@ pub async fn claim(
         return claim_replace(&s, &p, input, screen_id).await;
     }
     access::require_pair(&p, None)?;
-    if input.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = clean_name(&input.name)?;
     crate::limits::quota(
         &s,
         "SELECT COUNT(*) FROM nodes",
@@ -303,7 +301,7 @@ pub async fn claim(
     };
     sqlx::query("INSERT INTO nodes (id, name, token_hash, outputs, single, mode, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&node_id)
-        .bind(input.name.trim())
+        .bind(&name)
         // No token exists yet. `PENDING_TOKEN` is a placeholder, not a hash.
         .bind(format!("{PENDING_TOKEN}{node_id}"))
         .bind(outputs)
@@ -316,7 +314,7 @@ pub async fn claim(
     if let Some(sid) = &screen_id {
         sqlx::query("INSERT INTO screens (id, name, fallback_playlist_id, node_id, created_at) VALUES (?, ?, ?, ?, ?)")
             .bind(sid)
-            .bind(input.name.trim())
+            .bind(&name)
             .bind(&input.playlist_id)
             .bind(&node_id)
             .bind(&created)
@@ -358,11 +356,7 @@ pub async fn claim(
         ));
     }
     tx.commit().await?;
-    s.broadcast_node(
-        &node_id,
-        &serde_json::json!({ "type": "node_updated", "node_id": node_id }),
-    )
-    .await;
+    super::screens::node_updated(&s, &node_id).await;
     let body = match screen_id {
         Some(sid) => {
             let w = World::load(&s).await?;
@@ -371,7 +365,7 @@ pub async fn claim(
                 &sid,
                 "created",
                 &Actor::of(&p, &w, &sid),
-                serde_json::json!({ "name": input.name.trim(), "node_id": node_id }),
+                serde_json::json!({ "name": name, "node_id": node_id }),
             )
             .await;
             notices::sync_spaceless(&s, &sid).await?;
@@ -635,18 +629,10 @@ async fn claim_replace(
         );
     }
     s.statuses.lock().remove(&screen_id);
-    s.broadcast_node(
-        &node_id,
-        &serde_json::json!({ "type": "node_updated", "node_id": node_id }),
-    )
-    .await;
+    super::screens::node_updated(s, &node_id).await;
     let offline = super::screens::offline_message(s, &screen_id).await;
     s.broadcast_screen(&screen_id, &offline).await;
-    s.broadcast_screen(
-        &screen_id,
-        &serde_json::json!({ "type": "screen_updated", "screen_id": screen_id }),
-    )
-    .await;
+    super::screens::broadcast_updated(s, &screen_id).await;
     let detail =
         serde_json::json!({ "old_node_id": old_node, "new_node_id": node_id, "by": "studio" });
     let w = World::load(s).await?;
@@ -709,11 +695,11 @@ pub async fn poll(
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });
         // Hand-off screen shows "Screen added", name, org, theme, and logos.
-        let node_name: Option<(String,)> = sqlx::query_as("SELECT name FROM nodes WHERE id = ?")
+        let node_name: Option<String> = sqlx::query_scalar("SELECT name FROM nodes WHERE id = ?")
             .bind(&node_id)
             .fetch_optional(&s.db)
             .await?;
-        v["node_name"] = serde_json::json!(node_name.map(|(n,)| n));
+        v["node_name"] = serde_json::json!(node_name);
         v["org_name"] = serde_json::json!(s.org_name());
         if row.replaced {
             v["replaced"] = serde_json::json!(true);
@@ -722,11 +708,11 @@ pub async fn poll(
         // Spaces claimed for a screen, or future screens on a node.
         let node_spaces = s.node_spaces(&node_id).await;
         if let Some(screen_id) = row.screen_id {
-            let name: Option<(String,)> = sqlx::query_as("SELECT name FROM screens WHERE id = ?")
+            let name: Option<String> = sqlx::query_scalar("SELECT name FROM screens WHERE id = ?")
                 .bind(&screen_id)
                 .fetch_optional(&s.db)
                 .await?;
-            if let Some((name,)) = name {
+            if let Some(name) = name {
                 v["screen_name"] = serde_json::json!(name);
             }
             spaces = reach::screen_space_ids(&s, &screen_id).await?;

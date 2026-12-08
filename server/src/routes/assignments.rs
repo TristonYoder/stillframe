@@ -168,7 +168,7 @@ pub async fn node_get(
 }
 
 /// Each changed output needs editor on all affected screens. Outputs touching none are admin only.
-fn check_changes(
+pub(super) fn check_changes(
     p: &Principal,
     w: &World,
     old: &[Assignment],
@@ -325,41 +325,35 @@ pub async fn move_screen(
         .as_ref()
         .map(|(row, _)| (row.id.clone(), row.assignments_version));
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let fresh: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT node_id FROM screens WHERE id = ?")
+    let fresh: Option<Option<String>> =
+        sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((fresh,)) = fresh else {
+    let Some(fresh) = fresh else {
         drop(tx);
         return Err(ApiError::not_found());
     };
     if fresh != old_node_id {
-        {
-            drop(tx);
-            return Err(stale(&s, &target).await);
-        };
+        drop(tx);
+        return Err(stale(&s, &target).await);
     }
-    let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+    let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
         .bind(&target.id)
         .fetch_one(&mut *tx)
         .await?;
-    if current.0 != target_version {
-        {
-            drop(tx);
-            return Err(stale(&s, &target).await);
-        };
+    if current != target_version {
+        drop(tx);
+        return Err(stale(&s, &target).await);
     }
     if let Some((old_id, old_ver)) = &old_version {
-        let current: (i64,) = sqlx::query_as("SELECT assignments_version FROM nodes WHERE id = ?")
+        let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
             .bind(old_id)
             .fetch_one(&mut *tx)
             .await?;
-        if current.0 != *old_ver {
-            {
-                drop(tx);
-                return Err(stale(&s, &target).await);
-            };
+        if current != *old_ver {
+            drop(tx);
+            return Err(stale(&s, &target).await);
         }
     }
     let old_applied = if let Some((row, set)) = &old_node {

@@ -81,7 +81,7 @@ pub async fn authorize(
         .bind(cutoff)
         .execute(&s.db)
         .await?;
-    let (pending,): (i64,) = sqlx::query_as(
+    let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM device_authorizations WHERE expires_at > ? AND api_key_id IS NULL",
     )
     .bind(now())
@@ -95,11 +95,11 @@ pub async fn authorize(
         ));
     }
     if let Some(ip) = &ip {
-        let others: Vec<(String,)> = sqlx::query_as("SELECT requester_ip FROM device_authorizations WHERE requester_ip IS NOT NULL AND expires_at > ? AND api_key_id IS NULL")
+        let others: Vec<String> = sqlx::query_scalar("SELECT requester_ip FROM device_authorizations WHERE requester_ip IS NOT NULL AND expires_at > ? AND api_key_id IS NULL")
             .bind(now())
             .fetch_all(&s.db)
             .await?;
-        let mine = others.iter().filter(|(o,)| same_source(o, ip)).count() as i64;
+        let mine = others.iter().filter(|o| same_source(o, ip)).count() as i64;
         if mine >= MAX_PENDING_PER_IP {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -114,7 +114,7 @@ pub async fn authorize(
                 .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
                 .collect()
         };
-        let (taken,): (i64,) = sqlx::query_as(
+        let taken: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM device_authorizations WHERE user_code = ? AND expires_at > ?",
         )
         .bind(&code)
@@ -335,7 +335,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
             "the person who approved this has made too many keys recently",
         ));
     }
-    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&s.db).await?;
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&s.db).await?;
     if held >= super::api_keys::MAX_KEYS_PER_PERSON {
         return Ok(oauth_error(
             "access_denied",

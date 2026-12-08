@@ -17,7 +17,7 @@ use crate::{
     auth::{generate_key, Kind, Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     state::AppState,
-    util::{new_id, now, sha256_hex},
+    util::{clean_name, new_id, now, sha256_hex},
 };
 
 /// Default key lifetime. Only org admins can mint keys that never expire.
@@ -151,17 +151,14 @@ pub struct Grant {
 /// Claims name currently existing spaces. Admin keys for every space are refused.
 async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) -> ApiResult<Grant> {
     require_person(p)?;
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = clean_name(&input.name)?;
     if name.chars().count() > 80 {
         return Err(ApiError::bad_request("name is too long").because("name_too_long"));
     }
     let expires_at = expiry_for(p, input.expires_at, input.never, via_claim)?;
     let wanted_role = input.role.unwrap_or(KeyRole::Editor);
     // Keys are credentials that outlive sessions. No one gets an unlimited supply.
-    let (held,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
     if held >= MAX_KEYS_PER_PERSON {
         return Err(ApiError::unprocessable(
             "too_many_keys",
@@ -170,7 +167,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
         .with("max", MAX_KEYS_PER_PERSON));
     }
     let grant = |role: &str, space_ids: Option<Vec<String>>| Grant {
-        name: name.to_string(),
+        name: name.clone(),
         role: role.to_string(),
         space_ids,
         expires_at: expires_at.clone(),
@@ -187,10 +184,9 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
         KeyRole::Editor => SpaceRole::Editor,
         _ => SpaceRole::Admin,
     };
-    let all_spaces: Vec<(String,)> = sqlx::query_as("SELECT id FROM spaces ORDER BY id")
+    let all_spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM spaces ORDER BY id")
         .fetch_all(&s.db)
         .await?;
-    let all_spaces: Vec<String> = all_spaces.into_iter().map(|(id,)| id).collect();
     let space_ids: Option<Vec<String>> = match &input.space_ids {
         Some(ids) => {
             let mut ids = ids.clone();

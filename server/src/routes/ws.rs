@@ -290,11 +290,7 @@ async fn record_applied_version(s: &AppState, node_id: &str, version: i64) {
         .execute(&s.db)
         .await;
     if res.is_ok_and(|r| r.rows_affected() > 0) {
-        s.broadcast_node(
-            node_id,
-            &json!({ "type": "node_updated", "node_id": node_id }),
-        )
-        .await;
+        super::screens::node_updated(s, node_id).await;
     }
 }
 
@@ -429,13 +425,15 @@ mod tests {
             }
         }
         assert!(
-            admitted >= 60 && admitted < 70,
+            (60..70).contains(&admitted),
             "the burst gets through, the rest does not ({admitted})"
         );
         assert!(closed_at.is_some(), "a sustained flood ends the connection");
         // An ordinary player reporting every 100 ms is never limited.
-        let mut calm = RateLimiter::default();
-        calm.at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let mut calm = RateLimiter {
+            at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            ..Default::default()
+        };
         assert!(matches!(calm.admit(), Admit::Yes));
     }
 }

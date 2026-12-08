@@ -18,7 +18,7 @@ use crate::{
     reach::{self, World, ALL_GROUP, SPACE_GROUP},
     schedule::{self, Resolution},
     state::AppState,
-    util::{new_id, now},
+    util::{clean_name, new_id, now},
 };
 
 async fn screen_names(s: &AppState) -> ApiResult<HashMap<String, String>> {
@@ -110,14 +110,6 @@ pub async fn get(
     let w = World::load(&s).await?;
     access::require_group(&p, &w, &id, SpaceRole::Operator)?;
     Ok(Json(to_json(&p, &w, &screen_names(&s).await?, &id)))
-}
-
-fn clean_name(name: &str) -> ApiResult<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
-    Ok(n.to_string())
 }
 
 fn dedup(ids: Vec<String>) -> Vec<String> {
@@ -445,7 +437,7 @@ pub async fn drop_group(
     .bind(id)
     .execute(&mut **tx)
     .await?;
-    let emptied: Vec<(String,)> = sqlx::query_as(
+    let emptied: Vec<String> = sqlx::query_scalar(
         "DELETE FROM schedule_entries WHERE json_array_length(screen_ids) = 0 AND json_array_length(group_ids) = 0 RETURNING id",
     )
     .fetch_all(&mut **tx)
@@ -461,7 +453,7 @@ pub async fn drop_group(
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    Ok(emptied.into_iter().map(|(id,)| id).collect())
+    Ok(emptied)
 }
 
 pub async fn delete(

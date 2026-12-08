@@ -38,15 +38,10 @@ fn name_taken(e: sqlx::Error) -> ApiError {
     }
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    space_id: Option<String>,
-}
-
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {
@@ -234,12 +229,12 @@ pub async fn delete(
     let tree = held(&s, &p, &id, Access::Edit).await?;
     let space_id = tree.get(&id)?.space_id.clone();
     let sub = tree.subtree(&id);
-    let files: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
+    let files: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
             .bind(serde_json::to_string(&sub)?)
             .fetch_all(&s.db)
             .await?;
-    for (file,) in &files {
+    for file in &files {
         library::delete_media(&s, &p, file).await?;
     }
     for f in sub.iter().rev() {
@@ -259,11 +254,10 @@ pub async fn usage(
 ) -> ApiResult<Json<Value>> {
     let _heavy = crate::limits::heavy(&s, &p).await?;
     let tree = held(&s, &p, &id, Access::View).await?;
-    let ids: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))")
             .bind(serde_json::to_string(&tree.subtree(&id))?)
             .fetch_all(&s.db)
             .await?;
-    let ids: Vec<String> = ids.into_iter().map(|(i,)| i).collect();
     Ok(Json(library::usage(&s, &p, &ids).await?))
 }

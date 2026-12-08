@@ -12,7 +12,7 @@ use crate::{
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     state::AppState,
-    util::{new_id, now},
+    util::{clean_name, new_id, now},
 };
 
 #[derive(Serialize, FromRow)]
@@ -52,28 +52,15 @@ fn invalid(msg: &str) -> ApiError {
     ApiError::unprocessable("invalid_folder", msg)
 }
 
-fn clean_name(name: &str) -> ApiResult<String> {
-    let n = name.trim();
-    if n.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
-    Ok(n.to_string())
-}
-
 /// Folders shape the device picker, so devices refetch their manifests.
 async fn changed(s: &AppState) {
     crate::schedule::notify_screens(s).await;
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    space_id: Option<String>,
-}
-
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Folder>>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {
@@ -159,7 +146,7 @@ pub async fn create(
     let position = match input.position {
         Some(n) => n,
         None => {
-            let (max,): (Option<i64>,) = sqlx::query_as(
+            let max: Option<i64> = sqlx::query_scalar(
                 "SELECT MAX(position) FROM playlist_folders WHERE space_id = ? AND parent_id IS ?",
             )
             .bind(&input.space_id)

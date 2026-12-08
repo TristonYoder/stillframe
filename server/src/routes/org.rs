@@ -50,7 +50,7 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
         return Err(ApiError::forbidden());
     }
     let space_count = if p.org_role.is_some() {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM spaces")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spaces")
             .fetch_one(&s.db)
             .await?;
         n as usize
@@ -168,12 +168,7 @@ pub async fn patch_settings(
             )
             .because("timezone"));
         }
-        if schedule::parse_tz(t).is_none() {
-            return Err(ApiError::unprocessable(
-                "invalid_timezone",
-                "timezone must be an IANA zone name",
-            ));
-        }
+        schedule::check_timezone(t)?;
     }
 
     let image = input.image_sha256;
@@ -267,12 +262,7 @@ pub async fn patch_settings(
             .await?;
     }
     if let Some(v) = input.guest_remote_duration_minutes {
-        if !(5..=60 * 24 * 30).contains(&v) {
-            return Err(ApiError::unprocessable(
-                "invalid_duration",
-                "guest_remote_duration_minutes must be between 5 and 43200",
-            ));
-        }
+        crate::util::check_guest_remote_duration(v)?;
         sqlx::query("INSERT INTO settings (key, value) VALUES ('guest_remote_duration_minutes', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
             .bind(v.to_string())
             .execute(&mut *tx)

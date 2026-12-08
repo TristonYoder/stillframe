@@ -28,6 +28,13 @@ use axum::{
     routing::{get, patch, post, put},
     Router,
 };
+use serde::Deserialize;
+
+/// `space_id` filter shared by list routes.
+#[derive(Deserialize)]
+pub struct ListQuery {
+    space_id: Option<String>,
+}
 use tower_http::trace::TraceLayer;
 
 use crate::{error::ApiError, state::AppState};

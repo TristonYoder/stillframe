@@ -56,11 +56,6 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    space_id: Option<String>,
-}
-
 #[derive(Serialize)]
 pub struct ScheduleList {
     timezone: String,
@@ -94,7 +89,7 @@ async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Entry> {
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<ScheduleList>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {

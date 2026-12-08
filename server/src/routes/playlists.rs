@@ -20,13 +20,8 @@ use crate::{
     },
     schedule,
     state::AppState,
-    util::{new_id, now},
+    util::{clean_name, new_id, now},
 };
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    space_id: Option<String>,
-}
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Summary {
@@ -46,7 +41,7 @@ pub struct Summary {
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Summary>>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {
@@ -117,13 +112,13 @@ pub async fn get(
 /// A playlist's folder is one of its space's folders.
 async fn check_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
     let Some(f) = folder else { return Ok(()) };
-    let found: Option<(String,)> =
-        sqlx::query_as("SELECT space_id FROM playlist_folders WHERE id = ?")
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT space_id FROM playlist_folders WHERE id = ?")
             .bind(f)
             .fetch_optional(&s.db)
             .await?;
     match found {
-        Some((space,)) if space == space_id => Ok(()),
+        Some(space) if space == space_id => Ok(()),
         _ => Err(
             ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
                 .because("folder_unknown"),
@@ -378,9 +373,7 @@ pub async fn create(
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     library::space(&s, &input.space_id).await?;
     check_caps(&s, &p, &input.space_id).await?;
-    if input.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = clean_name(&input.name)?;
     let defaults = input.defaults.take().unwrap_or_default();
     check_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
     // Hold `media_gate` so media can't change space between check and save.
@@ -400,7 +393,7 @@ pub async fn create(
         NewPlaylist {
             space_id: &input.space_id,
             folder_id: input.folder_id.as_deref(),
-            name: input.name.trim(),
+            name: &name,
             looping: input.looping.unwrap_or(true),
             defaults: &defaults,
             items: &input.items,
@@ -444,14 +437,14 @@ fn folder_name(name: &str) -> String {
 
 /// Top-level media folder with this name, created if it isn't there.
 async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<String> {
-    let found: Option<(String,)> = sqlx::query_as(
+    let found: Option<String> = sqlx::query_scalar(
         "SELECT id FROM media_folders WHERE space_id = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
     )
     .bind(space_id)
     .bind(name)
     .fetch_optional(&s.db)
     .await?;
-    if let Some((id,)) = found {
+    if let Some(id) = found {
         return Ok(id);
     }
     crate::limits::quota(
@@ -503,10 +496,10 @@ pub async fn copy(
     let space = library::space(&s, &input.space_id).await?;
     check_caps(&s, &p, &space.id).await?;
     check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
-    let name = input.name.as_deref().map(str::trim);
-    if name == Some("") {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = match &input.name {
+        Some(n) => Some(clean_name(n)?),
+        None => None,
+    };
     let gate = s.media_gate.lock().await;
     let mut source = visible(&s, &p, &id).await?;
     let used: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -523,7 +516,7 @@ pub async fn copy(
         .collect();
     super::device::prune_missing(&mut source, &missing);
     if let Some(name) = name {
-        source.name = name.to_string();
+        source.name = name;
     }
 
     // Map old media ids to copy ids. Check everything that can fail before writing.
@@ -535,7 +528,7 @@ pub async fn copy(
         if !access::can_see_space(&p, &m.space_id) {
             return Err(access::media_not_addable(&m.id, &space.id));
         }
-        let held: Option<(String,)> = sqlx::query_as(
+        let held: Option<String> = sqlx::query_scalar(
             "SELECT id FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL
              ORDER BY id != ?, created_at LIMIT 1",
         )
@@ -545,7 +538,7 @@ pub async fn copy(
         .fetch_optional(&s.db)
         .await?;
         match held {
-            Some((held,)) => {
+            Some(held) => {
                 map.insert(m.id.clone(), held);
             }
             None => {
@@ -556,10 +549,10 @@ pub async fn copy(
     }
     if !to_copy.is_empty() {
         library::ensure_space(&s, &space, new_bytes.values().sum()).await?;
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
             .fetch_one(&s.db)
             .await?;
-        let (mine,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media WHERE created_by = ?")
+        let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE created_by = ?")
             .bind(p.person())
             .fetch_one(&s.db)
             .await?;
@@ -651,16 +644,15 @@ pub async fn update(
     if input.base_version != current.version {
         return Err(conflict(&current));
     }
-    if input.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = clean_name(&input.name)?;
     let gate = s.media_gate.lock().await;
-    let existing: Vec<(String,)> =
-        sqlx::query_as("SELECT media_id FROM playlist_media WHERE playlist_id = ?")
+    let existing: HashSet<String> =
+        sqlx::query_scalar("SELECT media_id FROM playlist_media WHERE playlist_id = ?")
             .bind(&id)
             .fetch_all(&s.db)
-            .await?;
-    let existing: HashSet<String> = existing.into_iter().map(|(m,)| m).collect();
+            .await?
+            .into_iter()
+            .collect();
     validate(
         &s,
         &current.space_id,
@@ -676,7 +668,7 @@ pub async fn update(
         "UPDATE playlists SET name = ?, loop = ?, defaults = ?, items = ?, beds = ?, version = version + 1,
             updated_at = ?, updated_by = ? WHERE id = ? AND version = ?",
     )
-    .bind(input.name.trim())
+    .bind(&name)
     .bind(input.looping)
     .bind(serde_json::to_string(&input.defaults)?)
     .bind(serde_json::to_string(&input.items)?)

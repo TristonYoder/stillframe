@@ -14,7 +14,7 @@ use crate::{
     hub::Hub,
     models::{NodeStatus, ScreenStatus},
     storage::S3,
-    util::{new_id, random_token},
+    util::{new_id, random_token, GUEST_REMOTE_MAX_MINUTES, GUEST_REMOTE_MIN_MINUTES},
 };
 
 pub struct Inner {
@@ -137,7 +137,7 @@ impl AppState {
             .lock()
             .guest_remote_duration_minutes
             .unwrap_or(2880)
-            .clamp(5, 60 * 24 * 30)
+            .clamp(GUEST_REMOTE_MIN_MINUTES, GUEST_REMOTE_MAX_MINUTES)
     }
 
     /// Whether the org name has been set by env or setup.

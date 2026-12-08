@@ -413,6 +413,16 @@ pub fn parse_tz(name: &str) -> Option<Tz> {
     name.parse().ok()
 }
 
+pub fn check_timezone(tz: &str) -> ApiResult<()> {
+    if parse_tz(tz.trim()).is_none() {
+        return Err(ApiError::unprocessable(
+            "invalid_timezone",
+            "timezone must be an IANA zone name",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn all_entries(s: &AppState) -> ApiResult<Vec<Entry>> {
     let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ENTRY_COLUMNS} FROM schedule_entries ORDER BY created_at"

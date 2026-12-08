@@ -45,10 +45,7 @@ pub struct FloorPlanInput {
 }
 
 fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
-    input.name = input.name.trim().to_string();
-    if input.name.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    input.name = crate::util::clean_name(&input.name)?;
     if input.image_sha256.as_deref().is_some_and(|h| !is_sha256(h)) {
         return Err(
             ApiError::bad_request("image_sha256 must be 64 lowercase hex characters")
@@ -111,7 +108,7 @@ pub async fn create(
     let position = match input.position {
         Some(n) => n,
         None => {
-            let (max,): (Option<i64>,) = sqlx::query_as("SELECT MAX(position) FROM floor_plans")
+            let max: Option<i64> = sqlx::query_scalar("SELECT MAX(position) FROM floor_plans")
                 .fetch_one(&s.db)
                 .await?;
             max.map_or(0, |m| m + 1)

@@ -416,11 +416,12 @@ pub async fn manifest(
             playlists.push(pl);
         }
     }
-    let missing: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM media WHERE missing_at IS NOT NULL")
+    let missing: HashSet<String> =
+        sqlx::query_scalar("SELECT id FROM media WHERE missing_at IS NOT NULL")
             .fetch_all(&s.db)
-            .await?;
-    let missing: HashSet<String> = missing.into_iter().map(|(m,)| m).collect();
+            .await?
+            .into_iter()
+            .collect();
     if !missing.is_empty() {
         for pl in playlists.iter_mut() {
             prune_missing(pl, &missing);
@@ -724,11 +725,7 @@ pub async fn put_outputs(
     if res.rows_affected() == 0 {
         return Err(ApiError::unauthorized());
     }
-    s.broadcast_node(
-        node_id,
-        &json!({ "type": "node_updated", "node_id": node_id }),
-    )
-    .await;
+    super::screens::node_updated(&s, node_id).await;
     Ok(Json(
         super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
     ))
@@ -752,11 +749,7 @@ pub async fn put_capabilities(
             .bind(node_id)
             .execute(&s.db)
             .await?;
-        s.broadcast_node(
-            node_id,
-            &json!({ "type": "node_updated", "node_id": node_id }),
-        )
-        .await;
+        super::screens::node_updated(&s, node_id).await;
     }
     Ok(Json(
         super::nodes::to_node(&s, super::nodes::fetch_row(&s, node_id).await?).await?,
@@ -776,10 +769,7 @@ pub async fn create_screen(
     ApiJson(input): ApiJson<NewScreen>,
 ) -> ApiResult<(StatusCode, Json<Screen>)> {
     let node_id = device_node(&p)?.to_string();
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
-    }
+    let name = crate::util::clean_name(&input.name)?;
     if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
         return Err(ApiError::bad_request("name is too long").because("name_too_long"));
     }
@@ -807,8 +797,8 @@ pub async fn create_screen(
     output.role = crate::models::OutputRole::Program;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     // Count screens ever created in-transaction. Releasing, recreating, or racing can't bypass cap.
-    let (made,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
+    let made: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
             .bind(&node_id)
             .bind(&node_id)
             .fetch_one(&mut *tx)
@@ -820,7 +810,7 @@ pub async fn create_screen(
         )
         .with("max", MAX_OUTPUTS));
     }
-    let taken: Option<(i64,)> = sqlx::query_as(
+    let taken: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
     )
     .bind(&node_id)
@@ -833,7 +823,7 @@ pub async fn create_screen(
     let stamp = now();
     sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
-        .bind(name)
+        .bind(&name)
         .bind(&node_id)
         .bind(&node_id)
         .bind(&stamp)
@@ -890,11 +880,7 @@ pub async fn create_screen(
     // The new screen joins automatic groups and may match their schedules.
     schedule::refresh_clashes(&s, None).await?;
     super::screens::broadcast_updated(&s, &id).await;
-    s.broadcast_node(
-        &node_id,
-        &json!({ "type": "node_updated", "node_id": node_id }),
-    )
-    .await;
+    super::screens::node_updated(&s, &node_id).await;
     if s.hub.is_online(&node_id) {
         s.broadcast_screen(&id, &json!({ "type": "screen_online", "screen_id": id }))
             .await;
