@@ -4,6 +4,7 @@ use axum::{
     Router,
 };
 use http_body_util::BodyExt;
+use screen_server::util::sha256_hex;
 use screen_server::{
     build_state,
     config::{Config, DefaultStorage},
@@ -12,7 +13,6 @@ use screen_server::{
     storage::S3Settings,
     AppState,
 };
-use screen_server::util::sha256_hex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -56,6 +56,76 @@ struct Resp {
 impl Resp {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or_else(|_| panic!("not json: {:?}", self.body))
+    }
+
+    #[track_caller]
+    fn expect(self, status: StatusCode) -> Self {
+        assert_eq!(self.status, status, "{:?}", self.body);
+        self
+    }
+
+    #[track_caller]
+    fn ok(self) -> Self {
+        self.expect(StatusCode::OK)
+    }
+
+    #[track_caller]
+    fn created(self) -> Self {
+        self.expect(StatusCode::CREATED)
+    }
+
+    #[track_caller]
+    fn no_content(self) -> Self {
+        self.expect(StatusCode::NO_CONTENT)
+    }
+
+    #[track_caller]
+    fn found(self) -> Self {
+        self.expect(StatusCode::FOUND)
+    }
+
+    #[track_caller]
+    fn bad_request(self) -> Self {
+        self.expect(StatusCode::BAD_REQUEST)
+    }
+
+    #[track_caller]
+    fn unauthorized(self) -> Self {
+        self.expect(StatusCode::UNAUTHORIZED)
+    }
+
+    #[track_caller]
+    fn forbidden(self) -> Self {
+        self.expect(StatusCode::FORBIDDEN)
+    }
+
+    #[track_caller]
+    fn not_found(self) -> Self {
+        self.expect(StatusCode::NOT_FOUND)
+    }
+
+    #[track_caller]
+    fn conflict(self) -> Self {
+        self.expect(StatusCode::CONFLICT)
+    }
+
+    #[track_caller]
+    fn unprocessable(self) -> Self {
+        self.expect(StatusCode::UNPROCESSABLE_ENTITY)
+    }
+
+    #[track_caller]
+    fn forbidden_or_not_found(self) -> Self {
+        assert!(
+            self.status == StatusCode::FORBIDDEN || self.status == StatusCode::NOT_FOUND,
+            "{:?}",
+            self.body
+        );
+        self
+    }
+
+    fn error_code(&self) -> String {
+        self.json()["code"].as_str().unwrap_or_default().to_string()
     }
 }
 
@@ -128,7 +198,7 @@ impl App {
         if r.status == StatusCode::NOT_FOUND {
             return None;
         }
-        assert_eq!(r.status, StatusCode::FOUND, "{:?}", r.body);
+        let r = r.found();
         let url = r.headers[header::LOCATION].to_str().unwrap();
         let resp = reqwest::get(url).await.unwrap();
         assert!(resp.status().is_success(), "{url}: {}", resp.status());
@@ -195,6 +265,11 @@ impl App {
         }
     }
 
+    async fn public(&self, method: &str, uri: &str) -> Resp {
+        self.send(method, uri, None, &[], Body::empty(), false)
+            .await
+    }
+
     /// A new space beside `Main`, which every server starts with.
     async fn space(&self) -> String {
         let n = self
@@ -205,9 +280,13 @@ impl App {
     }
 
     async fn new_space(&self, body: Value) -> String {
-        let r = self.call("POST", "/v1/spaces", Some(body)).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-        r.json()["id"].as_str().unwrap().to_string()
+        self.call("POST", "/v1/spaces", Some(body))
+            .await
+            .created()
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     /// Puts a screen in these spaces as org admin.
@@ -218,8 +297,8 @@ impl App {
                 &format!("/v1/screens/{screen}/spaces"),
                 Some(json!({ "space_ids": spaces })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            .await
+            .ok();
         r
     }
 
@@ -232,8 +311,8 @@ impl App {
                 "/v1/playlists",
                 Some(json!({ "space_id": space, "name": name, "items": items })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+            .await
+            .created();
         r.json()["id"].as_str().unwrap().to_string()
     }
 
@@ -244,11 +323,11 @@ impl App {
         if let Some(folder) = folder {
             body["folder_id"] = json!(folder);
         }
-        let r = self
+        let up = self
             .call_as(token, "POST", "/v1/blobs/uploads", Some(body))
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-        let up = r.json();
+            .await
+            .ok()
+            .json();
         if !up["already_present"].as_bool().unwrap() {
             let mut req = reqwest::Client::new()
                 .put(up["url"].as_str().unwrap())
@@ -271,15 +350,18 @@ impl App {
         if let Some(f) = self.folders.lock().unwrap().get(space) {
             return f.clone();
         }
-        let r = self
+        let f = self
             .call(
                 "POST",
                 "/v1/media-folders",
                 Some(json!({ "space_id": space, "name": format!("f-{space}") })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-        let f = r.json()["id"].as_str().unwrap().to_string();
+            .await
+            .created()
+            .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         self.folders
             .lock()
             .unwrap()
@@ -290,8 +372,9 @@ impl App {
     /// Uploads bytes ready to register under `name`. Returns sha.
     async fn put_file(&self, folder: &str, name: &str, data: &[u8]) -> String {
         let sha = sha256_hex(data);
-        let r = s3_target(self, folder, name, &sha, data.len() as i64).await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        let r = s3_target(self, folder, name, &sha, data.len() as i64)
+            .await
+            .ok();
         assert!(s3_put(&r.json(), data).await.status().is_success());
         sha
     }
@@ -319,8 +402,7 @@ impl App {
                 "/v1/media",
                 Some(json!({ "folder_id": folder, "name": name, "kind": kind, "sha256": sha, "mime": mime })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+            .await.created();
         (r.json()["id"].as_str().unwrap().to_string(), sha)
     }
 }
@@ -328,19 +410,12 @@ impl App {
 #[tokio::test]
 async fn info_and_auth() {
     let app = App::new().await;
-    let r = app
-        .send("GET", "/v1/info", None, &[], Body::empty(), false)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let v = r.json();
+    let v = app.public("GET", "/v1/info").await.ok().json();
     assert_eq!(v["slug"], "stillframe");
     assert_eq!(v["api_version"], 1);
     assert!(v["server_id"].as_str().unwrap().len() == 36);
 
-    let r = app
-        .send("GET", "/v1/me", None, &[], Body::empty(), false)
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = app.public("GET", "/v1/me").await.unauthorized();
     assert_eq!(r.json()["code"], "unauthorized");
 
     let r = app.call("GET", "/v1/me", None).await;
@@ -371,8 +446,8 @@ async fn spaces_are_made_changed_and_removed() {
 
     let r = app
         .call("POST", "/v1/spaces", Some(json!({ "name": "" })))
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
     assert_eq!(r.json()["reason"], "name_empty");
     let r = app
         .call("POST", "/v1/spaces", Some(json!({ "name": 5 })))
@@ -380,13 +455,13 @@ async fn spaces_are_made_changed_and_removed() {
     assert_eq!(r.json()["reason"], "invalid_body");
     let r = app
         .call("GET", "/v1/schedule?space_id=a&space_id=b", None)
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
     assert_eq!(r.json()["code"], "bad_request");
 
     // The only space stays.
     let r = app.call("DELETE", "/v1/spaces/main", None).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "last_space");
+    assert_eq!(r.conflict().error_code(), "last_space");
 
     let id = app.space().await;
     let r = app
@@ -395,8 +470,8 @@ async fn spaces_are_made_changed_and_removed() {
             &format!("/v1/spaces/{id}"),
             Some(json!({ "name": "X", "quota_bytes": 1000 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         (r.json()["name"].as_str(), r.json()["free_bytes"].as_i64()),
         (Some("X"), Some(1000))
@@ -413,19 +488,21 @@ async fn spaces_are_made_changed_and_removed() {
     // Not while it has playlists or media.
     let playlist = app.playlist(&app.token, &id, "P", json!([])).await;
     let r = app.call("DELETE", &format!("/v1/spaces/{id}"), None).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "space_not_empty");
+    assert_eq!(r.conflict().error_code(), "space_not_empty");
     app.call("DELETE", &format!("/v1/playlists/{playlist}"), None)
         .await;
     let (media, _) = app.media(&id, "image", "image/png", b"x").await;
     let r = app.call("DELETE", &format!("/v1/spaces/{id}"), None).await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "space_not_empty");
+    assert_eq!(r.conflict().error_code(), "space_not_empty");
     app.call("DELETE", &format!("/v1/media/{media}"), None)
         .await;
     // Empty folders and half-done uploads go with it.
     let folder = app.folder(&id).await;
     let pending = app.put_file(&folder, "later.png", b"later").await;
-    let r = app.call("DELETE", &format!("/v1/spaces/{id}"), None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let _r = app
+        .call("DELETE", &format!("/v1/spaces/{id}"), None)
+        .await
+        .no_content();
     assert!(
         !app.store
             .lock()
@@ -450,15 +527,15 @@ async fn a_space_with_sign_in_groups() {
         { "claim_value": " signage-editors ", "role": "editor" },
         { "claim_value": "staff", "role": "operator" },
     ]);
-    let r = app
+    let space = app
         .call(
             "POST",
             "/v1/spaces",
             Some(json!({ "name": "Production", "oidc_bindings": bindings })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let space = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(space["name"], "Production");
     assert_eq!(space["position"], 1);
     assert_eq!(space["oidc_bindings"].as_array().unwrap().len(), 3);
@@ -496,16 +573,12 @@ async fn a_space_with_sign_in_groups() {
 #[tokio::test]
 async fn organizations() {
     let app = App::new().await;
-    let org_id = app
-        .send("GET", "/v1/info", None, &[], Body::empty(), false)
-        .await
-        .json()["server_id"]
+    let org_id = app.public("GET", "/v1/info").await.json()["server_id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let r = app.call("GET", "/v1/me/organizations", None).await;
-    assert_eq!(r.status, StatusCode::OK);
+    let r = app.call("GET", "/v1/me/organizations", None).await.ok();
     assert_eq!(
         r.json(),
         json!({
@@ -514,17 +587,10 @@ async fn organizations() {
             "invites": [],
         })
     );
-    let r = app
-        .send(
-            "GET",
-            "/v1/me/organizations",
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let _r = app
+        .public("GET", "/v1/me/organizations")
+        .await
+        .unauthorized();
 
     let team = app.space().await;
     app.space().await;
@@ -537,15 +603,17 @@ async fn organizations() {
             "/v1/organizations",
             Some(json!({ "name": "Grace", "timezone": "UTC", "first_space_name": "Production" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
     assert_eq!(r.json()["code"], "not_supported");
-    let r = app.call("POST", "/v1/invites/abc/accept", None).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let _r = app
+        .call("POST", "/v1/invites/abc/accept", None)
+        .await
+        .not_found();
 
     // `X-Organization`. Absent or matching accepted. Mismatch returns `organization_not_found`.
     let t = app.token.clone();
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/spaces",
@@ -554,8 +622,8 @@ async fn organizations() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     for uri in ["/v1/spaces", "/v1/me", "/v1/settings", "/v1/ws"] {
         let r = app
             .send(
@@ -571,7 +639,7 @@ async fn organizations() {
         assert_eq!(r.json()["code"], "organization_not_found", "{uri}");
     }
     // The org listing itself is never scoped.
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/me/organizations",
@@ -580,8 +648,8 @@ async fn organizations() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
 
     // Devices ignore the header. The manifest names the org.
     let (_, device) = pair(&app, &team, "Hall", None).await;
@@ -594,15 +662,15 @@ async fn organizations() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["organization_id"], org_id.as_str());
     assert_eq!(r.json()["organization_name"], "Stillframe");
     let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
-    let r = app
+    let _r = app
         .call_as(&device, "GET", "/v1/me/organizations", None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
 
     // Renaming the org changes the manifest.
     app.call(
@@ -620,17 +688,15 @@ async fn organizations() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["organization_name"], "Grace Church");
 }
 
 #[tokio::test]
 async fn org_settings_first_run() {
     let app = App::new().await;
-    let r = app.call("GET", "/v1/settings", None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let v = r.json();
+    let v = app.call("GET", "/v1/settings", None).await.ok().json();
     assert_eq!(v["configured"], false);
     assert_eq!(v["org_name"], "Stillframe");
     assert_eq!(v["locked"], json!([]));
@@ -646,17 +712,17 @@ async fn org_settings_first_run() {
             "/v1/settings",
             Some(json!({ "timezone": "Mars/Base" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "invalid_timezone");
-    let r = app
+    let _r = app
         .call("PATCH", "/v1/settings", Some(json!({ "org_name": "  " })))
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = app
+        .await
+        .bad_request();
+    let _r = app
         .call("PATCH", "/v1/settings", Some(json!({ "name": "typo" })))
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
 
     let r = app
         .call(
@@ -664,8 +730,8 @@ async fn org_settings_first_run() {
             "/v1/settings",
             Some(json!({ "org_name": " Grace Church ", "timezone": "America/Chicago" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["org_name"], "Grace Church");
     assert_eq!(r.json()["timezone"], "America/Chicago");
     assert_eq!(r.json()["configured"], true);
@@ -702,13 +768,19 @@ async fn org_picture_is_set_shown_and_removed() {
         .await
         .json();
     assert!(s3_put(&up, picture).await.status().is_success());
-    let r = app.call("PATCH", "/v1/settings", set("nope")).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let _r = app
+        .call("PATCH", "/v1/settings", set("nope"))
+        .await
+        .bad_request();
     let r = app.call_as(&o.le, "PATCH", "/v1/settings", set(&sha)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "admins only");
-    let r = app.call("PATCH", "/v1/settings", set(&sha)).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["image_sha256"], json!(sha));
+    assert_eq!(
+        app.call("PATCH", "/v1/settings", set(&sha))
+            .await
+            .ok()
+            .json()["image_sha256"],
+        json!(sha)
+    );
     let orgs = app.call("GET", "/v1/me/organizations", None).await.json();
     assert_eq!(orgs["organizations"][0]["image_sha256"], json!(sha));
     // The bootstrap token's account has a plain name.
@@ -717,14 +789,18 @@ async fn org_picture_is_set_shown_and_removed() {
     assert_eq!(me["display_name"], "Server Admin", "{me}");
 
     // Anyone signed in may see it.
-    let r = app
+    let _r = app
         .call_as(&o.le, "GET", &format!("/v1/blobs/{sha}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FOUND);
+        .await
+        .found();
 
-    let r = app.call("PATCH", "/v1/settings", set("")).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.json().get("image_sha256").is_none());
+    assert!(app
+        .call("PATCH", "/v1/settings", set(""))
+        .await
+        .ok()
+        .json()
+        .get("image_sha256")
+        .is_none());
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs")
         .fetch_one(&app.state.db)
         .await
@@ -746,8 +822,10 @@ async fn org_settings_from_env_are_locked() {
     assert_eq!(v["configured"], true);
     assert_eq!(v["locked"], json!(["org_name", "timezone"]));
     for body in [json!({ "org_name": "Other" }), json!({ "timezone": "UTC" })] {
-        let r = app.call("PATCH", "/v1/settings", Some(body)).await;
-        assert_eq!(r.status, StatusCode::CONFLICT);
+        let r = app
+            .call("PATCH", "/v1/settings", Some(body))
+            .await
+            .conflict();
         assert_eq!(r.json()["code"], "setting_locked");
     }
 }
@@ -815,8 +893,7 @@ async fn blobs() {
     let uri = format!("/v1/blobs/{sha}");
 
     for method in ["GET", "HEAD"] {
-        let r = app.call(method, &uri, None).await;
-        assert_eq!(r.status, StatusCode::FOUND);
+        let r = app.call(method, &uri, None).await.found();
         assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
         let url = r.headers[header::LOCATION].to_str().unwrap();
         assert!(url.starts_with(&app.endpoint) && url.contains("X-Amz-Signature"));
@@ -824,7 +901,7 @@ async fn blobs() {
     assert_eq!(app.blob(&sha).await.unwrap(), data);
     assert_eq!(app.blob(&"0".repeat(64)).await, None);
 
-    let r = app
+    let _r = app
         .send(
             "GET",
             &format!("{uri}?token={}", app.token),
@@ -833,13 +910,12 @@ async fn blobs() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FOUND);
-    let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .found();
+    let _r = app.public("GET", &uri).await.unauthorized();
 
     // The server takes no bytes.
-    let r = app
+    let _r = app
         .send(
             "PUT",
             &uri,
@@ -848,8 +924,8 @@ async fn blobs() {
             Body::from(data.clone()),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+        .await
+        .expect(StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]
@@ -861,8 +937,7 @@ async fn media_lifecycle_and_delete_conflict() {
     let missing = "a".repeat(64);
     let r = app
         .call("POST", "/v1/media", Some(json!({ "folder_id": folder, "name": "x.mp4", "kind": "video", "sha256": missing, "mime": "video/mp4" })))
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await.unprocessable();
     assert_eq!(r.json()["code"], "blob_missing");
 
     let (media_id, sha) = app.media(&g, "video", "video/mp4", b"video-bytes").await;
@@ -882,11 +957,9 @@ async fn media_lifecycle_and_delete_conflict() {
         .await;
     assert_eq!(r.json().as_array().unwrap().len(), 1);
 
-    let r = app
+    let pid = app
         .call("POST", "/v1/playlists", Some(json!({ "space_id": g, "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let pid = r.json()["id"].as_str().unwrap().to_string();
+        .await.created().json()["id"].as_str().unwrap().to_string();
 
     let r = app
         .call("GET", &format!("/v1/media/{media_id}/usage"), None)
@@ -895,10 +968,10 @@ async fn media_lifecycle_and_delete_conflict() {
     assert_eq!(r.json()["playlists"][0]["items"], 1);
 
     // Deleting a file in use keeps it as missing. The playlist keeps the item.
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/media/{media_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/media/{media_id}"), None)
         .await;
@@ -916,10 +989,10 @@ async fn media_lifecycle_and_delete_conflict() {
     // Once no playlist uses it, the record goes too.
     app.call("DELETE", &format!("/v1/playlists/{pid}"), None)
         .await;
-    let r = app
+    let _r = app
         .call("GET", &format!("/v1/media/{media_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 }
 
 #[tokio::test]
@@ -931,7 +1004,7 @@ async fn playlists() {
     let (img, _) = app.media(&g, "image", "image/png", b"i1").await;
     let (aud, _) = app.media(&g, "audio", "audio/mp4", b"a1").await;
 
-    let r = app
+    let pl = app
         .call(
             "POST",
             "/v1/playlists",
@@ -940,9 +1013,9 @@ async fn playlists() {
                 { "kind": "image", "media_id": img },
             ]})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let pl = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(pl["version"], 1);
     assert_eq!(pl["loop"], true);
     assert_eq!(pl["defaults"]["then"], "auto");
@@ -969,15 +1042,15 @@ async fn playlists() {
         { "kind": "video", "media_id": v2 },
     ]);
     let beds = json!([{ "start_item_id": ids[0], "end_item_id": ids[1], "tracks": [aud] }]);
-    let r = app
+    let v = app
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
             Some(update(1, items.clone(), beds.clone())),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let v = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(v["version"], 2);
     assert_eq!(v["loop"], false);
     assert_eq!(v["items"][0]["id"], ids[0]);
@@ -985,15 +1058,15 @@ async fn playlists() {
     assert!(v["beds"][0]["id"].is_string());
     assert_eq!(v["beds"][0]["volume"], 0.8);
 
-    let r = app
+    let e = app
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
             Some(update(1, items.clone(), beds.clone())),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    let e = r.json();
+        .await
+        .conflict()
+        .json();
     assert_eq!(e["code"], "version_conflict");
     assert_eq!(e["current"]["version"], 2);
 
@@ -1008,8 +1081,8 @@ async fn playlists() {
             &format!("/v1/playlists/{pid}"),
             Some(update(2, v["items"].clone(), overlap)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert!(r.json()["message"].as_str().unwrap().contains("overlap"));
     assert_eq!(r.json()["reason"], "beds_overlap");
 
@@ -1020,8 +1093,8 @@ async fn playlists() {
             &format!("/v1/playlists/{pid}"),
             Some(update(2, bad_kind, json!([]))),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["reason"], "media_kind");
     assert_eq!(r.json()["params"]["expected"], "image");
 
@@ -1049,11 +1122,9 @@ async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (St
         .all(|c| "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(c)));
     let poll = pairing_poll(&s);
 
-    let r = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await;
+    let r = app.public("GET", &poll).await;
     assert_eq!(r.json()["status"], "pending");
-    let r = app
+    let _r = app
         .send(
             "GET",
             &format!("{}x", poll),
@@ -1062,37 +1133,35 @@ async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (St
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": "ZZZZZZ", "name": name })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     let mut claim = json!({ "code": code.to_lowercase(), "name": name, "space_ids": [space] });
     if let Some(p) = playlist {
         claim["playlist_id"] = json!(p);
     }
-    let r = app.call("POST", "/v1/pairing/claim", Some(claim)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(claim))
+        .await
+        .created();
     let screen_id = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(r.json()["online"], false);
     assert_eq!(r.json()["status"]["state"], "offline");
 
-    let r = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await;
+    let r = app.public("GET", &poll).await;
     let v = r.json();
     assert_eq!(v["status"], "claimed");
     assert_eq!(v["screen_id"], screen_id);
     let token = v["device_token"].as_str().unwrap().to_string();
-    let r = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await;
+    let r = app.public("GET", &poll).await;
     assert_eq!(r.json()["status"], "claimed");
     assert!(r.json().get("device_token").is_none());
     (screen_id, token)
@@ -1129,10 +1198,10 @@ async fn pairing_and_manifest() {
         "base_version": 1, "name": "P", "loop": true, "defaults": pl["defaults"], "items": pl["items"],
         "beds": [{ "start_item_id": item_id(1), "end_item_id": item_id(2), "tracks": [aud] }],
     });
-    let r = app
+    let _r = app
         .call("PUT", &format!("/v1/playlists/{pid}"), Some(put))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
     let (screen_id, token) = pair(&app, &g, "Lobby TV", Some(&pid)).await;
 
@@ -1142,8 +1211,8 @@ async fn pairing_and_manifest() {
 
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
     let m = r.json();
     assert_eq!(m["screen_name"], "Lobby TV");
@@ -1176,7 +1245,7 @@ async fn pairing_and_manifest() {
     assert_eq!(m["assets"][0]["mime"], "video/mp4");
     assert_eq!(m["media"].as_array().unwrap().len(), 6);
 
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/device/manifest",
@@ -1185,26 +1254,30 @@ async fn pairing_and_manifest() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        .await
+        .expect(StatusCode::NOT_MODIFIED);
 
-    let r = app
+    let _r = app
         .call_as(&token, "GET", &format!("/v1/blobs/{sha_v1}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FOUND);
-    let r = app.call_as(&token, "GET", "/v1/media", None).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app.call("GET", "/v1/device/manifest", None).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .found();
+    let _r = app
+        .call_as(&token, "GET", "/v1/media", None)
+        .await
+        .forbidden();
+    let _r = app
+        .call("GET", "/v1/device/manifest", None)
+        .await
+        .unauthorized();
 
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{screen_id}/command"),
             Some(json!({ "name": "next" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
 
     let r = app
         .call(
@@ -1220,14 +1293,14 @@ async fn pairing_and_manifest() {
     assert_ne!(r.headers[header::ETAG].to_str().unwrap(), etag);
     assert!(r.json().get("playlist").is_none());
 
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/screens/{screen_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = app
+        .await
+        .no_content();
+    let _r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
 }
 
 #[tokio::test]
@@ -1248,11 +1321,11 @@ async fn device_selects_playlist() {
     let foreign = app.playlist(&app.token, &other, "X", json!([])).await;
     let (screen_id, token) = pair(&app, &g, "Hall", None).await;
 
-    let r = app
+    let tree = app
         .call_as(&token, "GET", "/v1/device/playlists", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let tree = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(tree.as_array().unwrap().len(), 1);
     assert_eq!(
         (tree[0]["kind"].as_str(), tree[0]["id"].as_str()),
@@ -1266,15 +1339,15 @@ async fn device_selects_playlist() {
         .collect();
     assert_eq!(names, vec!["A", "B"]);
 
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "playlist_id": a })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/screens/{screen_id}"), None)
         .await;
@@ -1286,48 +1359,50 @@ async fn device_selects_playlist() {
     assert_eq!(r.json()["playlist"]["space_id"], g.as_str());
     assert_eq!(r.json()["spaces"][0]["id"], g.as_str());
 
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "playlist_id": foreign })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let r = app
+        .await
+        .unprocessable();
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "playlist_id": b })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = app
+        .await
+        .no_content();
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "fallback_playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/screens/{screen_id}"), None)
         .await;
     assert!(r.json().get("fallback_playlist_id").is_none());
 
-    let r = app.call("GET", "/v1/device/playlists", None).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    let r = app
+    let _r = app
+        .call("GET", "/v1/device/playlists", None)
+        .await
+        .unauthorized();
+    let _r = app
         .call(
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "playlist_id": a })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
 }
 
 #[tokio::test]
@@ -1359,19 +1434,16 @@ async fn schedule_resolves_events_weekly_and_overrides() {
     let local = |d: DateTime<Utc>| d.format("%Y-%m-%dT%H:%M").to_string();
     let clock = |d: DateTime<Utc>| d.format("%H:%M").to_string();
 
-    let bad = app
+    let _bad = app
         .call("POST", "/v1/schedule", Some(json!({ "screen_ids": [screen], "playlist_id": b, "kind": "once", "starts_at": local(now), "ends_at": local(now) })))
-        .await;
-    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let bad = app
+        .await.unprocessable();
+    let _bad = app
         .call("POST", "/v1/schedule", Some(json!({ "screen_ids": [screen], "playlist_id": b, "kind": "weekly", "days": [], "start_time": "07:00", "end_time": "08:00" })))
-        .await;
-    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await.unprocessable();
 
     let r = app
         .call("POST", "/v1/schedule", Some(json!({ "screen_ids": [screen], "playlist_id": b, "kind": "weekly", "days": [3], "start_time": "07:00:15", "end_time": "08:00:00", "enabled": false })))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
     assert_eq!(r.json()["start_time"], "07:00:15");
     assert_eq!(r.json()["end_time"], "08:00");
     let seconds_entry = r.json()["id"].as_str().unwrap().to_string();
@@ -1383,24 +1455,21 @@ async fn schedule_resolves_events_weekly_and_overrides() {
     );
 
     let event_end = now + Duration::hours(2);
-    let r = app
+    let event = app
         .call(
             "POST",
             "/v1/schedule",
             Some(json!({ "screen_ids": [screen], "playlist_id": b, "kind": "once", "title": "Launch", "starts_at": local(now - Duration::hours(1)), "ends_at": local(event_end) })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let event = r.json()["id"].as_str().unwrap().to_string();
-    let r = app
+        .await.created().json()["id"].as_str().unwrap().to_string();
+    let _r = app
         .call(
             "POST",
             "/v1/schedule",
             Some(json!({ "playlist_id": c, "kind": "weekly", "days": [1,2,3,4,5,6,7], "screen_ids": [screen],
                          "start_time": clock(now + Duration::hours(3)), "end_time": clock(now + Duration::hours(4)) })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
 
     let r = app
         .call("GET", &format!("/v1/schedule?space_id={g}"), None)
@@ -1441,7 +1510,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
         .to_str()
         .unwrap()
         .to_string();
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/device/manifest",
@@ -1450,8 +1519,8 @@ async fn schedule_resolves_events_weekly_and_overrides() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        .await
+        .expect(StatusCode::NOT_MODIFIED);
 
     let from = Utc::now().to_rfc3339();
     let to = (Utc::now() + Duration::hours(6)).to_rfc3339();
@@ -1465,8 +1534,8 @@ async fn schedule_resolves_events_weekly_and_overrides() {
             ),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["screens"][0]["segments"][0]["playlist_id"], b);
 
     let r = app
@@ -1475,8 +1544,8 @@ async fn schedule_resolves_events_weekly_and_overrides() {
             &format!("/v1/screens/{screen}/override"),
             Some(json!({ "playlist_id": c, "until_next_change": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let until =
         DateTime::parse_from_rfc3339(r.json()["override"]["until"].as_str().unwrap()).unwrap();
     assert_eq!(until, event_end);
@@ -1490,28 +1559,28 @@ async fn schedule_resolves_events_weekly_and_overrides() {
         .await;
     assert!(r.json().get("override").is_none());
 
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "playlist_id": a })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await;
     assert_eq!(r.json()["override"]["playlist_id"], a);
 
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/schedule/{event}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = app
+        .await
+        .no_content();
+    let _r = app
         .call("DELETE", &format!("/v1/playlists/{c}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/schedule?space_id={g}"), None)
         .await;
@@ -1525,20 +1594,18 @@ async fn floor_plans_and_placement() {
     let (screen, _) = pair(&app, &g, "Hall", None).await;
 
     let missing = "0".repeat(64);
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/floor-plans",
             Some(json!({ "team_id": g, "name": "Ground", "image_sha256": missing })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     let sha = app.upload_bucket(b"map").await;
-    let r = app
+    let plan = app
         .call("POST", "/v1/floor-plans", Some(json!({ "team_id": g, "name": " Ground ", "image_sha256": sha, "image_width": 1600, "image_height": 900 })))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let plan = r.json();
+        .await.created().json();
     assert_eq!(plan["name"], "Ground");
     assert_eq!(plan["position"], 0);
     let plan_id = plan["id"].as_str().unwrap().to_string();
@@ -1551,22 +1618,22 @@ async fn floor_plans_and_placement() {
         .await;
     assert_eq!(r.json()["position"], 1);
 
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{screen}"),
             Some(json!({ "placement": { "floor_plan_id": plan_id, "x": 1.5, "y": 0.2 } })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
     let r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{screen}"),
             Some(json!({ "placement": { "floor_plan_id": plan_id, "x": 0.25, "y": 0.75 } })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["placement"]["x"], 0.25);
     assert_eq!(r.json()["placement"]["width"], 0.16);
     assert_eq!(r.json()["placement"]["style"], "preview");
@@ -1578,19 +1645,18 @@ async fn floor_plans_and_placement() {
             &format!("/v1/screens/{screen}"),
             Some(json!({ "placement": sized })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["placement"]["width"], 0.3);
     assert_eq!(r.json()["placement"]["style"], "icon");
     for width in [0.0, 0.9] {
-        let r = app
+        let _r = app
             .call(
                 "PATCH",
                 &format!("/v1/screens/{screen}"),
                 Some(json!({ "placement": { "floor_plan_id": plan_id, "x": 0.2, "y": 0.2, "width": width } })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+            .await.bad_request();
     }
 
     let r = app
@@ -1599,8 +1665,8 @@ async fn floor_plans_and_placement() {
             &format!("/v1/floor-plans/{plan_id}"),
             Some(json!({ "team_id": g, "name": "Lobby floor", "image_sha256": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert!(r.json().get("image_sha256").is_none());
     assert_eq!(r.json()["position"], 0);
 
@@ -1609,23 +1675,23 @@ async fn floor_plans_and_placement() {
         .await;
     assert_eq!(r.json().as_array().unwrap().len(), 2);
 
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/floor-plans/{plan_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await;
     assert!(r.json().get("placement").is_none());
 
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{screen}"),
             Some(json!({ "placement": { "floor_plan_id": plan_id, "x": 0.1, "y": 0.1 } })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
 }
 
 // MARK: Nodes
@@ -1646,9 +1712,9 @@ async fn a_screen_whose_device_turns_monitor_says_so() {
         let uri = format!("/v1/nodes/{node}/assignments");
         let app = &app;
         async move {
-            let r = app.call("PUT", &uri, Some(body)).await;
-            assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-            r.json()["version"].as_i64().unwrap()
+            app.call("PUT", &uri, Some(body)).await.ok().json()["version"]
+                .as_i64()
+                .unwrap()
         }
     };
     let current = app
@@ -1677,22 +1743,20 @@ async fn a_screen_whose_device_turns_monitor_says_so() {
 async fn pair_node(app: &App, _team: &str, name: &str) -> (String, String) {
     let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
     let poll = pairing_poll(&s);
-    let r = app
+    let node = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": name })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let node = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(node["screen_ids"], json!([]));
     assert_eq!(node["outputs"], json!([]));
     let node_id = node["id"].as_str().unwrap().to_string();
 
-    let r = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await;
+    let r = app.public("GET", &poll).await;
     let v = r.json();
     assert_eq!(v["status"], "claimed");
     assert_eq!(v["node_id"], node_id);
@@ -1723,47 +1787,49 @@ async fn single_pairing_creates_node_and_screen() {
     assert_eq!(r.json()["screens"][0]["id"], screen_id);
 
     // Explicit `screen_id` works. Someone else's screen doesn't.
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "GET",
             &format!("/v1/device/manifest?screen_id={screen_id}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let (other, _) = pair(&app, &g, "Other", None).await;
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "GET",
             &format!("/v1/device/manifest?screen_id={other}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app
+        .await
+        .not_found();
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": other, "playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app
+        .await
+        .not_found();
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": screen_id, "playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
 
     // Editors can't reach device endpoints. Devices can't list node teams' data.
-    let r = app.call("GET", "/v1/device/node", None).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let _r = app
+        .call("GET", "/v1/device/node", None)
+        .await
+        .unauthorized();
 }
 
 #[tokio::test]
@@ -1775,8 +1841,8 @@ async fn node_outputs_and_screen_creation() {
     // No screens yet. Implicit resolution is ambiguous.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "screen_id_required");
 
     let r = app
@@ -1786,8 +1852,8 @@ async fn node_outputs_and_screen_creation() {
             "/v1/device/screens",
             Some(json!({ "output_key": "hdmi-1", "name": "Left" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "unknown_output");
 
     let outputs = json!([
@@ -1799,8 +1865,8 @@ async fn node_outputs_and_screen_creation() {
     ]);
     let r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(outputs.clone()))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let dl = r.json()["outputs"]
         .as_array()
         .unwrap()
@@ -1817,8 +1883,7 @@ async fn node_outputs_and_screen_creation() {
             "/v1/device/outputs",
             Some(json!([{ "key": "dl-1", "kind": "decklink", "name": "DL", "supported_formats": many }])),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await.unprocessable();
     assert_eq!(r.json()["reason"], "too_many_formats");
     let bad = json!([{ "key": "a", "kind": "hdmi", "name": "A", "role": "program" }]);
     assert_eq!(
@@ -1841,31 +1906,31 @@ async fn node_outputs_and_screen_creation() {
     let foreign = json!([{ "key": "a", "kind": "display", "name": "A", "role": "program", "screen_id": "nope" }]);
     let r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(foreign))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(
         r.json()["outputs"][0].get("screen_id").is_none(),
         "{:?}",
         r.json()
     );
     assert_eq!(r.json()["outputs"][0]["role"], "none");
-    let r = app
+    let _r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(outputs))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app.call("GET", &format!("/v1/nodes/{node_id}"), None).await;
     assert_eq!(r.json()["outputs"].as_array().unwrap().len(), 4);
 
-    let r = app
+    let left = app
         .call_as(
             &token,
             "POST",
             "/v1/device/screens",
             Some(json!({ "output_key": "hdmi-1", "name": " Left TV " })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let left = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(left["name"], "Left TV");
     assert_eq!(left["space_ids"], json!([]));
     assert_eq!(left["node_id"], node_id);
@@ -1879,30 +1944,33 @@ async fn node_outputs_and_screen_creation() {
             "/v1/device/screens",
             Some(json!({ "output_key": "hdmi-1", "name": "Again" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
     assert_eq!(r.json()["code"], "output_has_screen");
 
     // One screen. Implicit works. Two screens. Implicit stops. Explicit works.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["screen_id"], left_id);
-    let r = app
+    let right_id = app
         .call_as(
             &token,
             "POST",
             "/v1/device/screens",
             Some(json!({ "output_key": "hdmi-2", "name": "Right" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let right_id = r.json()["id"].as_str().unwrap().to_string();
-    let r = app
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     let r = app
         .call_as(
             &token,
@@ -1910,22 +1978,22 @@ async fn node_outputs_and_screen_creation() {
             &format!("/v1/device/manifest?screen_id={right_id}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["screen_name"], "Right");
-    let r = app
+    let _r = app
         .call_as(&token, "GET", "/v1/device/playlists", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let r = app
+        .await
+        .unprocessable();
+    let _r = app
         .call_as(
             &token,
             "GET",
             &format!("/v1/device/playlists?screen_id={left_id}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
 
     let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
     assert_eq!(r.json()["screens"].as_array().unwrap().len(), 2);
@@ -1944,10 +2012,10 @@ async fn node_outputs_and_screen_creation() {
     assert_eq!(out["screen_id"], left_id);
 
     // Replacing outputs never deletes screens.
-    let r = app
+    let _r = app
         .call_as(&token, "PUT", "/v1/device/outputs", Some(json!([])))
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{left_id}"), None)
             .await
@@ -1956,10 +2024,10 @@ async fn node_outputs_and_screen_creation() {
     );
 
     // Deleting a screen of multi-output node keeps node and token.
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/screens/{right_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     assert_eq!(
         app.call_as(&token, "GET", "/v1/device/node", None)
             .await
@@ -2001,14 +2069,14 @@ async fn node_socket_routes_screen_messages_and_jump() {
 
     // Offline. A valid jump is delivered nowhere.
     let jump = json!({ "name": "jump", "item_index": 2, "step_index": 1 });
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(jump.clone()),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{a}"), None)
             .await
@@ -2024,10 +2092,10 @@ async fn node_socket_routes_screen_messages_and_jump() {
         true
     );
 
-    let r = app
+    let _r = app
         .call("POST", &format!("/v1/screens/{b}/command"), Some(jump))
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+        .await
+        .expect(StatusCode::ACCEPTED);
     let Some(Out::Msg(m)) = rx.recv().await else {
         panic!("no message")
     };
@@ -2038,36 +2106,36 @@ async fn node_socket_routes_screen_messages_and_jump() {
     assert_eq!(m["command"]["item_index"], 2);
     assert_eq!(m["command"]["step_index"], 1);
 
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "jump" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = app
+        .await
+        .bad_request();
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "next" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+        .await
+        .expect(StatusCode::ACCEPTED);
     let Some(Out::Msg(m)) = rx.recv().await else {
         panic!("no message")
     };
     assert_eq!(serde_json::from_str::<Value>(&m).unwrap()["screen_id"], a);
 
     // Manifest changes are routed to node. They name the screen.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{a}"),
             Some(json!({ "fallback_playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let Some(Out::Msg(m)) = rx.recv().await else {
         panic!("no message")
     };
@@ -2116,23 +2184,23 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
 
     // Schedule entry and space on first screen must survive deletion.
     let playlist = app.playlist(&app.token, &g, "P", json!([])).await;
-    let entry = app
+    let entry_id = app
         .call(
             "POST",
             "/v1/schedule",
             Some(json!({ "playlist_id": playlist, "kind": "once", "screen_ids": [a], "starts_at": at(1, 10), "ends_at": at(1, 12) })),
         )
-        .await;
-    assert_eq!(entry.status, StatusCode::CREATED, "{:?}", entry.body);
-    let entry_id = entry.json()["id"].as_str().unwrap().to_string();
+        .await.created().json()["id"].as_str().unwrap().to_string();
 
     let principal = screen_server::auth::authenticate(&app.state, &app.token)
         .await
         .unwrap();
     let (_conn, mut rx) = app.state.hub.register_user(principal);
     let (_node_conn, mut node_rx) = app.state.hub.register_node(&node);
-    let r = app.call("DELETE", &format!("/v1/nodes/{node}"), None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let _r = app
+        .call("DELETE", &format!("/v1/nodes/{node}"), None)
+        .await
+        .no_content();
 
     // Device unpaired. Gets message. Socket closes. Token dies.
     assert_eq!(recv_json(&mut node_rx).await["type"], "unpaired");
@@ -2232,20 +2300,20 @@ async fn delete_node_deletes_its_screens_with_the_screen_logic() {
     // Another node watches first screen. Its assignment must go off.
     let (controller, ct) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &ct).await;
-    let r = put_n(
+    let _r = put_n(
         &app,
         &controller,
         0,
         json!([{ "output_key": "a", "job": "control", "screen_id": &a }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     let (_conn, mut controller_rx) = app.state.hub.register_node(&controller);
 
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/nodes/{node}?screens=delete"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     for id in [&a, &b] {
         assert_eq!(
             app.call("GET", &format!("/v1/screens/{id}"), None)
@@ -2299,10 +2367,10 @@ async fn delete_node_is_admin_only_and_validates_its_query() {
     let o = org().await;
     let app = &o.app;
     let (node, _) = pair_node(app, "", "Mini").await;
-    let r = app
+    let _r = app
         .call_as(&o.le, "DELETE", &format!("/v1/nodes/{node}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
     assert_eq!(
         app.call("GET", &format!("/v1/nodes/{node}"), None)
             .await
@@ -2315,15 +2383,15 @@ async fn delete_node_is_admin_only_and_validates_its_query() {
     );
     let r = app
         .call("DELETE", &format!("/v1/nodes/{node}?screens=other"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
     assert_eq!(r.json()["reason"], "invalid_query");
 }
 
 // MARK: Assignments
 
 async fn pair_mode(app: &App, team: &str, name: &str, mode: &str) -> (String, String) {
-    let r = app
+    let s = app
         .send(
             "POST",
             "/v1/pairing",
@@ -2332,26 +2400,23 @@ async fn pair_mode(app: &App, team: &str, name: &str, mode: &str) -> (String, St
             Body::from(json!({ "kind": "node", "mode": mode }).to_string()),
             true,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let s = r.json();
+        .await
+        .created()
+        .json();
     let poll = pairing_poll(&s);
     let _ = team;
-    let r = app
+    let node = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": name })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let node = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(node["mode"], mode);
     assert_eq!(node["assignments_version"], 0);
-    let v = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await
-        .json();
+    let v = app.public("GET", &poll).await.json();
     (
         node["id"].as_str().unwrap().to_string(),
         v["device_token"].as_str().unwrap().to_string(),
@@ -2359,7 +2424,7 @@ async fn pair_mode(app: &App, team: &str, name: &str, mode: &str) -> (String, St
 }
 
 async fn outputs(app: &App, token: &str) {
-    let r = app
+    let _r = app
         .call_as(
             token,
             "PUT",
@@ -2371,32 +2436,35 @@ async fn outputs(app: &App, token: &str) {
                 { "key": "v", "kind": "virtual", "name": "Virtual" },
             ])),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 }
 
 /// Player node with outputs a, b, dl, v. Screen on `a`.
 async fn player(app: &App, g: &str, name: &str) -> (String, String, String) {
     let (node, token) = pair_node(app, g, name).await;
     outputs(app, &token).await;
-    let r = app
+    let screen = app
         .call_as(
             &token,
             "POST",
             "/v1/device/screens",
             Some(json!({ "output_key": "a", "name": name })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let screen = r.json()["id"].as_str().unwrap().to_string();
-    let r = app
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _r = app
         .call(
             "PUT",
             &format!("/v1/screens/{screen}/spaces"),
             Some(json!({ "space_ids": [g] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     (node, token, screen)
 }
 
@@ -2425,11 +2493,6 @@ async fn recv_json(rx: &mut tokio::sync::mpsc::Receiver<Out>) -> Value {
         panic!("no message")
     };
     serde_json::from_str(&m).unwrap()
-}
-
-async fn code(r: Resp, status: StatusCode) -> String {
-    assert_eq!(r.status, status, "{:?}", r.body);
-    r.json()["code"].as_str().unwrap_or_default().to_string()
 }
 
 fn assert_quota(r: &Resp, what: &str, max: i64) {
@@ -2476,98 +2539,94 @@ async fn assignments_validation_and_versions() {
 
     let keep = json!({ "output_key": "a", "job": "program", "screen_id": screen });
     let bad = |list: Value| put_a(&app, &token, 1, list);
-    let c = code(
-        bad(json!([keep, { "output_key": "zzz", "job": "control", "screen_id": screen }])).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
-    assert_eq!(c, "unknown_output");
-    let c = code(
-        bad(json!([keep, { "output_key": "dl", "job": "control", "screen_id": screen }])).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
-    assert_eq!(c, "control_needs_input");
-    let c = code(
-        bad(json!([keep, { "output_key": "v", "job": "control", "screen_id": screen }])).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
-    assert_eq!(c, "control_needs_input");
+    assert_eq!(
+        bad(json!([keep, { "output_key": "zzz", "job": "control", "screen_id": screen }]))
+            .await
+            .unprocessable()
+            .error_code(),
+        "unknown_output"
+    );
+    assert_eq!(
+        bad(json!([keep, { "output_key": "dl", "job": "control", "screen_id": screen }]))
+            .await
+            .unprocessable()
+            .error_code(),
+        "control_needs_input"
+    );
+    assert_eq!(
+        bad(json!([keep, { "output_key": "v", "job": "control", "screen_id": screen }]))
+            .await
+            .unprocessable()
+            .error_code(),
+        "control_needs_input"
+    );
     // Device can only use assigned screens. Studio can't take another node's screen.
     let (_n2, _t2, other) = player(&app, &g, "Other").await;
-    let c = code(
-        bad(json!([keep, { "output_key": "b", "job": "control", "screen_id": other }])).await,
-        StatusCode::FORBIDDEN,
+    assert_eq!(
+        bad(json!([keep, { "output_key": "b", "job": "control", "screen_id": other }]))
+            .await
+            .forbidden()
+            .error_code(),
+        "target_not_assigned"
+    );
+    let c = put_n(
+        &app,
+        &node,
+        1,
+        json!([keep, { "output_key": "b", "job": "program", "screen_id": other }]),
     )
-    .await;
-    assert_eq!(c, "target_not_assigned");
-    let c = code(
-        put_n(
-            &app,
-            &node,
-            1,
-            json!([keep, { "output_key": "b", "job": "program", "screen_id": other }]),
-        )
-        .await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
+    .await
+    .unprocessable()
+    .error_code();
     assert_eq!(c, "screen_must_be_local");
-    let c = code(
-        put_n(
-            &app,
-            &node,
-            1,
-            json!([keep, { "output_key": "b", "job": "control", "screen_id": "nope" }]),
-        )
-        .await,
-        StatusCode::UNPROCESSABLE_ENTITY,
+    let c = put_n(
+        &app,
+        &node,
+        1,
+        json!([keep, { "output_key": "b", "job": "control", "screen_id": "nope" }]),
     )
-    .await;
+    .await
+    .unprocessable()
+    .error_code();
     assert_eq!(c, "unknown_screen");
-    let c = code(
-        bad(json!([keep, { "output_key": "b", "job": "control" }])).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
-    assert_eq!(c, "screen_required");
+    assert_eq!(
+        bad(json!([keep, { "output_key": "b", "job": "control" }]))
+            .await
+            .unprocessable()
+            .error_code(),
+        "screen_required"
+    );
     // Unknown outputs are only allowed when off.
-    let ok = bad(json!([keep, { "output_key": "gone", "job": "off" }])).await;
-    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.body);
+    let ok = bad(json!([keep, { "output_key": "gone", "job": "off" }]))
+        .await
+        .ok();
     assert_eq!(ok.json()["version"], 2);
 
     // Only one enabled audio assignment per screen across devices.
     let audio = |key: &str, job: &str, sid: &str| json!({ "output_key": key, "job": job, "screen_id": sid, "settings": { "audio": { "enabled": true } } });
-    let c = code(
-        put_a(
-            &app,
-            &token,
-            2,
-            json!([
-                audio("a", "program", &screen),
-                audio("b", "program", &screen)
-            ]),
-        )
-        .await,
-        StatusCode::UNPROCESSABLE_ENTITY,
+    let c = put_a(
+        &app,
+        &token,
+        2,
+        json!([
+            audio("a", "program", &screen),
+            audio("b", "program", &screen)
+        ]),
     )
-    .await;
+    .await
+    .unprocessable()
+    .error_code();
     assert_eq!(c, "audio_conflict");
-    let r = put_a(&app, &token, 2, json!([audio("a", "program", &screen)])).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let _r = put_a(&app, &token, 2, json!([audio("a", "program", &screen)]))
+        .await
+        .ok();
     let (n4, t4) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &t4).await;
     let r = put_n(&app, &n4, 0, json!([audio("a", "control", &screen)])).await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "audio_conflict"
-    );
+    assert_eq!(r.unprocessable().error_code(), "audio_conflict");
 
     // Stale `base_version`. 409 with current body.
-    let r = put_a(&app, &token, 1, json!([])).await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    let body = r.json();
+    let body = put_a(&app, &token, 1, json!([])).await.conflict().json();
     assert_eq!(body["code"], "version_conflict");
     assert_eq!(body["current"]["version"], 3);
     assert_eq!(body["current"]["assignments"][0]["screen_id"], screen);
@@ -2591,10 +2650,7 @@ async fn controller_mode_limits_jobs() {
         json!([{ "output_key": "a", "job": "program", "screen_id": screen }]),
     )
     .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "job_not_allowed_in_mode"
-    );
+    assert_eq!(r.unprocessable().error_code(), "job_not_allowed_in_mode");
     // Controller devices own no screens. Creating one refused.
     let r = app
         .call_as(
@@ -2604,17 +2660,13 @@ async fn controller_mode_limits_jobs() {
             Some(json!({ "output_key": "a", "name": "x" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "job_not_allowed_in_mode"
-    );
+    assert_eq!(r.unprocessable().error_code(), "job_not_allowed_in_mode");
     // `control` and `confidence` can target any screen on any controller output.
     let r = put_n(&app, &node, 0, json!([
         { "output_key": "a", "job": "control", "screen_id": screen, "settings": { "view": "operator", "clock": 24 } },
         { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12 } },
         { "output_key": "dl", "job": "off", "settings": { "format": "1920x1080@50", "enabled": true, "pixel_format": "2vuy", "idle": "hold" } },
-    ])).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    ])).await.ok();
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
     // Shared output keeps chosen mode and on switch even with no job.
     let dl = r.json()["assignments"]
@@ -2647,10 +2699,7 @@ async fn controller_mode_limits_jobs() {
         json!([{ "output_key": "dl", "job": "off", "settings": { "pixel_format": "rgb" } }]),
     )
     .await;
-    assert_eq!(
-        code(bad, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "invalid_assignments"
-    );
+    assert_eq!(bad.unprocessable().error_code(), "invalid_assignments");
     let bad = put_n(
         &app,
         &node,
@@ -2658,25 +2707,22 @@ async fn controller_mode_limits_jobs() {
         json!([{ "output_key": "dl", "job": "off", "settings": { "idle": "dim" } }]),
     )
     .await;
-    assert_eq!(
-        code(bad, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "invalid_assignments"
-    );
+    assert_eq!(bad.unprocessable().error_code(), "invalid_assignments");
     let bad_clock = put_n(&app, &node, 1, json!([{ "output_key": "a", "job": "control", "screen_id": screen, "settings": { "clock": 5 } }])).await;
     assert_eq!(
-        code(bad_clock, StatusCode::UNPROCESSABLE_ENTITY).await,
+        bad_clock.unprocessable().error_code(),
         "invalid_assignments"
     );
 
     // Device can rearrange its own assignments.
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         1,
         json!([{ "output_key": "b", "job": "control", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
 }
 
 #[tokio::test]
@@ -2702,7 +2748,7 @@ async fn device_capabilities_limit_jobs() {
         .get("capabilities")
         .is_none());
     let v = version(&app, &token).await;
-    let first = put_a(
+    let v = put_a(
         &app,
         &token,
         v,
@@ -2711,9 +2757,11 @@ async fn device_capabilities_limit_jobs() {
             { "output_key": "b", "job": "control", "screen_id": screen },
         ]),
     )
-    .await;
-    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
-    let v = first.json()["version"].as_i64().unwrap();
+    .await
+    .ok()
+    .json()["version"]
+        .as_i64()
+        .unwrap();
 
     // Bad reports include unknown platforms, missing fields, `off`, repeats, invalid caps.
     for body in [
@@ -2744,14 +2792,14 @@ async fn device_capabilities_limit_jobs() {
     let (_conn, mut rx) = app.state.hub.register_user(principal);
     let r = app
         .call_as(&token, "PUT", "/v1/device/capabilities", Some(caps.clone()))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["capabilities"], caps);
     assert_eq!(recv_json(&mut rx).await["type"], "node_updated");
-    let r = app
+    let _r = app
         .call_as(&token, "PUT", "/v1/device/capabilities", Some(caps.clone()))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(
         rx.try_recv().is_err(),
         "an unchanged report must not be broadcast"
@@ -2787,7 +2835,7 @@ async fn device_capabilities_limit_jobs() {
         ])
     };
     let rejected = |r: Resp| async move {
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+        let r = r.unprocessable();
         let body = r.json();
         assert_eq!(body["code"], "invalid_assignments");
         assert_eq!(body["reason"], "job_not_supported");
@@ -2810,7 +2858,7 @@ async fn device_capabilities_limit_jobs() {
     )
     .await;
 
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         v,
@@ -2820,8 +2868,8 @@ async fn device_capabilities_limit_jobs() {
             { "output_key": "dl", "job": "off" },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     // No unsupported job. Same mode change succeeds. Program dropped.
     let r = app
         .call_as(
@@ -2830,8 +2878,8 @@ async fn device_capabilities_limit_jobs() {
             "/v1/device/mode",
             Some(json!({ "mode": "controller" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(!r.json()["assignments"]
         .as_array()
         .unwrap()
@@ -2856,7 +2904,7 @@ async fn unplace_on_job_removal_and_mode_change() {
 
     // Removing screen job unplaces. Never deletes.
     let v = version(&app, &token).await;
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         v,
@@ -2865,8 +2913,8 @@ async fn unplace_on_job_removal_and_mode_change() {
             { "output_key": "b", "job": "program", "screen_id": second },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     let s = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await
@@ -2896,10 +2944,10 @@ async fn unplace_on_job_removal_and_mode_change() {
         { "output_key": "b", "job": "program", "screen_id": second },
     ]);
     assert_eq!(
-        code(put_a(&app, &token, v, take).await, StatusCode::FORBIDDEN).await,
+        put_a(&app, &token, v, take).await.forbidden().error_code(),
         "target_not_assigned"
     );
-    let r = put_n(
+    let _r = put_n(
         &app,
         &node,
         v,
@@ -2908,8 +2956,8 @@ async fn unplace_on_job_removal_and_mode_change() {
             { "output_key": "b", "job": "program", "screen_id": second },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{screen}"), None)
             .await
@@ -2919,7 +2967,7 @@ async fn unplace_on_job_removal_and_mode_change() {
 
     // Leaving player releases screens, removes program/mirror jobs, keeps control.
     let v = version(&app, &token).await;
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         v,
@@ -2928,18 +2976,18 @@ async fn unplace_on_job_removal_and_mode_change() {
             { "output_key": "b", "job": "control", "screen_id": second },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app
+    .await
+    .ok();
+    let body = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/mode",
             Some(json!({ "mode": "stage" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let body = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(body["mode"], "stage");
     let jobs: Vec<_> = body["assignments"]
         .as_array()
@@ -2968,15 +3016,15 @@ async fn unplace_on_job_removal_and_mode_change() {
     assert_eq!(n["mode"], "stage");
     assert_eq!(n["screen_ids"], json!([]));
     assert_eq!(n["applied_assignments_version"], n["assignments_version"]);
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/mode",
             Some(json!({ "mode": "bogus" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
 }
 
 #[tokio::test]
@@ -2988,14 +3036,14 @@ async fn editor_assignments_and_move() {
     outputs(&app, &t2).await;
     let audio = json!({ "audio": { "enabled": true, "device": "HDMI" } });
     let v = version(&app, &t1).await;
-    let r = put_a(
+    let _r = put_a(
         &app,
         &t1,
         v,
         json!([{ "output_key": "a", "job": "program", "screen_id": screen, "settings": audio }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK);
+    .await
+    .ok();
 
     // Editor `GET` and `PUT`, versioned, with `updated_by` from user.
     let r = app
@@ -3005,17 +3053,15 @@ async fn editor_assignments_and_move() {
         (r.json()["version"].as_i64(), r.json()["mode"].as_str()),
         (Some(0), Some("player"))
     );
-    let r = app
+    let _r = app
         .call(
             "PUT",
             &format!("/v1/nodes/{n2}/assignments"),
             Some(json!({ "base_version": 5, "assignments": [] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    let r = app.call("PUT", &format!("/v1/nodes/{n2}/assignments"), Some(json!({ "base_version": 0, "assignments": [{ "output_key": "b", "job": "confidence", "screen_id": screen }] }))).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let by = r.json()["assignments"][0]["updated_by"].clone();
+        .await
+        .conflict();
+    let by = app.call("PUT", &format!("/v1/nodes/{n2}/assignments"), Some(json!({ "base_version": 0, "assignments": [{ "output_key": "b", "job": "confidence", "screen_id": screen }] }))).await.ok().json()["assignments"][0]["updated_by"].clone();
     assert!(by.is_string() && by != json!(n2), "{by}");
     let studio = app
         .call("GET", &format!("/v1/nodes/{n2}"), None)
@@ -3037,10 +3083,7 @@ async fn editor_assignments_and_move() {
             Some(json!({ "node_id": n2, "output_key": "zzz" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "unknown_output"
-    );
+    assert_eq!(r.unprocessable().error_code(), "unknown_output");
     let r = app
         .call(
             "POST",
@@ -3048,10 +3091,7 @@ async fn editor_assignments_and_move() {
             Some(json!({ "node_id": "nope", "output_key": "a" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "unknown_node"
-    );
+    assert_eq!(r.unprocessable().error_code(), "unknown_node");
 
     let r = app
         .call(
@@ -3059,8 +3099,8 @@ async fn editor_assignments_and_move() {
             &format!("/v1/screens/{screen}/move"),
             Some(json!({ "node_id": n2, "output_key": "a" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         (
             r.json()["node_id"].as_str(),
@@ -3119,10 +3159,7 @@ async fn editor_assignments_and_move() {
             Some(json!({ "node_id": nc, "output_key": "a" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "job_not_allowed_in_mode"
-    );
+    assert_eq!(r.unprocessable().error_code(), "job_not_allowed_in_mode");
     // Move back to first node. Old output off. Another output used.
     let r = app
         .call(
@@ -3130,8 +3167,8 @@ async fn editor_assignments_and_move() {
             &format!("/v1/screens/{screen}/move"),
             Some(json!({ "node_id": n1, "output_key": "b" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["node_id"], n1);
     let _ = t2;
 }
@@ -3143,7 +3180,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
     let (node, token, screen) = player(&app, &g, "Mini").await;
     // One screen can play on several outputs. Device can move it.
     let v = version(&app, &token).await;
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         v,
@@ -3152,22 +3189,22 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
             { "output_key": "b", "job": "program", "screen_id": screen },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{screen}"), None)
             .await
             .json()["output_keys"],
         json!(["a", "b"])
     );
-    let r = put_a(
+    let _r = put_a(
         &app,
         &token,
         v + 1,
         json!([{ "output_key": "a", "job": "program", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
 
     let second = app
         .call_as(
@@ -3176,25 +3213,24 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
             "/v1/device/screens",
             Some(json!({ "output_key": "b", "name": "Second" })),
         )
-        .await;
-    assert_eq!(second.status, StatusCode::CREATED, "{:?}", second.body);
+        .await
+        .created();
     let second_id = second.json()["id"].as_str().unwrap().to_string();
     let v = version(&app, &token).await;
-    let r = put_a(&app, &token, v, json!([
+    let _r = put_a(&app, &token, v, json!([
         { "output_key": "a", "job": "program", "screen_id": screen },
         { "output_key": "b", "job": "program", "screen_id": second_id, "settings": { "audio": { "enabled": true } } },
         { "output_key": "v", "job": "program", "screen_id": second_id },
-    ])).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    ])).await.ok();
     // Moving `screen` onto `b`. `second` keeps playing on `v`.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{screen}/move"),
             Some(json!({ "node_id": node, "output_key": "b" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let body = app
         .call("GET", &format!("/v1/nodes/{node}/assignments"), None)
         .await
@@ -3233,24 +3269,23 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
 
     // Unplaced screen onto output doesn't take output's audio.
     let v = body["version"].as_i64().unwrap();
-    let r = put_a(&app, &token, v, json!([
+    let _r = put_a(&app, &token, v, json!([
         { "output_key": "b", "job": "program", "screen_id": screen, "settings": { "audio": { "enabled": true, "device": "HDMI" } } },
-    ])).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    ])).await.ok();
     assert!(app
         .call("GET", &format!("/v1/screens/{second_id}"), None)
         .await
         .json()
         .get("node_id")
         .is_none());
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{second_id}/move"),
             Some(json!({ "node_id": node, "output_key": "b" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let body = app
         .call("GET", &format!("/v1/nodes/{node}/assignments"), None)
         .await
@@ -3276,26 +3311,26 @@ async fn remote_command_manifest_and_blob_access() {
 
     // Without assignment, no remote command or remote manifest.
     let cmd = json!({ "name": "next" });
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{screen}/command"),
             Some(cmd.clone()),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &ct,
             "GET",
             &format!("/v1/device/manifest?screen_id={screen}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
-    let r = put_n(
+    let _r = put_n(
         &app,
         &cn,
         0,
@@ -3304,19 +3339,19 @@ async fn remote_command_manifest_and_blob_access() {
             { "output_key": "b", "job": "confidence", "screen_id": other },
         ]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
 
     // Owner must be online to receive it.
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{screen}/command"),
             Some(cmd.clone()),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
     let owner = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
         .await
@@ -3325,15 +3360,15 @@ async fn remote_command_manifest_and_blob_access() {
         .unwrap()
         .to_string();
     let (_c, mut rx) = app.state.hub.register_node(&owner);
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{screen}/command"),
             Some(json!({ "name": "jump", "item_index": 3 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+        .await
+        .expect(StatusCode::ACCEPTED);
     let Some(Out::Msg(m)) = rx.recv().await else {
         panic!("no message")
     };
@@ -3346,34 +3381,34 @@ async fn remote_command_manifest_and_blob_access() {
         ),
         (Some("command"), Some(screen.as_str()), Some(3))
     );
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{screen}/command"),
             Some(json!({ "name": "jump" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
     // Confidence-only can send `next`, `prev`, `blackout`. Others refused.
     // Unrelated screens and plain devices are refused.
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "POST",
             &format!("/v1/device/screens/{other}/command"),
             Some(json!({ "name": "jump", "item_index": 1 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call(
             "POST",
             &format!("/v1/device/screens/{screen}/command"),
             Some(cmd),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
 
     // `control` and `confidence`. Read manifest/blobs. No writes.
     for id in [&screen, &other] {
@@ -3384,8 +3419,8 @@ async fn remote_command_manifest_and_blob_access() {
                 &format!("/v1/device/manifest?screen_id={id}"),
                 None,
             )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            .await
+            .ok();
         assert_eq!(r.json()["screen_id"], *id);
     }
     // Remote playlist. `control`. Confidence-only 403. Unrelated 404.
@@ -3407,55 +3442,55 @@ async fn remote_command_manifest_and_blob_access() {
             &format!("/v1/device/playlists?screen_id={screen}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(r.json()[0]["children"]
         .as_array()
         .unwrap()
         .iter()
         .any(|p| p["id"] == pl));
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "GET",
             &format!("/v1/device/playlists?screen_id={other}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &ct,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": screen, "playlist_id": pl })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{screen}"), None)
             .await
             .json()["fallback_playlist_id"],
         pl
     );
-    let r = app
+    let _r = app
         .call_as(
             &ct,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": other, "playlist_id": pl })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &ct,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": uuid::Uuid::new_v4().to_string(), "playlist_id": pl })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     // Followed screens' files readable. Unrelated blobs aren't.
     let (media, file) = app.media(&g, "image", "image/png", b"on screen").await;
     app.playlist(
@@ -3610,14 +3645,14 @@ async fn devices_read_only_the_blobs_of_screens_they_may_see() {
         assert_eq!(blob_status(app, &back_token, sha).await, S::NOT_FOUND);
         assert_eq!(blob_status(app, &follower, sha).await, S::NOT_FOUND);
         let uri = format!("/v1/blobs/{sha}?token={front_token}");
-        let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
+        let r = app.public("GET", &uri).await;
         assert_eq!(
             r.status,
             S::FOUND,
             "media players pass the token in the URL"
         );
         let uri = format!("/v1/blobs/{sha}?token={back_token}");
-        let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
+        let r = app.public("GET", &uri).await;
         assert_eq!(r.status, S::NOT_FOUND);
     }
     assert_eq!(blob_status(app, &front_token, &plan).await, S::NOT_FOUND);
@@ -3658,14 +3693,14 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
         screen_server::models::ScreenStatus::simple(screen_server::models::ScreenState::Playing),
     );
 
-    let r = put_n(
+    let _r = put_n(
         &app,
         &cn,
         0,
         json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     let m = recv_json(&mut crx).await;
     assert_eq!(
         (m["type"].as_str(), m["version"].as_i64()),
@@ -3694,14 +3729,14 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
     assert!(prx.try_recv().is_err());
 
     // Manifest changes reach watcher and player, once each.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{screen}"),
             Some(json!({ "fallback_playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let m = recv_json(&mut crx).await;
     assert_eq!(
         (m["type"].as_str(), m["screen_id"].as_str()),
@@ -3714,8 +3749,9 @@ async fn watchers_receive_status_manifest_and_assignment_messages() {
     assert!(prx.try_recv().is_err());
 
     // Dropping assignment stops fan-out.
-    let r = put_n(&app, &cn, 1, json!([{ "output_key": "a", "job": "off" }])).await;
-    assert_eq!(r.status, StatusCode::OK);
+    let _r = put_n(&app, &cn, 1, json!([{ "output_key": "a", "job": "off" }]))
+        .await
+        .ok();
     assert_eq!(recv_json(&mut crx).await["type"], "assignments_changed");
     app.state.hub.send_subscribers(&screen, Some(&pn), &msg);
     assert!(crx.try_recv().is_err());
@@ -3841,10 +3877,10 @@ async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
     let kitchen = app
         .new_space(space("Kitchen", "kitchen-ed", "kitchen-op"))
         .await;
-    let r = app
+    let _r = app
         .call("PATCH", "/v1/settings", Some(json!({ "timezone": "UTC" })))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     Org {
         lobby,
         kitchen,
@@ -3858,24 +3894,21 @@ async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
 
 /// Single pairing by admin into these spaces. Returns screen id and device token.
 async fn pair_into(app: &App, name: &str, spaces: Value) -> (String, String) {
-    let s = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
-    let r = app
+    let s = app.public("POST", "/v1/pairing").await.json();
+    let screen = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": name, "space_ids": spaces })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let screen = r.json()["id"].as_str().unwrap().to_string();
-    let poll = pairing_poll(&s);
-    let token = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
         .await
-        .json()["device_token"]
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let poll = pairing_poll(&s);
+    let token = app.public("GET", &poll).await.json()["device_token"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3902,16 +3935,19 @@ async fn screens_belong_to_spaces() {
     let (s_back, back_token) = pair_into(app, "Back", json!([o.kitchen])).await;
     let (_, nt) = pair_node(app, "", "Mini").await;
     outputs(app, &nt).await;
-    let r = app
+    let s_none = app
         .call_as(
             &nt,
             "POST",
             "/v1/device/screens",
             Some(json!({ "output_key": "a", "name": "Bare" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let s_none = r.json()["id"].as_str().unwrap().to_string();
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Screens seen through spaces. No-space screens are org-admin only.
     let mine = app.call_as(&o.le, "GET", "/v1/screens", None).await.json();
@@ -3944,15 +3980,15 @@ async fn screens_belong_to_spaces() {
             StatusCode::NOT_FOUND
         );
     }
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "GET",
             &format!("/v1/screens?space_id={}", o.kitchen),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Operators change what is playing. Can't rename, schedule, or set background.
     assert_eq!(
@@ -3969,8 +4005,8 @@ async fn screens_belong_to_spaces() {
             &format!("/v1/screens/{s_front}/override"),
             Some(json!({ "playlist_id": menu })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["override"]["space_id"], o.lobby.as_str());
     for body in [
         json!({ "name": "New" }),
@@ -3983,8 +4019,8 @@ async fn screens_belong_to_spaces() {
                 &format!("/v1/screens/{s_front}"),
                 Some(body),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+            .await
+            .forbidden();
         assert_eq!(r.json()["reason"], "screen_editor_required");
     }
     // Floor plans org-admin only. Even screen editors can't.
@@ -3997,15 +4033,15 @@ async fn screens_belong_to_spaces() {
                 &format!("/v1/screens/{s_front}"),
                 Some(body),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+            .await
+            .forbidden();
         assert_eq!(r.json()["reason"], "admin_required");
     }
     let entry = json!({ "playlist_id": menu, "screen_ids": [s_front], "kind": "weekly", "days": [1], "start_time": "09:00", "end_time": "10:00" });
-    let r = app
+    let _r = app
         .call_as(&o.lo, "POST", "/v1/schedule", Some(entry))
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
     for (path, body) in [
         (
             "/v1/playlists",
@@ -4033,15 +4069,15 @@ async fn screens_belong_to_spaces() {
     assert_eq!(r.json()["reason"], "playlist_edit_required");
 
     // Playlist shows only on screens in its space.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PATCH",
             &format!("/v1/screens/{s_front}"),
             Some(json!({ "fallback_playlist_id": menu })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let m = app
         .call_as(&front_token, "GET", "/v1/device/manifest", None)
         .await
@@ -4065,9 +4101,13 @@ async fn screens_belong_to_spaces() {
         ("GET", format!("/v1/playlists/{menu}")),
         ("DELETE", format!("/v1/playlists/{menu}")),
     ] {
-        let r = app.call_as(&o.ke, method, &path, None).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND);
-        assert_eq!(r.json()["reason"], "playlist_not_visible");
+        assert_eq!(
+            app.call_as(&o.ke, method, &path, None)
+                .await
+                .not_found()
+                .json()["reason"],
+            "playlist_not_visible"
+        );
     }
     assert!(app
         .call_as(&o.ke, "GET", "/v1/playlists", None)
@@ -4076,15 +4116,15 @@ async fn screens_belong_to_spaces() {
         .as_array()
         .unwrap()
         .is_empty());
-    let r = app
+    let _r = app
         .call_as(
             &o.ke,
             "PUT",
             &format!("/v1/screens/{s_back}/override"),
             Some(json!({ "playlist_id": menu })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Only org admins put screens in spaces, whatever someone administers.
     let la = space_admin(&o).await;
@@ -4096,8 +4136,8 @@ async fn screens_belong_to_spaces() {
                 &format!("/v1/screens/{s_front}/spaces"),
                 Some(json!({ "space_ids": [o.lobby] })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+            .await
+            .forbidden();
         assert_eq!(r.json()["reason"], "admin_required");
     }
     let r = app
@@ -4107,10 +4147,7 @@ async fn screens_belong_to_spaces() {
             Some(json!({ "space_ids": ["nope"] })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "invalid_space"
-    );
+    assert_eq!(r.unprocessable().error_code(), "invalid_space");
 
     // Leaving playlist space makes background unavailable. Change succeeds.
     let r = app.put_screen(&s_front, &[&o.kitchen]).await;
@@ -4240,15 +4277,15 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         ids(&app.call_as(&o.ke, "GET", "/v1/nodes", None).await.json()).len(),
         1
     );
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PATCH",
             &format!("/v1/nodes/{c}"),
             Some(json!({ "name": "Desk" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
     let r = app
         .call(
             "PATCH",
@@ -4268,48 +4305,42 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
         .as_str()
         .unwrap()
         .to_string();
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/screens/{s_back}/move"),
             Some(json!({ "node_id": back_node, "output_key": "main" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Pairing. Org admins anywhere. Space admins own spaces. Nobody else.
     let la = space_admin(&o).await;
-    let s = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let s = app.public("POST", "/v1/pairing").await.json();
     let claim = |spaces: Value| json!({ "code": s["code"], "name": "New", "space_ids": spaces });
     let org_editor = o.idp.token("u-org-editor", &["editors"]);
     for token in [&o.le, &o.lo, &org_editor] {
-        let r = app
+        let _r = app
             .call_as(
                 token,
                 "POST",
                 "/v1/pairing/claim",
                 Some(claim(json!([o.lobby]))),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+            .await
+            .forbidden();
     }
     for spaces in [json!([o.kitchen]), json!([o.lobby, o.kitchen])] {
-        let r = app
+        let _r = app
             .call_as(&la, "POST", "/v1/pairing/claim", Some(claim(spaces)))
-            .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+            .await
+            .not_found();
     }
     let r = app
         .call_as(&la, "POST", "/v1/pairing/claim", Some(claim(json!([]))))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "space_required"
-    );
+    assert_eq!(r.unprocessable().error_code(), "space_required");
     let r = app
         .call_as(
             &la,
@@ -4317,8 +4348,8 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
             "/v1/pairing/claim",
             Some(claim(json!([o.lobby]))),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["space_ids"], json!([o.lobby]));
     assert_eq!(r.json()["role"], "admin");
 
@@ -4341,14 +4372,11 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": "Mini", "space_ids": [o.lobby] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["space_ids"], json!([o.lobby]));
     let poll = pairing_poll(&s);
-    let token = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await
-        .json()["device_token"]
+    let token = app.public("GET", &poll).await.json()["device_token"]
         .as_str()
         .unwrap()
         .to_string();
@@ -4366,7 +4394,7 @@ async fn assignment_and_pairing_permissions_follow_spaces() {
 
 /// Makes `lobby-admin` sign-ins admins of Lobby. Returns one.
 async fn space_admin(o: &Org) -> String {
-    let r = o
+    let _r = o
         .app
         .call(
             "PATCH",
@@ -4377,8 +4405,8 @@ async fn space_admin(o: &Org) -> String {
                 { "claim_value": "lobby-op", "role": "operator" },
             ] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     o.idp.token("u-lobby-admin", &["lobby-admin"])
 }
 
@@ -4461,15 +4489,15 @@ async fn org_roles_and_the_everyone_space() {
     );
 
     let logo = playlist_as(app, &o.ke, &common, "Logo").await;
-    let r = app
+    let _r = app
         .call_as(
             &o.lo,
             "PUT",
             &format!("/v1/screens/{screen}/override"),
             Some(json!({ "playlist_id": logo })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let m = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await
@@ -4520,15 +4548,15 @@ async fn members_and_invites() {
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
         }
     }
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "POST",
             &format!("/v1/spaces/{}/invites", o.kitchen),
             Some(json!({ "email": "a@b.c", "role": "operator" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     for (method, path, body) in [
         (
             "POST",
@@ -4585,20 +4613,20 @@ async fn members_and_invites() {
             &invites,
             Some(json!({ "email": "New.Person@Example.org", "role": "editor" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["email"], "new.person@example.org");
     assert_eq!(r.json()["created_by"], "u-lobby-admin");
     // Inviting again changes role.
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "POST",
             &invites,
             Some(json!({ "email": "new.person@example.org", "role": "operator" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
+        .await
+        .created();
     let list = app.call_as(&la, "GET", &invites, None).await.json();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["role"], "operator");
@@ -4636,15 +4664,15 @@ async fn members_and_invites() {
         .await
         .unwrap();
     let (_conn, mut rx) = app.state.hub.register_user(principal);
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "PUT",
             &format!("{members}/u-new"),
             Some(json!({ "role": "editor" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(matches!(rx.recv().await, Some(Out::Close)));
     assert_eq!(roles(&me(app, &plain).await)[&o.lobby], "editor");
     let grouped = o.idp.token("u-new", &["lobby-admin"]);
@@ -4657,14 +4685,11 @@ async fn members_and_invites() {
             Some(json!({ "role": "editor" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "unknown_user"
-    );
-    let r = app
+    assert_eq!(r.unprocessable().error_code(), "unknown_user");
+    let _r = app
         .call_as(&la, "DELETE", &format!("{members}/u-new"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     assert!(roles(&me(app, &plain).await).is_empty());
 
     // Invitation can be withdrawn.
@@ -4677,10 +4702,10 @@ async fn members_and_invites() {
         )
         .await;
     let invite = id(&r);
-    let r = app
+    let _r = app
         .call_as(&la, "DELETE", &format!("{invites}/{invite}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let late = o.idp.token_claims(
         "u-gone",
         &[],
@@ -4727,8 +4752,9 @@ async fn api_keys_stay_within_their_spaces() {
         assert_eq!(r.json()["code"], want, "{body}: {:?}", r.body);
     }
     // Space admin's admin key stays space admin's.
-    let r = mint(&la, json!({ "name": "k", "role": "admin" })).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = mint(&la, json!({ "name": "k", "role": "admin" }))
+        .await
+        .created();
     assert_eq!(r.json()["key"]["space_ids"], json!([o.lobby]));
     let key = r.json()["token"].as_str().unwrap().to_string();
     let m = me(app, &key).await;
@@ -4770,15 +4796,15 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
         .await;
     assert_eq!(r.json()["reason"], "targets_required", "{:?}", r.body);
     // Editor on every named screen. Playlist available on every one.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/schedule",
             Some(once(&p, &[&screen, &back], 10, 12)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
     let r = app
         .call(
             "POST",
@@ -4805,8 +4831,8 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
             "/v1/schedule",
             Some(once(&p, &[&screen, &own], 10, 12)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let first = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(r.json()["created_by"], "u-lobby");
     assert_eq!(r.json()["access"], "edit");
@@ -4827,10 +4853,10 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
             .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{method}");
     }
-    let r = app
+    let _r = app
         .call_as(&o.lo, "DELETE", &format!("/v1/schedule/{first}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
 
     // Preview shows clash before saving.
     let r = app
@@ -4840,23 +4866,23 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
             "/v1/schedule/preview",
             Some(once(&q, &[&screen], 11, 13)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let pv = &r.json()["screens"][0];
     assert_eq!(pv["screen_id"], screen);
     assert_eq!(pv["clashes"][0]["entry_ids"][0], first);
     assert_eq!(pv["covers"][0]["entry_id"], first);
 
-    let r = app
+    let e = app
         .call_as(
             &o.ke,
             "POST",
             "/v1/schedule",
             Some(once(&q, &[&screen], 11, 13)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
-    let e = r.json();
+        .await
+        .conflict()
+        .json();
     assert_eq!(e["code"], "schedule_conflict");
     assert_eq!(e["conflicts"][0]["entry_id"], first.as_str());
     assert_eq!(e["conflicts"][0]["kind"], "once");
@@ -4909,19 +4935,25 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     let p = playlist_as(app, &o.le, &o.lobby, "P").await;
     let q = playlist_as(app, &o.ke, &o.kitchen, "Q").await;
     let once = |pl: &str, a: u32, b: u32| json!({ "playlist_id": pl, "kind": "once", "screen_ids": [screen], "starts_at": at(1, a), "ends_at": at(1, b) });
-    let r = app
+    let kitchen_entry = app
         .call_as(&o.ke, "POST", "/v1/schedule", Some(once(&q, 11, 13)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let kitchen_entry = r.json()["id"].as_str().unwrap().to_string();
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Kitchen playlist stops. Lobby can take slot.
     app.put_screen(&screen, &[&o.lobby]).await;
-    let r = app
+    let lobby_entry = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(once(&p, 10, 12)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let lobby_entry = r.json()["id"].as_str().unwrap().to_string();
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Screen back in Kitchen. Both one-offs at 11-12.
     let r = app.put_screen(&screen, &[&o.lobby, &o.kitchen]).await;
@@ -4973,15 +5005,15 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
     assert_eq!(segs[0]["playlist_name"], "P");
 
     // Saving unchanged refused. Moving it clears both.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PUT",
             &format!("/v1/schedule/{lobby_entry}"),
             Some(once(&p, 10, 12)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
     let r = app
         .call_as(
             &o.le,
@@ -4989,8 +5021,8 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
             &format!("/v1/schedule/{lobby_entry}"),
             Some(once(&p, 10, 11)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["needs_resolution"], false);
     assert_eq!(conflict(&o.le).await, 0);
     assert_eq!(conflict(&o.ke).await, 0);
@@ -5058,8 +5090,9 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     let app = &o.app;
     let org_editor = o.idp.token("u-org-editor", &["editors"]);
 
-    let r = folder_as(app, &o.le, &o.kitchen, None, "Mine").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let _r = folder_as(app, &o.le, &o.kitchen, None, "Mine")
+        .await
+        .not_found();
     let shared = id(&folder_as(app, &o.le, &o.lobby, None, "Shared").await);
     let loops = id(&folder_as(app, &o.le, &o.lobby, Some(&shared), "Loops").await);
     assert_eq!(
@@ -5093,7 +5126,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         "{key}"
     );
     let r = file_as(app, &o.le, &loops, "welcome.PNG", b"other").await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "name_taken");
+    assert_eq!(r.conflict().error_code(), "name_taken");
     for (method, path) in [
         ("GET", format!("/v1/media/{media}")),
         ("DELETE", format!("/v1/media/{media}")),
@@ -5102,10 +5135,10 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         let r = app.call_as(&o.ke, method, &path, None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
     }
-    let r = app
+    let _r = app
         .call_as(&o.lo, "DELETE", &format!("/v1/media/{media}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
 
     // Playlist uses only own-space media, even org admin.
     let item = json!([{ "kind": "image", "media_id": media }]);
@@ -5140,8 +5173,10 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "no role in Kitchen");
     let r = app.call_as(&o.ke, "POST", &copy, into.clone()).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "can't see the file");
-    let r = app.call_as(&org_editor, "POST", &copy, into.clone()).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app
+        .call_as(&org_editor, "POST", &copy, into.clone())
+        .await
+        .created();
     assert_eq!(r.json()["space_id"], o.kitchen.as_str());
     assert_eq!(r.json()["path"], "Theirs/Welcome.png");
     let copied = id(&r);
@@ -5176,15 +5211,15 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     assert_eq!(u["playlists"][0]["member"], true);
 
     // Folder rename/move changes display path, not object.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PATCH",
             &format!("/v1/media-folders/{shared}"),
             Some(json!({ "name": "Common" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app.call("GET", &format!("/v1/media/{media}"), None).await;
     assert_eq!(r.json()["path"], "Common/Loops/Welcome.png");
     assert_eq!(object_key(app, &media).await, key);
@@ -5199,15 +5234,15 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     assert_eq!(r.json()["reason"], "move_invalid");
 
     // Deleting Lobby folder. File missing there. Copies keep object.
-    let r = app
+    let _r = app
         .call_as(
             &org_editor,
             "DELETE",
             &format!("/v1/media-folders/{loops}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     assert_eq!(
         app.call_as(&o.le, "GET", &format!("/v1/media/{media}"), None)
             .await
@@ -5246,8 +5281,8 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
             &format!("/v1/media/{free}"),
             Some(json!({ "folder_id": other, "name": "Moved.png" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["space_id"], o.kitchen.as_str());
     assert_eq!(object_key(app, &free).await, key);
     assert_eq!(
@@ -5311,14 +5346,14 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
     // Default. Org off.
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let etag_off = r.headers[header::ETAG].to_str().unwrap().to_string();
     let m = r.json();
     assert_eq!(m["guest_remote_enabled"], false);
 
     // ETag stable while nothing changed.
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/device/manifest",
@@ -5327,18 +5362,18 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        .await
+        .expect(StatusCode::NOT_MODIFIED);
 
     // Org on. Manifest true. ETag changes.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "guest_remote_enabled": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app
         .send(
             "GET",
@@ -5348,21 +5383,21 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let etag_org_on = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_ne!(etag_org_on, etag_off);
     assert_eq!(r.json()["guest_remote_enabled"], true);
 
     // Space false beats org true.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/spaces/{g}"),
             Some(json!({ "guest_remote_enabled": false })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app
         .send(
             "GET",
@@ -5372,33 +5407,33 @@ async fn manifest_reports_guest_remote_enabled_and_etag_tracks_it() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let etag_space_off = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_ne!(etag_space_off, etag_org_on);
     assert_eq!(r.json()["guest_remote_enabled"], false);
 
     // Space true beats org false.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "guest_remote_enabled": false })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app
+        .await
+        .ok();
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/spaces/{g}"),
             Some(json!({ "guest_remote_enabled": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let etag_space_on = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_ne!(etag_space_on, etag_space_off);
     assert_eq!(r.json()["guest_remote_enabled"], true);
@@ -5411,8 +5446,9 @@ async fn files_go_to_the_configured_storage_under_keys_of_their_own() {
     assert_eq!(r.json()["storage_configured"], true);
     assert!(!r.json().to_string().contains("SECRET"));
     let folder = id(&folder_as(&app, &app.token, "main", None, "Lobby").await);
-    let r = file_as(&app, &app.token, &folder, "One.png", b"default storage").await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = file_as(&app, &app.token, &folder, "One.png", b"default storage")
+        .await
+        .created();
     let key = object_key(&app, &id(&r)).await;
     assert!(
         key.starts_with("spaces/main/") && key.ends_with("/One.png"),
@@ -5471,14 +5507,11 @@ async fn uploads_never_share_a_key() {
     let r = app
         .call_as(&other, "POST", "/v1/media", Some(register.clone()))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
-    let r = app
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
+    let _r = app
         .call_as(&o.le, "POST", "/v1/media", Some(register))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
 }
 
 #[tokio::test]
@@ -5501,20 +5534,21 @@ async fn replacing_one_copy_leaves_the_other_its_bytes() {
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": "New.png", "sha256": new_sha, "size": 6, "mime": "image/png", "replaces": media })))
         .await;
     assert!(s3_put(&up.json(), b"second").await.status().is_success());
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/media/{media}/replace"),
             Some(json!({ "name": "New.png", "kind": "image", "sha256": new_sha, "mime": "image/png" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await.ok();
     assert_ne!(object_key(&app, &media).await, shared);
     assert_eq!(object_key(&app, &copy).await, shared);
     assert_eq!(app.blob(&old_sha).await.unwrap(), b"first");
     assert_eq!(app.blob(&new_sha).await.unwrap(), b"second");
-    let r = app.call("DELETE", &format!("/v1/media/{copy}"), None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let _r = app
+        .call("DELETE", &format!("/v1/media/{copy}"), None)
+        .await
+        .no_content();
     assert!(stored(&app, &shared).is_none());
 }
 
@@ -5610,9 +5644,11 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     let r = app.call_as(&o.le, "POST", &copy, Some(into.clone())).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "no role in Kitchen");
     let objects = app.store.lock().unwrap().len();
-    let r = app.call_as(&org_editor, "POST", &copy, Some(into)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let pl = r.json();
+    let pl = app
+        .call_as(&org_editor, "POST", &copy, Some(into))
+        .await
+        .created()
+        .json();
     assert_eq!(pl["space_id"], o.kitchen.as_str());
     assert_eq!(pl["name"], "Welcome");
     let new_a = pl["items"][0]["media_id"].as_str().unwrap().to_string();
@@ -5640,10 +5676,10 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     let small = app
         .new_space(json!({ "name": "Small", "quota_bytes": 3 }))
         .await;
-    let r = app
+    let _r = app
         .call("POST", &copy, Some(json!({ "space_id": small })))
-        .await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
     let r = app
         .call("GET", &format!("/v1/playlists?space_id={small}"), None)
         .await;
@@ -5659,7 +5695,7 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
     let bed = "00000000-0000-4000-8000-00000000000c";
-    let r = app
+    let source = app
         .call_as(
             &o.le,
             "POST",
@@ -5676,32 +5712,30 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
                 "beds": [{ "id": bed, "label": "Lounge", "start_item_id": ib, "end_item_id": ib,
                     "tracks": [track], "shuffle": true, "volume": 0.5, "duck_volume": 0.1, "fade_ms": 900 }] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let source = r.json();
+        .await.created().json();
     let url = format!("/v1/playlists/{}", source["id"].as_str().unwrap());
     let copy = format!("{url}/copy");
 
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &copy,
             Some(json!({ "space_id": o.lobby, "name": "  " })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
+        .await
+        .bad_request();
 
-    let r = app
+    let made = app
         .call_as(
             &o.le,
             "POST",
             &copy,
             Some(json!({ "space_id": o.lobby, "name": "Welcome copy" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let made = r.json();
+        .await
+        .created()
+        .json();
     assert_eq!(made["name"], "Welcome copy");
     assert_ne!(made["id"], source["id"]);
     assert_eq!(made["loop"], false);
@@ -5726,8 +5760,7 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     assert_eq!(made["beds"][0]["end_item_id"], made["items"][1]["id"]);
 
     // Deleting source leaves copy whole.
-    let r = app.call_as(&o.le, "DELETE", &url, None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    let _r = app.call_as(&o.le, "DELETE", &url, None).await.no_content();
     let r = app
         .call_as(
             &o.le,
@@ -5761,15 +5794,15 @@ async fn copying_a_playlist_never_hands_over_a_file_the_caller_cannot_see() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/playlists/{source}/copy"),
             Some(json!({ "space_id": o.lobby })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+        .await
+        .unprocessable();
     let r = app
         .call("GET", &format!("/v1/playlists?space_id={}", o.lobby), None)
         .await;
@@ -5784,21 +5817,18 @@ async fn without_storage_uploads_are_refused() {
 
     // Folders are records. They still work.
     let folder = id(&folder_as(&app, &app.token, "main", None, "Lobby").await);
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/media-folders/{folder}"),
             Some(json!({ "name": "Foyer" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
     let sha = sha256_hex(b"x");
     let r = s3_target(&app, &folder, "One.png", &sha, 1).await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "storage_not_configured"
-    );
+    assert_eq!(r.unprocessable().error_code(), "storage_not_configured");
     let r = app
         .call(
             "POST",
@@ -5806,10 +5836,7 @@ async fn without_storage_uploads_are_refused() {
             Some(json!({ "folder_id": folder, "name": "One.png", "kind": "image", "sha256": sha, "mime": "image/png" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "storage_not_configured"
-    );
+    assert_eq!(r.unprocessable().error_code(), "storage_not_configured");
     let r = app
         .call(
             "POST",
@@ -5817,14 +5844,11 @@ async fn without_storage_uploads_are_refused() {
             Some(json!({ "sha256": sha, "size": 1 })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "storage_not_configured"
-    );
-    let r = app
+    assert_eq!(r.unprocessable().error_code(), "storage_not_configured");
+    let _r = app
         .call("DELETE", &format!("/v1/media-folders/{folder}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
 }
 
 /// Endpoint, bucket, prefix, credentials. Media stays after copy.
@@ -5835,14 +5859,14 @@ async fn default_storage_moves_with_the_configuration() {
     let (_, first) = app.media(&g, "image", "image/png", b"in the default").await;
     let (_, second) = app.media("main", "image", "image/png", b"in main").await;
     let thumb = app.upload_bucket(b"a thumbnail").await;
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/floor-plans",
             Some(json!({ "name": "Ground", "image_sha256": thumb })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
 
     let (endpoint, store) = fake_s3().await;
     for (key, data) in app.store.lock().unwrap().iter() {
@@ -5886,27 +5910,27 @@ async fn renames_moves_and_copies_never_touch_the_bucket() {
     log.lock().unwrap().clear();
 
     for body in [json!({ "name": "Renamed.png" }), json!({ "folder_id": to })] {
-        let r = app
+        let _r = app
             .call("PATCH", &format!("/v1/media/{media}"), Some(body))
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            .await
+            .ok();
     }
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/media-folders/{}", app.folder(&g).await),
             Some(json!({ "name": "Elsewhere" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app
+        .await
+        .ok();
+    let _r = app
         .call(
             "POST",
             &format!("/v1/media/{media}/copy"),
             Some(json!({ "folder_id": app.folder(&g).await })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
     let after: Vec<String> = store.lock().unwrap().keys().cloned().collect();
     assert_eq!(before.len(), after.len());
@@ -5923,8 +5947,8 @@ async fn renames_moves_and_copies_never_touch_the_bucket() {
             &format!("/v1/media/{media}"),
             Some(json!({ "folder_id": app.folder(&full).await })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["free_bytes"], 3);
 }
 
@@ -6389,8 +6413,10 @@ async fn uploads_redirect_to_storage_and_deletes_reach_it() {
     );
 
     // Players redirected to S3.
-    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::FOUND);
+    let r = app
+        .call("GET", &format!("/v1/blobs/{sha}"), None)
+        .await
+        .found();
     let loc = r.headers[header::LOCATION].to_str().unwrap().to_string();
     assert!(loc.starts_with(&app.endpoint) && loc.contains("X-Amz-Signature"));
     assert_eq!(
@@ -6432,23 +6458,23 @@ async fn s3_multipart_uploads_copies_and_moves() {
     assert_eq!((part_size, count), (5 * mib, 3));
 
     // Only uploader can touch it.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/media/uploads/{upload}/parts"),
             Some(json!({ "parts": [{ "number": 1, "sha256": sha }] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/media/uploads/{upload}/parts"),
             Some(json!({ "parts": [{ "number": 4, "sha256": sha }] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
 
     let chunks: Vec<&[u8]> = data.chunks(part_size).collect();
     let parts: Vec<Value> = chunks
@@ -6496,30 +6522,27 @@ async fn s3_multipart_uploads_copies_and_moves() {
             Some(json!({ "parts": &etags[..2] })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "upload_incomplete"
-    );
-    let r = app
+    assert_eq!(r.unprocessable().error_code(), "upload_incomplete");
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/media/uploads/{upload}/complete"),
             Some(json!({ "parts": etags })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     assert_eq!(store.lock().unwrap().len(), 1);
     assert_eq!(store.lock().unwrap().values().next().unwrap(), &data);
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/media/uploads/{upload}/complete"),
             Some(json!({ "parts": [] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Joined but unregistered. Request again finds it.
     let r = app
@@ -6527,8 +6550,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await;
     assert_eq!(r.json(), json!({ "already_present": true }));
 
-    let r = app.call_as(&o.le, "POST", "/v1/media", Some(json!({ "folder_id": top, "name": "Big.mov", "kind": "video", "sha256": sha, "mime": "video/quicktime" }))).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app.call_as(&o.le, "POST", "/v1/media", Some(json!({ "folder_id": top, "name": "Big.mov", "kind": "video", "sha256": sha, "mime": "video/quicktime" }))).await.created();
     let media = id(&r);
     assert_eq!(r.json()["size"], data.len());
     let key = object_key(app, &media).await;
@@ -6537,7 +6559,7 @@ async fn s3_multipart_uploads_copies_and_moves() {
     let r = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
         .await;
-    assert_eq!(code(r, StatusCode::CONFLICT).await, "name_taken");
+    assert_eq!(r.conflict().error_code(), "name_taken");
 
     // Aborting frees upload.
     let mut other = input.clone();
@@ -6547,24 +6569,24 @@ async fn s3_multipart_uploads_copies_and_moves() {
         .await
         .json();
     let upload = up["multipart"]["upload_id"].as_str().unwrap().to_string();
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "DELETE",
             &format!("/v1/media/uploads/{upload}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = app
+        .await
+        .no_content();
+    let _r = app
         .call_as(
             &o.le,
             "DELETE",
             &format!("/v1/media/uploads/{upload}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 }
 
 #[tokio::test]
@@ -6576,8 +6598,9 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
 
     let data = b"single put bytes";
     let sha = sha256_hex(data);
-    let up = s3_target(&app, &folder, "One.png", &sha, data.len() as i64).await;
-    assert_eq!(up.status, StatusCode::OK, "{:?}", up.body);
+    let up = s3_target(&app, &folder, "One.png", &sha, data.len() as i64)
+        .await
+        .ok();
     let up = up.json();
     let headers = up["headers"].as_object().unwrap();
     assert_eq!(
@@ -6619,14 +6642,13 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
         data
     );
 
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/media",
             Some(json!({ "folder_id": folder, "name": "One.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
     let (n,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM media_upload_targets WHERE folder_id = ? AND name = ?",
     )
@@ -6663,10 +6685,7 @@ async fn s3_single_put_signs_size_and_metadata_hash() {
             Some(json!({ "folder_id": folder, "name": "Wrong.png", "kind": "image", "sha256": &other_sha, "mime": "image/png" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "hash_mismatch"
-    );
+    assert_eq!(r.unprocessable().error_code(), "hash_mismatch");
 }
 
 #[tokio::test]
@@ -6686,8 +6705,7 @@ async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum(
             "/v1/media",
             Some(json!({ "folder_id": folder, "name": "R2.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
     assert_eq!(r.json()["sha256"], sha.as_str());
     let key = object_key(&app, &id(&r)).await;
     assert_eq!(
@@ -6718,10 +6736,7 @@ async fn s3_single_put_registers_from_metadata_and_rejects_conflicting_checksum(
             Some(json!({ "folder_id": folder, "name": "Bad.png", "kind": "image", "sha256": &sha, "mime": "image/png" })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "hash_mismatch"
-    );
+    assert_eq!(r.unprocessable().error_code(), "hash_mismatch");
 }
 
 #[tokio::test]
@@ -6736,15 +6751,14 @@ async fn s3_upload_quota_counts_outstanding_targets() {
     let sha_c = sha256_hex(b"c");
     let sha_d = sha256_hex(b"d");
 
-    let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = s3_target(&app, &folder, "B.png", &sha_b, 60).await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    let _r = s3_target(&app, &folder, "A.png", &sha_a, 60).await.ok();
+    let r = s3_target(&app, &folder, "B.png", &sha_b, 60)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["free_bytes"], 40);
 
     // Reissue replaces target. Not counted twice.
-    let r = s3_target(&app, &folder, "A.png", &sha_a, 60).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let _r = s3_target(&app, &folder, "A.png", &sha_a, 60).await.ok();
     let (n,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM media_upload_targets WHERE space_id = ?")
             .bind(&space)
@@ -6753,10 +6767,10 @@ async fn s3_upload_quota_counts_outstanding_targets() {
             .unwrap();
     assert_eq!(n, 1);
 
-    let r = s3_target(&app, &folder, "C.png", &sha_c, 40).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = s3_target(&app, &folder, "D.png", &sha_d, 1).await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    let _r = s3_target(&app, &folder, "C.png", &sha_c, 40).await.ok();
+    let r = s3_target(&app, &folder, "D.png", &sha_d, 1)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["free_bytes"], 0);
 
     // Signed incomplete multipart rows count.
@@ -6770,18 +6784,13 @@ async fn s3_upload_quota_counts_outstanding_targets() {
         .await;
     let folder = app.folder(&space).await;
     let big_sha = sha256_hex(b"big");
-    let r = s3_target(&app, &folder, "Big.mov", &big_sha, 5_500_000).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = s3_target(&app, &folder, "Big.mov", &big_sha, 5_500_000)
+        .await
+        .ok();
     assert!(r.json().get("multipart").is_some(), "{}", r.json());
-    let r = s3_target(
-        &app,
-        &folder,
-        "Later.png",
-        &sha256_hex(b"later"),
-        1_000_000,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{:?}", r.body);
+    let r = s3_target(&app, &folder, "Later.png", &sha256_hex(b"later"), 1_000_000)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["free_bytes"], quota - 5_500_000);
 }
 
@@ -6806,8 +6815,9 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
         let (app, folder) = (&app, &folder);
         async move {
             let sha = sha256_hex(data);
-            let r = s3_target(app, folder, name, &sha, data.len() as i64).await;
-            assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            let r = s3_target(app, folder, name, &sha, data.len() as i64)
+                .await
+                .ok();
             r.json()
         }
     };
@@ -6829,8 +6839,7 @@ async fn s3_cleanup_removes_only_issued_objects_and_keeps_retryable_rows() {
             "/v1/media",
             Some(json!({ "folder_id": folder, "name": "Registered.png", "kind": "image", "sha256": &registered_sha, "mime": "image/png" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
     let media_key = object_key(&app, &id(&r)).await;
     // Insert stale row for key.
     sqlx::query(
@@ -6900,15 +6909,15 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     let data = b"thumbnail bytes";
     let sha = sha256_hex(data);
 
-    let r = app
+    let up = app
         .call(
             "POST",
             "/v1/blobs/uploads",
             Some(json!({ "sha256": sha, "size": data.len() })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let up = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(up["already_present"], false);
     assert_eq!(up["method"], "PUT");
     assert!(up["expires_at"].is_string());
@@ -6937,16 +6946,20 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
     assert_eq!(store.lock().unwrap().get(&key).unwrap(), data);
 
     // Media first. Bucket blobs next. GET and HEAD redirect.
-    let r = app.call("GET", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::FOUND);
+    let r = app
+        .call("GET", &format!("/v1/blobs/{sha}"), None)
+        .await
+        .found();
     let loc = r.headers[header::LOCATION].to_str().unwrap().to_string();
     assert!(loc.starts_with(&endpoint) && loc.contains("X-Amz-Signature"));
     assert_eq!(
         &reqwest::get(&loc).await.unwrap().bytes().await.unwrap()[..],
         data
     );
-    let r = app.call("HEAD", &format!("/v1/blobs/{sha}"), None).await;
-    assert_eq!(r.status, StatusCode::FOUND);
+    let r = app
+        .call("HEAD", &format!("/v1/blobs/{sha}"), None)
+        .await
+        .found();
     assert!(r.headers.contains_key(header::LOCATION));
 
     // Request again. Object already in bucket.
@@ -6956,27 +6969,27 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
             "/v1/blobs/uploads",
             Some(json!({ "sha256": sha, "size": data.len() })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["already_present"], true);
 
     // 25 MiB limit. Invalid hash refused.
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/blobs/uploads",
             Some(json!({ "sha256": sha, "size": 25 * 1024 * 1024 + 1 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
-    let r = app
+        .await
+        .expect(StatusCode::PAYLOAD_TOO_LARGE);
+    let _r = app
         .call(
             "POST",
             "/v1/blobs/uploads",
             Some(json!({ "sha256": "nope", "size": 1 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await
+        .bad_request();
 
     // No storage. Nowhere to put blob.
     let app = App::bare().await;
@@ -6987,10 +7000,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
             Some(json!({ "sha256": sha, "size": data.len() })),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "storage_not_configured"
-    );
+    assert_eq!(r.unprocessable().error_code(), "storage_not_configured");
 }
 
 #[tokio::test]
@@ -7047,10 +7057,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let r = app
         .call("POST", "/v1/media", Some(body("One.png", &main_sha)))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
 
     // Signing insufficient. Object must exist at recorded size.
     let thumb = b"thumbnail bytes";
@@ -7071,14 +7078,14 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     assert!(s3_put(&up, thumb).await.status().is_success());
     let r = app
         .call("POST", "/v1/media", Some(body("Main.png", &thumb_sha)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let media = id(&r);
     assert_eq!(r.json()["thumbnail_sha256"], thumb_sha);
-    let r = app
+    let _r = app
         .call("GET", &format!("/v1/blobs/{thumb_sha}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FOUND);
+        .await
+        .found();
 
     // Recorded size no longer matches. Registration refused.
     sqlx::query("UPDATE bucket_blobs SET size = size + 1 WHERE sha256 = ?")
@@ -7089,10 +7096,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let r = app
         .call("POST", "/v1/media", Some(body("Two.png", &thumb_sha)))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
     sqlx::query("UPDATE bucket_blobs SET size = size - 1 WHERE sha256 = ?")
         .bind(&thumb_sha)
         .execute(&app.state.db)
@@ -7111,10 +7115,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         )
     };
     let r = replace(&new_thumb_sha).await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
     let up = app
         .call(
             "POST",
@@ -7124,9 +7125,10 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .await
         .json();
     assert!(s3_put(&up, new_thumb).await.status().is_success());
-    let r = replace(&new_thumb_sha).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["thumbnail_sha256"], new_thumb_sha);
+    assert_eq!(
+        replace(&new_thumb_sha).await.ok().json()["thumbnail_sha256"],
+        new_thumb_sha
+    );
     let old_key = format!("signage/.stillframe/blobs/{thumb_sha}");
     assert!(!store.lock().unwrap().contains_key(&old_key));
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
@@ -7143,10 +7145,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let r = app
         .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
     let up = app
         .call(
             "POST",
@@ -7158,15 +7157,12 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let r = app
         .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
     assert!(s3_put(&up, plan).await.status().is_success());
     let r = app
         .call("POST", "/v1/floor-plans", Some(plan_body(&plan_sha)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let plan_id = id(&r);
 
     let new_plan = b"new plan image";
@@ -7178,10 +7174,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
             Some(plan_body(&new_plan_sha)),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
     let up = app
         .call(
             "POST",
@@ -7197,8 +7190,8 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
             &format!("/v1/floor-plans/{plan_id}"),
             Some(plan_body(&new_plan_sha)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["image_sha256"], new_plan_sha);
     let old_key = format!("signage/.stillframe/blobs/{plan_sha}");
     assert!(!store.lock().unwrap().contains_key(&old_key));
@@ -7227,16 +7220,13 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
             Some(plan_body(&bad_sha)),
         )
         .await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "blob_missing"
-    );
+    assert_eq!(r.unprocessable().error_code(), "blob_missing");
 
     // Deleting plan frees image.
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/floor-plans/{plan_id}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let key = format!("signage/.stillframe/blobs/{new_plan_sha}");
     assert!(!store.lock().unwrap().contains_key(&key));
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
@@ -7276,14 +7266,13 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
         .await
         .json();
     assert!(s3_put(&up, main).await.status().is_success());
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/media",
             Some(json!({ "folder_id": folder, "name": "Main.png", "kind": "image", "sha256": main_sha, "mime": "image/png", "thumbnail_sha256": thumb_sha })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
 
     sqlx::query("UPDATE bucket_blobs SET created_at = '2000-01-01T00:00:00.000Z'")
         .execute(&app.state.db)
@@ -7334,8 +7323,7 @@ async fn media_source_sha256_lookup() {
             "/v1/media",
             Some(json!({ "folder_id": folder, "name": "t.mov", "kind": "video", "sha256": transcoded, "mime": "video/quicktime", "source_sha256": original })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await.created();
     assert_eq!(r.json()["source_sha256"], original.as_str());
     let r = app
         .call("GET", &format!("/v1/media?source_sha256={original}"), None)
@@ -7351,8 +7339,10 @@ async fn media_source_sha256_lookup() {
         )
         .await;
     assert!(r.json().as_array().unwrap().is_empty());
-    let r = app.call("GET", "/v1/media?source_sha256=nope", None).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let _r = app
+        .call("GET", "/v1/media?source_sha256=nope", None)
+        .await
+        .bad_request();
 }
 
 #[tokio::test]
@@ -7377,8 +7367,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     let new_sha = sha256_hex(b"second-cut");
     let r = app
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": folder, "name": "Cut.mov", "sha256": new_sha, "size": 10, "mime": "video/quicktime", "replaces": media_id })))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await.ok();
     assert!(s3_put(&r.json(), b"second-cut").await.status().is_success());
 
     let r = app
@@ -7386,14 +7375,14 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
         .await;
     assert_eq!(r.json()["code"], "kind_mismatch");
     let body = |name: &str| json!({ "name": name, "kind": "video", "sha256": new_sha, "mime": "video/quicktime", "duration_ms": 5000 });
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/media/{media_id}/replace"),
             Some(body(&other_name)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
 
     let r = app
         .call(
@@ -7401,24 +7390,23 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
             &format!("/v1/media/{media_id}/replace"),
             Some(body("Cut.mov")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["id"], media_id.as_str());
     assert_eq!(r.json()["sha256"], new_sha.as_str());
     assert_eq!(r.json()["name"], "Cut.mov");
     assert_eq!(r.json()["size"], 10);
     assert_eq!(r.json()["duration_ms"], 5000);
-    assert!(r.json().get("width").map_or(true, |w| w.is_null()));
+    assert!(r.json().get("width").is_none_or(|w| w.is_null()));
 
     assert_eq!(app.blob(&old_sha).await, None);
     assert_eq!(app.blob(&new_sha).await.unwrap(), b"second-cut");
     let r = app.call("GET", &format!("/v1/playlists/{pid}"), None).await;
     assert_eq!(r.json()["version"], 2);
 
-    let r = app
+    let _r = app
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": app.folder(&app.space().await).await, "name": "x.mov", "sha256": new_sha, "size": 10, "mime": "video/quicktime", "replaces": media_id })))
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        .await.bad_request();
 }
 
 #[tokio::test]
@@ -7459,8 +7447,8 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
             "/v1/screens/commands",
             Some(json!({ "all": true, "command": { "name": "next" } })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(r.json()["offline"].as_array().unwrap().len(), 2);
     assert_eq!(r.json()["delivered"].as_array().unwrap().len(), 0);
 
@@ -7484,22 +7472,22 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     }
 
     // Explicit blackout not forwarded if matching. `on` never reaches device.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "blackout", "on": false })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
-    let r = app
+        .await
+        .expect(StatusCode::ACCEPTED);
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "blackout", "on": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+        .await
+        .expect(StatusCode::ACCEPTED);
     let Some(Out::Msg(m)) = rx.recv().await else {
         panic!("no message")
     };
@@ -7516,31 +7504,31 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
             )
         },
     );
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "blackout", "on": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+        .await
+        .expect(StatusCode::ACCEPTED);
     assert!(rx.try_recv().is_err());
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/screens/{a}/command"),
             Some(json!({ "name": "next", "on": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = app
+        .await
+        .bad_request();
+    let _r = app
         .call(
             "POST",
             "/v1/screens/commands",
             Some(json!({ "screen_ids": [], "command": { "name": "next" } })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     let _ = b;
 
     // Bulk override accepts `all`. `until_next_change`.
@@ -7594,14 +7582,14 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
         )
         .await;
     assert!(r.json().get("skip_dates").is_none());
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/schedule/{id}"),
             Some(json!({ "skip_add": ["nope"] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
 }
 
 fn key_less() -> String {
@@ -7639,8 +7627,8 @@ async fn device_start(app: &App) -> Value {
             Body::from("client_id=Stream%20Deck%20at%20FOH&scope=x"),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
     r.json()
 }
@@ -7723,15 +7711,15 @@ async fn api_keys_and_device_code_claim() {
     assert_eq!(r.json()["error"], "unsupported_grant_type");
 
     // Approver sees requester. Wrong code refused. Counted.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "GET",
             "/v1/api-keys/claim/preview?user_code=BBBB-BBBB",
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     let r = app
         .call_as(
             &o.le,
@@ -7742,8 +7730,8 @@ async fn api_keys_and_device_code_claim() {
             ),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         (
             r.json()["client_name"].as_str(),
@@ -7762,15 +7750,15 @@ async fn api_keys_and_device_code_claim() {
         .status
             == StatusCode::UNAUTHORIZED
     );
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": "BBBB-BBBB", "name": "X" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Lobby editor approves. Any case. Dash optional. Grant recorded. No key.
     let typed = user_code.replace('-', " ").to_lowercase();
@@ -7781,8 +7769,8 @@ async fn api_keys_and_device_code_claim() {
             "/v1/api-keys/claim",
             Some(json!({ "user_code": typed, "name": "Stream Deck" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["grant"]["space_ids"], json!([o.lobby]));
     assert_eq!(r.json()["grant"]["role"], "editor");
     assert_eq!(r.json()["grant"]["client_name"], "Stream Deck at FOH");
@@ -7824,8 +7812,7 @@ async fn api_keys_and_device_code_claim() {
             .await
             .unwrap();
     assert!(stored.iter().all(|(g,)| !g.contains("sfk_")));
-    let r = device_poll(app, &device_code, true).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = device_poll(app, &device_code, true).await.ok();
 
     // Surface collected key once. No-store. RFC 6749 shape.
     assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
@@ -7865,15 +7852,15 @@ async fn api_keys_and_device_code_claim() {
             .status,
         StatusCode::NOT_FOUND
     );
-    let r = app
+    let _r = app
         .call_as(
             &key,
             "PUT",
             &format!("/v1/screens/{s_front}/override"),
             Some(json!({ "playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app
         .call_as(
             &key,
@@ -8018,40 +8005,43 @@ async fn api_keys_and_device_code_claim() {
     );
 
     // Operator key changes what is playing. Edits nothing.
-    let r = app
+    let viewer = app
         .call_as(
             &o.lo,
             "POST",
             "/v1/api-keys",
             Some(json!({ "name": "Display", "role": "operator" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let viewer = r.json()["token"].as_str().unwrap().to_string();
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(
         app.call_as(&viewer, "GET", &format!("/v1/screens/{s_front}"), None)
             .await
             .status,
         StatusCode::OK
     );
-    let r = app
+    let _r = app
         .call_as(
             &viewer,
             "PUT",
             &format!("/v1/screens/{s_front}/override"),
             Some(json!({ "playlist_id": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app
+        .await
+        .ok();
+    let _r = app
         .call_as(
             &viewer,
             "PATCH",
             &format!("/v1/screens/{s_front}"),
             Some(json!({ "name": "Renamed" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
 
     // Malformed/wrong keys rejected. Flipped checksum char refused.
     let mut bad = key.clone();
@@ -8103,15 +8093,15 @@ async fn api_keys_and_device_code_claim() {
         StatusCode::NOT_FOUND,
         "someone else's key"
     );
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             &format!("/v1/api-keys/{short_id}/renew"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         app.call_as(&short, "GET", "/v1/me", None).await.status,
         StatusCode::OK
@@ -8181,8 +8171,8 @@ async fn api_keys_and_device_code_claim() {
             "/v1/api-keys",
             Some(json!({ "name": "Ops", "never": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
+        .await
+        .created();
     assert!(r.json()["key"]["space_ids"].is_null() && r.json()["key"]["expires_at"].is_null());
     let ops = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(
@@ -8285,15 +8275,15 @@ async fn claim_guessing_is_limited() {
     let start = device_start(app).await;
     // Eight wrong codes lock person. Even right code blocked.
     for _ in 0..8 {
-        let r = app
+        let _r = app
             .call_as(
                 &o.le,
                 "POST",
                 "/v1/api-keys/claim",
                 Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND);
+            .await
+            .not_found();
     }
     let r = app
         .call_as(
@@ -8302,20 +8292,20 @@ async fn claim_guessing_is_limited() {
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start["user_code"], "name": "X" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", r.body);
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(r.json()["code"], "too_many_attempts");
     assert!(r.json()["params"]["retry_after_secs"].as_u64().unwrap() > 0);
     // Other person unaffected. Success clears own count.
-    let r = app
+    let _r = app
         .call_as(
             &o.ke,
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start["user_code"], "name": "Kitchen deck" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let log = app
         .call("GET", "/v1/audit-log?action=api_key.claim_failed", None)
         .await
@@ -8338,14 +8328,14 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
     );
     // Approved code never collected. Expires. No mint.
     let start = device_start(&app).await;
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start["user_code"], "name": "Never collected" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     sqlx::query("UPDATE device_authorizations SET expires_at = '2001-01-01T00:00:00.000Z'")
         .execute(&app.state.db)
         .await
@@ -8381,16 +8371,7 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
     for _ in 0..200 {
         device_start(&app).await;
     }
-    let r = app
-        .send(
-            "POST",
-            "/v1/auth/device_authorization",
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
+    let r = app.public("POST", "/v1/auth/device_authorization").await;
     assert_eq!(
         r.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -8458,35 +8439,19 @@ async fn oidc_refuses_tokens_for_other_applications_and_needs_an_audience() {
 async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
     let app = App::new().await;
     let t = app.token.clone();
-    let r = app
-        .send(
-            "GET",
-            &format!("/v1/me?token={t}"),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
+    let r = app.public("GET", &format!("/v1/me?token={t}")).await;
     assert_eq!(
         r.status,
         StatusCode::UNAUTHORIZED,
         "a token in the URL is ignored on ordinary routes"
     );
-    let r = app
+    let _r = app
         .send("GET", "/v1/me", Some(&t), &[], Body::empty(), false)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let sha = app.upload_bucket(b"hello").await;
     let r = app
-        .send(
-            "GET",
-            &format!("/v1/blobs/{sha}?token={t}"),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
+        .public("GET", &format!("/v1/blobs/{sha}?token={t}"))
         .await;
     assert_eq!(r.status, StatusCode::FOUND, "blob reads still accept it");
     assert_eq!(r.headers["referrer-policy"], "no-referrer");
@@ -8502,9 +8467,7 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "but writes do not");
     assert_eq!(
-        app.send("GET", "/v1/info", None, &[], Body::empty(), false)
-            .await
-            .headers["x-content-type-options"],
+        app.public("GET", "/v1/info").await.headers["x-content-type-options"],
         "nosniff"
     );
     // Metrics map can't grow with invented methods.
@@ -8523,9 +8486,7 @@ async fn tokens_in_urls_are_only_for_blobs_and_the_socket() {
 async fn health_and_metrics() {
     let o = org().await;
     let app = &o.app;
-    let r = app
-        .send("GET", "/healthz", None, &[], Body::empty(), false)
-        .await;
+    let r = app.public("GET", "/healthz").await;
     assert_eq!(
         (r.status, r.json()["status"].as_str()),
         (StatusCode::OK, Some("ok"))
@@ -8535,13 +8496,10 @@ async fn health_and_metrics() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        app.send("GET", "/v1/metrics", None, &[], Body::empty(), false)
-            .await
-            .status,
+        app.public("GET", "/v1/metrics").await.status,
         StatusCode::UNAUTHORIZED
     );
-    let r = app.call("GET", "/v1/metrics", None).await;
-    assert_eq!(r.status, StatusCode::OK);
+    let r = app.call("GET", "/v1/metrics", None).await.ok();
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
@@ -8561,15 +8519,15 @@ async fn pairing_and_claims_are_bounded() {
     let la = space_admin(&o).await;
     // Wrong pairing codes per person.
     for _ in 0..8 {
-        let r = app
+        let _r = app
             .call_as(
                 &la,
                 "POST",
                 "/v1/pairing/claim",
                 Some(json!({ "code": "NOPE22", "name": "X", "space_ids": [o.lobby] })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND);
+            .await
+            .not_found();
     }
     let r = app
         .call_as(
@@ -8584,35 +8542,32 @@ async fn pairing_and_claims_are_bounded() {
         (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts"))
     );
     // Separate from key claims. Other people unaffected.
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": "BBBB-BBBB", "name": "X" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = app
+        .await
+        .not_found();
+    let _r = app
         .call_as(
             &app.token,
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": "NOPE22", "name": "X", "space_ids": [o.kitchen] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     // Unauthenticated start capped.
     for _ in 0..200 {
-        let r = app
-            .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED);
+        let _r = app.public("POST", "/v1/pairing").await.created();
     }
-    let r = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let _r = app
+        .public("POST", "/v1/pairing")
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -8808,15 +8763,15 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
             StatusCode::NOT_FOUND
         );
     }
-    let r = app2
+    let _r = app2
         .call_as(
             &o2.le,
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start2["user_code"], "name": "Mine" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let r = app2
         .call_as(
             &o2.le,
@@ -8845,15 +8800,15 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
         "so the person is locked out, even for a right code"
     );
     // Previews draw on budget.
-    let r = app2
+    let _r = app2
         .call_as(
             &o2.le,
             "GET",
             "/v1/api-keys/claim/preview?user_code=ZZZZ-ZZZZ",
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -8869,10 +8824,7 @@ async fn keys_cannot_claim_pairings() {
         )
         .await;
     let key = r.json()["token"].as_str().unwrap().to_string();
-    let s = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let s = app.public("POST", "/v1/pairing").await.json();
     let r = app
         .call_as(
             &key,
@@ -8919,14 +8871,14 @@ async fn strongest_keys_are_not_made_through_a_code() {
         );
     }
     // Code unused. Ordinary approval works.
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start["user_code"], "name": "Companion" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     // Audit. Previews recorded.
     let start = device_start(app).await;
     app.call(
@@ -8971,8 +8923,8 @@ async fn monitor_keys_read_metrics_and_nothing_else() {
             "/v1/api-keys",
             Some(json!({ "name": "Prometheus", "role": "monitor" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["key"]["role"], "monitor");
     let key = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(
@@ -9034,14 +8986,14 @@ async fn renewing_needs_the_rights_the_key_carries() {
         StatusCode::OK
     );
     // Lobby editors removed. Person lost key's role.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/spaces/{}", o.lobby),
             Some(json!({ "oidc_bindings": [{ "claim_value": "lobby-op", "role": "operator" }] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let r = app
         .call_as(&o.le, "POST", &format!("/v1/api-keys/{id}/renew"), None)
         .await;
@@ -9143,7 +9095,7 @@ async fn one_address_cannot_take_every_pending_code() {
     );
     // Same for pairing.
     for _ in 0..10 {
-        let r = app
+        let _r = app
             .send(
                 "POST",
                 "/v1/pairing",
@@ -9152,10 +9104,10 @@ async fn one_address_cannot_take_every_pending_code() {
                 Body::empty(),
                 false,
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED);
+            .await
+            .created();
     }
-    let r = app
+    let _r = app
         .send(
             "POST",
             "/v1/pairing",
@@ -9164,8 +9116,8 @@ async fn one_address_cannot_take_every_pending_code() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
     // Approver shown address.
     let start = app
         .send(
@@ -9235,18 +9187,15 @@ async fn one_address_cannot_take_every_pending_code() {
 async fn pairing_makes_the_device_token_at_hand_over() {
     let o = org().await;
     let app = &o.app;
-    let s = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let s = app.public("POST", "/v1/pairing").await.json();
     let r = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": "TV", "space_ids": [o.lobby] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let node = r.json()["node_id"].as_str().unwrap().to_string();
     // No token. Placeholder hash. Nothing usable stored.
     let hash: String = sqlx::query_scalar("SELECT token_hash FROM nodes WHERE id = ?")
@@ -9262,10 +9211,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
     assert!(stored.iter().all(|(t,)| t.is_none()));
     let poll = pairing_poll(&s);
     // Racing polls. One token total.
-    let polls = futures_util::future::join_all(many(8, |_| {
-        app.send("GET", &poll, None, &[], Body::empty(), false)
-    }))
-    .await;
+    let polls = futures_util::future::join_all(many(8, |_| app.public("GET", &poll))).await;
     let tokens: Vec<String> = polls
         .iter()
         .filter_map(|r| r.json()["device_token"].as_str().map(String::from))
@@ -9289,7 +9235,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
         StatusCode::OK
     );
     assert!(
-        app.send("GET", &poll, None, &[], Body::empty(), false)
+        app.public("GET", &poll)
             .await
             .json()
             .get("device_token")
@@ -9573,8 +9519,8 @@ async fn an_org_admin_approving_a_code_gets_named_spaces_and_a_bounded_expiry() 
             "/v1/api-keys/claim",
             Some(json!({ "user_code": start["user_code"], "name": "Relayed" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(
         r.json()["grant"]["space_ids"].as_array().unwrap().len(),
         2,
@@ -9587,8 +9533,8 @@ async fn an_org_admin_approving_a_code_gets_named_spaces_and_a_bounded_expiry() 
             "/v1/api-keys",
             Some(json!({ "name": "Ops", "expires_at": "2040-01-01T00:00:00Z" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED);
+        .await
+        .created();
     assert!(r.json()["key"]["space_ids"].is_null());
 }
 
@@ -9737,10 +9683,7 @@ async fn writes_are_budgeted_per_principal_and_reads_are_not() {
 async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
     let o = org().await;
     let app = &o.app;
-    let s = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let s = app.public("POST", "/v1/pairing").await.json();
     let r = app
         .call(
             "POST",
@@ -9762,13 +9705,11 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
         .unwrap();
     let poll = pairing_poll(&s);
     assert_eq!(
-        app.send("GET", &poll, None, &[], Body::empty(), false)
-            .await
-            .json()["device_token"],
+        app.public("GET", &poll).await.json()["device_token"],
         "legacy-token"
     );
     assert!(
-        app.send("GET", &poll, None, &[], Body::empty(), false)
+        app.public("GET", &poll)
             .await
             .json()
             .get("device_token")
@@ -9808,8 +9749,8 @@ async fn a_persons_keys_and_sessions_share_one_socket_cap() {
                 "/v1/api-keys",
                 Some(json!({ "name": format!("k{i}"), "role": "operator" })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+            .await
+            .created();
         keys.push(r.json()["token"].as_str().unwrap().to_string());
     }
     let person = screen_server::auth::authenticate(&app.state, &o.le)
@@ -10112,8 +10053,8 @@ async fn many_keys_share_their_makers_write_budget_and_repeated_keys_are_refused
                 "/v1/api-keys",
                 Some(json!({ "name": format!("k{i}"), "role": "editor" })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+            .await
+            .created();
         keys.push(r.json()["token"].as_str().unwrap().to_string());
     }
     app.state.budgets.clear();
@@ -10285,25 +10226,25 @@ async fn space_quotas_are_per_space_and_org_admins_keep_the_global_backstop() {
     );
     let _kitchen = playlist_as(app, &o.ke, &o.kitchen, "Kitchen one").await;
     // Org admin. No space cap. Global only.
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/playlists",
             Some(json!({ "space_id": o.lobby, "name": "Admin one", "items": [] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
 
     let folder = |space: &str, name: &str| json!({ "space_id": space, "name": name });
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/playlist-folders",
             Some(folder(&o.lobby, "Lobby folder")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_quota(
         &app.call_as(
             &o.le,
@@ -10315,46 +10256,48 @@ async fn space_quotas_are_per_space_and_org_admins_keep_the_global_backstop() {
         "playlist folders",
         1,
     );
-    let r = app
+    let _r = app
         .call_as(
             &o.ke,
             "POST",
             "/v1/playlist-folders",
             Some(folder(&o.kitchen, "Kitchen folder")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let r = app
+        .await
+        .created();
+    let _r = app
         .call(
             "POST",
             "/v1/playlist-folders",
             Some(folder(&o.lobby, "Admin folder")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
 
     let (front, _) = pair_into(app, "Front", json!([o.lobby])).await;
     let (back, _) = pair_into(app, "Back", json!([o.kitchen])).await;
     let weekly = |screen: &str| json!({ "screen_ids": [screen], "kind": "weekly", "days": [1], "start_time": "10:00", "end_time": "11:00" });
-    let r = app
+    let _r = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(weekly(&front)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_quota(
         &app.call_as(&o.le, "POST", "/v1/schedule", Some(weekly(&front)))
             .await,
         "schedule entries",
         1,
     );
-    let r = app
+    let _r = app
         .call_as(&o.ke, "POST", "/v1/schedule", Some(weekly(&back)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let mut later = weekly(&front);
     later["start_time"] = json!("12:00");
     later["end_time"] = json!("13:00");
-    let r = app.call("POST", "/v1/schedule", Some(later)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = app
+        .call("POST", "/v1/schedule", Some(later))
+        .await
+        .created();
 }
 
 #[tokio::test]
@@ -10363,22 +10306,21 @@ async fn media_quota_is_per_person() {
     let app = &o.app;
     let lobby_folder = app.folder(&o.lobby).await;
     let kitchen_folder = app.folder(&o.kitchen).await;
-    let r = file_as(app, &o.le, &lobby_folder, "lobby.png", b"lobby").await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = file_as(app, &o.le, &lobby_folder, "lobby.png", b"lobby")
+        .await
+        .created();
     assert_quota(
         &file_as(app, &o.le, &lobby_folder, "lobby2.png", b"lobby2").await,
         "media files",
         1,
     );
-    let r = file_as(app, &o.ke, &kitchen_folder, "kitchen.png", b"kitchen").await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = file_as(app, &o.ke, &kitchen_folder, "kitchen.png", b"kitchen")
+        .await
+        .created();
 }
 
 async fn claim_single_as(app: &App, token: &str, name: &str, space: &str) -> Resp {
-    let start = app
-        .send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let start = app.public("POST", "/v1/pairing").await.json();
     app.call_as(
         token,
         "POST",
@@ -10392,8 +10334,9 @@ async fn claim_single_as(app: &App, token: &str, name: &str, space: &str) -> Res
 async fn pairing_claims_are_capped_per_person() {
     let o = org_with(|c| c.max_nodes_per_person = 1).await;
     let app = &o.app;
-    let r = claim_single_as(app, &app.token, "Admin screen", &o.lobby).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = claim_single_as(app, &app.token, "Admin screen", &o.lobby)
+        .await
+        .created();
     assert_quota(
         &claim_single_as(app, &app.token, "Admin screen two", &o.lobby).await,
         "devices",
@@ -10401,16 +10344,17 @@ async fn pairing_claims_are_capped_per_person() {
     );
     let la = space_admin(&o).await;
     // Others can pair. Claimed node records claimer.
-    let r = claim_single_as(app, &la, "Lobby screen", &o.lobby).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let r = claim_single_as(
+    let _r = claim_single_as(app, &la, "Lobby screen", &o.lobby)
+        .await
+        .created();
+    let _r = claim_single_as(
         app,
         &o.idp.token("u-ka", &["admins"]),
         "Kitchen screen",
         &o.kitchen,
     )
-    .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    .await
+    .created();
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM nodes WHERE created_by IS NOT NULL")
         .fetch_one(&app.state.db)
         .await
@@ -10623,8 +10567,9 @@ async fn grouped() -> Grouped {
     let o = org().await;
     let (front, front_token) = pair_into(&o.app, "Front", json!([o.lobby])).await;
     let (back, back_token) = pair_into(&o.app, "Back", json!([o.kitchen])).await;
-    let r = make_group(&o.app, &o.app.token, "Both", &[&o.lobby], &[&front, &back]).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = make_group(&o.app, &o.app.token, "Both", &[&o.lobby], &[&front, &back])
+        .await
+        .created();
     let group = id(&r);
     Grouped {
         o,
@@ -10761,42 +10706,43 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
 
     // Org admins or admins of every space can make groups.
     for token in [&o.le, &o.lo, &editor] {
-        let r = make_group(app, token, "No", &[&o.lobby], &[]).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let _r = make_group(app, token, "No", &[&o.lobby], &[])
+            .await
+            .forbidden();
     }
-    let r = make_group(app, &la, "No", &[&o.lobby, &o.kitchen], &[]).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let _r = make_group(app, &la, "No", &[&o.lobby, &o.kitchen], &[])
+        .await
+        .not_found();
     let r = make_group(app, &la, "No", &[], &[]).await;
-    assert_eq!(
-        code(r, StatusCode::UNPROCESSABLE_ENTITY).await,
-        "space_required"
-    );
+    assert_eq!(r.unprocessable().error_code(), "space_required");
     // Space admin adds own screens.
-    let r = make_group(app, &la, "No", &[&o.lobby], &[&g.back]).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
-    let r = make_group(app, &la, "Mine", &[&o.lobby], &[&g.front]).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = make_group(app, &la, "No", &[&o.lobby], &[&g.back])
+        .await
+        .not_found();
+    let r = make_group(app, &la, "Mine", &[&o.lobby], &[&g.front])
+        .await
+        .created();
     assert_eq!(r.json()["can_manage"], true);
     let mine = format!("/v1/screen-groups/{}", id(&r));
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "PATCH",
             &mine,
             Some(json!({ "screen_ids": [g.front, g.back] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
     let (shared, _) = pair_into(app, "Shared", json!([o.lobby, o.kitchen])).await;
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "PATCH",
             &mine,
             Some(json!({ "screen_ids": [g.front, shared] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     // Managers can remove any screen.
     let both = format!("/v1/screen-groups/{}", g.group);
     let r = app
@@ -10806,16 +10752,15 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
             &both,
             Some(json!({ "screen_ids": [g.front] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["screen_ids"], json!([g.front]));
     for token in [&o.le, &o.lo] {
         for body in [json!({ "name": "No" }), json!({ "screen_ids": [] })] {
             let r = app.call_as(token, "PATCH", &both, Some(body)).await;
             assert_eq!(r.json()["reason"], "group_manage_required", "{:?}", r.body);
         }
-        let r = app.call_as(token, "DELETE", &both, None).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let _r = app.call_as(token, "DELETE", &both, None).await.forbidden();
     }
     // Automatic unchanged.
     for method in ["PATCH", "DELETE"] {
@@ -10826,14 +10771,9 @@ async fn groups_are_listed_made_and_managed_by_the_rules() {
                 Some(json!({ "name": "No" })),
             )
             .await;
-        assert_eq!(
-            code(r, StatusCode::CONFLICT).await,
-            "automatic_group",
-            "{method}"
-        );
+        assert_eq!(r.conflict().error_code(), "automatic_group", "{method}");
     }
-    let r = app.call_as(&la, "DELETE", &mine, None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let _r = app.call_as(&la, "DELETE", &mine, None).await.no_content();
     let log = app
         .call("GET", "/v1/audit-log?limit=100", None)
         .await
@@ -10889,15 +10829,15 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         .await;
     assert_eq!(r.json()["reason"], "not_on_group", "{:?}", r.body);
     // Lobby editor controls group, not screen inside it.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/schedule",
             Some(daily(&playlist, &[&g.back], &[&g.group], &start, &end)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
     let r = app
         .call_as(
             &o.le,
@@ -10905,8 +10845,8 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
             "/v1/schedule",
             Some(daily(&playlist, &[], &[&g.group], &start, &end)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let entry = id(&r);
     assert_eq!(r.json()["group_ids"], json!([g.group]));
     assert_eq!(r.json()["skip_screen_ids"], json!([]));
@@ -10964,7 +10904,7 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         .await;
     assert!(!holds(app, &g.back_token).await.0.contains(&playlist));
     // One-off that is over brings nothing.
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/schedule",
@@ -10973,8 +10913,8 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
                 "starts_at": at(-3, 10), "ends_at": at(-3, 11) }),
             ),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(
         blob_status(app, &g.back_token, &sha).await,
         StatusCode::NOT_FOUND
@@ -10992,14 +10932,14 @@ async fn group_content_reaches_members_only_while_something_brings_it() {
         blob_status(app, &late_token, &sha).await,
         StatusCode::NOT_FOUND
     );
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &both,
             Some(json!({ "screen_ids": [g.front, g.back, late] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         holds(app, &late_token).await.1.as_deref(),
         Some(playlist.as_str())
@@ -11024,15 +10964,15 @@ async fn automatic_groups_cover_screens_added_later() {
     let playlist = playlist_as(app, &o.le, &o.lobby, "Lobby wide").await;
     let (start, end) = around_now();
     let space = format!("space:{}", o.lobby);
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/schedule",
             Some(daily(&playlist, &[], &[&space], &start, &end)),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let (_, token) = pair_into(app, "New", json!([o.lobby])).await;
     assert_eq!(
         holds(app, &token).await.1.as_deref(),
@@ -11040,15 +10980,15 @@ async fn automatic_groups_cover_screens_added_later() {
     );
 
     // `all`. Org editor. Any space playlist.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
             "/v1/schedule",
             Some(daily(&playlist, &[], &["all"], "01:00", "02:00")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
     let (kitchen, sha) = one_image(app, &o.ke, &o.kitchen, "Everywhere").await;
     let editor = o.idp.token("u-org-editor", &["editors"]);
     let r = app
@@ -11058,8 +10998,8 @@ async fn automatic_groups_cover_screens_added_later() {
             "/v1/screen-groups/all",
             Some(json!({ "fallback_playlist_id": kitchen })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["fallback_playlist_id"], kitchen.as_str());
     assert_eq!(blob_status(app, &token, &sha).await, StatusCode::FOUND);
 }
@@ -11076,8 +11016,8 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     theirs["title"] = json!("Breakfast");
     let r = app
         .call_as(&o.ke, "POST", "/v1/schedule", Some(theirs))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let theirs = id(&r);
 
     // Back conflict. Request refused. No changes.
@@ -11093,11 +11033,11 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
         .map(|v| v["screen_id"].as_str().unwrap())
         .collect();
     assert_eq!(previewed, [g.front.as_str()], "only screens they can see");
-    let r = app
+    let e = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(mine.clone()))
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
-    let e = r.json();
+        .await
+        .conflict()
+        .json();
     assert_eq!(e["code"], "schedule_conflict");
     assert_eq!(preview["conflicts"], e["conflicts"]);
     let c = &e["conflicts"][0];
@@ -11122,8 +11062,8 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     skipping["resolution"] = json!("skip");
     let r = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(skipping))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["skip_screen_ids"], json!([g.back]));
     assert_eq!(r.json()["needs_resolution"], false);
     let skipped = id(&r);
@@ -11135,8 +11075,8 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     replacing["resolution"] = json!("replace");
     let r = app
         .call_as(&o.le, "POST", "/v1/schedule", Some(replacing))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     assert_eq!(r.json()["skip_screen_ids"], json!([]));
     let ours = id(&r);
     assert_eq!(
@@ -11146,30 +11086,34 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     );
 
     // Other screen. Older entry with nothing goes.
-    let r = app
+    let _r = app
         .call_as(
             &o.ke,
             "POST",
             "/v1/schedule",
             Some(daily(&kitchen, &[&other], &[], "10:00", "13:00")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+        .await
+        .conflict();
     let mut last = daily(&kitchen, &[&other], &[], "09:00", "13:00");
     last["resolution"] = json!("replace");
-    let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(last)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = app
+        .call_as(&o.ke, "POST", "/v1/schedule", Some(last))
+        .await
+        .created();
     assert!(entry_of(app, &theirs).await.is_none());
 
     // Group member replaced. Keeps group. Skips member.
     let mut over = daily(&kitchen, &[&g.back], &[], "11:00", "11:30");
-    let r = app
+    let _r = app
         .call_as(&o.ke, "POST", "/v1/schedule", Some(over.clone()))
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+        .await
+        .conflict();
     over["resolution"] = json!("replace");
-    let r = app.call_as(&o.ke, "POST", "/v1/schedule", Some(over)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = app
+        .call_as(&o.ke, "POST", "/v1/schedule", Some(over))
+        .await
+        .created();
     let kept = entry_of(app, &ours).await.unwrap();
     assert_eq!(kept["group_ids"], json!([g.group]));
     assert_eq!(kept["skip_screen_ids"], json!([g.back]));
@@ -11177,32 +11121,34 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     // Switching on or moving into taken slot refused.
     let mut off = daily(&lobby, &[&g.front], &[], "10:00", "10:30");
     off["enabled"] = json!(false);
-    let r = app.call_as(&o.le, "POST", "/v1/schedule", Some(off)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app
+        .call_as(&o.le, "POST", "/v1/schedule", Some(off))
+        .await
+        .created();
     let off = format!("/v1/schedule/{}", id(&r));
     let r = app
         .call_as(&o.le, "PATCH", &off, Some(json!({ "enabled": true })))
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+        .await
+        .conflict();
     assert_eq!(r.json()["conflicts"][0]["entry_id"], ours.as_str());
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PUT",
             &off,
             Some(daily(&lobby, &[&g.front], &[], "10:15", "10:30")),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
-    let r = app
+        .await
+        .conflict();
+    let _r = app
         .call_as(
             &o.le,
             "PATCH",
             &off,
             Some(json!({ "enabled": true, "resolution": "replace" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         entry_of(app, &ours).await.unwrap()["skip_screen_ids"]
             .as_array()
@@ -11211,7 +11157,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
         2
     );
     // One-offs sit above weekly without clashing.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "POST",
@@ -11221,8 +11167,8 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
                 "starts_at": at(1, 10), "ends_at": at(1, 11) }),
             ),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
 }
 
 #[tokio::test]
@@ -11242,15 +11188,15 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         )
         .await;
     assert_eq!(r.json()["reason"], "group_editor_required", "{:?}", r.body);
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "PATCH",
             &both,
             Some(json!({ "fallback_playlist_id": shared })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     for token in [&g.front_token, &g.back_token] {
         assert_eq!(holds(app, token).await.1.as_deref(), Some(shared.as_str()));
     }
@@ -11259,14 +11205,14 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         StatusCode::FOUND
     );
     // Screen's own wins.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/screens/{}", g.front),
             Some(json!({ "fallback_playlist_id": own })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         holds(app, &g.front_token).await.1.as_deref(),
         Some(own.as_str())
@@ -11276,9 +11222,12 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
     let r = make_group(app, &app.token, "Back only", &[&o.lobby], &[&g.back]).await;
     let second = format!("/v1/screen-groups/{}", id(&r));
     let set = json!({ "name": "Renamed", "fallback_playlist_id": newer });
-    let r = app.call("PATCH", &second, Some(set.clone())).await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
-    let c = r.json()["conflicts"][0].clone();
+    let c = app
+        .call("PATCH", &second, Some(set.clone()))
+        .await
+        .conflict()
+        .json()["conflicts"][0]
+        .clone();
     assert_eq!(
         (c["kind"].as_str(), c["group_id"].as_str()),
         (Some("background"), Some(g.group.as_str()))
@@ -11291,18 +11240,20 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
 
     let mut skip = set.clone();
     skip["resolution"] = json!("skip");
-    let r = app.call("PATCH", &second, Some(skip)).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["fallback_skip_screen_ids"], json!([g.back]));
+    assert_eq!(
+        app.call("PATCH", &second, Some(skip)).await.ok().json()["fallback_skip_screen_ids"],
+        json!([g.back])
+    );
     assert_eq!(
         holds(app, &g.back_token).await.1.as_deref(),
         Some(shared.as_str())
     );
     let mut replace = set;
     replace["resolution"] = json!("replace");
-    let r = app.call("PATCH", &second, Some(replace)).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert_eq!(r.json()["fallback_skip_screen_ids"], json!([]));
+    assert_eq!(
+        app.call("PATCH", &second, Some(replace)).await.ok().json()["fallback_skip_screen_ids"],
+        json!([])
+    );
     assert_eq!(
         holds(app, &g.back_token).await.1.as_deref(),
         Some(newer.as_str())
@@ -11325,10 +11276,10 @@ async fn backgrounds_are_the_screens_own_then_a_groups() {
         Some(json!({ "screen_ids": [g.front, late] })),
     )
     .await;
-    let r = app
+    let _r = app
         .call("PATCH", &second, Some(json!({ "screen_ids": [late] })))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(
         holds(app, &late_token).await.1.as_deref(),
         Some(newer.as_str())
@@ -11429,23 +11380,23 @@ async fn operators_override_and_command_through_a_group() {
     let (playlist, sha) = one_image(app, &o.le, &o.lobby, "Urgent").await;
     let body = json!({ "group_ids": [g.group], "playlist_id": playlist });
     // Outside Lobby can't name. Group reaches.
-    let r = app
+    let _r = app
         .call_as(
             &o.lo,
             "POST",
             "/v1/screens/overrides",
             Some(json!({ "screen_ids": [g.back], "playlist_id": playlist })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     let r = app
         .call_as(&o.ke, "POST", "/v1/screens/overrides", Some(body.clone()))
         .await;
     assert_eq!(r.json()["reason"], "group_not_visible", "{:?}", r.body);
     let r = app
         .call_as(&o.lo, "POST", "/v1/screens/overrides", Some(body))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["warnings"], json!([]));
     assert_eq!(r.json()["screen_ids"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -11484,15 +11435,15 @@ async fn operators_override_and_command_through_a_group() {
         "{:?}",
         r.body
     );
-    let r = app
+    let _r = app
         .call_as(
             &o.lo,
             "POST",
             &format!("/v1/screens/{}/command", g.back),
             Some(json!({ "name": "next" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
 
     // Leaving. Group override.
     let both = format!("/v1/screen-groups/{}", g.group);
@@ -11507,15 +11458,15 @@ async fn operators_override_and_command_through_a_group() {
         .await
         .json();
     assert!(back.get("override").is_none(), "{back}");
-    let r = app
+    let _r = app
         .call_as(
             &o.lo,
             "POST",
             "/v1/screens/overrides",
             Some(json!({ "group_ids": [g.group], "clear": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(holds(app, &g.front_token).await.1.is_none());
 }
 
@@ -11543,15 +11494,15 @@ async fn deleted_screens_and_spaces_leave_groups_tidy() {
         .await;
     let extra = app.new_space(json!({ "name": "Extra" })).await;
     let group = id(&make_group(app, &app.token, "Only extra", &[&extra], &[]).await);
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/spaces/{extra}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     for id in [group, format!("space:{extra}")] {
-        let r = app
+        let _r = app
             .call("GET", &format!("/v1/screen-groups/{id}"), None)
-            .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND);
+            .await
+            .not_found();
     }
 }
 
@@ -11570,12 +11521,9 @@ async fn start_pairing(app: &App, body: Option<Value>) -> Value {
             )
             .await
         }
-        None => {
-            app.send("POST", "/v1/pairing", None, &[], Body::empty(), false)
-                .await
-        }
+        None => app.public("POST", "/v1/pairing").await,
     };
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = r.created();
     r.json()
 }
 
@@ -11594,7 +11542,7 @@ fn page_text(r: &Resp) -> String {
 }
 
 async fn get_page(app: &App, uri: &str) -> Resp {
-    app.send("GET", uri, None, &[], Body::empty(), false).await
+    app.public("GET", uri).await
 }
 
 #[tokio::test]
@@ -11626,15 +11574,14 @@ async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
     let s = start_pairing(&app, None).await;
     let c = s["code"].as_str().unwrap();
     let spaced = format!("{} {}", c[..3].to_lowercase(), &c[3..]);
-    let r = claim(spaced, "Spaced").await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = claim(spaced, "Spaced").await.created();
     let s = start_pairing(&app, None).await;
     let c = s["code"].as_str().unwrap();
-    let r = claim(format!(" {}-{} ", &c[..3], &c[3..]), "Dashed").await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let _r = claim(format!(" {}-{} ", &c[..3], &c[3..]), "Dashed")
+        .await
+        .created();
     // Look-alike. Unknown. Wrong guess.
-    let r = claim("H7K4P0".into(), "Nope").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let _r = claim("H7K4P0".into(), "Nope").await.not_found();
 }
 
 #[tokio::test]
@@ -11644,20 +11591,14 @@ async fn pairing_offers_a_claim_link_only_with_a_public_url() {
     assert!(s.get("claim_url").is_none(), "no public URL, no link: {s}");
     let n = start_pairing(&app, Some(json!({ "kind": "node" }))).await;
     assert!(n.get("claim_url").is_none());
-    let info = app
-        .send("GET", "/v1/info", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let info = app.public("GET", "/v1/info").await.json();
     assert!(
         info.get("public_claim_url").is_none(),
         "no public URL, no claim page: {info}"
     );
 
     let app = App::with(|c| c.public_url = Some("https://tv.example".into())).await;
-    let info = app
-        .send("GET", "/v1/info", None, &[], Body::empty(), false)
-        .await
-        .json();
+    let info = app.public("GET", "/v1/info").await.json();
     assert_eq!(info["public_url"], "https://tv.example");
     assert_eq!(info["public_claim_url"], "https://tv.example/claim");
     let s = start_pairing(&app, None).await;
@@ -11681,8 +11622,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
     let editor = screen_server::BRAND_EDITOR_NAME;
     let slug = screen_server::BRAND_SLUG;
 
-    let r = get_page(&app, "/claim?code=H7K4PW").await;
-    assert_eq!(r.status, StatusCode::OK);
+    let r = get_page(&app, "/claim?code=H7K4PW").await.ok();
     let html = String::from_utf8(r.body.to_vec()).unwrap();
     assert!(html.contains("<span>H7K</span><span>4PW</span>"), "{html}");
     assert!(html.contains(&format!("Enter this code in {editor} to add the screen")));
@@ -11757,16 +11697,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
         b.replace(&other[..3], "AAA").replace(&other[3..], "BBB")
     );
     // Signs nobody in. Claims nothing.
-    let r = app
-        .send(
-            "GET",
-            &pairing_poll(&s),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
+    let r = app.public("GET", &pairing_poll(&s)).await;
     assert_eq!(r.json()["status"], "pending");
 }
 
@@ -11839,8 +11770,8 @@ async fn the_org_picks_one_of_the_themes() {
     let (_screen, token) = pair_into(app, "Front", json!([o.lobby])).await;
     let m = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(m.status, StatusCode::OK);
+        .await
+        .ok();
     assert_eq!(m.json()["theme"], "warm-dark");
     assert_eq!(m.json()["organization_name"], app.state.org_name());
     let etag = m.headers[header::ETAG].to_str().unwrap().to_string();
@@ -11867,14 +11798,14 @@ async fn the_org_picks_one_of_the_themes() {
 #[tokio::test]
 async fn the_theme_survives_a_restart() {
     let app = App::new().await;
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "theme": "cool-white" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let endpoint = app.endpoint.clone();
     let app = app.restart(default_storage(&endpoint)).await;
     assert_eq!(
@@ -11904,27 +11835,27 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     )
     .await;
     let light = app.upload_bucket(b"org light").await;
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "logo_light_sha256": light })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
     let s = start_pairing(app, None).await;
     let poll = pairing_poll(&s);
     let v = get_page(app, &poll).await.json();
     assert_eq!(v, json!({ "status": "pending" }));
-    let r = app
+    let _r = app
         .call(
             "POST",
             "/v1/pairing/claim",
             Some(json!({ "code": s["code"], "name": "Lobby TV", "space_ids": [o.lobby] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let v = get_page(app, &poll).await.json();
     assert_eq!(v["status"], "claimed");
     assert_eq!(v["screen_name"], "Lobby TV");
@@ -11962,7 +11893,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     for kind in [json!({ "kind": "node" }), json!({})] {
         let s = start_pairing(app, Some(kind)).await;
         let poll = pairing_poll(&s);
-        let r = app
+        let _r = app
             .call(
                 "POST",
                 "/v1/pairing/claim",
@@ -11970,8 +11901,8 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
                     json!({ "code": s["code"], "name": "Both", "space_ids": [o.kitchen, o.lobby] }),
                 ),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+            .await
+            .created();
         let v = get_page(app, &poll).await.json();
         assert_eq!(v["space_ids"], json!(want));
     }
@@ -11998,15 +11929,18 @@ async fn the_org_logo_is_shown_before_sign_in() {
     let get = |variant: &str| {
         let uri = format!("/v1/info/logo/{variant}");
         let app = &app;
-        async move { app.send("GET", &uri, None, &[], Body::empty(), false).await }
+        async move { app.public("GET", &uri).await }
     };
     assert_eq!(get("light").await.status, StatusCode::NOT_FOUND);
 
     let light = logo_blob(&app, &app.token, "light", 64).await;
-    app.call("PATCH", "/v1/settings", Some(json!({ "logo_light_sha256": light })))
-        .await;
-    let r = get("light").await;
-    assert_eq!(r.status, StatusCode::FOUND);
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "logo_light_sha256": light })),
+    )
+    .await;
+    let r = get("light").await.found();
     let url = r.headers[header::LOCATION].to_str().unwrap();
     assert!(url.starts_with(&app.endpoint) && url.contains(&light));
     assert_eq!(get("dark").await.status, StatusCode::NOT_FOUND);
@@ -12014,8 +11948,7 @@ async fn the_org_logo_is_shown_before_sign_in() {
 
     // Only logo. Blob needs token.
     let uri = format!("/v1/blobs/{light}");
-    let r = app.send("GET", &uri, None, &[], Body::empty(), false).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let _r = app.public("GET", &uri).await.unauthorized();
 }
 
 #[tokio::test]
@@ -12034,8 +11967,9 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
         blob_status(app, &front_token, &light).await,
         StatusCode::NOT_FOUND
     );
-    let r = set(json!({ "logo_light_sha256": light, "logo_dark_sha256": dark })).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = set(json!({ "logo_light_sha256": light, "logo_dark_sha256": dark }))
+        .await
+        .ok();
     assert_eq!(r.json()["logo_light_sha256"], json!(light));
     assert_eq!(r.json()["logo_dark_sha256"], json!(dark));
     assert_eq!(
@@ -12092,8 +12026,9 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
         assert_eq!(r.status, status, "{bad}");
     }
     let big = logo_blob(app, &app.token, "big", 1024 * 1024 + 1).await;
-    let r = set(json!({ "logo_dark_sha256": big })).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let r = set(json!({ "logo_dark_sha256": big }))
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "logo_too_large");
     assert_eq!(r.json()["params"]["max_bytes"], 1024 * 1024);
     let exact = logo_blob(app, &app.token, "exact", 1024 * 1024).await;
@@ -12107,9 +12042,12 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
 
     // Clear side. Unreferenced blob. Oversize swept.
     let before = blob_rows(app).await;
-    let r = set(json!({ "logo_dark_sha256": "" })).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.json().get("logo_dark_sha256").is_none());
+    assert!(set(json!({ "logo_dark_sha256": "" }))
+        .await
+        .ok()
+        .json()
+        .get("logo_dark_sha256")
+        .is_none());
     assert_eq!(
         blob_rows(app).await,
         before - 1,
@@ -12203,8 +12141,9 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
     let r = patch(&sa, &studio, json!({ "logo_light_sha256": "a".repeat(64) })).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "not uploaded");
     let big = logo_blob(app, &sa, "too big", 1024 * 1024 + 1).await;
-    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": big })).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": big }))
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "logo_too_large");
 
     // People/own devices. Before/after.
@@ -12213,8 +12152,7 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
         StatusCode::NOT_FOUND,
         "not set yet"
     );
-    let r = patch(&sa, &studio, both.clone()).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = patch(&sa, &studio, both.clone()).await.ok();
     assert_eq!(r.json()["logo_light_sha256"], json!(light));
     assert_eq!(r.json()["logo_dark_sha256"], json!(dark));
     assert_eq!(
@@ -12276,8 +12214,8 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
         0,
         json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     assert_eq!(blob_status(app, &watcher, &light).await, StatusCode::FOUND);
     let m = app
         .call_as(
@@ -12296,8 +12234,9 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
     );
 
     // Null/empty. Side/pair. Org admin.
-    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": null })).await;
-    assert_eq!(r.status, StatusCode::OK);
+    let r = patch(&sa, &studio, json!({ "logo_dark_sha256": null }))
+        .await
+        .ok();
     assert!(r.json().get("logo_dark_sha256").is_none());
     assert_eq!(r.json()["logo_light_sha256"], json!(light));
     assert_eq!(
@@ -12319,8 +12258,8 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
             &format!("/v1/spaces/{studio}"),
             Some(json!({ "logo_light_sha256": "", "name": "Studio B" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(r.json().get("logo_light_sha256").is_none());
     assert_eq!(r.json()["name"], "Studio B");
     assert_eq!(
@@ -12330,19 +12269,19 @@ async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
 
     // Deleted space. Logos.
     let again = logo_blob(app, &app.token, "again", 64).await;
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/spaces/{studio}"),
             Some(json!({ "logo_light_sha256": again })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+        .await
+        .ok();
     let before = blob_rows(app).await;
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/spaces/{studio}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     assert_eq!(blob_rows(app).await, before - 1);
 }
 
@@ -12359,14 +12298,14 @@ async fn blob_cleanup_keeps_logos() {
         Some(json!({ "logo_dark_sha256": org_logo })),
     )
     .await;
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             &format!("/v1/spaces/{}", o.lobby),
             Some(json!({ "logo_light_sha256": space_logo })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     sqlx::query("UPDATE bucket_blobs SET created_at = '2020-01-01T00:00:00.000Z'")
         .execute(&app.state.db)
         .await
@@ -12395,10 +12334,10 @@ async fn a_connected_device_is_told_it_was_removed() {
         .unwrap()
         .to_string();
     let (_c, mut rx) = app.state.hub.register_node(&node);
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/screens/{screen}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let m = recv_json(&mut rx).await;
     assert_eq!(
         (m["type"].as_str(), m["reason"].as_str()),
@@ -12423,10 +12362,10 @@ async fn a_connected_device_is_told_it_was_removed() {
         .unwrap()
         .to_string();
     let (_c, mut rx) = app.state.hub.register_node(&node2);
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/nodes/{node2}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let m = recv_json(&mut rx).await;
     assert_eq!(
         (m["type"].as_str(), m["reason"].as_str()),
@@ -12436,14 +12375,14 @@ async fn a_connected_device_is_told_it_was_removed() {
 
     // Offline. Token dead. Plain 401.
     let (screen3, token3) = pair_into(&app, "Side", json!([g])).await;
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/screens/{screen3}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+        .await
+        .no_content();
     let r = app
         .call_as(&token3, "GET", "/v1/device/manifest", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
     // Next call. Reason.
     assert_eq!(r.json()["reason"], "device_unpaired");
     assert_eq!(r.json()["params"]["reason"], "removed");
@@ -12460,22 +12399,22 @@ async fn a_confidence_device_may_only_move_the_show() {
     outputs(&app, &ct).await;
     let (ctl, cltoken) = pair_mode(&app, &g, "Remote", "controller").await;
     outputs(&app, &cltoken).await;
-    let r = put_n(
+    let _r = put_n(
         &app,
         &conf,
         0,
         json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = put_n(
+    .await
+    .ok();
+    let _r = put_n(
         &app,
         &ctl,
         0,
         json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
 
     let owner = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
@@ -12510,8 +12449,9 @@ async fn a_confidence_device_may_only_move_the_show() {
         assert_eq!(m["screen_id"], json!(screen));
         assert_eq!(m["command"]["name"], name);
     }
-    let r = send(&ct, &screen, json!({ "name": "blackout", "on": true })).await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let _r = send(&ct, &screen, json!({ "name": "blackout", "on": true }))
+        .await
+        .expect(StatusCode::ACCEPTED);
     assert_eq!(recv_json(&mut rx).await["command"]["name"], "blackout");
 
     // Refused. Reason.
@@ -12532,22 +12472,24 @@ async fn a_confidence_device_may_only_move_the_show() {
 
     // No job. Even allowed.
     for name in ["next", "jump"] {
-        let r = send(&ct, &other, json!({ "name": name, "item_index": 1 })).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let r = send(&ct, &other, json!({ "name": name, "item_index": 1 }))
+            .await
+            .forbidden();
         assert_eq!(r.json()["reason"], "screen_not_controlled");
     }
 
     // `control`. Larger set.
-    let r = send(
+    let _r = send(
         &cltoken,
         &screen,
         json!({ "name": "jump", "item_index": 2 }),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.body);
+    .await
+    .expect(StatusCode::ACCEPTED);
     assert_eq!(recv_json(&mut rx).await["command"]["item_index"], 2);
-    let r = send(&cltoken, &screen, json!({ "name": "reload" })).await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let _r = send(&cltoken, &screen, json!({ "name": "reload" }))
+        .await
+        .expect(StatusCode::ACCEPTED);
 }
 
 #[tokio::test]
@@ -12558,14 +12500,14 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
     let (conf, ct) = pair_mode(&app, &g, "Monitor", "controller").await;
     outputs(&app, &ct).await;
     let (_o, other_token) = pair_into(&app, "Hall", json!([g])).await;
-    let r = put_n(
+    let _r = put_n(
         &app,
         &conf,
         0,
         json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    .await
+    .ok();
     let seen = "2026-03-04T05:06:07.000Z";
     sqlx::query("UPDATE screens SET last_seen_at = ? WHERE id = ?")
         .bind(seen)
@@ -12576,8 +12518,7 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
 
     // Reconnect. Watched state.
     let uri = format!("/v1/device/screens/{screen}/status");
-    let r = app.call_as(&ct, "GET", &uri, None).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = app.call_as(&ct, "GET", &uri, None).await.ok();
     assert_eq!(
         r.json(),
         json!({ "screen_id": screen, "name": "Stage", "online": false, "last_seen_at": seen })
@@ -12611,10 +12552,10 @@ async fn a_watcher_learns_when_the_screen_was_last_seen() {
     let (_wc, mut wrx) = app.state.hub.register_node(&conf);
     screen_server::assignments::refresh_subscriptions(&app.state, &conf).await;
     while wrx.try_recv().is_ok() {}
-    let r = app
+    let _r = app
         .call("DELETE", &format!("/v1/screens/{screen}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let mut offline = None;
     while let Ok(Out::Msg(m)) = wrx.try_recv() {
         let m: Value = serde_json::from_str(&m).unwrap();
@@ -12633,15 +12574,18 @@ async fn the_picker_counts_items_and_playlists() {
     let g = app.space().await;
     let (image, _) = app.media(&g, "image", "image/png", b"count-1").await;
     let item = json!({ "kind": "image", "media_id": image });
-    let r = app
+    let folder = app
         .call(
             "POST",
             "/v1/playlist-folders",
             Some(json!({ "space_id": g, "name": "Sermons" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let folder = r.json()["id"].as_str().unwrap().to_string();
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mk = |name: &str, folder: Option<&str>, items: Value| {
         let mut b = json!({ "space_id": g, "name": name, "items": items });
         if let Some(f) = folder {
@@ -12649,8 +12593,7 @@ async fn the_picker_counts_items_and_playlists() {
         }
         app.call("POST", "/v1/playlists", Some(b))
     };
-    let a = mk("A", Some(&folder), json!([item, item])).await;
-    assert_eq!(a.status, StatusCode::CREATED, "{:?}", a.body);
+    let _a = mk("A", Some(&folder), json!([item, item])).await.created();
     assert_eq!(
         mk("B", Some(&folder), json!([item])).await.status,
         StatusCode::CREATED
@@ -12658,11 +12601,11 @@ async fn the_picker_counts_items_and_playlists() {
     assert_eq!(mk("C", None, json!([])).await.status, StatusCode::CREATED);
 
     let (_screen, token) = pair_into(&app, "Front", json!([g])).await;
-    let r = app
+    let tree = app
         .call_as(&token, "GET", "/v1/device/playlists", None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let tree = r.json();
+        .await
+        .ok()
+        .json();
     let space = &tree[0];
     assert_eq!(space["kind"], "space");
     assert_eq!(space["playlist_count"], 3);
@@ -12706,8 +12649,8 @@ async fn raw_pairing(app: &App, kind: &str) -> (String, String, String) {
             ),
             true,
         )
-        .await;
-    assert_eq!(s.status, StatusCode::CREATED, "{:?}", s.body);
+        .await
+        .created();
     let s = s.json();
     (
         s["code"].as_str().unwrap().to_string(),
@@ -12728,35 +12671,37 @@ async fn disconnecting_a_device_leaves_the_screen_with_no_device() {
         .unwrap();
 
     // Editors/operators read. Can't disconnect.
-    let r = app
+    let _r = app
         .call_as(
             &o.le,
             "DELETE",
             &format!("/v1/nodes/{node}?reason=disconnected"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
 
     // Space admin in every screen space.
     let admin = space_admin(&o).await;
     let (_c, mut node_rx) = app.state.hub.register_node(&node);
-    let r = app
+    let _r = app
         .call_as(
             &admin,
             "DELETE",
             &format!("/v1/nodes/{node}?reason=disconnected"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let msg = recv_json(&mut node_rx).await;
     assert_eq!(msg["type"], "unpaired");
     assert_eq!(msg["reason"], "disconnected");
 
     // Offline. Next call. Reason.
-    let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = app
+        .call_as(&token, "GET", "/v1/device/node", None)
+        .await
+        .unauthorized();
     assert_eq!(r.json()["reason"], "device_unpaired");
     assert_eq!(r.json()["params"]["reason"], "disconnected");
 
@@ -12813,14 +12758,14 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     // Editor can't. Unknown/expired match.
     let (code, pairing_id, secret) = raw_pairing(app, "single").await;
     let body = |c: &str| json!({ "code": c, "replace_screen_id": screen });
-    let r = app
+    let _r = app
         .call_as(&o.le, "POST", "/v1/pairing/claim", Some(body(&code)))
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+        .await
+        .forbidden();
     let unknown = app
         .call("POST", "/v1/pairing/claim", Some(body("ZZZZZZ")))
-        .await;
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     sqlx::query("UPDATE pairings SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
         .bind(&pairing_id)
         .execute(&app.state.db)
@@ -12828,16 +12773,16 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
         .unwrap();
     let expired = app
         .call("POST", "/v1/pairing/claim", Some(body(&code)))
-        .await;
-    assert_eq!(expired.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     assert_eq!(unknown.json(), expired.json(), "no probing");
 
     // Mac/iPad node. Not Apple TV.
     let (ncode, _, _) = raw_pairing(app, "node").await;
     let r = app
         .call("POST", "/v1/pairing/claim", Some(body(&ncode)))
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "replace_needs_screen_device");
 
     // Check. What's behind.
@@ -12852,8 +12797,8 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
             &format!("/v1/pairing/preview?code={code}&replace_screen_id={screen}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["model"], "Apple TV 4K");
 
     // Different network. Screen name.
@@ -12877,8 +12822,8 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(r.json()["same_network"], false);
     let r = app
         .call("POST", "/v1/pairing/claim", Some(body(&code)))
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "different_network");
     // Old untouched. Claim succeeds.
     assert_eq!(
@@ -12890,8 +12835,10 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
 
     let mut b = body(&code);
     b["confirm_screen_name"] = json!("Lobby TV");
-    let r = app.call("POST", "/v1/pairing/claim", Some(b)).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = app
+        .call("POST", "/v1/pairing/claim", Some(b))
+        .await
+        .created();
     assert_eq!(r.json()["id"], json!(screen));
 
     // Old. Online. 401. Reason.
@@ -12899,16 +12846,13 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     assert_eq!(msg["reason"], "replaced");
     let r = app
         .call_as(&old_token, "GET", "/v1/device/node", None)
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
     assert_eq!(r.json()["params"]["reason"], "replaced");
 
     // New. Same screen. Token.
     let poll = format!("/v1/pairing/{pairing_id}?secret={secret2}");
-    let v = app
-        .send("GET", &poll, None, &[], Body::empty(), false)
-        .await
-        .json();
+    let v = app.public("GET", &poll).await.json();
     assert_eq!(v["status"], "claimed");
     assert_eq!(v["screen_id"], json!(screen));
     let new_token = v["device_token"].as_str().unwrap();
@@ -12934,8 +12878,8 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     // Same code. Can't reuse. Device. Screen.
     let r = app
         .call("POST", "/v1/pairing/claim", Some(body(&code)))
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
+        .await
+        .conflict();
     assert_eq!(r.json()["code"], "device_in_use");
 
     let events = app
@@ -12962,19 +12906,12 @@ async fn a_new_device_replaces_a_screens_device_in_one_step() {
     )
     .await;
     let (code, pid, sec) = raw_pairing(app, "single").await;
-    let r = app
+    let _r = app
         .call("POST", "/v1/pairing/claim", Some(body(&code)))
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let v = app
-        .send(
-            "GET",
-            &format!("/v1/pairing/{pid}?secret={sec}"),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
+        .public("GET", &format!("/v1/pairing/{pid}?secret={sec}"))
         .await
         .json();
     assert_eq!(v["screen_id"], json!(screen));
@@ -12990,10 +12927,14 @@ async fn a_device_can_disconnect_itself_and_nothing_else() {
         app.call("DELETE", "/v1/device", None).await.status,
         StatusCode::FORBIDDEN
     );
-    let r = app.call_as(&token, "DELETE", "/v1/device", None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
-    let r = app.call_as(&token, "GET", "/v1/device/node", None).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let _r = app
+        .call_as(&token, "DELETE", "/v1/device", None)
+        .await
+        .no_content();
+    let r = app
+        .call_as(&token, "GET", "/v1/device/node", None)
+        .await
+        .unauthorized();
     assert_eq!(r.json()["params"]["reason"], "disconnected");
     let s = app
         .call("GET", &format!("/v1/screens/{screen}"), None)
@@ -13039,35 +12980,41 @@ async fn node_outputs_list_and_assign_actions() {
     let mut outputs = existing.as_array().unwrap().clone();
     outputs.push(json!({ "key": "hdmi-2", "kind": "display", "name": "HDMI 2" }));
     outputs.push(json!({ "key": "v-1", "kind": "virtual", "name": "Virtual" }));
-    let r = app
+    let _r = app
         .call_as(
             &token,
             "PUT",
             "/v1/device/outputs",
             Some(Value::Array(outputs.clone())),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
-    let r = app
+    let list = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let list = r.json().as_array().unwrap().clone();
+        .await
+        .ok()
+        .json()
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(list.len(), outputs.len());
     let keys: Vec<_> = list.iter().map(|o| o["key"].as_str().unwrap()).collect();
     assert!(keys.contains(&"hdmi-2") && keys.contains(&"v-1"));
 
     // Unassigned. No active assignment.
-    let r = app
+    let unassigned = app
         .call(
             "GET",
             &format!("/v1/nodes/{node_id}/outputs?unassigned=true"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let unassigned = r.json().as_array().unwrap().clone();
+        .await
+        .ok()
+        .json()
+        .as_array()
+        .unwrap()
+        .clone();
     // `hdmi-2`. `v-1`. No assignment.
     assert!(
         unassigned.iter().any(|o| o["key"] == "hdmi-2"),
@@ -13079,15 +13026,15 @@ async fn node_outputs_list_and_assign_actions() {
     );
 
     // `new_screen`. `hdmi-2`.
-    let r = app
+    let body = app
         .call(
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
             Some(json!({ "action": "new_screen", "name": "Lobby", "space_ids": [g] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let body = r.json();
+        .await
+        .created()
+        .json();
     let screen_b = body["screen"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["screen"]["name"], "Lobby");
     assert_eq!(body["screen"]["node_id"], node_id);
@@ -13112,14 +13059,14 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(hdmi2["assignment"]["screen_id"], screen_b);
 
     // `mirror`. `v-1`. `screen_a`. Same node.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
             Some(json!({ "action": "mirror", "mirror_of": screen_a })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let outs = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await
@@ -13141,8 +13088,8 @@ async fn node_outputs_list_and_assign_actions() {
             &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
             Some(json!({ "action": "mirror", "mirror_of": other_screen })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "screen_must_be_local");
     // DB. `screen_a`.
     let outs = app
@@ -13158,14 +13105,14 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(v1["assignment"]["mirror_of"], screen_a);
 
     // `confidence`. `v-1`. `screen_b`.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
             Some(json!({ "action": "confidence", "screen_id": screen_b })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let outs = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await
@@ -13180,14 +13127,14 @@ async fn node_outputs_list_and_assign_actions() {
     assert_eq!(v1["assignment"]["screen_id"], screen_b);
 
     // `off`. `v-1`.
-    let r = app
+    let _r = app
         .call(
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/v-1/assign"),
             Some(json!({ "action": "off" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     let outs = app
         .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
         .await
@@ -13204,18 +13151,11 @@ async fn node_outputs_list_and_assign_actions() {
     );
 
     // Unauthorized callers refused.
-    let r = app
-        .send(
-            "GET",
-            &format!("/v1/nodes/{node_id}/outputs"),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    let r = app
+    let _r = app
+        .public("GET", &format!("/v1/nodes/{node_id}/outputs"))
+        .await
+        .unauthorized();
+    let _r = app
         .send(
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
@@ -13224,23 +13164,23 @@ async fn node_outputs_list_and_assign_actions() {
             Body::from(serde_json::to_vec(&json!({ "action": "off" })).unwrap()),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        .await
+        .unauthorized();
 
     // Device token. Not Studio user.
-    let r = app
+    let _r = app
         .call_as(&token, "GET", &format!("/v1/nodes/{node_id}/outputs"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &token,
             "POST",
             &format!("/v1/nodes/{node_id}/outputs/hdmi-2/assign"),
             Some(json!({ "action": "off" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
 }
 
 #[tokio::test]
@@ -13258,29 +13198,29 @@ async fn guest_link_lifecycle_and_scope() {
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
     assert_eq!(r.json()["code"], "guest_remote_disabled");
 
     // Org remote is enabled, and a device token mints a link.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 60 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = app
+        .await
+        .ok();
+    let created = app
         .call_as(
             &device_a,
             "POST",
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let created = r.json();
+        .await
+        .created()
+        .json();
     let link_id = created["id"].as_str().unwrap().to_string();
     let guest_token = created["token"].as_str().unwrap().to_string();
     assert_eq!(created["screen_id"], screen_a);
@@ -13314,11 +13254,14 @@ async fn guest_link_lifecycle_and_scope() {
     assert_eq!(created_ev["detail"]["guest_link_id"], link_id);
 
     // Studio screen editor or admin can list link.
-    let r = app
+    let list = app
         .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let list = r.json().as_array().unwrap().clone();
+        .await
+        .ok()
+        .json()
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], link_id);
     assert_eq!(list[0]["screen_id"], screen_a);
@@ -13334,19 +13277,19 @@ async fn guest_link_lifecycle_and_scope() {
             &format!("/v1/device/manifest?screen_id={screen_a}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["screen_id"], screen_a);
 
-    let r = app
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/device/playlists?screen_id={screen_a}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
     let r = app
         .call_as(
@@ -13355,8 +13298,8 @@ async fn guest_link_lifecycle_and_scope() {
             &format!("/v1/device/screens/{screen_a}/status"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["screen_id"], screen_a);
 
     // Command passes auth. Screen offline in test.
@@ -13367,41 +13310,44 @@ async fn guest_link_lifecycle_and_scope() {
             &format!("/v1/device/screens/{screen_a}/command"),
             Some(json!({ "name": "reload" })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+        .await
+        .conflict();
     assert_eq!(r.json()["code"], "screen_offline");
 
     // Select playlist on own screen.
-    let r = app
+    let pl = app
         .call(
             "POST",
             "/v1/playlists",
             Some(json!({ "space_id": g, "name": "P", "items": [] })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let pl = r.json()["id"].as_str().unwrap().to_string();
-    let r = app
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _r = app
         .call_as(
             &guest_token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({ "screen_id": screen_a, "playlist_id": pl })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
 
     // Guest extends own link.
-    let r = app
+    let extended = app
         .call_as(
             &guest_token,
             "POST",
             "/v1/guest-link/extend",
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let extended = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(extended["id"], link_id);
     assert_eq!(extended["screen_id"], screen_a);
     let new_expires = extended["expires_at"].as_str().unwrap().to_string();
@@ -13438,191 +13384,158 @@ async fn guest_link_lifecycle_and_scope() {
         "{:?}",
         other_screen_status.body
     );
-    let r = app
+    let _r = app
         .call_as(
             &guest_token,
             "POST",
             &format!("/v1/device/screens/{screen_b}/command"),
             Some(json!({"name":"reload"})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/device/manifest?screen_id={screen_b}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
-    let r = app
+        .await
+        .not_found();
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/device/playlists?screen_id={screen_b}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
-    let r = app
+        .await
+        .not_found();
+    let _r = app
         .call_as(
             &guest_token,
             "PUT",
             "/v1/device/playlist",
             Some(json!({"screen_id": screen_b, "playlist_id": pl})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
 
     // MARK: Refused non-guest endpoints
     // Device endpoints can't use guest scope.
-    let r = app
+    let _r = app
         .call_as(&guest_token, "GET", "/v1/device/node", None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(&guest_token, "PUT", "/v1/device/outputs", Some(json!([])))
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app.call_as(&guest_token, "PUT", "/v1/device/capabilities", Some(json!({"platform":"macos","jobs":["program","control","confidence","mirror"],"max_virtual_outputs":0}))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app.call_as(&guest_token, "PUT", "/v1/device/capabilities", Some(json!({"platform":"macos","jobs":["program","control","confidence","mirror"],"max_virtual_outputs":0}))).await.forbidden();
+    let _r = app
         .call_as(
             &guest_token,
             "POST",
             "/v1/device/screens",
             Some(json!({"output_key":"x","name":"X"})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(&guest_token, "GET", "/v1/device/assignments", None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &guest_token,
             "PUT",
             "/v1/device/assignments",
             Some(json!({"base_version":0,"assignments":[]})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &guest_token,
             "PUT",
             "/v1/device/mode",
             Some(json!({"mode":"player"})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(&guest_token, "DELETE", "/v1/device", None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app
+        .await
+        .forbidden();
+    let _r = app
         .call_as(
             &guest_token,
             "POST",
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
 
     // Studio, admin, user endpoints.
-    let r = app.call_as(&guest_token, "GET", "/v1/screens", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/screens", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/screens/{screen_a}"),
             None,
         )
-        .await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app
+        .await
+        .forbidden_or_not_found();
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/screens/{screen_b}"),
             None,
         )
-        .await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/spaces", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/nodes", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/settings", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/me", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/spaces", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/nodes", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/settings", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/me", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
         .call_as(&guest_token, "GET", "/v1/playlists", None)
-        .await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/media", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/schedule", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app.call_as(&guest_token, "GET", "/v1/api-keys", None).await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
-    let r = app
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/media", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/schedule", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
+        .call_as(&guest_token, "GET", "/v1/api-keys", None)
+        .await
+        .forbidden_or_not_found();
+    let _r = app
         .call_as(&guest_token, "GET", "/v1/audit-log", None)
-        .await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
+        .await
+        .forbidden_or_not_found();
     let r = app
         .call_as(
             &guest_token,
@@ -13639,19 +13552,15 @@ async fn guest_link_lifecycle_and_scope() {
         "{:?}",
         r.body
     );
-    let r = app
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/screens/{screen_a}/guest-links"),
             None,
         )
-        .await;
-    assert!(
-        r.status == StatusCode::FORBIDDEN || r.status == StatusCode::NOT_FOUND,
-        "{:?}",
-        r.body
-    );
+        .await
+        .forbidden_or_not_found();
 
     // Other authenticated routes reject guests.
     // Public routes read no principal. No leak.
@@ -13727,13 +13636,13 @@ async fn guest_link_lifecycle_and_scope() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
     assert_eq!(r.json()["code"], "forbidden");
     assert_eq!(r.json()["reason"], "guest_not_allowed");
     // User token passes guest check. No real upgrade.
     // Test stops at 426 instead of 403.
-    let r = app
+    let _r = app
         .send(
             "GET",
             "/v1/ws",
@@ -13742,14 +13651,14 @@ async fn guest_link_lifecycle_and_scope() {
             Body::empty(),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{:?}", r.body);
+        .await
+        .expect(StatusCode::UPGRADE_REQUIRED);
 
     // Guest revokes own link.
-    let r = app
+    let _r = app
         .call_as(&guest_token, "DELETE", "/v1/guest-link", None)
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     // `revoked_at` set in database.
     let revoked: (Option<String>,) =
         sqlx::query_as("SELECT revoked_at FROM guest_links WHERE id = ?")
@@ -13769,15 +13678,15 @@ async fn guest_link_lifecycle_and_scope() {
         .any(|e| e["kind"] == "guest_link_revoked" && e["detail"]["guest_link_id"] == link_id));
 
     // Revoked token is refused.
-    let r = app
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/device/screens/{screen_a}/status"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        .await
+        .unauthorized();
 }
 
 #[tokio::test]
@@ -13787,51 +13696,51 @@ async fn guest_link_host_revoke_and_expiry() {
     let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
 
     // Enable guest remote.
-    let r = app
+    let _r = app
         .call(
             "PATCH",
             "/v1/settings",
             Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 60 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 
     // Mint two links. One for host revoke. One for expiry.
-    let r = app
+    let host_revoke = app
         .call_as(
             &device_a,
             "POST",
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let host_revoke = r.json();
+        .await
+        .created()
+        .json();
     let host_link_id = host_revoke["id"].as_str().unwrap().to_string();
     let host_token = host_revoke["token"].as_str().unwrap().to_string();
 
-    let r = app
+    let expiring = app
         .call_as(
             &device_a,
             "POST",
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let expiring = r.json();
+        .await
+        .created()
+        .json();
     let expiring_id = expiring["id"].as_str().unwrap().to_string();
     let expiring_token = expiring["token"].as_str().unwrap().to_string();
 
     // Host screen editor or admin revokes link.
-    let r = app
+    let _r = app
         .call(
             "DELETE",
             &format!("/v1/screens/{screen_a}/guest-links/{host_link_id}"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+        .await
+        .no_content();
     let row: (Option<String>,) = sqlx::query_as("SELECT revoked_at FROM guest_links WHERE id = ?")
         .bind(&host_link_id)
         .fetch_one(&app.state.db)
@@ -13839,15 +13748,15 @@ async fn guest_link_host_revoke_and_expiry() {
         .unwrap();
     assert!(row.0.is_some(), "revoked_at set in DB");
     // Revoked token is refused.
-    let r = app
+    let _r = app
         .call_as(
             &host_token,
             "GET",
             &format!("/v1/device/screens/{screen_a}/status"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        .await
+        .unauthorized();
     // Revocation writes activity event.
     let events = app
         .call("GET", &format!("/v1/screens/{screen_a}/events"), None)
@@ -13865,32 +13774,35 @@ async fn guest_link_host_revoke_and_expiry() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let r = app
+    let _r = app
         .call_as(
             &expiring_token,
             "GET",
             &format!("/v1/device/screens/{screen_a}/status"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        .await
+        .unauthorized();
     // Extend rejects expired link.
-    let r = app
+    let _r = app
         .call_as(
             &expiring_token,
             "POST",
             "/v1/guest-link/extend",
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        .await
+        .unauthorized();
 
     // List shows statuses.
-    let r = app
+    let list = app
         .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let list = r.json().as_array().unwrap().clone();
+        .await
+        .ok()
+        .json()
+        .as_array()
+        .unwrap()
+        .clone();
     let revoked = list.iter().find(|l| l["id"] == host_link_id).unwrap();
     assert_eq!(revoked["status"], "revoked");
     let expired = list.iter().find(|l| l["id"] == expiring_id).unwrap();
@@ -13918,8 +13830,8 @@ async fn guest_link_endpoints_require_auth() {
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        .await
+        .created();
     let link_id = r.json()["id"].as_str().unwrap().to_string();
     let guest_token = r.json()["token"].as_str().unwrap().to_string();
 
@@ -13959,34 +13871,33 @@ async fn guest_link_endpoints_require_auth() {
     }
 
     // Device can't mint link for screen it doesn't own.
-    let r = app
+    let _r = app
         .call_as(
             &device_b,
             "POST",
             &format!("/v1/device/screens/{screen_a}/guest-link"),
             Some(json!({})),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
+        .await
+        .not_found();
 
     // Non-guest can't use guest-self endpoints.
-    let r = app
+    let _r = app
         .call("POST", "/v1/guest-link/extend", Some(json!({})))
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    let r = app.call("DELETE", "/v1/guest-link", None).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
+    let _r = app.call("DELETE", "/v1/guest-link", None).await.forbidden();
 
     // Minted link still works. Refusals cause no side effects.
-    let r = app
+    let _r = app
         .call_as(
             &guest_token,
             "GET",
             &format!("/v1/device/screens/{screen_a}/status"),
             None,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
 }
 
 #[tokio::test]
@@ -13997,20 +13908,21 @@ async fn space_guest_remote_overrides_via_api() {
     let path = format!("/v1/spaces/{}", o.lobby);
 
     // Org admin sees override fields. Null by default.
-    let r = app.call("GET", &path, None).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let body = r.json();
+    let body = app.call("GET", &path, None).await.ok().json();
     assert!(body.get("guest_remote_enabled").is_some());
     assert!(body["guest_remote_enabled"].is_null());
     assert!(body["guest_remote_duration_minutes"].is_null());
 
     // Space admin can see. Editor/operator can't.
-    let r = app.call_as(&la, "GET", &path, None).await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert!(r.json().get("guest_remote_enabled").is_some());
+    assert!(app
+        .call_as(&la, "GET", &path, None)
+        .await
+        .ok()
+        .json()
+        .get("guest_remote_enabled")
+        .is_some());
     for token in [&o.le, &o.lo] {
-        let r = app.call_as(token, "GET", &path, None).await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        let r = app.call_as(token, "GET", &path, None).await.ok();
         assert!(
             r.json().get("guest_remote_enabled").is_none(),
             "{:?}",
@@ -14020,16 +13932,16 @@ async fn space_guest_remote_overrides_via_api() {
     }
 
     // Space admin sets overrides.
-    let r = app
+    let body = app
         .call_as(
             &la,
             "PATCH",
             &path,
             Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 120 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let body = r.json();
+        .await
+        .ok()
+        .json();
     assert_eq!(body["guest_remote_enabled"], true);
     assert_eq!(body["guest_remote_duration_minutes"], 120);
 
@@ -14046,8 +13958,7 @@ async fn space_guest_remote_overrides_via_api() {
 
     // Space or org admin can read.
     for token in [&la, &app.token] {
-        let r = app.call_as(token, "GET", &path, None).await;
-        assert_eq!(r.status, StatusCode::OK);
+        let r = app.call_as(token, "GET", &path, None).await.ok();
         assert_eq!(r.json()["guest_remote_enabled"], true);
         assert_eq!(r.json()["guest_remote_duration_minutes"], 120);
     }
@@ -14061,8 +13972,8 @@ async fn space_guest_remote_overrides_via_api() {
                 &path,
                 Some(json!({ "guest_remote_enabled": false })),
             )
-            .await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+            .await
+            .forbidden();
         assert_eq!(r.json()["code"], "forbidden");
         assert_eq!(r.json()["reason"], "space_admin_required");
     }
@@ -14084,8 +13995,8 @@ async fn space_guest_remote_overrides_via_api() {
             &path,
             Some(json!({ "name": "Renamed", "guest_remote_enabled": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        .await
+        .forbidden();
     assert_eq!(r.json()["code"], "forbidden");
     assert_eq!(r.json()["reason"], "admin_required");
 
@@ -14097,8 +14008,8 @@ async fn space_guest_remote_overrides_via_api() {
             &path,
             Some(json!({ "guest_remote_enabled": null, "guest_remote_duration_minutes": null })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert!(r.json()["guest_remote_enabled"].is_null());
     assert!(r.json()["guest_remote_duration_minutes"].is_null());
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
@@ -14118,8 +14029,8 @@ async fn space_guest_remote_overrides_via_api() {
             &path,
             Some(json!({ "guest_remote_duration_minutes": 1 })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "invalid_duration");
 
     // Override controls guest-link minting.
@@ -14136,18 +14047,19 @@ async fn space_guest_remote_overrides_via_api() {
         Some(json!({ "guest_remote_enabled": false })),
     )
     .await;
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "PATCH",
             &path,
             Some(json!({ "guest_remote_enabled": true })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = mint(&device).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    assert!(r.json()["token"].as_str().unwrap().starts_with("sgr_"));
+        .await
+        .ok();
+    assert!(mint(&device).await.created().json()["token"]
+        .as_str()
+        .unwrap()
+        .starts_with("sgr_"));
 
     // Org enabled but space disabled. Link refused.
     app.call(
@@ -14156,21 +14068,22 @@ async fn space_guest_remote_overrides_via_api() {
         Some(json!({ "guest_remote_enabled": true })),
     )
     .await;
-    let r = app
+    let _r = app
         .call_as(
             &la,
             "PATCH",
             &path,
             Some(json!({ "guest_remote_enabled": false })),
         )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let r = mint(&device).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    assert_eq!(r.json()["code"], "guest_remote_disabled");
+        .await
+        .ok();
+    assert_eq!(
+        mint(&device).await.forbidden().json()["code"],
+        "guest_remote_disabled"
+    );
 
     // Unauthenticated refused.
-    let r = app
+    let _r = app
         .send(
             "PATCH",
             &path,
@@ -14179,8 +14092,8 @@ async fn space_guest_remote_overrides_via_api() {
             Body::from(serde_json::to_vec(&json!({ "guest_remote_enabled": true })).unwrap()),
             false,
         )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{:?}", r.body);
+        .await
+        .unauthorized();
 }
 
 #[tokio::test]
@@ -14191,15 +14104,15 @@ async fn the_preview_says_what_kind_of_device_is_waiting_before_it_is_added() {
         let code = s["code"].as_str().unwrap();
         let r = app
             .call("GET", &format!("/v1/pairing/preview?code={code}"), None)
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            .await
+            .ok();
         assert_eq!(r.json()["kind"], kind);
         assert!(r.json().get("same_network").is_none());
     }
     let r = app
         .call("GET", "/v1/pairing/preview?code=ZZZZZZ", None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+        .await
+        .not_found();
     assert_eq!(r.json()["code"], "pairing_not_found");
 }
 
@@ -14212,8 +14125,10 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     let theme = |token: String| {
         let app = &app;
         async move {
-            let r = app.call_as(&token, "GET", "/v1/device/manifest", None).await;
-            assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+            let r = app
+                .call_as(&token, "GET", "/v1/device/manifest", None)
+                .await
+                .ok();
             r.json()["theme"].as_str().unwrap().to_string()
         }
     };
@@ -14222,14 +14137,14 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     let path = format!("/v1/spaces/{kids}");
     let r = app
         .call("PATCH", &path, Some(json!({ "theme": "neon" })))
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .unprocessable();
     assert_eq!(r.json()["code"], "invalid_theme");
 
     let r = app
         .call("PATCH", &path, Some(json!({ "theme": "charcoal" })))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        .await
+        .ok();
     assert_eq!(r.json()["theme"], "charcoal");
     assert_eq!(theme(token.clone()).await, "charcoal");
 
