@@ -361,13 +361,12 @@ async fn screen_owner(s: &AppState, id: &str) -> Result<Option<Option<String>>, 
         .await
 }
 
-/// The rules shared by the device and editor endpoints. `set` is the complete new assignment list.
+/// Validates a full assignment set for device and editor endpoints.
 pub async fn validate(s: &AppState, node: &NodeRow, set: &[Assignment]) -> ApiResult<()> {
     check(s, node, set, &[], &HashSet::new()).await
 }
 
 /// Validates an assignment set during a screen move.
-/// The move may release some screens and ignore changes from specific nodes in the same transaction.
 pub async fn validate_move(
     s: &AppState,
     node: &NodeRow,
@@ -613,8 +612,7 @@ pub async fn assigned_screens(s: &AppState, node_id: &str) -> ApiResult<HashSet<
     Ok(rows.into_iter().collect())
 }
 
-/// Copies the assignment job and screen onto reported hardware outputs.
-/// The client's reported role and screen id are ignored.
+/// Overlays assignment job/screen onto outputs; ignores client-reported role/screen.
 pub fn overlay_outputs(outputs: &mut [Output], set: &[Assignment]) {
     for o in outputs {
         let a = set.iter().find(|a| a.output_key == o.key);
@@ -633,8 +631,7 @@ pub struct Applied {
     pub claimed: Vec<String>,
 }
 
-/// Replaces all assignments for a node.
-/// Program jobs claim screen ownership. Removed program screens are unplaced but not deleted.
+/// Replaces assignments; removed program screens are unplaced, not deleted.
 pub async fn apply_set(
     tx: &mut Transaction<'_, Sqlite>,
     node: &NodeRow,
@@ -839,7 +836,7 @@ pub fn version_conflict(current: serde_json::Value) -> ApiError {
     e
 }
 
-/// Validated full replace, shared by the device and editor endpoints.
+/// Validated full replace used by device and editor endpoints.
 pub async fn replace(
     s: &AppState,
     node: NodeRow,
@@ -884,7 +881,6 @@ pub async fn replace(
     snapshot(s, &node).await
 }
 
-/// Changes a device mode.
 /// Leaving player mode unplaces screens and removes program jobs.
 pub async fn set_mode(
     s: &AppState,

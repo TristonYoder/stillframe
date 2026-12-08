@@ -298,7 +298,6 @@ struct Candidate<'a> {
 }
 
 /// Resolves the active playlist for each time segment.
-/// One-time entries beat weekly entries. A screen entry beats a group entry. Newer entries beat older ones. An override beats everything.
 pub fn resolve(
     entries: &[(&Entry, Reach)],
     fallback: Option<&str>,
@@ -524,8 +523,7 @@ fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Returns playlists that come to the screen through groups only.
-/// This includes scheduled, background, and override playlists. It excludes playlists already available through the screen's spaces.
+/// Group-sourced playlists not already available through the screen's spaces.
 pub fn group_playlists(
     w: &World,
     row: &ScreenRow,
