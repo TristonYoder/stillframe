@@ -29,7 +29,7 @@ chrono-tz = "0.10"
 iana-time-zone = "0.1"
 sha2 = "0.10"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.10"
 subtle = "2"
 # Pure-Rust backend. No C toolchain in nix/docker builds.
