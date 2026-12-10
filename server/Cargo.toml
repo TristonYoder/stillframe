@@ -40,7 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "0.8"
 futures-util = "0.3"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rusty-s3 = "0.12.0"
 quick-xml = "0.42"
 url = "2.5.9"
