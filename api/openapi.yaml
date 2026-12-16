@@ -2699,6 +2699,33 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/device/playlists/{playlist_id}/preview:
+    get:
+      operationId: getDevicePlaylistPreview
+      tags: [device]
+      description: |
+        Device token only. The contents of a playlist the device may pick, for a preview before playing.
+        `screen_id` as for `listDevicePlaylists` (same screen_id rules and control assignment check).
+        The playlist must be available to that screen (422 `playlist_unavailable`); unknown id 404.
+        Items are in order; beds are not included. Items whose media is missing are included with
+        `duration_ms` null and `thumbnail_sha256` null.
+      parameters:
+        - name: playlist_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - { $ref: '#/components/parameters/DeviceScreenIdQuery' }
+      responses:
+        '200':
+          description: Playlist preview
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DevicePlaylistPreview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/device/playlist:
     put:
       operationId: selectDevicePlaylist
@@ -5004,6 +5031,46 @@ components:
         mime: { type: string }
         path: { type: string, description: 'Relative URL, e.g. /v1/blobs/<sha256>' }
         first_use_index: { type: integer, description: Index of the first item that needs it }
+
+    DevicePlaylistPreviewItem:
+      type: object
+      required: [id, kind, name, media_id, duration_ms, thumbnail_sha256]
+      properties:
+        id: { type: [string, 'null'], format: uuid }
+        kind: { type: string, enum: [video, image, sequence] }
+        name: { type: string }
+        media_id: { type: [string, 'null'], format: uuid, description: 'The media item, or null for a sequence' }
+        duration_ms:
+          type: [integer, 'null']
+          format: int64
+          description: 'Video/audio clip length, or the image effective hold time; null when unknown or missing'
+        thumbnail_sha256: { type: [string, 'null'] }
+        page_count: { type: integer, description: 'Sequence only: number of pages' }
+
+    DevicePlaylistPreview:
+      type: object
+      required: [id, name, loop, default_then, item_count, total_duration_ms, items, preview_media_ids, preview_thumbnails]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        loop: { type: boolean }
+        default_then: { type: string, enum: [auto, hold] }
+        item_count: { type: integer }
+        total_duration_ms:
+          type: [integer, 'null']
+          format: int64
+          description: 'Sum of item durations, or null when unknown'
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DevicePlaylistPreviewItem' }
+        preview_media_ids:
+          type: array
+          description: 'Up to 4 media ids for the mosaic preview, same rule as the playlist list'
+          items: { type: string, format: uuid }
+        preview_thumbnails:
+          type: array
+          description: 'Thumbnail sha256 values for preview_media_ids, same order, only those with a thumbnail'
+          items: { type: string }
 
     PickerNode:
       type: object

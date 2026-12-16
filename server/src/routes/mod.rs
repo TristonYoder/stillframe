@@ -144,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device", axum::routing::delete(nodes::device_disconnect))
         .route("/v1/device/manifest", get(device::manifest))
         .route("/v1/device/playlists", get(device::playlists))
+        .route("/v1/device/playlists/{playlist_id}/preview", get(device::playlist_preview))
         .route("/v1/device/playlist", put(device::select_playlist))
         .route("/v1/device/node", get(device::node))
         .route("/v1/device/outputs", put(device::put_outputs))

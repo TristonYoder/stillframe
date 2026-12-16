@@ -2,7 +2,7 @@ use crate::error::ApiQuery;
 use std::collections::{HashMap, HashSet};
 
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -372,6 +372,217 @@ pub async fn select_playlist(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct PreviewItem {
+    id: Option<String>,
+    kind: String,
+    name: String,
+    media_id: Option<String>,
+    duration_ms: Option<i64>,
+    thumbnail_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_count: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct PlaylistPreview {
+    id: String,
+    name: String,
+    #[serde(rename = "loop")]
+    looping: bool,
+    default_then: String,
+    item_count: usize,
+    total_duration_ms: Option<i64>,
+    items: Vec<PreviewItem>,
+    preview_media_ids: Vec<String>,
+    preview_thumbnails: Vec<String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct MediaInfo {
+    id: String,
+    name: String,
+    kind: String,
+    duration_ms: Option<i64>,
+    thumbnail_sha256: Option<String>,
+    missing: bool,
+}
+
+pub async fn playlist_preview(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(playlist_id): Path<String>,
+    ApiQuery(q): ApiQuery<ScreenQuery>,
+) -> ApiResult<Json<PlaylistPreview>> {
+    let screen = controlled_screen(&s, &p, q.screen_id.as_deref()).await?;
+    let w = World::load(&s).await?;
+    let pl = super::playlists::fetch(&s, &playlist_id).await?;
+    if !access::playlist_available(&w, &pl.id, &screen.id) {
+        return Err(access::playlist_unavailable(
+            &w,
+            &pl.id,
+            &screen.id,
+            "not_on_screen",
+        ));
+    }
+
+    let mut ids: Vec<String> = Vec::new();
+    for item in &pl.items {
+        match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                if let Some(m) = &item.media_id {
+                    let id = m.to_string();
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ItemKind::Sequence => {
+                for m in item.pages.iter().flatten() {
+                    let id = m.to_string();
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut by_id: HashMap<String, MediaInfo> = HashMap::new();
+    if !ids.is_empty() {
+        let rows: Vec<MediaInfo> = sqlx::query_as(
+            "SELECT id, name, kind, duration_ms, thumbnail_sha256, missing_at IS NOT NULL as missing
+             FROM media WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_all(&s.db)
+        .await?;
+        for row in rows {
+            by_id.insert(row.id.clone(), row);
+        }
+    }
+
+    let mut items: Vec<PreviewItem> = Vec::with_capacity(pl.items.len());
+    let mut total: Option<i64> = Some(0);
+    for item in &pl.items {
+        let kind = match item.kind {
+            ItemKind::Video => "video",
+            ItemKind::Image => "image",
+            ItemKind::Sequence => "sequence",
+        }
+        .to_string();
+        let (name, media_id, duration_ms, thumbnail_sha256, page_count) = match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                let media_id = item.media_id.map(|m| m.to_string());
+                let info = media_id.as_ref().and_then(|id| by_id.get(id));
+                let missing = info.is_none_or(|m| m.missing);
+                let name = info
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                let duration_ms = if missing {
+                    None
+                } else if item.kind == ItemKind::Image {
+                    Some(
+                        item.duration_ms
+                            .map(|d| d as i64)
+                            .unwrap_or(pl.defaults.image_duration_ms as i64),
+                    )
+                } else {
+                    info.and_then(|m| m.duration_ms)
+                };
+                let thumb = if missing {
+                    None
+                } else {
+                    info.and_then(|m| m.thumbnail_sha256.clone())
+                };
+                (name, media_id, duration_ms, thumb, None)
+            }
+            ItemKind::Sequence => {
+                let pages = item.pages.clone().unwrap_or_default();
+                let first = pages.first().map(|m| m.to_string());
+                let info = first.as_ref().and_then(|id| by_id.get(id));
+                let missing = info.is_none_or(|m| m.missing);
+                let name = info
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "Sequence".to_string());
+                let thumb = if missing {
+                    None
+                } else {
+                    info.and_then(|m| m.thumbnail_sha256.clone())
+                };
+                (name, None, None, thumb, Some(pages.len()))
+            }
+        };
+        match (total, duration_ms) {
+            (Some(t), Some(d)) => total = Some(t + d),
+            _ => total = None,
+        }
+        items.push(PreviewItem {
+            id: item.id.map(|id| id.to_string()),
+            kind,
+            name,
+            media_id,
+            duration_ms,
+            thumbnail_sha256,
+            page_count,
+        });
+    }
+
+    let mut preview_media_ids: Vec<String> = Vec::new();
+    'outer: for item in &pl.items {
+        match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                if let Some(m) = &item.media_id {
+                    let id = m.to_string();
+                    if let Some(info) = by_id.get(&id) {
+                        if !info.missing && !preview_media_ids.iter().any(|x| x == &id) {
+                            preview_media_ids.push(id);
+                        }
+                    }
+                }
+            }
+            ItemKind::Sequence => {
+                for m in item.pages.iter().flatten() {
+                    let id = m.to_string();
+                    if let Some(info) = by_id.get(&id) {
+                        if !info.missing && !preview_media_ids.iter().any(|x| x == &id) {
+                            preview_media_ids.push(id);
+                            if preview_media_ids.len() == 4 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if preview_media_ids.len() == 4 {
+            break;
+        }
+    }
+    let preview_thumbnails: Vec<String> = preview_media_ids
+        .iter()
+        .filter_map(|id| by_id.get(id).and_then(|m| m.thumbnail_sha256.clone()))
+        .collect();
+
+    let default_then = match pl.defaults.then {
+        crate::models::DefaultThen::Auto => "auto",
+        crate::models::DefaultThen::Hold => "hold",
+    }
+    .to_string();
+
+    Ok(Json(PlaylistPreview {
+        id: pl.id,
+        name: pl.name,
+        looping: pl.looping,
+        default_then,
+        item_count: items.len(),
+        total_duration_ms: total,
+        items,
+        preview_media_ids,
+        preview_thumbnails,
+    }))
 }
 
 pub async fn manifest(

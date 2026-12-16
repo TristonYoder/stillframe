@@ -15277,3 +15277,166 @@ async fn quality_profiles_crud_and_space_assignment() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["reason"], "name_taken");
 }
+
+#[tokio::test]
+async fn device_playlist_preview() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let other = app.space().await;
+    let (img, _) = app.media(&g, "image", "image/png", b"img1").await;
+    let (vid, _) = app.media(&g, "video", "video/mp4", b"vid1").await;
+    let (img2, _) = app.media(&g, "image", "image/png", b"img2").await;
+    let (img3, _) = app.media(&g, "image", "image/png", b"img3").await;
+    let (aud, _) = app.media(&g, "audio", "audio/mpeg", b"aud1").await;
+
+    // give img a thumbnail so preview_thumbnails is exercised
+    sqlx::query("UPDATE media SET thumbnail_sha256 = ? WHERE id = ?")
+        .bind("thumbsha-img")
+        .bind(&img)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    let pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g,
+                "name": "Preview",
+                "items": [
+                    { "kind": "image", "media_id": img },
+                    { "kind": "video", "media_id": vid },
+                    { "kind": "sequence", "pages": [img2, img3] },
+                    { "kind": "image", "media_id": img3 }
+                ]
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let pid = pl["id"].as_str().unwrap().to_string();
+    let item_ids: Vec<String> = pl["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    let upd = json!({
+        "base_version": pl["version"],
+        "name": "Preview",
+        "loop": pl["loop"],
+        "defaults": pl["defaults"],
+        "items": pl["items"],
+        "beds": [{ "start_item_id": item_ids[0], "end_item_id": item_ids[1], "tracks": [aud] }]
+    });
+    let _r = app
+        .call("PUT", &format!("/v1/playlists/{pid}"), Some(upd))
+        .await
+        .ok();
+
+    let img_name = app.call("GET", &format!("/v1/media/{img}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+    let vid_name = app.call("GET", &format!("/v1/media/{vid}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+    let img2_name = app.call("GET", &format!("/v1/media/{img2}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+
+    let foreign = app.playlist(&app.token, &other, "X", json!([])).await;
+    let (_screen_id, token) = pair(&app, &g, "Hall", Some(&pid)).await;
+
+    let r = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{pid}/preview"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(r["id"], pid);
+    assert_eq!(r["name"], "Preview");
+    assert_eq!(r["loop"], true);
+    assert_eq!(r["default_then"], "hold");
+    assert_eq!(r["item_count"], 4);
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+
+    assert_eq!(items[0]["kind"], "image");
+    assert_eq!(items[0]["media_id"], img);
+    assert_eq!(items[0]["name"], img_name);
+    assert_eq!(items[0]["duration_ms"], 10000);
+    assert_eq!(items[0]["thumbnail_sha256"], "thumbsha-img");
+    assert!(items[0].get("page_count").is_none());
+    assert_eq!(items[0]["id"], item_ids[0]);
+
+    assert_eq!(items[1]["kind"], "video");
+    assert_eq!(items[1]["media_id"], vid);
+    assert_eq!(items[1]["name"], vid_name);
+    assert!(items[1]["duration_ms"].is_null()); // no duration set on test media
+    assert!(items[1]["thumbnail_sha256"].is_null());
+
+    assert_eq!(items[2]["kind"], "sequence");
+    assert!(items[2]["media_id"].is_null());
+    assert_eq!(items[2]["name"], img2_name); // first page's name
+    assert_eq!(items[2]["page_count"], 2);
+    assert!(items[2]["duration_ms"].is_null());
+
+    assert_eq!(items[3]["kind"], "image");
+    assert_eq!(items[3]["media_id"], img3);
+
+    assert_eq!(r["preview_media_ids"], json!([img, vid, img2, img3]));
+    // only those with a thumbnail, same order
+    assert_eq!(r["preview_thumbnails"], json!(["thumbsha-img"]));
+
+    // missing media is included with nulls
+    sqlx::query("UPDATE media SET missing_at = ? WHERE id = ?")
+        .bind("2026-01-01T00:00:00Z")
+        .bind(&vid)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r2 = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{pid}/preview"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
+    let items2 = r2["items"].as_array().unwrap();
+    assert_eq!(items2[1]["media_id"], vid);
+    assert!(items2[1]["duration_ms"].is_null());
+    assert!(items2[1]["thumbnail_sha256"].is_null());
+    assert_eq!(items2[1]["name"], vid_name);
+
+    // unavailable playlist -> 422
+    let err = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{foreign}/preview"),
+            None,
+        )
+        .await
+        .unprocessable()
+        .json();
+    assert_eq!(err["code"], "playlist_unavailable");
+
+    // unknown id -> 404
+    let _r = app
+        .call_as(
+            &token,
+            "GET",
+            "/v1/device/playlists/00000000-0000-0000-0000-000000000000/preview",
+            None,
+        )
+        .await
+        .not_found();
+
+    // user token -> 401/403 as for other device endpoints
+    let _r = app
+        .call("GET", &format!("/v1/device/playlists/{pid}/preview"), None)
+        .await
+        .unauthorized();
+}
