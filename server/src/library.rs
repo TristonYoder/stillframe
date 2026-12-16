@@ -32,9 +32,11 @@ pub struct SpaceRow {
     pub guest_remote_duration_minutes: Option<i64>,
     /// The theme of this space's screens; None means the org's.
     pub theme: Option<String>,
+    /// Explicit quality profile; None means the default profile applies.
+    pub quality_profile_id: Option<String>,
 }
 
-pub const SPACE_COLUMNS: &str = "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes, theme";
+pub const SPACE_COLUMNS: &str = "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes, theme, quality_profile_id";
 
 pub fn storage_not_configured() -> ApiError {
     ApiError::unprocessable("storage_not_configured", "no storage is configured")

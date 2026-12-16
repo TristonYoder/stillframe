@@ -253,6 +253,84 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/quality-profiles:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listQualityProfiles
+      tags: [settings]
+      description: Any signed-in member.
+      responses:
+        '200':
+          description: Quality profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/QualityProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `name_taken` when the name is already used. 409 `default_required` when no
+        default would remain. Setting `is_default` clears it on the others.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityProfileInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/quality-profiles/{qualityProfileId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/QualityProfileId' }
+    patch:
+      operationId: updateQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `name_taken` when the name is already used. 409 `default_required` when the
+        change would leave no default. Setting `is_default` clears it on the others.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityProfilePatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: deleteQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `default_profile` when deleting the default. 409 `profile_in_use` when any
+        space uses the profile.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/spaces:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -312,11 +390,12 @@ paths:
       operationId: updateSpace
       tags: [spaces]
       description: |
-        Name, `everyone`, sign-in bindings, quota and position are the org admin's. The logo (`logo_light_sha256`,
-        `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches anything else needs an org
-        admin, and an empty patch too (403). `null` or an empty string removes a logo side and its blob is deleted
-        once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422 `logo_too_large` over 1 MiB
-        (`params.max_bytes`). Devices get `manifest_changed`.
+        Name, `everyone`, sign-in bindings, quota, position and `quality_profile_id` are the org admin's. The logo
+        (`logo_light_sha256`, `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches
+        anything else needs an org admin, and an empty patch too (403). `null` or an empty string removes a logo side
+        and its blob is deleted once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422
+        `logo_too_large` over 1 MiB (`params.max_bytes`). 400 `unknown_quality_profile` for an unknown quality profile.
+        Devices get `manifest_changed`.
       requestBody:
         required: true
         content:
@@ -2966,6 +3045,11 @@ components:
       in: path
       required: true
       schema: { type: string }
+    QualityProfileId:
+      name: qualityProfileId
+      in: path
+      required: true
+      schema: { type: string }
 
     MediaId:
       name: mediaId
@@ -3377,7 +3461,7 @@ components:
 
     Space:
       type: object
-      required: [id, name, everyone, position, role, used_bytes, created_at]
+      required: [id, name, everyone, position, role, used_bytes, created_at, quality_profile_id, effective_quality_profile_id]
       properties:
         id: { type: string, description: 'A UUID, or `main` for the space every server starts with' }
         name: { type: string }
@@ -3390,6 +3474,12 @@ components:
         logo_light_sha256: { type: string, description: 'The space logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The space logo for light themes; absent when not set' }
         theme: { $ref: '#/components/schemas/Theme', description: "The theme of this space's screens; absent when it uses the org's" }
+        quality_profile_id:
+          type: [string, 'null']
+          description: Explicit quality profile for this space; null means the default applies.
+        effective_quality_profile_id:
+          type: [string, 'null']
+          description: The profile this space uses now (its own, or the default).
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Space override for guest remote links; null means the org default applies. Present for org admins and space admins.'
@@ -3437,6 +3527,9 @@ components:
         theme:
           type: [string, 'null']
           description: "One of the `Theme` ids (422 `invalid_theme`); null or an empty string goes back to the org's. A space admin may set it. A screen in exactly one space wears that space's theme; a screen in several wears the org's."
+        quality_profile_id:
+          type: [string, 'null']
+          description: Quality profile for this space; null clears it and the default applies. Org admin only.
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Guest remote links for screens in this space. null clears the override and lets the org default apply. A space admin or the org admin may set it.'
@@ -3488,6 +3581,61 @@ components:
         space_ids:
           type: array
           items: { type: string }
+
+    QualityProfile:
+      type: object
+      required: [id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        max_long_edge:
+          type: [integer, 'null']
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps: { type: integer, format: int64 }
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits:
+          type: boolean
+          description: Re-encode even when the source is already within limits.
+        is_default: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    QualityProfileInput:
+      type: object
+      required: [name, video_bitrate_bps, codec]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        max_long_edge:
+          type: [integer, 'null']
+          minimum: 240
+          maximum: 7680
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps:
+          type: integer
+          format: int64
+          minimum: 500000
+          maximum: 200000000
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits: { type: boolean, default: false }
+        is_default: { type: boolean, default: false }
+
+    QualityProfilePatch:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        max_long_edge:
+          type: [integer, 'null']
+          minimum: 240
+          maximum: 7680
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps:
+          type: integer
+          format: int64
+          minimum: 500000
+          maximum: 200000000
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits: { type: boolean }
+        is_default: { type: boolean }
 
     ScheduleClash:
       type: object

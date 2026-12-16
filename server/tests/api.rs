@@ -8933,7 +8933,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 30",
+        "stillframe_db_schema_version 31",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9058,7 +9058,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v30-"));
+        .starts_with("pre-migrate-v10-to-v31-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9067,7 +9067,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 30);
+    assert_eq!(v, 31);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -14589,4 +14589,264 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
         .await;
     assert!(r.json().get("theme").is_none(), "{:?}", r.body);
     assert_eq!(theme(token).await, "gaff");
+}
+
+#[tokio::test]
+async fn quality_profiles_migration_seeds_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 30).await;
+    sqlx::query(
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    let rows: Vec<(String, String, Option<i64>, i64, String, i64, i64)> = sqlx::query_as(
+        "SELECT id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
+         FROM quality_profiles ORDER BY id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        (
+            "high-4k".to_string(),
+            "High (4K)".to_string(),
+            Some(3840),
+            40_000_000,
+            "hevc".to_string(),
+            0,
+            0
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            "standard-1080p".to_string(),
+            "Standard (1080p)".to_string(),
+            Some(1920),
+            12_000_000,
+            "hevc".to_string(),
+            0,
+            1
+        )
+    );
+    let qp: Option<Option<String>> =
+        sqlx::query_scalar("SELECT quality_profile_id FROM spaces WHERE id='s1'")
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+    assert_eq!(qp, Some(None));
+}
+
+#[tokio::test]
+async fn quality_profiles_crud_and_space_assignment() {
+    let o = org().await;
+    let app = &o.app;
+
+    // Seeds present.
+    let r = app.call("GET", "/v1/quality-profiles", None).await.ok();
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    let stdp = list.iter().find(|p| p["id"] == "standard-1080p").unwrap();
+    assert_eq!(stdp["name"], "Standard (1080p)");
+    assert_eq!(stdp["max_long_edge"], 1920);
+    assert_eq!(stdp["video_bitrate_bps"], 12_000_000);
+    assert_eq!(stdp["codec"], "hevc");
+    assert_eq!(stdp["reencode_within_limits"], false);
+    assert_eq!(stdp["is_default"], true);
+    let high = list.iter().find(|p| p["id"] == "high-4k").unwrap();
+    assert_eq!(high["is_default"], false);
+
+    // Non-admin member can list but not mutate.
+    let r = app
+        .call_as(&o.le, "GET", "/v1/quality-profiles", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/quality-profiles".to_string(),
+            Some(json!({"name":"X","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+        ),
+        (
+            "PATCH",
+            "/v1/quality-profiles/standard-1080p".to_string(),
+            Some(json!({"name":"Y"})),
+        ),
+        (
+            "DELETE",
+            "/v1/quality-profiles/high-4k".to_string(),
+            None,
+        ),
+    ] {
+        let r = app.call_as(&o.le, method, &path, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Validation limits.
+    for body in [
+        json!({"name":"","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":100,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":8000,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":499999,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":200000001,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"vp9"}),
+    ] {
+        let r = app.call("POST", "/v1/quality-profiles", Some(body.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // Create as admin.
+    let r = app
+        .call(
+            "POST",
+            "/v1/quality-profiles",
+            Some(json!({
+                "name": "Low",
+                "max_long_edge": 1280,
+                "video_bitrate_bps": 5000000,
+                "codec": "h264",
+                "reencode_within_limits": true,
+                "is_default": false
+            })),
+        )
+        .await
+        .created();
+    let low = r.json();
+    let low_id = low["id"].as_str().unwrap().to_string();
+    assert_eq!(low["name"], "Low");
+    assert_eq!(low["max_long_edge"], 1280);
+    assert_eq!(low["codec"], "h264");
+    assert_eq!(low["reencode_within_limits"], true);
+    assert_eq!(low["is_default"], false);
+
+    // Single default invariant: setting is_default clears others.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/quality-profiles/{low_id}"),
+            Some(json!({"is_default": true})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["is_default"], true);
+    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    let defaults: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["is_default"] == true)
+        .collect();
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults[0]["id"], low_id);
+
+    // Cannot unset the only default.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/quality-profiles/{low_id}"),
+            Some(json!({"is_default": false})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "default_required");
+
+    // Restore standard as default.
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/quality-profiles/standard-1080p",
+            Some(json!({"is_default": true})),
+        )
+        .await
+        .ok();
+
+    // Delete default refused.
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/standard-1080p", None)
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "default_profile");
+
+    // Space assignment and effective id fallback.
+    let s = app
+        .call("GET", &format!("/v1/spaces/{}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(s["quality_profile_id"], json!(null));
+    assert_eq!(s["effective_quality_profile_id"], "standard-1080p");
+
+    // Unknown profile rejected.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": "nope"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["reason"], "unknown_quality_profile");
+
+    // Assign.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": "high-4k"})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["quality_profile_id"], "high-4k");
+    assert_eq!(r.json()["effective_quality_profile_id"], "high-4k");
+
+    // Delete in-use refused (409).
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/high-4k", None)
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "profile_in_use");
+
+    // Clear assignment.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": null})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["quality_profile_id"], json!(null));
+    assert_eq!(r.json()["effective_quality_profile_id"], "standard-1080p");
+
+    // Now delete works.
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/high-4k", None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["id"] != "high-4k"));
+
+    // Duplicate name rejected.
+    let r = app
+        .call(
+            "POST",
+            "/v1/quality-profiles",
+            Some(json!({"name":"Standard (1080p)","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "name_taken");
 }

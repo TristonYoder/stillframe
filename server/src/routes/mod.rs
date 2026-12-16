@@ -14,6 +14,7 @@ mod notices;
 mod org;
 mod pairing;
 mod playlists;
+pub mod quality_profiles;
 mod schedule;
 mod screen_groups;
 mod screens;
@@ -52,6 +53,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
+        .route(
+            "/v1/quality-profiles",
+            get(quality_profiles::list).post(quality_profiles::create),
+        )
+        .route(
+            "/v1/quality-profiles/{id}",
+            patch(quality_profiles::patch).delete(quality_profiles::delete),
+        )
         .route("/v1/spaces", get(spaces::list).post(spaces::create))
         .route("/v1/spaces/{id}", get(spaces::get).patch(spaces::patch).delete(spaces::delete))
         .route("/v1/spaces/{id}/members", get(spaces::members))
