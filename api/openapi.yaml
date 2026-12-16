@@ -1063,6 +1063,80 @@ paths:
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
 
+  /v1/folders:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listFolders
+      tags: [playlists]
+      description: Folders of the spaces the caller has a role in, or of one with `space_id`. One tree for media and playlists.
+      parameters:
+        - name: space_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Folders, by position then name
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PlaylistFolder' }
+    post:
+      operationId: createFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. `parent_id` must be a folder of the same space (422 `invalid_folder`). 422 `quota_exceeded`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaylistFolderInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistFolder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/folders/{folderId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/FolderId' }
+    patch:
+      operationId: updateFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. Rename, reorder or move; a folder can't move into itself or a descendant (422 `invalid_folder`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaylistFolderPatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistFolder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. Its media, playlists and subfolders move to its parent.
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/playlist-folders:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }

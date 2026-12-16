@@ -387,7 +387,6 @@ pub async fn delete(
     }
     for sql in [
         "DELETE FROM media_folders WHERE space_id = ?",
-        "DELETE FROM playlist_folders WHERE space_id = ?",
         "DELETE FROM spaces WHERE id = ?",
     ] {
         sqlx::query(sql).bind(&id).execute(&mut *tx).await?;

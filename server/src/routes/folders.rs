@@ -11,6 +11,7 @@ use crate::{
     access,
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
+    library::Tree,
     state::AppState,
     util::{clean_name, new_id, now},
 };
@@ -40,7 +41,7 @@ const COLUMNS: &str = "id, space_id, parent_id, name, position, created_at";
 
 async fn fetch(s: &AppState, id: &str) -> ApiResult<Folder> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM playlist_folders WHERE id = ?"
+        "SELECT {COLUMNS} FROM media_folders WHERE id = ?"
     )))
     .bind(id)
     .fetch_optional(&s.db)
@@ -67,7 +68,7 @@ pub async fn list(
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
     let rows: Vec<Folder> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM playlist_folders WHERE (?1 IS NULL OR space_id = ?1) ORDER BY position, name"
+        "SELECT {COLUMNS} FROM media_folders WHERE (?1 IS NULL OR space_id = ?1) ORDER BY position, name"
     )))
     .bind(&q.space_id)
     .fetch_all(&s.db)
@@ -101,7 +102,7 @@ async fn check_parent(
                 .because("move_into_self"));
         }
         let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT space_id, parent_id FROM playlist_folders WHERE id = ?")
+            sqlx::query_as("SELECT space_id, parent_id FROM media_folders WHERE id = ?")
                 .bind(&id)
                 .fetch_optional(&s.db)
                 .await?;
@@ -127,7 +128,7 @@ pub async fn create(
     crate::library::space(&s, &input.space_id).await?;
     crate::limits::quota(
         &s,
-        "SELECT COUNT(*) FROM playlist_folders",
+        "SELECT COUNT(*) FROM media_folders",
         crate::limits::MAX_PLAYLIST_FOLDERS,
         "playlist folders",
     )
@@ -135,7 +136,7 @@ pub async fn create(
     crate::limits::quota_for_space(
         &s,
         &p,
-        "SELECT COUNT(*) FROM playlist_folders WHERE space_id = ?",
+        "SELECT COUNT(*) FROM media_folders WHERE space_id = ?",
         &input.space_id,
         s.cfg.max_playlist_folders_per_space,
         "playlist folders",
@@ -147,7 +148,7 @@ pub async fn create(
         Some(n) => n,
         None => {
             let max: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(position) FROM playlist_folders WHERE space_id = ? AND parent_id IS ?",
+                "SELECT MAX(position) FROM media_folders WHERE space_id = ? AND parent_id IS ?",
             )
             .bind(&input.space_id)
             .bind(&input.parent_id)
@@ -157,7 +158,7 @@ pub async fn create(
         }
     };
     let id = new_id();
-    sqlx::query("INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO media_folders (id, space_id, parent_id, name, position, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&input.space_id)
         .bind(&input.parent_id)
@@ -201,7 +202,7 @@ pub async fn patch(
     };
     let parent = input.parent_id.unwrap_or(current.parent_id);
     check_parent(&s, &current.space_id, parent.as_deref(), Some(&id)).await?;
-    sqlx::query("UPDATE playlist_folders SET parent_id = ?, name = ?, position = ? WHERE id = ?")
+    sqlx::query("UPDATE media_folders SET parent_id = ?, name = ?, position = ? WHERE id = ?")
         .bind(&parent)
         .bind(&name)
         .bind(input.position.unwrap_or(current.position))
@@ -218,8 +219,29 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let current = editable(&s, &p, &id).await?;
+    let tree = Tree::load(&s).await?;
+    let sub = tree.subtree(&id);
+    let old_path = tree.path(&id);
+    let (new_base, offset) = match &current.parent_id {
+        Some(pid) => (tree.path(pid), old_path.chars().count() as i64 + 1),
+        None => (String::new(), old_path.chars().count() as i64 + 2),
+    };
+    let sub_json = serde_json::to_string(&sub)?;
     let mut tx = s.db.begin().await?;
-    sqlx::query("UPDATE playlist_folders SET parent_id = ? WHERE parent_id = ?")
+    sqlx::query(
+        "UPDATE media SET path = ? || substr(path, ?) WHERE folder_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&new_base)
+    .bind(offset)
+    .bind(&sub_json)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE media SET folder_id = ? WHERE folder_id = ?")
+        .bind(&current.parent_id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE media_folders SET parent_id = ? WHERE parent_id = ?")
         .bind(&current.parent_id)
         .bind(&id)
         .execute(&mut *tx)
@@ -229,11 +251,12 @@ pub async fn delete(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM playlist_folders WHERE id = ?")
+    sqlx::query("DELETE FROM media_folders WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    crate::library::notify_media_changed(&s, &current.space_id, None);
     notify_folders_changed(&s).await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -217,7 +217,7 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
         .filter(|p| available.contains(&p.0))
         .collect();
     let folders: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, space_id, parent_id, name FROM playlist_folders ORDER BY position, name, id",
+        "SELECT id, space_id, parent_id, name FROM media_folders ORDER BY position, name, id",
     )
     .fetch_all(&s.db)
     .await?;

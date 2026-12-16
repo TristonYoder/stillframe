@@ -113,7 +113,7 @@ pub async fn get(
 async fn check_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
     let Some(f) = folder else { return Ok(()) };
     let found: Option<String> =
-        sqlx::query_scalar("SELECT space_id FROM playlist_folders WHERE id = ?")
+        sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
             .bind(f)
             .fetch_optional(&s.db)
             .await?;

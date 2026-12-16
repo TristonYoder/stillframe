@@ -6038,6 +6038,311 @@ async fn the_groups_migration_keeps_schedules() {
     assert_eq!(row, ("[\"s\"]".into(), "[]".into(), "[]".into()));
 }
 
+#[tokio::test]
+async fn the_unified_folders_migration_merges_playlist_folders_into_media_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 29).await;
+    for sql in [
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('b', 'B', 0, '[]', 1, 'now')",
+        // Media folders in space main
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mroot', 'main', NULL, 'Root', 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mchild', 'main', 'mroot', 'Child', 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('monly', 'main', NULL, 'MediaOnly', 'now')",
+        // Media folder in space b with same path name as main
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mbroot', 'b', NULL, 'Root', 'now')",
+        // Playlist folders: same path as media (differing case/whitespace) -> merge
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('proot', 'main', NULL, ' root ', 7, 'now')",
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pchild', 'main', 'proot', 'CHILD', 3, 'now')",
+        // Playlist-only nested chain: parent no match, child no match
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly', 'main', NULL, 'PlayOnly', 2, 'now')",
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly_child', 'main', 'ponly', 'Inner', 1, 'now')",
+        // Nested chain where only child path matches a media folder? Not possible by path.
+        // Case: parent matches media, child is playlist-only (nested chain, child no match).
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pchild2', 'main', 'proot', 'NewKid', 5, 'now')",
+        // Same path in space b must not merge with main
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pbroot', 'b', NULL, 'Root', 1, 'now')",
+        // Playlists pointing at playlist folders (some merged, some only-playlist)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl1', 'main', 'proot', 'P1', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl2', 'main', 'pchild', 'P2', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl3', 'main', 'ponly_child', 'P3', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('plb', 'b', 'pbroot', 'PB', 1, 1, '{}', '[]', '[]', 'now')",
+        // playlist_media must remain intact
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('med1', 'main', 'mroot', 'a.png', 'Root/a.png', 'k1', 'image', 's1', 'image/png', 1, 'now')",
+        "INSERT INTO playlist_media (playlist_id, media_id) VALUES ('pl1', 'med1')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().await;
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    // playlist_folders table is gone.
+    let gone: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='playlist_folders'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(gone.is_empty());
+
+    // Media-only folder stayed.
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM media_folders WHERE id='monly'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(name, "MediaOnly");
+
+    // Playlist-only root was inserted into media_folders keeping its id/position.
+    let row: (String, Option<String>, i64) =
+        sqlx::query_as("SELECT name, parent_id, position FROM media_folders WHERE id='ponly'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("PlayOnly".to_string(), None, 2));
+
+    // Playlist-only child kept id and its parent mapped to itself (also inserted).
+    let row: (String, Option<String>, i64) =
+        sqlx::query_as("SELECT name, parent_id, position FROM media_folders WHERE id='ponly_child'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("Inner".to_string(), Some("ponly".to_string()), 1));
+
+    // Merged root: playlist folder mapped to existing media folder (differing case/whitespace).
+    // The merged playlist folder id should NOT exist as a separate row; media folder keeps its id.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='proot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM media_folders WHERE id='mroot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(name, "Root");
+
+    // Merged child (case difference) mapped to existing media child.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='pchild'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+
+    // Playlist-only child under a matched parent got inserted with mapped parent.
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT name, parent_id FROM media_folders WHERE id='pchild2'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("NewKid".to_string(), Some("mroot".to_string())));
+
+    // Same path in different spaces: not merged. space b got its own row.
+    let row: (String, String) =
+        sqlx::query_as("SELECT id, space_id FROM media_folders WHERE id='mbroot'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("mbroot".to_string(), "b".to_string()));
+    // playlist folder pbroot in space b had same path "Root" but different space -> merged into mbroot
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='pbroot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+
+    // Playlists now reference surviving folder ids.
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl1'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mroot")); // proot merged into mroot
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl2'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mchild")); // pchild merged into mchild
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl3'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("ponly_child")); // kept
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='plb'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mbroot")); // pbroot merged into mbroot in space b
+
+    // playlist_media untouched.
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT playlist_id, media_id FROM playlist_media ORDER BY playlist_id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![("pl1".to_string(), "med1".to_string())]);
+
+    // Unique index respected (no duplicates for same space/parent/name).
+    let bad: Vec<String> = sqlx::query_scalar(
+        "SELECT space_id || ':' || COALESCE(parent_id,'') || ':' || lower(name)
+         FROM media_folders GROUP BY space_id, COALESCE(parent_id,''), lower(name) HAVING COUNT(*) > 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(bad.is_empty(), "duplicates: {bad:?}");
+
+    // FK integrity holds.
+    let fk: Vec<String> = sqlx::query_scalar("SELECT 'bad' FROM pragma_foreign_key_check")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(fk.is_empty());
+
+    // playlists.folder_id now references media_folders.
+    let sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='playlists'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(sql.contains("REFERENCES media_folders"), "{sql}");
+    assert!(!sql.contains("playlist_folders"), "{sql}");
+}
+
+#[tokio::test]
+async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
+    let o = org().await;
+    let app = &o.app;
+
+    // Create via /v1/folders
+    let r = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Top" })))
+        .await
+        .created();
+    let top = r.json();
+    let top_id = top["id"].as_str().unwrap().to_string();
+    assert_eq!(top["name"], "Top");
+    assert_eq!(top["space_id"], o.lobby);
+    assert_eq!(top["position"], 0);
+    assert!(top.get("parent_id").is_none());
+    assert_eq!(top["access"], "edit");
+
+    let r = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Child", "parent_id": top_id })))
+        .await
+        .created();
+    let child = r.json();
+    let child_id = child["id"].as_str().unwrap().to_string();
+    assert_eq!(child["parent_id"], top_id);
+
+    // List
+    let list = app
+        .call_as(&o.le, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    let ids: Vec<String> = list.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&top_id) && ids.contains(&child_id));
+
+    // Patch rename/reposition
+    let r = app
+        .call_as(&o.le, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "Top2", "position": 5 })))
+        .await
+        .ok();
+    assert_eq!(r.json()["name"], "Top2");
+    assert_eq!(r.json()["position"], 5);
+
+    // A view-only caller (operator) can list but cannot create/patch/delete.
+    let listed = app
+        .call_as(&o.lo, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(listed.as_array().unwrap()[0]["access"], "view");
+    let _r = app
+        .call_as(&o.lo, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Nope" })))
+        .await
+        .forbidden();
+    let _r = app
+        .call_as(&o.lo, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "X" })))
+        .await
+        .forbidden();
+    let _r = app
+        .call_as(&o.lo, "DELETE", &format!("/v1/folders/{top_id}"), None)
+        .await
+        .forbidden();
+
+    // Put a playlist and media in the child folder, then delete child -> moved up to top.
+    let pl = app
+        .call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+            "space_id": o.lobby, "name": "P", "items": [], "folder_id": child_id
+        })))
+        .await
+        .created()
+        .json()["id"].as_str().unwrap().to_string();
+    sqlx::query("INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('m1', ?, ?, 'pic.png', 'Top2/Child/pic.png', 'k1', 'image', 's1', 'image/png', 1, 'now')")
+        .bind(&o.lobby).bind(&child_id).execute(&app.state.db).await.unwrap();
+
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/folders/{child_id}"), None)
+        .await
+        .no_content();
+
+    // Playlist moved up to top (child's parent).
+    let plr = app.call_as(&o.le, "GET", &format!("/v1/playlists/{pl}"), None).await.ok().json();
+    assert_eq!(plr["folder_id"], top_id);
+    // Media moved up to top and path rewritten.
+    let row: (Option<String>, String) = sqlx::query_as("SELECT folder_id, path FROM media WHERE id='m1'")
+        .fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(row.0.as_deref(), Some(top_id.as_str()));
+    assert_eq!(row.1, "Top2/pic.png");
+
+    // Alias: /v1/playlist-folders returns same shape.
+    let a = app
+        .call_as(&o.le, "POST", "/v1/playlist-folders", Some(json!({ "space_id": o.lobby, "name": "Alias" })))
+        .await
+        .created()
+        .json();
+    for key in ["id", "space_id", "name", "position", "created_at", "access"] {
+        assert!(a.get(key).is_some(), "missing {key}");
+    }
+    let alist = app
+        .call_as(&o.le, "GET", &format!("/v1/playlist-folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    let first = &alist.as_array().unwrap()[0];
+    for key in ["id", "space_id", "name", "position", "created_at", "access"] {
+        assert!(first.get(key).is_some(), "missing {key}");
+    }
+    let aid = a["id"].as_str().unwrap();
+    let patched = app
+        .call_as(&o.le, "PATCH", &format!("/v1/playlist-folders/{aid}"), Some(json!({ "name": "Alias2" })))
+        .await
+        .ok()
+        .json();
+    assert_eq!(patched["name"], "Alias2");
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/playlist-folders/{aid}"), None)
+        .await
+        .no_content();
+
+    // Media-folder alias routes still work (different shape/behavior).
+    let m = app
+        .call_as(&o.le, "POST", "/v1/media-folders", Some(json!({ "space_id": o.lobby, "name": "MF" })))
+        .await
+        .created()
+        .json();
+    assert!(m.get("path").is_some());
+    assert!(m.get("position").is_none());
+    let mlist = app
+        .call_as(&o.le, "GET", &format!("/v1/media-folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert!(mlist.as_array().unwrap()[0].get("path").is_some());
+}
+
 /// Database as server left it at schema `version`.
 async fn database_at(dir: &std::path::Path, version: usize) -> sqlx::SqlitePool {
     let db = sqlx::SqlitePool::connect_with(
@@ -8503,7 +8808,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 29",
+        "stillframe_db_schema_version 30",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8628,7 +8933,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v29-"));
+        .starts_with("pre-migrate-v10-to-v30-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8637,7 +8942,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 29);
+    assert_eq!(v, 30);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")

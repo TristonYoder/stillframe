@@ -84,6 +84,8 @@ pub fn router(state: AppState) -> Router {
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
         .route("/v1/playlists/{id}/copy", post(playlists::copy))
+        .route("/v1/folders", get(folders::list).post(folders::create))
+        .route("/v1/folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/nodes", get(nodes::list))
