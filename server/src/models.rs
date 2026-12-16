@@ -157,6 +157,16 @@ pub struct PlaylistDefaults {
     pub clip_audio: DefaultClipAudio,
 }
 
+impl PlaylistDefaults {
+    /// Defaults for a newly created playlist.
+    pub fn for_new_playlist() -> Self {
+        Self {
+            then: DefaultThen::Hold,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for PlaylistDefaults {
     fn default() -> Self {
         Self {

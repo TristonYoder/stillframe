@@ -434,7 +434,10 @@ pub async fn create(
     library::space(&s, &input.space_id).await?;
     check_caps(&s, &p, &input.space_id).await?;
     let name = clean_name(&input.name)?;
-    let defaults = input.defaults.take().unwrap_or_default();
+    let defaults = input
+        .defaults
+        .take()
+        .unwrap_or_else(PlaylistDefaults::for_new_playlist);
     check_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
     // Hold `media_gate` so media can't change space between check and save.
     let gate = s.media_gate.lock().await;

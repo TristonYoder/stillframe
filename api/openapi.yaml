@@ -4030,6 +4030,7 @@ components:
         then:
           type: string
           enum: [auto, hold]
+          description: What happens when an item finishes. New playlists default to hold.
         while_waiting:
           type: string
           enum: [hold_last_frame, loop, black]
@@ -4106,7 +4107,10 @@ components:
         name: { type: string, minLength: 1 }
         folder_id: { type: [string, 'null'], format: uuid, description: A playlist folder of the space; null = root }
         loop: { type: boolean, default: true, description: Restart at item 1 after the last item }
-        defaults: { $ref: '#/components/schemas/PlaylistDefaults' }
+        defaults:
+          allOf:
+            - { $ref: '#/components/schemas/PlaylistDefaults' }
+          description: Omitted on create uses server defaults (then hold).
         items:
           type: array
           items: { $ref: '#/components/schemas/PlaylistItem' }

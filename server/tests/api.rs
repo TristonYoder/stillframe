@@ -1018,7 +1018,7 @@ async fn playlists() {
         .json();
     assert_eq!(pl["version"], 1);
     assert_eq!(pl["loop"], true);
-    assert_eq!(pl["defaults"]["then"], "auto");
+    assert_eq!(pl["defaults"]["then"], "hold");
     assert_eq!(pl["defaults"]["while_waiting"], "hold_last_frame");
     assert_eq!(
         pl["defaults"]["transition"],
@@ -5809,6 +5809,78 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
         .call("GET", &format!("/v1/playlists?space_id={small}"), None)
         .await;
     assert_eq!(r.json(), json!([]));
+}
+
+#[tokio::test]
+async fn new_playlist_defaults_then_to_hold() {
+    let app = App::new().await;
+    let g = app.space().await;
+
+    // Create without defaults gets then = hold.
+    let pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": g, "name": "No defaults" })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(pl["defaults"]["then"], "hold");
+
+    // Explicit then = auto is kept.
+    let auto = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g,
+                "name": "Auto",
+                "defaults": {
+                    "then": "auto",
+                    "while_waiting": "hold_last_frame",
+                    "transition": { "type": "dissolve", "duration_ms": 1000 },
+                    "image_duration_ms": 10000,
+                    "clip_audio": "duck_bed"
+                }
+            })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(auto["defaults"]["then"], "auto");
+
+    // Old stored defaults missing `then` read back unchanged (as auto).
+    let old_defaults = r#"{"while_waiting":"hold_last_frame","transition":{"type":"dissolve","duration_ms":1000},"image_duration_ms":10000,"clip_audio":"duck_bed"}"#;
+    sqlx::query(
+        "INSERT INTO playlists (id, space_id, name, version, loop, defaults, items, beds, updated_at)
+         VALUES ('oldpl', ?, 'Old', 1, 1, ?, '[]', '[]', 'now')",
+    )
+    .bind(&g)
+    .bind(old_defaults)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let old = app
+        .call("GET", "/v1/playlists/oldpl", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(old["defaults"]["then"], "auto");
+    assert_eq!(old["defaults"]["while_waiting"], "hold_last_frame");
+
+    // Copy keeps the source's value.
+    let copied = app
+        .call(
+            "POST",
+            "/v1/playlists/oldpl/copy",
+            Some(json!({ "space_id": g, "name": "Old copy" })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(copied["defaults"]["then"], "auto");
+    assert_eq!(copied["defaults"], old["defaults"]);
 }
 
 #[tokio::test]
