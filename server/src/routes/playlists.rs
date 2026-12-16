@@ -50,18 +50,34 @@ fn preview_media_ids(items_json: &str, valid: &HashSet<String>) -> Vec<String> {
         return vec![];
     };
     let mut out = Vec::new();
-    for item in items {
+    'items: for item in items {
         let kind = item.get("kind").and_then(|k| k.as_str());
-        if kind != Some("video") && kind != Some("image") {
-            continue;
+        match kind {
+            Some("video") | Some("image") => {
+                let Some(id) = item.get("media_id").and_then(|m| m.as_str()) else {
+                    continue;
+                };
+                if valid.contains(id) && !out.iter().any(|x| x == id) {
+                    out.push(id.to_owned());
+                }
+            }
+            Some("sequence") => {
+                let Some(pages) = item.get("pages").and_then(|p| p.as_array()) else {
+                    continue;
+                };
+                for page in pages {
+                    let Some(id) = page.as_str() else { continue };
+                    if !valid.contains(id) || out.iter().any(|x| x == id) {
+                        continue;
+                    }
+                    out.push(id.to_owned());
+                    if out.len() == 4 {
+                        break 'items;
+                    }
+                }
+            }
+            _ => {}
         }
-        let Some(id) = item.get("media_id").and_then(|m| m.as_str()) else {
-            continue;
-        };
-        if !valid.contains(id) || out.iter().any(|x| x == id) {
-            continue;
-        }
-        out.push(id.to_owned());
         if out.len() == 4 {
             break;
         }

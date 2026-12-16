@@ -1230,6 +1230,137 @@ async fn playlist_preview_media_ids() {
     );
 }
 
+#[tokio::test]
+async fn playlist_preview_media_ids_sequences() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (p1, _) = app.media(&g, "image", "image/png", b"sp1").await;
+    let (p2, _) = app.media(&g, "image", "image/png", b"sp2").await;
+    let (p3, _) = app.media(&g, "image", "image/png", b"sp3").await;
+    let (p4, _) = app.media(&g, "image", "image/png", b"sp4").await;
+    let (p5, _) = app.media(&g, "image", "image/png", b"sp5").await;
+    let (p6, _) = app.media(&g, "image", "image/png", b"sp6").await;
+    let (v1, _) = app.media(&g, "video", "video/mp4", b"sv1").await;
+    let (gone, _) = app.media(&g, "image", "image/png", b"sgone").await;
+
+    // One sequence of 6 pages gives the first 4 in order.
+    let seq6 = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq6",
+            json!([{ "kind": "sequence", "pages": [p1, p2, p3, p4, p5, p6] }]),
+        )
+        .await;
+
+    // A video followed by a sequence gives the video then the first pages.
+    let vseq = app
+        .playlist(
+            &app.token,
+            &g,
+            "vseq",
+            json!([
+                { "kind": "video", "media_id": v1 },
+                { "kind": "sequence", "pages": [p1, p2, p3, p4] }
+            ]),
+        )
+        .await;
+
+    // A sequence with a missing page skips it.
+    let seq_miss = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq-miss",
+            json!([{ "kind": "sequence", "pages": [p1, gone, p2, p3, p4] }]),
+        )
+        .await;
+    // Duplicates across items appear once.
+    let dup = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq-dup",
+            json!([
+                { "kind": "image", "media_id": p1 },
+                { "kind": "sequence", "pages": [p1, p2, p3] },
+                { "kind": "video", "media_id": v1 },
+                { "kind": "sequence", "pages": [p2, p4] }
+            ]),
+        )
+        .await;
+    app.call("DELETE", &format!("/v1/media/{gone}"), None)
+        .await
+        .no_content();
+
+    let list = app
+        .call("GET", &format!("/v1/playlists?space_id={g}"), None)
+        .await
+        .ok()
+        .json();
+    let list = list.as_array().unwrap();
+    let find = |id: &str| {
+        list.iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .clone()
+    };
+
+    assert_eq!(find(&seq6)["preview_media_ids"], json!([p1, p2, p3, p4]));
+    assert_eq!(find(&vseq)["preview_media_ids"], json!([v1, p1, p2, p3]));
+    assert_eq!(
+        find(&seq_miss)["preview_media_ids"],
+        json!([p1, p2, p3, p4])
+    );
+    assert_eq!(find(&dup)["preview_media_ids"], json!([p1, p2, p3, v1]));
+
+    // List and single-playlist responses agree.
+    for id in [&seq6, &vseq, &seq_miss, &dup] {
+        let get = app
+            .call("GET", &format!("/v1/playlists/{id}"), None)
+            .await
+            .ok()
+            .json();
+        let mut expect = Vec::new();
+        for item in get["items"].as_array().unwrap() {
+            let kind = item["kind"].as_str().unwrap_or("");
+            match kind {
+                "video" | "image" => {
+                    if let Some(mid) = item["media_id"].as_str() {
+                        if mid != gone && !expect.iter().any(|x: &String| x == mid) {
+                            expect.push(mid.to_string());
+                        }
+                    }
+                }
+                "sequence" => {
+                    if let Some(pages) = item["pages"].as_array() {
+                        for page in pages {
+                            let Some(mid) = page.as_str() else { continue };
+                            if mid == gone || expect.iter().any(|x: &String| x == mid) {
+                                continue;
+                            }
+                            expect.push(mid.to_string());
+                            if expect.len() == 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if expect.len() == 4 {
+                break;
+            }
+        }
+        expect.truncate(4);
+        assert_eq!(
+            find(id)["preview_media_ids"],
+            serde_json::to_value(&expect).unwrap(),
+            "list/get disagree for {id}"
+        );
+    }
+}
+
 fn pairing_poll(s: &Value) -> String {
     format!(
         "/v1/pairing/{}?secret={}",
