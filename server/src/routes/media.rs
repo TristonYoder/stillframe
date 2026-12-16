@@ -25,6 +25,7 @@ pub struct ListQuery {
     space_id: Option<String>,
     kind: Option<String>,
     source_sha256: Option<String>,
+    source_fingerprint: Option<String>,
 }
 
 pub async fn list(
@@ -34,6 +35,9 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<Media>>> {
     super::assignments::require_user(&p)?;
     if let Some(h) = &q.source_sha256 {
+        check_sha(h)?;
+    }
+    if let Some(h) = &q.source_fingerprint {
         check_sha(h)?;
     }
     if let Some(space) = &q.space_id {
@@ -47,12 +51,14 @@ pub async fn list(
     let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media WHERE (?1 IS NULL OR folder_id = ?1) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR source_sha256 = ?3) AND (?4 IS NULL OR space_id = ?4)
+           AND (?5 IS NULL OR source_fingerprint = ?5)
          ORDER BY path COLLATE NOCASE"
     )))
     .bind(&q.folder_id)
     .bind(&q.kind)
     .bind(&q.source_sha256)
     .bind(&q.space_id)
+    .bind(&q.source_fingerprint)
     .fetch_all(&s.db)
     .await?;
     Ok(Json(
@@ -673,6 +679,9 @@ pub async fn create(
     if let Some(h) = &input.source_sha256 {
         check_sha(h)?;
     }
+    if let Some(h) = &input.source_fingerprint {
+        check_sha(h)?;
+    }
     check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
     let b = s.storage()?;
     let targets = own_targets(
@@ -691,8 +700,8 @@ pub async fn create(
     let id = new_id();
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&space.id)
@@ -711,6 +720,7 @@ pub async fn create(
     .bind(input.frame_rate)
     .bind(&input.source_filename)
     .bind(input.source_sha256.as_ref().unwrap_or(&input.sha256))
+    .bind(&input.source_fingerprint)
     .bind(&input.thumbnail_sha256)
     .bind(size)
     // API-key media belongs to its person, so all that person's keys share one cap.
@@ -845,9 +855,9 @@ pub(super) async fn copy_row(
     let id = new_id();
     let done = sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, created_by, created_at)
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
          SELECT ?, ?, ?, ?, ?, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate,
-            source_filename, source_sha256, thumbnail_sha256, size, ?, ?
+            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?
          FROM media WHERE id = ? AND missing_at IS NULL",
     )
     .bind(&id)
@@ -938,6 +948,7 @@ pub struct ReplaceInput {
     frame_rate: Option<f64>,
     source_filename: Option<String>,
     source_sha256: Option<String>,
+    source_fingerprint: Option<String>,
     thumbnail_sha256: Option<String>,
 }
 
@@ -949,6 +960,9 @@ pub async fn replace(
 ) -> ApiResult<Json<Media>> {
     check_sha(&input.sha256)?;
     if let Some(h) = &input.source_sha256 {
+        check_sha(h)?;
+    }
+    if let Some(h) = &input.source_fingerprint {
         check_sha(h)?;
     }
     if input.mime.trim().is_empty() {
@@ -1008,7 +1022,7 @@ pub async fn replace(
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
             duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,
-            thumbnail_sha256 = ?, size = ? WHERE id = ?",
+            source_fingerprint = ?, thumbnail_sha256 = ?, size = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&path)
@@ -1024,6 +1038,7 @@ pub async fn replace(
     .bind(input.frame_rate)
     .bind(&input.source_filename)
     .bind(input.source_sha256.as_ref().unwrap_or(&input.sha256))
+    .bind(&input.source_fingerprint)
     .bind(&input.thumbnail_sha256)
     .bind(size)
     .bind(&m.id)

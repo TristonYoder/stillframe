@@ -7776,6 +7776,177 @@ async fn media_source_sha256_lookup() {
 }
 
 #[tokio::test]
+async fn media_source_fingerprint_lookup_and_validation() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let fp = "a".repeat(64);
+    let other_fp = "b".repeat(64);
+
+    // old row without fingerprint is unaffected
+    let (old_id, _) = app.media(&g, "image", "image/png", b"old-no-fp").await;
+    let r = app.call("GET", &format!("/v1/media/{old_id}"), None).await;
+    assert!(r.json()["source_fingerprint"].is_null());
+
+    // stored and returned on create
+    let original = sha256_hex(b"fp-original");
+    let transcoded = app.put_file(&folder, "v.mov", b"fp-hevc").await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "v.mov", "kind": "video",
+                "sha256": transcoded, "mime": "video/quicktime",
+                "source_sha256": original, "source_fingerprint": fp
+            })),
+        )
+        .await
+        .created();
+    let media_id = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(r.json()["source_fingerprint"], fp.as_str());
+    assert_eq!(r.json()["source_sha256"], original.as_str());
+
+    // filter returns match
+    let r = app
+        .call("GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], media_id.as_str());
+
+    // combined with source_sha256 filter
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_sha256={original}&source_fingerprint={fp}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_sha256={original}&source_fingerprint={other_fp}"),
+            None,
+        )
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+
+    // no matches
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_fingerprint={}", "c".repeat(64)),
+            None,
+        )
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+
+    // invalid value rejected
+    let _r = app
+        .call("GET", "/v1/media?source_fingerprint=nope", None)
+        .await
+        .bad_request();
+    let bad = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "bad.mov", "kind": "video",
+                "sha256": transcoded, "mime": "video/quicktime",
+                "source_fingerprint": "NOPE"
+            })),
+        )
+        .await;
+    assert_eq!(bad.status, 400);
+
+}
+
+#[tokio::test]
+async fn media_source_fingerprint_scoped_to_visible_spaces() {
+    let o = org().await;
+    let app = &o.app;
+    let folder = app.folder(&o.lobby).await;
+    let fp = "e".repeat(64);
+    let sha = app.put_file(&folder, "a.mov", b"fp-scope").await;
+    let _ = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "a.mov", "kind": "video",
+                "sha256": sha, "mime": "video/quicktime", "source_fingerprint": fp
+            })),
+        )
+        .await
+        .created();
+
+    // lobby editor sees it, kitchen editor does not
+    let r = app
+        .call_as(&o.le, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    let r = app
+        .call_as(&o.ke, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn media_replace_updates_source_fingerprint() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let (media_id, old_sha) = app.media(&g, "video", "video/mp4", b"fp-replace").await;
+    let _ = old_sha;
+
+    let new_sha = sha256_hex(b"fp-replace-2");
+    let r = app
+        .call(
+            "POST",
+            "/v1/media/uploads",
+            Some(json!({
+                "folder_id": folder, "name": "R.mov", "sha256": new_sha,
+                "size": 12, "mime": "video/quicktime", "replaces": media_id
+            })),
+        )
+        .await
+        .ok();
+    assert!(s3_put(&r.json(), b"fp-replace-2").await.status().is_success());
+
+    let fp = "d".repeat(64);
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{media_id}/replace"),
+            Some(json!({
+                "name": "R.mov", "kind": "video", "sha256": new_sha,
+                "mime": "video/quicktime", "source_fingerprint": fp
+            })),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["source_fingerprint"], fp.as_str());
+    assert_eq!(r.json()["id"], media_id.as_str());
+
+    // clear on replace when omitted
+    let same = new_sha.clone();
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{media_id}/replace"),
+            Some(json!({
+                "name": "R.mov", "kind": "video", "sha256": same,
+                "mime": "video/quicktime"
+            })),
+        )
+        .await
+        .ok();
+    assert!(r.json()["source_fingerprint"].is_null());
+}
+
+#[tokio::test]
 async fn media_replace_keeps_id_and_bumps_playlists() {
     let app = App::new().await;
     let g = app.space().await;
@@ -8933,7 +9104,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 31",
+        "stillframe_db_schema_version 32",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9058,7 +9229,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v31-"));
+        .starts_with("pre-migrate-v10-to-v32-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9067,7 +9238,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 31);
+    assert_eq!(v, 32);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -14589,6 +14760,59 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
         .await;
     assert!(r.json().get("theme").is_none(), "{:?}", r.body);
     assert_eq!(theme(token).await, "gaff");
+}
+
+#[tokio::test]
+async fn source_fingerprint_migration_keeps_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 31).await;
+    sqlx::query(
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at)
+         VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_folders (id, space_id, parent_id, name, position, created_at)
+         VALUES ('f1', 's1', NULL, 'F', 0, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at)
+         VALUES ('m1', 's1', 'f1', 'a.mov', 'F/a.mov', 'k1', 'video', 'aa', 'video/mp4', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    let (fp,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(fp, None);
+
+    // column is writable
+    let fpv = "f".repeat(64);
+    sqlx::query("UPDATE media SET source_fingerprint = ? WHERE id = 'm1'")
+        .bind(&fpv)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (got,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(got.as_deref(), Some(fpv.as_str()));
 }
 
 #[tokio::test]

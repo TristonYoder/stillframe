@@ -52,6 +52,7 @@ pub struct MediaInput {
     pub frame_rate: Option<f64>,
     pub source_filename: Option<String>,
     pub source_sha256: Option<String>,
+    pub source_fingerprint: Option<String>,
     pub thumbnail_sha256: Option<String>,
 }
 
@@ -84,6 +85,7 @@ pub struct Media {
     pub frame_rate: Option<f64>,
     pub source_filename: Option<String>,
     pub source_sha256: Option<String>,
+    pub source_fingerprint: Option<String>,
     pub thumbnail_sha256: Option<String>,
     pub size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,7 +106,7 @@ impl Media {
     }
 }
 
-pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256, size, missing_at, created_by, created_at";
+pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, missing_at, created_by, created_at";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]

@@ -720,6 +720,9 @@ paths:
         Files of the spaces the caller has a role in, including deleted ones playlists still use. `folder_id`
         lists one folder (not its subfolders); `space_id` one space. `source_sha256` keeps files whose
         original bytes had that hash, so Studio can offer an existing file instead of uploading a copy.
+        `source_fingerprint` keeps files whose original bytes had that fingerprint: lowercase hex SHA-256
+        over [file size as 8 bytes big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file]
+        (the whole file when it is 8 MiB or smaller, without repeating bytes).
       parameters:
         - name: folder_id
           in: query
@@ -736,6 +739,14 @@ paths:
         - name: source_sha256
           in: query
           required: false
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+        - name: source_fingerprint
+          in: query
+          required: false
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
           schema: { type: string, pattern: '^[0-9a-f]{64}$' }
       responses:
         '200':
@@ -3766,6 +3777,13 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: SHA-256 of the original file before transcoding. Omit when it passed through unchanged (it defaults to `sha256`).
+        source_fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
@@ -3808,6 +3826,12 @@ components:
         frame_rate: { type: number }
         source_filename: { type: string }
         source_sha256: { type: string, description: SHA-256 of the original file before transcoding }
+        source_fingerprint:
+          type: string
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256: { type: string }
         size: { type: integer, format: int64 }
         missing: { type: boolean, description: The file was deleted but playlists still use it }
@@ -3849,6 +3873,13 @@ components:
         frame_rate: { type: number }
         source_filename: { type: string }
         source_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        source_fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
 
     MediaUpload:
