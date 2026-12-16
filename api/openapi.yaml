@@ -3960,7 +3960,7 @@ components:
 
     PlaylistSummary:
       type: object
-      required: [id, space_id, name, version, item_count, total_bytes, updated_at, access]
+      required: [id, space_id, name, version, item_count, total_bytes, updated_at, preview_media_ids, access]
       properties:
         id: { type: string, format: uuid }
         space_id: { type: string }
@@ -3970,6 +3970,10 @@ components:
         item_count: { type: integer }
         total_bytes: { type: integer, format: int64 }
         updated_at: { type: string, format: date-time }
+        preview_media_ids:
+          type: array
+          description: Up to 4 media ids, in item order, distinct, existing and not missing.
+          items: { type: string, format: uuid }
         access: { $ref: '#/components/schemas/FolderAccess' }
 
     Playlist:

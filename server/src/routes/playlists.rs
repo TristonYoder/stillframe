@@ -34,8 +34,65 @@ pub struct Summary {
     item_count: i64,
     total_bytes: i64,
     updated_at: String,
+    /// First media items, for the mosaic preview.
+    #[sqlx(skip)]
+    preview_media_ids: Vec<String>,
     #[sqlx(skip)]
     access: &'static str,
+    /// Raw items JSON, used to compute preview_media_ids.
+    #[serde(skip)]
+    items: String,
+}
+
+/// Media ids of the first items, for the mosaic preview.
+fn preview_media_ids(items_json: &str, valid: &HashSet<String>) -> Vec<String> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(items_json) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let kind = item.get("kind").and_then(|k| k.as_str());
+        if kind != Some("video") && kind != Some("image") {
+            continue;
+        }
+        let Some(id) = item.get("media_id").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        if !valid.contains(id) || out.iter().any(|x| x == id) {
+            continue;
+        }
+        out.push(id.to_owned());
+        if out.len() == 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// Existing, not-missing media ids referenced by these playlists.
+async fn valid_media(
+    db: &sqlx::SqlitePool,
+    playlist_ids: &[String],
+) -> ApiResult<HashMap<String, HashSet<String>>> {
+    if playlist_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(playlist_ids)?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT pm.playlist_id, pm.media_id
+         FROM playlist_media pm
+         JOIN media m ON m.id = pm.media_id
+         WHERE m.missing_at IS NULL
+           AND pm.playlist_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    for (pid, mid) in rows {
+        map.entry(pid).or_default().insert(mid);
+    }
+    Ok(map)
 }
 
 pub async fn list(
@@ -47,25 +104,28 @@ pub async fn list(
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
-    let rows: Vec<Summary> = sqlx::query_as(
+    let mut rows: Vec<Summary> = sqlx::query_as(
         "SELECT p.id, p.space_id, p.folder_id, p.name, p.version, json_array_length(p.items) AS item_count,
                 COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
                           WHERE pm.playlist_id = p.id), 0) AS total_bytes,
-                p.updated_at
+                p.updated_at, p.items
          FROM playlists p WHERE (?1 IS NULL OR p.space_id = ?1) ORDER BY p.name",
     )
     .bind(&q.space_id)
     .fetch_all(&s.db)
     .await?;
-    Ok(Json(
-        rows.into_iter()
-            .filter(|r| access::can_see_space(&p, &r.space_id))
-            .map(|mut r| {
-                r.access = access::content_access(&p, &r.space_id).as_str();
-                r
-            })
-            .collect(),
-    ))
+    rows.retain(|r| access::can_see_space(&p, &r.space_id));
+
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let valid = valid_media(&s.db, &ids).await?;
+
+    for r in &mut rows {
+        let empty = HashSet::new();
+        let set = valid.get(&r.id).unwrap_or(&empty);
+        r.preview_media_ids = preview_media_ids(&r.items, set);
+        r.access = access::content_access(&p, &r.space_id).as_str();
+    }
+    Ok(Json(rows))
 }
 
 pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
