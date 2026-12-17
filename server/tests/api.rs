@@ -1541,7 +1541,7 @@ async fn pairing_and_manifest() {
     let (img, sha_img) = app.media(&g, "image", "image/png", b"image-1").await;
     let (p1, sha_p1) = app.media(&g, "image", "image/png", b"page-1").await;
     let (p2, sha_p2) = app.media(&g, "image", "image/png", b"page-2").await;
-    let (aud, _sha_aud) = app.media(&g, "audio", "audio/mp4", b"audio-1").await;
+    let (aud, sha_aud) = app.media(&g, "audio", "audio/mp4", b"audio-1").await;
 
     let r = app
         .call(
@@ -1594,6 +1594,7 @@ async fn pairing_and_manifest() {
     assert_eq!(
         shas,
         vec![
+            sha_aud.as_str(),
             sha_v1.as_str(),
             sha_img.as_str(),
             sha_p1.as_str(),
@@ -1607,10 +1608,10 @@ async fn pairing_and_manifest() {
         .iter()
         .map(|a| a["first_use_index"].as_i64().unwrap())
         .collect();
-    assert_eq!(idx, vec![0, 1, 2, 2, 3]);
-    assert_eq!(m["assets"][0]["path"], format!("/v1/blobs/{sha_v1}"));
-    assert_eq!(m["assets"][0]["mime"], "video/mp4");
-    assert_eq!(m["media"].as_array().unwrap().len(), 5);
+    assert_eq!(idx, vec![0, 0, 1, 2, 2, 3]);
+    assert_eq!(m["assets"][1]["path"], format!("/v1/blobs/{sha_v1}"));
+    assert_eq!(m["assets"][1]["mime"], "video/mp4");
+    assert_eq!(m["media"].as_array().unwrap().len(), 6);
 
     let _r = app
         .send(
@@ -15906,6 +15907,19 @@ async fn soundtrack_copy_and_manifest_summary() {
         .created()
         .json();
     let id = created["id"].as_str().unwrap();
+    let (img, _) = app.media(&g, "image", "image/png", b"img").await;
+    let _pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g, "name": "Show",
+                "soundtrack": { "mode": "set", "soundtrack_id": id },
+                "items": [{ "kind": "image", "media_id": img }]
+            })),
+        )
+        .await
+        .created();
 
     let (_screen, device) = pair(&app, &g, "Hall", None).await;
     let first = app
@@ -15914,15 +15928,17 @@ async fn soundtrack_copy_and_manifest_summary() {
         .ok();
     let etag = first.headers[header::ETAG].clone();
     let manifest = first.json();
-    let summary = &manifest["soundtracks"][0];
-    assert_eq!(summary["id"], id);
-    assert_eq!(summary["space_id"], g.as_str());
-    assert_eq!(summary["folder_id"], folder.as_str());
-    assert_eq!(summary["name"], "Music");
-    assert_eq!(summary["version"], 1);
-    assert_eq!(summary["track_count"], 1);
-    assert_eq!(summary["access"], "view");
-    assert!(summary.get("tracks").is_none());
+    let sts = manifest["soundtracks"].as_array().unwrap();
+    assert_eq!(sts.len(), 1);
+    let st = &sts[0];
+    assert_eq!(st["id"], id);
+    assert_eq!(st["space_id"], g.as_str());
+    assert_eq!(st["folder_id"], folder.as_str());
+    assert_eq!(st["name"], "Music");
+    assert_eq!(st["version"], 1);
+    assert_eq!(st["tracks"][0], audio.as_str());
+    assert_eq!(st["shuffle"], false);
+    assert!(st.get("track_count").is_none());
 
     let update = json!({
         "base_version": 1, "name": "Music", "shuffle": false,
@@ -15980,6 +15996,138 @@ async fn soundtrack_copy_and_manifest_summary() {
         .created()
         .json();
     assert_eq!(named["name"], "Other");
+}
+
+#[tokio::test]
+async fn manifest_soundtracks_embed_and_prune() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (aud1, sha1) = app.media(&g, "audio", "audio/mp4", b"aud-1").await;
+    let (aud2, sha2) = app.media(&g, "audio", "audio/mp4", b"aud-2").await;
+    let (img, _sha_img) = app.media(&g, "image", "image/png", b"img").await;
+    let st1 = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({ "space_id": g, "name": "Used", "tracks": [aud1.clone(), aud2.clone()] })),
+        )
+        .await
+        .created()
+        .json();
+    let st1_id = st1["id"].as_str().unwrap().to_string();
+    let _unused = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({ "space_id": g, "name": "Unused", "tracks": [aud1.clone()] })),
+        )
+        .await
+        .created();
+
+    let pl1 = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g, "name": "One",
+                "soundtrack": { "mode": "set", "soundtrack_id": st1_id },
+                "items": [{ "kind": "image", "media_id": img.clone() }]
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let pl1_id = pl1["id"].as_str().unwrap().to_string();
+    let pl2 = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g, "name": "Two",
+                "soundtrack": { "mode": "set", "soundtrack_id": st1_id },
+                "items": [{ "kind": "image", "media_id": img.clone() }]
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let pl2_id = pl2["id"].as_str().unwrap().to_string();
+
+    let (_s1, dev1) = pair(&app, &g, "Hall", Some(&pl1_id)).await;
+    let r = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok();
+    let etag = r.headers[header::ETAG].clone();
+    let m = r.json();
+
+    let sts = m["soundtracks"].as_array().unwrap();
+    assert_eq!(sts.len(), 1, "only referenced soundtrack embedded");
+    assert!(sts.iter().all(|s| s["name"] != "Unused"));
+    assert_eq!(sts[0]["id"], st1_id);
+    assert_eq!(sts[0]["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(sts[0]["version"], 1);
+
+    let asset_shas: Vec<String> = m["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["sha256"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(asset_shas.iter().filter(|s| *s == &sha1).count(), 1);
+    assert_eq!(asset_shas.iter().filter(|s| *s == &sha2).count(), 1);
+    let media_ids: Vec<String> = m["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(media_ids.iter().filter(|id| *id == &aud1).count(), 1);
+    assert_eq!(media_ids.iter().filter(|id| *id == &aud2).count(), 1);
+
+    // editing soundtrack changes etag
+    let _r = app
+        .call(
+            "PUT",
+            &format!("/v1/soundtracks/{st1_id}"),
+            Some(json!({
+                "base_version": 1, "name": "Used", "shuffle": false,
+                "volume": 0.5, "duck_volume": 0.2, "fade_ms": 1500,
+                "tracks": [aud1.clone(), aud2.clone()]
+            })),
+        )
+        .await
+        .ok();
+    let r2 = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok();
+    assert_ne!(r2.headers[header::ETAG], etag);
+
+    // second screen sharing the soundtrack gets it too
+    let (_s2, dev2) = pair(&app, &g, "Hall 2", Some(&pl2_id)).await;
+    let m2 = app.call_as(&dev2, "GET", "/v1/device/manifest", None).await.ok().json();
+    let sts2 = m2["soundtracks"].as_array().unwrap();
+    assert_eq!(sts2.len(), 1);
+    assert_eq!(sts2[0]["id"], st1_id);
+
+    // missing track is dropped but soundtrack stays
+    sqlx::query("UPDATE media SET missing_at = ? WHERE id = ?")
+        .bind("2026-01-01T00:00:00Z")
+        .bind(&aud2)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let m3 = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok().json();
+    let st = &m3["soundtracks"][0];
+    let tracks: Vec<String> = st["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tracks, vec![aud1.clone()]);
+    let asset_shas3: Vec<String> = m3["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["sha256"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!asset_shas3.contains(&sha2));
 }
 
 #[tokio::test]

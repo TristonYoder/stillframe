@@ -15,7 +15,10 @@ use crate::{
     access,
     auth::Principal,
     error::{ApiError, ApiJson, ApiResult},
-    models::{ItemKind, Media, Output, Playlist, Screen, ScreenRow, MEDIA_COLUMNS, SCREEN_COLUMNS},
+    models::{
+        CueMode, ItemKind, Media, Output, Playlist, Screen, ScreenRow, Soundtrack, MEDIA_COLUMNS,
+        SCREEN_COLUMNS,
+    },
     notices::Actor,
     reach::World,
     schedule,
@@ -700,7 +703,22 @@ pub async fn manifest(
     }
     let logos = logos_json(&s, &space_ids).await?;
     let guest_remote_enabled = super::guest_links::enabled_for_screen(&s, &screen.id).await?;
-    let soundtracks = super::soundtracks::summaries_for(&s, &space_ids).await?;
+    let soundtrack_refs = referenced_soundtracks(&playlists);
+    let mut embedded: Vec<Soundtrack> = Vec::new();
+    let mut soundtrack_first: HashMap<String, (String, usize)> = HashMap::new();
+    for (sid, pl_id, first) in &soundtrack_refs {
+        soundtrack_first
+            .entry(sid.clone())
+            .or_insert((pl_id.clone(), *first));
+        match super::soundtracks::fetch(&s, sid).await {
+            Ok(mut st) => {
+                prune_soundtrack(&mut st, &missing);
+                embedded.push(st);
+            }
+            Err(e) if e.status == StatusCode::NOT_FOUND => {}
+            Err(e) => return Err(e),
+        }
+    }
     let fingerprint = json!({
         "theme": theme,
         "logos": logos,
@@ -708,7 +726,7 @@ pub async fn manifest(
             g.playlist_id, g.source, g.display, g.entry_id, (i + 1 < timeline.len()).then_some(g.ends_at),
         ])).collect::<Vec<_>>(),
         "playlists": playlists.iter().map(|pl| json!([pl.id, pl.version])).collect::<Vec<_>>(),
-        "soundtracks": soundtracks.iter().map(|st| json!([st.id, st.version])).collect::<Vec<_>>(),
+        "soundtracks": embedded.iter().map(|st| json!([st.id, st.version])).collect::<Vec<_>>(),
         "name": screen.name,
         "org": org_name,
         "spaces": spaces,
@@ -734,12 +752,38 @@ pub async fn manifest(
 
     let mut media: Vec<Media> = vec![];
     let mut assets = vec![];
-    if !playlists.is_empty() {
+    let mut needed: Vec<String> = Vec::new();
+    let mut push_need = |id: String| {
+        if !needed.iter().any(|x| x == &id) {
+            needed.push(id);
+        }
+    };
+    for pl in &playlists {
+        for item in &pl.items {
+            match item.kind {
+                ItemKind::Video | ItemKind::Image => {
+                    if let Some(m) = &item.media_id {
+                        push_need(m.to_string());
+                    }
+                }
+                ItemKind::Sequence => {
+                    for m in item.pages.iter().flatten() {
+                        push_need(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for st in &embedded {
+        for m in &st.tracks {
+            push_need(m.to_string());
+        }
+    }
+    if !needed.is_empty() {
         let all: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEDIA_COLUMNS} FROM media WHERE missing_at IS NULL AND id IN (SELECT media_id FROM playlist_media WHERE playlist_id IN \
-             (SELECT value FROM json_each(?)))"
+            "SELECT {MEDIA_COLUMNS} FROM media WHERE missing_at IS NULL AND id IN (SELECT value FROM json_each(?))"
         )))
-        .bind(serde_json::to_string(&available)?)
+        .bind(serde_json::to_string(&needed)?)
         .fetch_all(&s.db)
         .await?;
         let by_id: HashMap<String, Media> = all
@@ -767,7 +811,28 @@ pub async fn manifest(
             }
         };
         for pl in &playlists {
+            let mut added_st: HashSet<String> = HashSet::new();
+            for st in &embedded {
+                let first_here = soundtrack_first
+                    .get(&st.id)
+                    .is_some_and(|(pid, idx)| pid == &pl.id && *idx == 0);
+                if first_here && added_st.insert(st.id.clone()) {
+                    for m in &st.tracks {
+                        add(&m.to_string(), 0, &mut media, &mut assets);
+                    }
+                }
+            }
             for (index, item) in pl.items.iter().enumerate() {
+                for st in &embedded {
+                    let first_here = soundtrack_first
+                        .get(&st.id)
+                        .is_some_and(|(pid, idx)| pid == &pl.id && *idx == index && index != 0);
+                    if first_here && added_st.insert(st.id.clone()) {
+                        for m in &st.tracks {
+                            add(&m.to_string(), index, &mut media, &mut assets);
+                        }
+                    }
+                }
                 match item.kind {
                     ItemKind::Video | ItemKind::Image => {
                         if let Some(m) = &item.media_id {
@@ -780,10 +845,11 @@ pub async fn manifest(
                         }
                     }
                 }
-
             }
         }
     }
+    let soundtracks: Vec<serde_json::Value> =
+        embedded.iter().map(soundtrack_json).collect::<ApiResult<_>>()?;
 
     let mut body = json!({
         "screen_id": screen.id,
@@ -821,6 +887,44 @@ pub(super) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
             item.pages.as_ref().is_some_and(|p| !p.is_empty())
         }
     });
+}
+
+/// Referenced soundtrack ids with first-use playlist and item index.
+fn referenced_soundtracks(playlists: &[Playlist]) -> Vec<(String, String, usize)> {
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    for pl in playlists {
+        let mut take = |id: &uuid::Uuid, index: usize| {
+            let id = id.to_string();
+            if !out.iter().any(|(x, _, _)| x == &id) {
+                out.push((id, pl.id.clone(), index));
+            }
+        };
+        if let Some(cue) = &pl.soundtrack {
+            if cue.mode == CueMode::Set {
+                if let Some(id) = &cue.soundtrack_id {
+                    take(id, 0);
+                }
+            }
+        }
+        for (index, item) in pl.items.iter().enumerate() {
+            if let Some(cue) = &item.soundtrack {
+                if cue.mode == CueMode::Set {
+                    if let Some(id) = &cue.soundtrack_id {
+                        take(id, index);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn prune_soundtrack(st: &mut Soundtrack, missing: &HashSet<String>) {
+    st.tracks.retain(|m| !missing.contains(&m.to_string()));
+}
+
+fn soundtrack_json(st: &Soundtrack) -> ApiResult<serde_json::Value> {
+    Ok(serde_json::to_value(st)?)
 }
 
 // MARK: Node

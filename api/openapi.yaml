@@ -5358,8 +5358,8 @@ components:
           items: { $ref: '#/components/schemas/Playlist' }
         soundtracks:
           type: array
-          description: Summaries of the soundtracks in the screen's spaces, including those in folders.
-          items: { $ref: '#/components/schemas/SoundtrackSummary' }
+          description: Full soundtracks referenced by the manifest playlists, in first-use order.
+          items: { $ref: '#/components/schemas/Soundtrack' }
         media:
           type: array
           description: Every media record referenced by those playlists (never missing ones)

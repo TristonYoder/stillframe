@@ -37,22 +37,7 @@ pub struct Summary {
     access: &'static str,
 }
 
-pub(super) async fn summaries_for(s: &AppState, space_ids: &[String]) -> ApiResult<Vec<Summary>> {
-    if space_ids.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut rows: Vec<Summary> = sqlx::query_as(
-        "SELECT id, space_id, folder_id, name, version, json_array_length(tracks) AS track_count, updated_at
-         FROM soundtracks WHERE space_id IN (SELECT value FROM json_each(?)) ORDER BY name",
-    )
-    .bind(serde_json::to_string(space_ids)?)
-    .fetch_all(&s.db)
-    .await?;
-    for r in &mut rows {
-        r.access = "view";
-    }
-    Ok(rows)
-}
+
 
 pub async fn list(
     State(s): State<AppState>,
