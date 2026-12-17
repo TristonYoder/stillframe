@@ -665,7 +665,7 @@ pub async fn manifest(
         .and_then(|g| g.playlist_id.as_ref())
         .and_then(|id| playlists.iter().find(|pl| &pl.id == id));
 
-    let spaces: Vec<serde_json::Value> = {
+    let mut spaces: Vec<serde_json::Value> = {
         let mut ids = w.spaces_of(&screen.id);
         ids.sort_by_key(|id| w.spaces.get(id).map(|s| (s.position, s.name.clone())));
         ids.iter()
@@ -685,6 +685,19 @@ pub async fn manifest(
         .filter_map(|v| v["id"].as_str().map(String::from))
         .collect();
     let theme = theme_for(&s, &space_ids).await?;
+    // Each space's own theme, so the screen can show it when that space is chosen.
+    let own_themes: std::collections::HashMap<String, String> =
+        sqlx::query_as::<_, (String, String)>("SELECT id, theme FROM spaces WHERE theme IS NOT NULL")
+            .fetch_all(&s.db)
+            .await?
+            .into_iter()
+            .collect();
+    for space in &mut spaces {
+        let own = space["id"].as_str().and_then(|id| own_themes.get(id)).cloned();
+        if let (Some(theme), Some(obj)) = (own, space.as_object_mut()) {
+            obj.insert("theme".into(), json!(theme));
+        }
+    }
     let logos = logos_json(&s, &space_ids).await?;
     let guest_remote_enabled = super::guest_links::enabled_for_screen(&s, &screen.id).await?;
     let fingerprint = json!({

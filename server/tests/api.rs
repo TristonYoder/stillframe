@@ -14955,6 +14955,16 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     // With two spaces, org applies. Same as logo.
     app.put_screen(&screen, &[&kids, &other]).await;
     assert_eq!(theme(token.clone()).await, "gaff");
+    // The manifest still names each space's own theme, for the chooser.
+    let m = app
+        .call_as(&token, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
+    let spaces = m["spaces"].as_array().unwrap();
+    let of = |id: &str| spaces.iter().find(|s| s["id"] == id).unwrap().clone();
+    assert_eq!(of(&kids)["theme"], "charcoal");
+    assert!(of(&other).get("theme").is_none(), "no own theme");
     app.put_screen(&screen, &[&kids]).await;
     assert_eq!(theme(token.clone()).await, "charcoal");
 
