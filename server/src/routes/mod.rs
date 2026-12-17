@@ -14,6 +14,7 @@ mod notices;
 mod org;
 mod pairing;
 mod playlists;
+pub mod quality_profiles;
 mod schedule;
 mod screen_groups;
 mod screens;
@@ -52,6 +53,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
+        .route(
+            "/v1/quality-profiles",
+            get(quality_profiles::list).post(quality_profiles::create),
+        )
+        .route(
+            "/v1/quality-profiles/{id}",
+            patch(quality_profiles::patch).delete(quality_profiles::delete),
+        )
         .route("/v1/spaces", get(spaces::list).post(spaces::create))
         .route("/v1/spaces/{id}", get(spaces::get).patch(spaces::patch).delete(spaces::delete))
         .route("/v1/spaces/{id}/members", get(spaces::members))
@@ -84,6 +93,8 @@ pub fn router(state: AppState) -> Router {
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
         .route("/v1/playlists/{id}/copy", post(playlists::copy))
+        .route("/v1/folders", get(folders::list).post(folders::create))
+        .route("/v1/folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
         .route("/v1/playlist-folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/nodes", get(nodes::list))
@@ -133,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device", axum::routing::delete(nodes::device_disconnect))
         .route("/v1/device/manifest", get(device::manifest))
         .route("/v1/device/playlists", get(device::playlists))
+        .route("/v1/device/playlists/{playlist_id}/preview", get(device::playlist_preview))
         .route("/v1/device/playlist", put(device::select_playlist))
         .route("/v1/device/node", get(device::node))
         .route("/v1/device/outputs", put(device::put_outputs))

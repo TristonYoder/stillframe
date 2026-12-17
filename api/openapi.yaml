@@ -253,6 +253,84 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/quality-profiles:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listQualityProfiles
+      tags: [settings]
+      description: Any signed-in member.
+      responses:
+        '200':
+          description: Quality profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/QualityProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `name_taken` when the name is already used. 409 `default_required` when no
+        default would remain. Setting `is_default` clears it on the others.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityProfileInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/quality-profiles/{qualityProfileId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/QualityProfileId' }
+    patch:
+      operationId: updateQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `name_taken` when the name is already used. 409 `default_required` when the
+        change would leave no default. Setting `is_default` clears it on the others.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityProfilePatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: deleteQualityProfile
+      tags: [settings]
+      description: |
+        Org admin. 409 `default_profile` when deleting the default. 409 `profile_in_use` when any
+        space uses the profile.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/spaces:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -312,11 +390,12 @@ paths:
       operationId: updateSpace
       tags: [spaces]
       description: |
-        Name, `everyone`, sign-in bindings, quota and position are the org admin's. The logo (`logo_light_sha256`,
-        `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches anything else needs an org
-        admin, and an empty patch too (403). `null` or an empty string removes a logo side and its blob is deleted
-        once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422 `logo_too_large` over 1 MiB
-        (`params.max_bytes`). Devices get `manifest_changed`.
+        Name, `everyone`, sign-in bindings, quota, position and `quality_profile_id` are the org admin's. The logo
+        (`logo_light_sha256`, `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches
+        anything else needs an org admin, and an empty patch too (403). `null` or an empty string removes a logo side
+        and its blob is deleted once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422
+        `logo_too_large` over 1 MiB (`params.max_bytes`). 400 `unknown_quality_profile` for an unknown quality profile.
+        Devices get `manifest_changed`.
       requestBody:
         required: true
         content:
@@ -641,6 +720,9 @@ paths:
         Files of the spaces the caller has a role in, including deleted ones playlists still use. `folder_id`
         lists one folder (not its subfolders); `space_id` one space. `source_sha256` keeps files whose
         original bytes had that hash, so Studio can offer an existing file instead of uploading a copy.
+        `source_fingerprint` keeps files whose original bytes had that fingerprint: lowercase hex SHA-256
+        over [file size as 8 bytes big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file]
+        (the whole file when it is 8 MiB or smaller, without repeating bytes).
       parameters:
         - name: folder_id
           in: query
@@ -657,6 +739,14 @@ paths:
         - name: source_sha256
           in: query
           required: false
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+        - name: source_fingerprint
+          in: query
+          required: false
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
           schema: { type: string, pattern: '^[0-9a-f]{64}$' }
       responses:
         '200':
@@ -1062,6 +1152,80 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
+
+  /v1/folders:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listFolders
+      tags: [playlists]
+      description: Folders of the spaces the caller has a role in, or of one with `space_id`. One tree for media and playlists.
+      parameters:
+        - name: space_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Folders, by position then name
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PlaylistFolder' }
+    post:
+      operationId: createFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. `parent_id` must be a folder of the same space (422 `invalid_folder`). 422 `quota_exceeded`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaylistFolderInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistFolder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/folders/{folderId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/FolderId' }
+    patch:
+      operationId: updateFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. Rename, reorder or move; a folder can't move into itself or a descendant (422 `invalid_folder`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaylistFolderPatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistFolder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteFolder
+      tags: [playlists]
+      description: |
+        Editor in the space. Its media, playlists and subfolders move to its parent.
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/playlist-folders:
     parameters:
@@ -2535,6 +2699,33 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/device/playlists/{playlist_id}/preview:
+    get:
+      operationId: getDevicePlaylistPreview
+      tags: [device]
+      description: |
+        Device token only. The contents of a playlist the device may pick, for a preview before playing.
+        `screen_id` as for `listDevicePlaylists` (same screen_id rules and control assignment check).
+        The playlist must be available to that screen (422 `playlist_unavailable`); unknown id 404.
+        Items are in order; beds are not included. Items whose media is missing are included with
+        `duration_ms` null and `thumbnail_sha256` null.
+      parameters:
+        - name: playlist_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - { $ref: '#/components/parameters/DeviceScreenIdQuery' }
+      responses:
+        '200':
+          description: Playlist preview
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DevicePlaylistPreview' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/device/playlist:
     put:
       operationId: selectDevicePlaylist
@@ -2889,6 +3080,11 @@ components:
       schema: { type: string }
     SpaceId:
       name: spaceId
+      in: path
+      required: true
+      schema: { type: string }
+    QualityProfileId:
+      name: qualityProfileId
       in: path
       required: true
       schema: { type: string }
@@ -3303,7 +3499,7 @@ components:
 
     Space:
       type: object
-      required: [id, name, everyone, position, role, used_bytes, created_at]
+      required: [id, name, everyone, position, role, used_bytes, created_at, quality_profile_id, effective_quality_profile_id]
       properties:
         id: { type: string, description: 'A UUID, or `main` for the space every server starts with' }
         name: { type: string }
@@ -3316,6 +3512,12 @@ components:
         logo_light_sha256: { type: string, description: 'The space logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The space logo for light themes; absent when not set' }
         theme: { $ref: '#/components/schemas/Theme', description: "The theme of this space's screens; absent when it uses the org's" }
+        quality_profile_id:
+          type: [string, 'null']
+          description: Explicit quality profile for this space; null means the default applies.
+        effective_quality_profile_id:
+          type: [string, 'null']
+          description: The profile this space uses now (its own, or the default).
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Space override for guest remote links; null means the org default applies. Present for org admins and space admins.'
@@ -3363,6 +3565,9 @@ components:
         theme:
           type: [string, 'null']
           description: "One of the `Theme` ids (422 `invalid_theme`); null or an empty string goes back to the org's. A space admin may set it. A screen in exactly one space wears that space's theme; a screen in several wears the org's."
+        quality_profile_id:
+          type: [string, 'null']
+          description: Quality profile for this space; null clears it and the default applies. Org admin only.
         guest_remote_enabled:
           type: [boolean, 'null']
           description: 'Guest remote links for screens in this space. null clears the override and lets the org default apply. A space admin or the org admin may set it.'
@@ -3414,6 +3619,61 @@ components:
         space_ids:
           type: array
           items: { type: string }
+
+    QualityProfile:
+      type: object
+      required: [id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        max_long_edge:
+          type: [integer, 'null']
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps: { type: integer, format: int64 }
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits:
+          type: boolean
+          description: Re-encode even when the source is already within limits.
+        is_default: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    QualityProfileInput:
+      type: object
+      required: [name, video_bitrate_bps, codec]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        max_long_edge:
+          type: [integer, 'null']
+          minimum: 240
+          maximum: 7680
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps:
+          type: integer
+          format: int64
+          minimum: 500000
+          maximum: 200000000
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits: { type: boolean, default: false }
+        is_default: { type: boolean, default: false }
+
+    QualityProfilePatch:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        max_long_edge:
+          type: [integer, 'null']
+          minimum: 240
+          maximum: 7680
+          description: Longest edge in pixels; null means no cap.
+        video_bitrate_bps:
+          type: integer
+          format: int64
+          minimum: 500000
+          maximum: 200000000
+        codec: { type: string, enum: [hevc, h264] }
+        reencode_within_limits: { type: boolean }
+        is_default: { type: boolean }
 
     ScheduleClash:
       type: object
@@ -3544,6 +3804,13 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: SHA-256 of the original file before transcoding. Omit when it passed through unchanged (it defaults to `sha256`).
+        source_fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
@@ -3586,6 +3853,12 @@ components:
         frame_rate: { type: number }
         source_filename: { type: string }
         source_sha256: { type: string, description: SHA-256 of the original file before transcoding }
+        source_fingerprint:
+          type: string
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256: { type: string }
         size: { type: integer, format: int64 }
         missing: { type: boolean, description: The file was deleted but playlists still use it }
@@ -3627,6 +3900,13 @@ components:
         frame_rate: { type: number }
         source_filename: { type: string }
         source_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        source_fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: |
+            Fingerprint of the original file: lowercase hex SHA-256 over [file size as 8 bytes
+            big-endian] + [first 4 MiB of the file] + [last 4 MiB of the file] (the whole file when
+            it is 8 MiB or smaller, without repeating bytes).
         thumbnail_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
 
     MediaUpload:
@@ -3777,6 +4057,7 @@ components:
         then:
           type: string
           enum: [auto, hold]
+          description: What happens when an item finishes. New playlists default to hold.
         while_waiting:
           type: string
           enum: [hold_last_frame, loop, black]
@@ -3853,7 +4134,10 @@ components:
         name: { type: string, minLength: 1 }
         folder_id: { type: [string, 'null'], format: uuid, description: A playlist folder of the space; null = root }
         loop: { type: boolean, default: true, description: Restart at item 1 after the last item }
-        defaults: { $ref: '#/components/schemas/PlaylistDefaults' }
+        defaults:
+          allOf:
+            - { $ref: '#/components/schemas/PlaylistDefaults' }
+          description: Omitted on create uses server defaults (then hold).
         items:
           type: array
           items: { $ref: '#/components/schemas/PlaylistItem' }
@@ -3886,7 +4170,7 @@ components:
 
     PlaylistSummary:
       type: object
-      required: [id, space_id, name, version, item_count, total_bytes, updated_at, access]
+      required: [id, space_id, name, version, item_count, total_bytes, updated_at, preview_media_ids, access]
       properties:
         id: { type: string, format: uuid }
         space_id: { type: string }
@@ -3896,6 +4180,10 @@ components:
         item_count: { type: integer }
         total_bytes: { type: integer, format: int64 }
         updated_at: { type: string, format: date-time }
+        preview_media_ids:
+          type: array
+          description: Up to 4 media ids, in item order, distinct, existing and not missing.
+          items: { type: string, format: uuid }
         access: { $ref: '#/components/schemas/FolderAccess' }
 
     Playlist:
@@ -4743,6 +5031,46 @@ components:
         mime: { type: string }
         path: { type: string, description: 'Relative URL, e.g. /v1/blobs/<sha256>' }
         first_use_index: { type: integer, description: Index of the first item that needs it }
+
+    DevicePlaylistPreviewItem:
+      type: object
+      required: [id, kind, name, media_id, duration_ms, thumbnail_sha256]
+      properties:
+        id: { type: [string, 'null'], format: uuid }
+        kind: { type: string, enum: [video, image, sequence] }
+        name: { type: string }
+        media_id: { type: [string, 'null'], format: uuid, description: 'The media item, or null for a sequence' }
+        duration_ms:
+          type: [integer, 'null']
+          format: int64
+          description: 'Video/audio clip length, or the image effective hold time; null when unknown or missing'
+        thumbnail_sha256: { type: [string, 'null'] }
+        page_count: { type: integer, description: 'Sequence only: number of pages' }
+
+    DevicePlaylistPreview:
+      type: object
+      required: [id, name, loop, default_then, item_count, total_duration_ms, items, preview_media_ids, preview_thumbnails]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        loop: { type: boolean }
+        default_then: { type: string, enum: [auto, hold] }
+        item_count: { type: integer }
+        total_duration_ms:
+          type: [integer, 'null']
+          format: int64
+          description: 'Sum of item durations, or null when unknown'
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DevicePlaylistPreviewItem' }
+        preview_media_ids:
+          type: array
+          description: 'Up to 4 media ids for the mosaic preview, same rule as the playlist list'
+          items: { type: string, format: uuid }
+        preview_thumbnails:
+          type: array
+          description: 'Thumbnail sha256 values for preview_media_ids, same order, only those with a thumbnail'
+          items: { type: string }
 
     PickerNode:
       type: object

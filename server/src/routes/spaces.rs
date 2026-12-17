@@ -22,10 +22,20 @@ use crate::{
     util::{check_guest_remote_duration, clean_name, new_id, now},
 };
 
-async fn to_json(s: &AppState, p: &Principal, space: &SpaceRow) -> ApiResult<Value> {
+async fn to_json(
+    s: &AppState,
+    p: &Principal,
+    space: &SpaceRow,
+    default_profile: Option<&str>,
+) -> ApiResult<Value> {
     let mut v = json!({
         "id": space.id, "name": space.name, "everyone": space.everyone, "position": space.position,
         "used_bytes": library::used_bytes(s, &space.id).await?, "created_at": space.created_at,
+        "quality_profile_id": space.quality_profile_id,
+        "effective_quality_profile_id": space
+            .quality_profile_id
+            .clone()
+            .or_else(|| default_profile.map(str::to_string)),
     });
     if let Some(role) = p.role_in(&space.id) {
         v["role"] = json!(role);
@@ -64,9 +74,10 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     )))
     .fetch_all(&s.db)
     .await?;
+    let default_profile = super::quality_profiles::default_id(&s).await?;
     let mut out = vec![];
     for r in rows.iter().filter(|r| access::can_see_space(&p, &r.id)) {
-        out.push(to_json(&s, &p, r).await?);
+        out.push(to_json(&s, &p, r, default_profile.as_deref()).await?);
     }
     Ok(Json(out))
 }
@@ -84,7 +95,8 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let space = held(&s, &p, &id, SpaceRole::Operator).await?;
-    Ok(Json(to_json(&s, &p, &space).await?))
+    let default_profile = super::quality_profiles::default_id(&s).await?;
+    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
 }
 
 fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
@@ -184,7 +196,11 @@ pub async fn create(
     }
     broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
-    Ok((StatusCode::CREATED, Json(to_json(&s, &p, &space).await?)))
+    let default_profile = super::quality_profiles::default_id(&s).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(to_json(&s, &p, &space, default_profile.as_deref()).await?),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -210,6 +226,9 @@ pub struct SpacePatch {
     guest_remote_enabled: Option<Option<bool>>,
     #[serde(default, deserialize_with = "double_option")]
     guest_remote_duration_minutes: Option<Option<i64>>,
+    /// Quality profile for this space. Null uses the default profile.
+    #[serde(default, deserialize_with = "double_option")]
+    quality_profile_id: Option<Option<String>>,
 }
 
 pub async fn patch(
@@ -227,7 +246,8 @@ pub async fn patch(
         || input.everyone.is_some()
         || input.oidc_bindings.is_some()
         || input.quota_bytes.is_some()
-        || input.position.is_some();
+        || input.position.is_some()
+        || input.quality_profile_id.is_some();
     let guest_touched =
         input.guest_remote_enabled.is_some() || input.guest_remote_duration_minutes.is_some();
     if logo_touched || guest_touched {
@@ -257,6 +277,22 @@ pub async fn patch(
     if let Some(t) = theme.as_deref().filter(|_| theme != current.theme) {
         super::org::check_theme(t)?;
     }
+    let quality_profile_id = match &input.quality_profile_id {
+        None => current.quality_profile_id.clone(),
+        Some(v) => v.clone().filter(|s| !s.is_empty()),
+    };
+    if let Some(pid) = quality_profile_id.as_deref() {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE id = ?)")
+                .bind(pid)
+                .fetch_one(&s.db)
+                .await?;
+        if !exists {
+            return Err(ApiError::bad_request("unknown quality profile")
+                .because("unknown_quality_profile")
+                .with("quality_profile_id", pid));
+        }
+    }
     let name = match &input.name {
         Some(n) => clean_name(n)?,
         None => current.name,
@@ -284,7 +320,8 @@ pub async fn patch(
     }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
-            logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ? WHERE id = ?",
+            logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ?,
+            quality_profile_id = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(everyone)
@@ -296,6 +333,7 @@ pub async fn patch(
     .bind(guest_enabled)
     .bind(guest_duration)
     .bind(&theme)
+    .bind(&quality_profile_id)
     .bind(&id)
     .execute(&s.db)
     .await?;
@@ -313,7 +351,8 @@ pub async fn patch(
     }
     broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
-    Ok(Json(to_json(&s, &p, &space).await?))
+    let default_profile = super::quality_profiles::default_id(&s).await?;
+    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
 }
 
 /// Cancels pending and partially uploaded content for a space being deleted.
@@ -387,7 +426,6 @@ pub async fn delete(
     }
     for sql in [
         "DELETE FROM media_folders WHERE space_id = ?",
-        "DELETE FROM playlist_folders WHERE space_id = ?",
         "DELETE FROM spaces WHERE id = ?",
     ] {
         sqlx::query(sql).bind(&id).execute(&mut *tx).await?;

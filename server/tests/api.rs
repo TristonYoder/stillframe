@@ -1018,7 +1018,7 @@ async fn playlists() {
         .json();
     assert_eq!(pl["version"], 1);
     assert_eq!(pl["loop"], true);
-    assert_eq!(pl["defaults"]["then"], "auto");
+    assert_eq!(pl["defaults"]["then"], "hold");
     assert_eq!(pl["defaults"]["while_waiting"], "hold_last_frame");
     assert_eq!(
         pl["defaults"]["transition"],
@@ -1103,6 +1103,262 @@ async fn playlists() {
         .await;
     assert_eq!(r.json()[0]["item_count"], 3);
     assert!(r.json()[0]["total_bytes"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn playlist_preview_media_ids() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (m1, _) = app.media(&g, "video", "video/mp4", b"p1").await;
+    let (m2, _) = app.media(&g, "image", "image/png", b"p2").await;
+    let (m3, _) = app.media(&g, "video", "video/mp4", b"p3").await;
+    let (m4, _) = app.media(&g, "image", "image/png", b"p4").await;
+    let (m5, _) = app.media(&g, "video", "video/mp4", b"p5").await;
+    let (m6, _) = app.media(&g, "image", "image/png", b"p6").await;
+    let (gone, _) = app.media(&g, "image", "image/png", b"pg").await;
+
+    // 0 items
+    let p0 = app.playlist(&app.token, &g, "p0", json!([])).await;
+    // 1 item
+    let p1 = app
+        .playlist(&app.token, &g, "p1", json!([{ "kind": "video", "media_id": m1 }]))
+        .await;
+    // 3 items
+    let p3 = app
+        .playlist(
+            &app.token,
+            &g,
+            "p3",
+            json!([
+                { "kind": "video", "media_id": m1 },
+                { "kind": "image", "media_id": m2 },
+                { "kind": "video", "media_id": m3 },
+            ]),
+        )
+        .await;
+    // 6 items (capped at 4), order preserved
+    let p6 = app
+        .playlist(
+            &app.token,
+            &g,
+            "p6",
+            json!([
+                { "kind": "video", "media_id": m1 },
+                { "kind": "image", "media_id": m2 },
+                { "kind": "video", "media_id": m3 },
+                { "kind": "image", "media_id": m4 },
+                { "kind": "video", "media_id": m5 },
+                { "kind": "image", "media_id": m6 },
+            ]),
+        )
+        .await;
+    // duplicate media in items; sequence skipped
+    let pdup = app
+        .playlist(
+            &app.token,
+            &g,
+            "pdup",
+            json!([
+                { "kind": "video", "media_id": m1 },
+                { "kind": "image", "media_id": m2 },
+                { "kind": "video", "media_id": m1 },
+                { "kind": "sequence", "pages": [m2] },
+                { "kind": "image", "media_id": m4 },
+            ]),
+        )
+        .await;
+    // missing media skipped
+    let pmiss = app
+        .playlist(
+            &app.token,
+            &g,
+            "pmiss",
+            json!([
+                { "kind": "image", "media_id": m2 },
+                { "kind": "image", "media_id": gone },
+                { "kind": "image", "media_id": m4 },
+            ]),
+        )
+        .await;
+    app.call("DELETE", &format!("/v1/media/{gone}"), None)
+        .await
+        .no_content();
+
+    let list = app
+        .call("GET", &format!("/v1/playlists?space_id={g}"), None)
+        .await
+        .ok()
+        .json();
+    let list = list.as_array().unwrap();
+    let find = |id: &str| {
+        list.iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .clone()
+    };
+
+    assert_eq!(find(&p0)["preview_media_ids"], json!([]));
+    assert_eq!(find(&p1)["preview_media_ids"], json!([m1]));
+    assert_eq!(find(&p3)["preview_media_ids"], json!([m1, m2, m3]));
+    assert_eq!(find(&p6)["preview_media_ids"], json!([m1, m2, m3, m4]));
+    assert_eq!(find(&pdup)["preview_media_ids"], json!([m1, m2, m4]));
+    assert_eq!(find(&pmiss)["preview_media_ids"], json!([m2, m4]));
+
+    // list and get agree
+    let get = app
+        .call("GET", &format!("/v1/playlists/{p6}"), None)
+        .await
+        .ok()
+        .json();
+    let mut expect = Vec::new();
+    for item in get["items"].as_array().unwrap() {
+        let kind = item["kind"].as_str().unwrap_or("");
+        if kind != "video" && kind != "image" {
+            continue;
+        }
+        let Some(id) = item["media_id"].as_str() else { continue };
+        if !expect.iter().any(|x: &String| x == id) {
+            expect.push(id.to_string());
+        }
+        if expect.len() == 4 {
+            break;
+        }
+    }
+    assert_eq!(
+        find(&p6)["preview_media_ids"],
+        serde_json::to_value(&expect).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn playlist_preview_media_ids_sequences() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (p1, _) = app.media(&g, "image", "image/png", b"sp1").await;
+    let (p2, _) = app.media(&g, "image", "image/png", b"sp2").await;
+    let (p3, _) = app.media(&g, "image", "image/png", b"sp3").await;
+    let (p4, _) = app.media(&g, "image", "image/png", b"sp4").await;
+    let (p5, _) = app.media(&g, "image", "image/png", b"sp5").await;
+    let (p6, _) = app.media(&g, "image", "image/png", b"sp6").await;
+    let (v1, _) = app.media(&g, "video", "video/mp4", b"sv1").await;
+    let (gone, _) = app.media(&g, "image", "image/png", b"sgone").await;
+
+    // One sequence of 6 pages gives the first 4 in order.
+    let seq6 = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq6",
+            json!([{ "kind": "sequence", "pages": [p1, p2, p3, p4, p5, p6] }]),
+        )
+        .await;
+
+    // A video followed by a sequence gives the video then the first pages.
+    let vseq = app
+        .playlist(
+            &app.token,
+            &g,
+            "vseq",
+            json!([
+                { "kind": "video", "media_id": v1 },
+                { "kind": "sequence", "pages": [p1, p2, p3, p4] }
+            ]),
+        )
+        .await;
+
+    // A sequence with a missing page skips it.
+    let seq_miss = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq-miss",
+            json!([{ "kind": "sequence", "pages": [p1, gone, p2, p3, p4] }]),
+        )
+        .await;
+    // Duplicates across items appear once.
+    let dup = app
+        .playlist(
+            &app.token,
+            &g,
+            "seq-dup",
+            json!([
+                { "kind": "image", "media_id": p1 },
+                { "kind": "sequence", "pages": [p1, p2, p3] },
+                { "kind": "video", "media_id": v1 },
+                { "kind": "sequence", "pages": [p2, p4] }
+            ]),
+        )
+        .await;
+    app.call("DELETE", &format!("/v1/media/{gone}"), None)
+        .await
+        .no_content();
+
+    let list = app
+        .call("GET", &format!("/v1/playlists?space_id={g}"), None)
+        .await
+        .ok()
+        .json();
+    let list = list.as_array().unwrap();
+    let find = |id: &str| {
+        list.iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .clone()
+    };
+
+    assert_eq!(find(&seq6)["preview_media_ids"], json!([p1, p2, p3, p4]));
+    assert_eq!(find(&vseq)["preview_media_ids"], json!([v1, p1, p2, p3]));
+    assert_eq!(
+        find(&seq_miss)["preview_media_ids"],
+        json!([p1, p2, p3, p4])
+    );
+    assert_eq!(find(&dup)["preview_media_ids"], json!([p1, p2, p3, v1]));
+
+    // List and single-playlist responses agree.
+    for id in [&seq6, &vseq, &seq_miss, &dup] {
+        let get = app
+            .call("GET", &format!("/v1/playlists/{id}"), None)
+            .await
+            .ok()
+            .json();
+        let mut expect = Vec::new();
+        for item in get["items"].as_array().unwrap() {
+            let kind = item["kind"].as_str().unwrap_or("");
+            match kind {
+                "video" | "image" => {
+                    if let Some(mid) = item["media_id"].as_str() {
+                        if mid != gone && !expect.iter().any(|x: &String| x == mid) {
+                            expect.push(mid.to_string());
+                        }
+                    }
+                }
+                "sequence" => {
+                    if let Some(pages) = item["pages"].as_array() {
+                        for page in pages {
+                            let Some(mid) = page.as_str() else { continue };
+                            if mid == gone || expect.iter().any(|x: &String| x == mid) {
+                                continue;
+                            }
+                            expect.push(mid.to_string());
+                            if expect.len() == 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if expect.len() == 4 {
+                break;
+            }
+        }
+        expect.truncate(4);
+        assert_eq!(
+            find(id)["preview_media_ids"],
+            serde_json::to_value(&expect).unwrap(),
+            "list/get disagree for {id}"
+        );
+    }
 }
 
 fn pairing_poll(s: &Value) -> String {
@@ -5687,6 +5943,78 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
 }
 
 #[tokio::test]
+async fn new_playlist_defaults_then_to_hold() {
+    let app = App::new().await;
+    let g = app.space().await;
+
+    // Create without defaults gets then = hold.
+    let pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": g, "name": "No defaults" })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(pl["defaults"]["then"], "hold");
+
+    // Explicit then = auto is kept.
+    let auto = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g,
+                "name": "Auto",
+                "defaults": {
+                    "then": "auto",
+                    "while_waiting": "hold_last_frame",
+                    "transition": { "type": "dissolve", "duration_ms": 1000 },
+                    "image_duration_ms": 10000,
+                    "clip_audio": "duck_bed"
+                }
+            })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(auto["defaults"]["then"], "auto");
+
+    // Old stored defaults missing `then` read back unchanged (as auto).
+    let old_defaults = r#"{"while_waiting":"hold_last_frame","transition":{"type":"dissolve","duration_ms":1000},"image_duration_ms":10000,"clip_audio":"duck_bed"}"#;
+    sqlx::query(
+        "INSERT INTO playlists (id, space_id, name, version, loop, defaults, items, beds, updated_at)
+         VALUES ('oldpl', ?, 'Old', 1, 1, ?, '[]', '[]', 'now')",
+    )
+    .bind(&g)
+    .bind(old_defaults)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let old = app
+        .call("GET", "/v1/playlists/oldpl", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(old["defaults"]["then"], "auto");
+    assert_eq!(old["defaults"]["while_waiting"], "hold_last_frame");
+
+    // Copy keeps the source's value.
+    let copied = app
+        .call(
+            "POST",
+            "/v1/playlists/oldpl/copy",
+            Some(json!({ "space_id": g, "name": "Old copy" })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(copied["defaults"]["then"], "auto");
+    assert_eq!(copied["defaults"], old["defaults"]);
+}
+
+#[tokio::test]
 async fn duplicating_a_playlist_makes_an_independent_one() {
     let o = org().await;
     let app = &o.app;
@@ -6036,6 +6364,311 @@ async fn the_groups_migration_keeps_schedules() {
             .await
             .unwrap();
     assert_eq!(row, ("[\"s\"]".into(), "[]".into(), "[]".into()));
+}
+
+#[tokio::test]
+async fn the_unified_folders_migration_merges_playlist_folders_into_media_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 29).await;
+    for sql in [
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('b', 'B', 0, '[]', 1, 'now')",
+        // Media folders in space main
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mroot', 'main', NULL, 'Root', 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mchild', 'main', 'mroot', 'Child', 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('monly', 'main', NULL, 'MediaOnly', 'now')",
+        // Media folder in space b with same path name as main
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('mbroot', 'b', NULL, 'Root', 'now')",
+        // Playlist folders: same path as media (differing case/whitespace) -> merge
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('proot', 'main', NULL, ' root ', 7, 'now')",
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pchild', 'main', 'proot', 'CHILD', 3, 'now')",
+        // Playlist-only nested chain: parent no match, child no match
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly', 'main', NULL, 'PlayOnly', 2, 'now')",
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly_child', 'main', 'ponly', 'Inner', 1, 'now')",
+        // Nested chain where only child path matches a media folder? Not possible by path.
+        // Case: parent matches media, child is playlist-only (nested chain, child no match).
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pchild2', 'main', 'proot', 'NewKid', 5, 'now')",
+        // Same path in space b must not merge with main
+        "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pbroot', 'b', NULL, 'Root', 1, 'now')",
+        // Playlists pointing at playlist folders (some merged, some only-playlist)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl1', 'main', 'proot', 'P1', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl2', 'main', 'pchild', 'P2', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('pl3', 'main', 'ponly_child', 'P3', 1, 1, '{}', '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at) VALUES ('plb', 'b', 'pbroot', 'PB', 1, 1, '{}', '[]', '[]', 'now')",
+        // playlist_media must remain intact
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('med1', 'main', 'mroot', 'a.png', 'Root/a.png', 'k1', 'image', 's1', 'image/png', 1, 'now')",
+        "INSERT INTO playlist_media (playlist_id, media_id) VALUES ('pl1', 'med1')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().await;
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    // playlist_folders table is gone.
+    let gone: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='playlist_folders'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(gone.is_empty());
+
+    // Media-only folder stayed.
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM media_folders WHERE id='monly'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(name, "MediaOnly");
+
+    // Playlist-only root was inserted into media_folders keeping its id/position.
+    let row: (String, Option<String>, i64) =
+        sqlx::query_as("SELECT name, parent_id, position FROM media_folders WHERE id='ponly'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("PlayOnly".to_string(), None, 2));
+
+    // Playlist-only child kept id and its parent mapped to itself (also inserted).
+    let row: (String, Option<String>, i64) =
+        sqlx::query_as("SELECT name, parent_id, position FROM media_folders WHERE id='ponly_child'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("Inner".to_string(), Some("ponly".to_string()), 1));
+
+    // Merged root: playlist folder mapped to existing media folder (differing case/whitespace).
+    // The merged playlist folder id should NOT exist as a separate row; media folder keeps its id.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='proot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM media_folders WHERE id='mroot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(name, "Root");
+
+    // Merged child (case difference) mapped to existing media child.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='pchild'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+
+    // Playlist-only child under a matched parent got inserted with mapped parent.
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT name, parent_id FROM media_folders WHERE id='pchild2'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("NewKid".to_string(), Some("mroot".to_string())));
+
+    // Same path in different spaces: not merged. space b got its own row.
+    let row: (String, String) =
+        sqlx::query_as("SELECT id, space_id FROM media_folders WHERE id='mbroot'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("mbroot".to_string(), "b".to_string()));
+    // playlist folder pbroot in space b had same path "Root" but different space -> merged into mbroot
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_folders WHERE id='pbroot'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 0);
+
+    // Playlists now reference surviving folder ids.
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl1'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mroot")); // proot merged into mroot
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl2'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mchild")); // pchild merged into mchild
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='pl3'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("ponly_child")); // kept
+    let f: (Option<String>,) = sqlx::query_as("SELECT folder_id FROM playlists WHERE id='plb'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(f.0.as_deref(), Some("mbroot")); // pbroot merged into mbroot in space b
+
+    // playlist_media untouched.
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT playlist_id, media_id FROM playlist_media ORDER BY playlist_id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![("pl1".to_string(), "med1".to_string())]);
+
+    // Unique index respected (no duplicates for same space/parent/name).
+    let bad: Vec<String> = sqlx::query_scalar(
+        "SELECT space_id || ':' || COALESCE(parent_id,'') || ':' || lower(name)
+         FROM media_folders GROUP BY space_id, COALESCE(parent_id,''), lower(name) HAVING COUNT(*) > 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(bad.is_empty(), "duplicates: {bad:?}");
+
+    // FK integrity holds.
+    let fk: Vec<String> = sqlx::query_scalar("SELECT 'bad' FROM pragma_foreign_key_check")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(fk.is_empty());
+
+    // playlists.folder_id now references media_folders.
+    let sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='playlists'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(sql.contains("REFERENCES media_folders"), "{sql}");
+    assert!(!sql.contains("playlist_folders"), "{sql}");
+}
+
+#[tokio::test]
+async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
+    let o = org().await;
+    let app = &o.app;
+
+    // Create via /v1/folders
+    let r = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Top" })))
+        .await
+        .created();
+    let top = r.json();
+    let top_id = top["id"].as_str().unwrap().to_string();
+    assert_eq!(top["name"], "Top");
+    assert_eq!(top["space_id"], o.lobby);
+    assert_eq!(top["position"], 0);
+    assert!(top.get("parent_id").is_none());
+    assert_eq!(top["access"], "edit");
+
+    let r = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Child", "parent_id": top_id })))
+        .await
+        .created();
+    let child = r.json();
+    let child_id = child["id"].as_str().unwrap().to_string();
+    assert_eq!(child["parent_id"], top_id);
+
+    // List
+    let list = app
+        .call_as(&o.le, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    let ids: Vec<String> = list.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&top_id) && ids.contains(&child_id));
+
+    // Patch rename/reposition
+    let r = app
+        .call_as(&o.le, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "Top2", "position": 5 })))
+        .await
+        .ok();
+    assert_eq!(r.json()["name"], "Top2");
+    assert_eq!(r.json()["position"], 5);
+
+    // A view-only caller (operator) can list but cannot create/patch/delete.
+    let listed = app
+        .call_as(&o.lo, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(listed.as_array().unwrap()[0]["access"], "view");
+    let _r = app
+        .call_as(&o.lo, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Nope" })))
+        .await
+        .forbidden();
+    let _r = app
+        .call_as(&o.lo, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "X" })))
+        .await
+        .forbidden();
+    let _r = app
+        .call_as(&o.lo, "DELETE", &format!("/v1/folders/{top_id}"), None)
+        .await
+        .forbidden();
+
+    // Put a playlist and media in the child folder, then delete child -> moved up to top.
+    let pl = app
+        .call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+            "space_id": o.lobby, "name": "P", "items": [], "folder_id": child_id
+        })))
+        .await
+        .created()
+        .json()["id"].as_str().unwrap().to_string();
+    sqlx::query("INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('m1', ?, ?, 'pic.png', 'Top2/Child/pic.png', 'k1', 'image', 's1', 'image/png', 1, 'now')")
+        .bind(&o.lobby).bind(&child_id).execute(&app.state.db).await.unwrap();
+
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/folders/{child_id}"), None)
+        .await
+        .no_content();
+
+    // Playlist moved up to top (child's parent).
+    let plr = app.call_as(&o.le, "GET", &format!("/v1/playlists/{pl}"), None).await.ok().json();
+    assert_eq!(plr["folder_id"], top_id);
+    // Media moved up to top and path rewritten.
+    let row: (Option<String>, String) = sqlx::query_as("SELECT folder_id, path FROM media WHERE id='m1'")
+        .fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(row.0.as_deref(), Some(top_id.as_str()));
+    assert_eq!(row.1, "Top2/pic.png");
+
+    // Alias: /v1/playlist-folders returns same shape.
+    let a = app
+        .call_as(&o.le, "POST", "/v1/playlist-folders", Some(json!({ "space_id": o.lobby, "name": "Alias" })))
+        .await
+        .created()
+        .json();
+    for key in ["id", "space_id", "name", "position", "created_at", "access"] {
+        assert!(a.get(key).is_some(), "missing {key}");
+    }
+    let alist = app
+        .call_as(&o.le, "GET", &format!("/v1/playlist-folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    let first = &alist.as_array().unwrap()[0];
+    for key in ["id", "space_id", "name", "position", "created_at", "access"] {
+        assert!(first.get(key).is_some(), "missing {key}");
+    }
+    let aid = a["id"].as_str().unwrap();
+    let patched = app
+        .call_as(&o.le, "PATCH", &format!("/v1/playlist-folders/{aid}"), Some(json!({ "name": "Alias2" })))
+        .await
+        .ok()
+        .json();
+    assert_eq!(patched["name"], "Alias2");
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/playlist-folders/{aid}"), None)
+        .await
+        .no_content();
+
+    // Media-folder alias routes still work (different shape/behavior).
+    let m = app
+        .call_as(&o.le, "POST", "/v1/media-folders", Some(json!({ "space_id": o.lobby, "name": "MF" })))
+        .await
+        .created()
+        .json();
+    assert!(m.get("path").is_some());
+    assert!(m.get("position").is_none());
+    let mlist = app
+        .call_as(&o.le, "GET", &format!("/v1/media-folders?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert!(mlist.as_array().unwrap()[0].get("path").is_some());
 }
 
 /// Database as server left it at schema `version`.
@@ -7346,6 +7979,177 @@ async fn media_source_sha256_lookup() {
 }
 
 #[tokio::test]
+async fn media_source_fingerprint_lookup_and_validation() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let fp = "a".repeat(64);
+    let other_fp = "b".repeat(64);
+
+    // old row without fingerprint is unaffected
+    let (old_id, _) = app.media(&g, "image", "image/png", b"old-no-fp").await;
+    let r = app.call("GET", &format!("/v1/media/{old_id}"), None).await;
+    assert!(r.json()["source_fingerprint"].is_null());
+
+    // stored and returned on create
+    let original = sha256_hex(b"fp-original");
+    let transcoded = app.put_file(&folder, "v.mov", b"fp-hevc").await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "v.mov", "kind": "video",
+                "sha256": transcoded, "mime": "video/quicktime",
+                "source_sha256": original, "source_fingerprint": fp
+            })),
+        )
+        .await
+        .created();
+    let media_id = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(r.json()["source_fingerprint"], fp.as_str());
+    assert_eq!(r.json()["source_sha256"], original.as_str());
+
+    // filter returns match
+    let r = app
+        .call("GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], media_id.as_str());
+
+    // combined with source_sha256 filter
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_sha256={original}&source_fingerprint={fp}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_sha256={original}&source_fingerprint={other_fp}"),
+            None,
+        )
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+
+    // no matches
+    let r = app
+        .call(
+            "GET",
+            &format!("/v1/media?source_fingerprint={}", "c".repeat(64)),
+            None,
+        )
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+
+    // invalid value rejected
+    let _r = app
+        .call("GET", "/v1/media?source_fingerprint=nope", None)
+        .await
+        .bad_request();
+    let bad = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "bad.mov", "kind": "video",
+                "sha256": transcoded, "mime": "video/quicktime",
+                "source_fingerprint": "NOPE"
+            })),
+        )
+        .await;
+    assert_eq!(bad.status, 400);
+
+}
+
+#[tokio::test]
+async fn media_source_fingerprint_scoped_to_visible_spaces() {
+    let o = org().await;
+    let app = &o.app;
+    let folder = app.folder(&o.lobby).await;
+    let fp = "e".repeat(64);
+    let sha = app.put_file(&folder, "a.mov", b"fp-scope").await;
+    let _ = app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({
+                "folder_id": folder, "name": "a.mov", "kind": "video",
+                "sha256": sha, "mime": "video/quicktime", "source_fingerprint": fp
+            })),
+        )
+        .await
+        .created();
+
+    // lobby editor sees it, kitchen editor does not
+    let r = app
+        .call_as(&o.le, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    let r = app
+        .call_as(&o.ke, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .await;
+    assert!(r.json().as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn media_replace_updates_source_fingerprint() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let (media_id, old_sha) = app.media(&g, "video", "video/mp4", b"fp-replace").await;
+    let _ = old_sha;
+
+    let new_sha = sha256_hex(b"fp-replace-2");
+    let r = app
+        .call(
+            "POST",
+            "/v1/media/uploads",
+            Some(json!({
+                "folder_id": folder, "name": "R.mov", "sha256": new_sha,
+                "size": 12, "mime": "video/quicktime", "replaces": media_id
+            })),
+        )
+        .await
+        .ok();
+    assert!(s3_put(&r.json(), b"fp-replace-2").await.status().is_success());
+
+    let fp = "d".repeat(64);
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{media_id}/replace"),
+            Some(json!({
+                "name": "R.mov", "kind": "video", "sha256": new_sha,
+                "mime": "video/quicktime", "source_fingerprint": fp
+            })),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["source_fingerprint"], fp.as_str());
+    assert_eq!(r.json()["id"], media_id.as_str());
+
+    // clear on replace when omitted
+    let same = new_sha.clone();
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{media_id}/replace"),
+            Some(json!({
+                "name": "R.mov", "kind": "video", "sha256": same,
+                "mime": "video/quicktime"
+            })),
+        )
+        .await
+        .ok();
+    assert!(r.json()["source_fingerprint"].is_null());
+}
+
+#[tokio::test]
 async fn media_replace_keeps_id_and_bumps_playlists() {
     let app = App::new().await;
     let g = app.space().await;
@@ -8503,7 +9307,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 29",
+        "stillframe_db_schema_version 32",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -8628,7 +9432,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v29-"));
+        .starts_with("pre-migrate-v10-to-v32-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -8637,7 +9441,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 29);
+    assert_eq!(v, 32);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -14159,4 +14963,480 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
         .await;
     assert!(r.json().get("theme").is_none(), "{:?}", r.body);
     assert_eq!(theme(token).await, "gaff");
+}
+
+#[tokio::test]
+async fn source_fingerprint_migration_keeps_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 31).await;
+    sqlx::query(
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at)
+         VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_folders (id, space_id, parent_id, name, position, created_at)
+         VALUES ('f1', 's1', NULL, 'F', 0, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at)
+         VALUES ('m1', 's1', 'f1', 'a.mov', 'F/a.mov', 'k1', 'video', 'aa', 'video/mp4', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    let (fp,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(fp, None);
+
+    // column is writable
+    let fpv = "f".repeat(64);
+    sqlx::query("UPDATE media SET source_fingerprint = ? WHERE id = 'm1'")
+        .bind(&fpv)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (got,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(got.as_deref(), Some(fpv.as_str()));
+}
+
+#[tokio::test]
+async fn quality_profiles_migration_seeds_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 30).await;
+    sqlx::query(
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    let rows: Vec<(String, String, Option<i64>, i64, String, i64, i64)> = sqlx::query_as(
+        "SELECT id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
+         FROM quality_profiles ORDER BY id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        (
+            "high-4k".to_string(),
+            "High (4K)".to_string(),
+            Some(3840),
+            40_000_000,
+            "hevc".to_string(),
+            0,
+            0
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            "standard-1080p".to_string(),
+            "Standard (1080p)".to_string(),
+            Some(1920),
+            12_000_000,
+            "hevc".to_string(),
+            0,
+            1
+        )
+    );
+    let qp: Option<Option<String>> =
+        sqlx::query_scalar("SELECT quality_profile_id FROM spaces WHERE id='s1'")
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+    assert_eq!(qp, Some(None));
+}
+
+#[tokio::test]
+async fn quality_profiles_crud_and_space_assignment() {
+    let o = org().await;
+    let app = &o.app;
+
+    // Seeds present.
+    let r = app.call("GET", "/v1/quality-profiles", None).await.ok();
+    let list = r.json().as_array().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    let stdp = list.iter().find(|p| p["id"] == "standard-1080p").unwrap();
+    assert_eq!(stdp["name"], "Standard (1080p)");
+    assert_eq!(stdp["max_long_edge"], 1920);
+    assert_eq!(stdp["video_bitrate_bps"], 12_000_000);
+    assert_eq!(stdp["codec"], "hevc");
+    assert_eq!(stdp["reencode_within_limits"], false);
+    assert_eq!(stdp["is_default"], true);
+    let high = list.iter().find(|p| p["id"] == "high-4k").unwrap();
+    assert_eq!(high["is_default"], false);
+
+    // Non-admin member can list but not mutate.
+    let r = app
+        .call_as(&o.le, "GET", "/v1/quality-profiles", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/quality-profiles".to_string(),
+            Some(json!({"name":"X","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+        ),
+        (
+            "PATCH",
+            "/v1/quality-profiles/standard-1080p".to_string(),
+            Some(json!({"name":"Y"})),
+        ),
+        (
+            "DELETE",
+            "/v1/quality-profiles/high-4k".to_string(),
+            None,
+        ),
+    ] {
+        let r = app.call_as(&o.le, method, &path, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Validation limits.
+    for body in [
+        json!({"name":"","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":100,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":8000,"video_bitrate_bps":1000000,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":499999,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":200000001,"codec":"hevc"}),
+        json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"vp9"}),
+    ] {
+        let r = app.call("POST", "/v1/quality-profiles", Some(body.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // Create as admin.
+    let r = app
+        .call(
+            "POST",
+            "/v1/quality-profiles",
+            Some(json!({
+                "name": "Low",
+                "max_long_edge": 1280,
+                "video_bitrate_bps": 5000000,
+                "codec": "h264",
+                "reencode_within_limits": true,
+                "is_default": false
+            })),
+        )
+        .await
+        .created();
+    let low = r.json();
+    let low_id = low["id"].as_str().unwrap().to_string();
+    assert_eq!(low["name"], "Low");
+    assert_eq!(low["max_long_edge"], 1280);
+    assert_eq!(low["codec"], "h264");
+    assert_eq!(low["reencode_within_limits"], true);
+    assert_eq!(low["is_default"], false);
+
+    // Single default invariant: setting is_default clears others.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/quality-profiles/{low_id}"),
+            Some(json!({"is_default": true})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["is_default"], true);
+    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    let defaults: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["is_default"] == true)
+        .collect();
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults[0]["id"], low_id);
+
+    // Cannot unset the only default.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/quality-profiles/{low_id}"),
+            Some(json!({"is_default": false})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "default_required");
+
+    // Restore standard as default.
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/quality-profiles/standard-1080p",
+            Some(json!({"is_default": true})),
+        )
+        .await
+        .ok();
+
+    // Delete default refused.
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/standard-1080p", None)
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "default_profile");
+
+    // Space assignment and effective id fallback.
+    let s = app
+        .call("GET", &format!("/v1/spaces/{}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(s["quality_profile_id"], json!(null));
+    assert_eq!(s["effective_quality_profile_id"], "standard-1080p");
+
+    // Unknown profile rejected.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": "nope"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["reason"], "unknown_quality_profile");
+
+    // Assign.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": "high-4k"})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["quality_profile_id"], "high-4k");
+    assert_eq!(r.json()["effective_quality_profile_id"], "high-4k");
+
+    // Delete in-use refused (409).
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/high-4k", None)
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "profile_in_use");
+
+    // Clear assignment.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{}", o.lobby),
+            Some(json!({"quality_profile_id": null})),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["quality_profile_id"], json!(null));
+    assert_eq!(r.json()["effective_quality_profile_id"], "standard-1080p");
+
+    // Now delete works.
+    let r = app
+        .call("DELETE", "/v1/quality-profiles/high-4k", None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["id"] != "high-4k"));
+
+    // Duplicate name rejected.
+    let r = app
+        .call(
+            "POST",
+            "/v1/quality-profiles",
+            Some(json!({"name":"Standard (1080p)","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["reason"], "name_taken");
+}
+
+#[tokio::test]
+async fn device_playlist_preview() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let other = app.space().await;
+    let (img, _) = app.media(&g, "image", "image/png", b"img1").await;
+    let (vid, _) = app.media(&g, "video", "video/mp4", b"vid1").await;
+    let (img2, _) = app.media(&g, "image", "image/png", b"img2").await;
+    let (img3, _) = app.media(&g, "image", "image/png", b"img3").await;
+    let (aud, _) = app.media(&g, "audio", "audio/mpeg", b"aud1").await;
+
+    // give img a thumbnail so preview_thumbnails is exercised
+    sqlx::query("UPDATE media SET thumbnail_sha256 = ? WHERE id = ?")
+        .bind("thumbsha-img")
+        .bind(&img)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    let pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": g,
+                "name": "Preview",
+                "items": [
+                    { "kind": "image", "media_id": img },
+                    { "kind": "video", "media_id": vid },
+                    { "kind": "sequence", "pages": [img2, img3] },
+                    { "kind": "image", "media_id": img3 }
+                ]
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let pid = pl["id"].as_str().unwrap().to_string();
+    let item_ids: Vec<String> = pl["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    let upd = json!({
+        "base_version": pl["version"],
+        "name": "Preview",
+        "loop": pl["loop"],
+        "defaults": pl["defaults"],
+        "items": pl["items"],
+        "beds": [{ "start_item_id": item_ids[0], "end_item_id": item_ids[1], "tracks": [aud] }]
+    });
+    let _r = app
+        .call("PUT", &format!("/v1/playlists/{pid}"), Some(upd))
+        .await
+        .ok();
+
+    let img_name = app.call("GET", &format!("/v1/media/{img}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+    let vid_name = app.call("GET", &format!("/v1/media/{vid}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+    let img2_name = app.call("GET", &format!("/v1/media/{img2}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+
+    let foreign = app.playlist(&app.token, &other, "X", json!([])).await;
+    let (_screen_id, token) = pair(&app, &g, "Hall", Some(&pid)).await;
+
+    let r = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{pid}/preview"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(r["id"], pid);
+    assert_eq!(r["name"], "Preview");
+    assert_eq!(r["loop"], true);
+    assert_eq!(r["default_then"], "hold");
+    assert_eq!(r["item_count"], 4);
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+
+    assert_eq!(items[0]["kind"], "image");
+    assert_eq!(items[0]["media_id"], img);
+    assert_eq!(items[0]["name"], img_name);
+    assert_eq!(items[0]["duration_ms"], 10000);
+    assert_eq!(items[0]["thumbnail_sha256"], "thumbsha-img");
+    assert!(items[0].get("page_count").is_none());
+    assert_eq!(items[0]["id"], item_ids[0]);
+
+    assert_eq!(items[1]["kind"], "video");
+    assert_eq!(items[1]["media_id"], vid);
+    assert_eq!(items[1]["name"], vid_name);
+    assert!(items[1]["duration_ms"].is_null()); // no duration set on test media
+    assert!(items[1]["thumbnail_sha256"].is_null());
+
+    assert_eq!(items[2]["kind"], "sequence");
+    assert!(items[2]["media_id"].is_null());
+    assert_eq!(items[2]["name"], img2_name); // first page's name
+    assert_eq!(items[2]["page_count"], 2);
+    assert!(items[2]["duration_ms"].is_null());
+
+    assert_eq!(items[3]["kind"], "image");
+    assert_eq!(items[3]["media_id"], img3);
+
+    assert_eq!(r["preview_media_ids"], json!([img, vid, img2, img3]));
+    // only those with a thumbnail, same order
+    assert_eq!(r["preview_thumbnails"], json!(["thumbsha-img"]));
+
+    // missing media is included with nulls
+    sqlx::query("UPDATE media SET missing_at = ? WHERE id = ?")
+        .bind("2026-01-01T00:00:00Z")
+        .bind(&vid)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r2 = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{pid}/preview"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
+    let items2 = r2["items"].as_array().unwrap();
+    assert_eq!(items2[1]["media_id"], vid);
+    assert!(items2[1]["duration_ms"].is_null());
+    assert!(items2[1]["thumbnail_sha256"].is_null());
+    assert_eq!(items2[1]["name"], vid_name);
+
+    // unavailable playlist -> 422
+    let err = app
+        .call_as(
+            &token,
+            "GET",
+            &format!("/v1/device/playlists/{foreign}/preview"),
+            None,
+        )
+        .await
+        .unprocessable()
+        .json();
+    assert_eq!(err["code"], "playlist_unavailable");
+
+    // unknown id -> 404
+    let _r = app
+        .call_as(
+            &token,
+            "GET",
+            "/v1/device/playlists/00000000-0000-0000-0000-000000000000/preview",
+            None,
+        )
+        .await
+        .not_found();
+
+    // user token -> 401/403 as for other device endpoints
+    let _r = app
+        .call("GET", &format!("/v1/device/playlists/{pid}/preview"), None)
+        .await
+        .unauthorized();
 }
