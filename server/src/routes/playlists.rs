@@ -451,8 +451,8 @@ async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<St
         None => None,
     };
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, beds, updated_at, updated_by)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, '[]', ?, ?)",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(n.space_id)

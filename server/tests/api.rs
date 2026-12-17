@@ -1532,7 +1532,6 @@ async fn playlist_copy_soundtrack_cues() {
     assert_eq!(new_st["space_id"], o.kitchen.as_str());
     assert_ne!(new_st["tracks"][0], aud);
 }
-
 #[tokio::test]
 async fn pairing_and_manifest() {
     let app = App::new().await;
@@ -6102,8 +6101,8 @@ async fn new_playlist_defaults_then_to_hold() {
     // Old stored defaults missing `then` read back unchanged (as auto).
     let old_defaults = r#"{"while_waiting":"hold_last_frame","transition":{"type":"dissolve","duration_ms":1000},"image_duration_ms":10000,"clip_audio":"duck_bed"}"#;
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, name, version, loop, defaults, items, beds, updated_at)
-         VALUES ('oldpl', ?, 'Old', 1, 1, ?, '[]', '[]', 'now')",
+        "INSERT INTO playlists (id, space_id, name, version, loop, defaults, items, soundtrack, updated_at)
+         VALUES ('oldpl', ?, 'Old', 1, 1, ?, '[]', NULL, 'now')",
     )
     .bind(&g)
     .bind(old_defaults)
@@ -9421,7 +9420,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 34",
+        "stillframe_db_schema_version 35",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9546,7 +9545,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v34-"));
+        .starts_with("pre-migrate-v10-to-v35-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9555,7 +9554,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 34);
+    assert_eq!(v, 35);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -16116,4 +16115,189 @@ async fn soundtrack_blocks_space_delete() {
         .call("DELETE", &format!("/v1/spaces/{space}"), None)
         .await
         .no_content();
+}
+#[tokio::test]
+async fn beds_migration_converts_to_soundtracks_and_cues() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 34).await;
+    let items4 = serde_json::json!([
+        { "id": "i1", "kind": "image", "media_id": "img1", "label": "one" },
+        { "id": "i2", "kind": "image", "media_id": "img2" },
+        { "id": "i3", "kind": "image", "media_id": "img1" },
+        { "id": "i4", "kind": "image", "media_id": "img2", "label": "four" }
+    ]);
+    let beds_p1 = serde_json::json!([
+        { "label": "Intro", "start_item_id": "i1", "end_item_id": "i2", "tracks": ["aud1"], "shuffle": true, "volume": 0.5, "duck_volume": 0.1, "fade_ms": 500 },
+        { "start_item_id": "i3", "end_item_id": "i3", "tracks": ["aud1"] }
+    ]);
+    let items2 = serde_json::json!([
+        { "id": "j1", "kind": "image", "media_id": "img1" },
+        { "id": "j2", "kind": "image", "media_id": "img2" }
+    ]);
+    let beds_p2 = serde_json::json!([
+        { "label": "Full", "start_item_id": "j1", "end_item_id": "j2", "tracks": ["aud1"] }
+    ]);
+    let items_plain = serde_json::json!([
+        { "id": "k1", "kind": "image", "media_id": "img1" }
+    ]);
+    for sql in [
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('sp', 'S', 0, '[]', 0, 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('fold', 'sp', NULL, 'F', 'now')",
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('aud1', 'sp', 'fold', 'a.mp3', 'F/a.mp3', 'o1', 'audio', 's1', 'audio/mpeg', 1, 'now')",
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('img1', 'sp', 'fold', '1.png', 'F/1.png', 'o2', 'image', 's2', 'image/png', 1, 'now')",
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('img2', 'sp', 'fold', '2.png', 'F/2.png', 'o3', 'image', 's3', 'image/png', 1, 'now')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    sqlx::query(
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by, soundtrack)
+         VALUES ('p1', 'sp', 'fold', 'Show', 3, 1, '{}', ?, ?, 'then', 'u1', NULL)",
+    )
+    .bind(items4.to_string())
+    .bind(beds_p1.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by, soundtrack)
+         VALUES ('p2', 'sp', 'fold', 'Edge', 1, 0, '{}', ?, ?, 't2', NULL, NULL)",
+    )
+    .bind(items2.to_string())
+    .bind(beds_p2.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by, soundtrack)
+         VALUES ('p3', 'sp', 'fold', 'Plain', 2, 1, '{\"x\":1}', ?, '[]', 't3', 'u3', NULL)",
+    )
+    .bind(items_plain.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let mut c = Config::defaults(dir.path().to_path_buf());
+    c.bonjour = false;
+    let db = build_state(c).await.unwrap().db.clone();
+
+    type SoundtrackRowTuple = (String, String, String, Option<String>, i64, i64, f64, f64, i64, String, String, Option<String>);
+    let sts: Vec<SoundtrackRowTuple> =
+        sqlx::query_as("SELECT id, space_id, name, folder_id, version, shuffle, volume, duck_volume, fade_ms, tracks, updated_at, updated_by FROM soundtracks ORDER BY name")
+            .fetch_all(&db).await.unwrap();
+    assert_eq!(sts.len(), 3);
+    assert_eq!(sts[0].1, "sp");
+    assert_eq!(sts[0].2, "Full");
+    assert_eq!(sts[0].3.as_deref(), Some("fold"));
+    assert_eq!(sts[0].4, 1);
+    assert_eq!(sts[0].5, 0);
+    assert!((sts[0].6 - 0.8).abs() < 1e-6);
+    assert!((sts[0].7 - 0.2).abs() < 1e-6);
+    assert_eq!(sts[0].8, 1500);
+    assert_eq!(sts[0].9, "[\"aud1\"]");
+    assert_eq!(sts[0].10, "t2");
+    assert_eq!(sts[1].2, "Intro");
+    assert_eq!(sts[1].5, 1);
+    assert!((sts[1].6 - 0.5).abs() < 1e-6);
+    assert!((sts[1].7 - 0.1).abs() < 1e-6);
+    assert_eq!(sts[1].8, 500);
+    assert_eq!(sts[1].9, "[\"aud1\"]");
+    assert_eq!(sts[1].10, "then");
+    assert_eq!(sts[1].11.as_deref(), Some("u1"));
+    assert_eq!(sts[2].2, "Show music");
+    assert_eq!(sts[2].5, 0);
+    assert!((sts[2].6 - 0.8).abs() < 1e-6);
+    assert_eq!(sts[2].9, "[\"aud1\"]");
+
+    let id_full = &sts[0].0;
+    let id_intro = &sts[1].0;
+    let id_music = &sts[2].0;
+    for id in [id_full, id_intro, id_music] {
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.chars().nth(14), Some('4'));
+        assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+    }
+
+    let sm: Vec<(String, String)> = sqlx::query_as(
+        "SELECT soundtrack_id, media_id FROM soundtrack_media ORDER BY soundtrack_id, media_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(sm.contains(&(id_full.clone(), "aud1".into())));
+    assert!(sm.contains(&(id_intro.clone(), "aud1".into())));
+    assert!(sm.contains(&(id_music.clone(), "aud1".into())));
+
+    let p1: (String, Option<String>) =
+        sqlx::query_as("SELECT items, soundtrack FROM playlists WHERE id = 'p1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let p1_items: Vec<serde_json::Value> = serde_json::from_str(&p1.0).unwrap();
+    let orig4 = items4.as_array().unwrap();
+    assert_eq!(p1_items.len(), 4);
+    assert_eq!(p1_items[0]["id"], "i1");
+    assert_eq!(p1_items[0]["kind"], "image");
+    assert_eq!(p1_items[0]["media_id"], "img1");
+    assert_eq!(p1_items[0]["label"], "one");
+    assert_eq!(p1_items[0]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_intro}));
+    assert_eq!(p1_items[1], orig4[1]);
+    assert_eq!(p1_items[2]["id"], "i3");
+    assert_eq!(p1_items[2]["kind"], "image");
+    assert_eq!(p1_items[2]["media_id"], "img1");
+    assert_eq!(p1_items[2]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_music}));
+    assert_eq!(p1_items[3]["id"], "i4");
+    assert_eq!(p1_items[3]["label"], "four");
+    assert_eq!(p1_items[3]["kind"], "image");
+    assert_eq!(p1_items[3]["media_id"], "img2");
+    assert_eq!(p1_items[3]["soundtrack"], serde_json::json!({"mode":"off"}));
+    let p1_st: serde_json::Value = serde_json::from_str(p1.1.as_deref().unwrap()).unwrap();
+    assert_eq!(p1_st, serde_json::json!({"mode":"set","soundtrack_id": id_intro}));
+
+    let p2: (String, Option<String>) =
+        sqlx::query_as("SELECT items, soundtrack FROM playlists WHERE id = 'p2'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let p2_items: Vec<serde_json::Value> = serde_json::from_str(&p2.0).unwrap();
+    let orig2 = items2.as_array().unwrap();
+    assert_eq!(p2_items[0]["id"], "j1");
+    assert_eq!(p2_items[0]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_full}));
+    assert_eq!(p2_items[1], orig2[1]);
+    let p2_st: serde_json::Value = serde_json::from_str(p2.1.as_deref().unwrap()).unwrap();
+    assert_eq!(p2_st, serde_json::json!({"mode":"set","soundtrack_id": id_full}));
+
+    let refs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT playlist_id, soundtrack_id FROM playlist_soundtracks ORDER BY playlist_id, soundtrack_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(refs.contains(&("p1".into(), id_intro.clone())));
+    assert!(refs.contains(&("p1".into(), id_music.clone())));
+    assert!(refs.contains(&("p2".into(), id_full.clone())));
+    assert!(!refs.iter().any(|(p, _)| p == "p3"));
+
+    let p3: (String, Option<String>, String, Option<String>, i64) =
+        sqlx::query_as("SELECT items, soundtrack, defaults, updated_by, version FROM playlists WHERE id = 'p3'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&p3.0).unwrap(), items_plain);
+    assert_eq!(p3.1, None);
+    assert_eq!(p3.2, "{\"x\":1}");
+    assert_eq!(p3.3.as_deref(), Some("u3"));
+    assert_eq!(p3.4, 2);
+
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('playlists')")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(!cols.iter().any(|c| c == "beds"));
+
+    let fk: Vec<String> = sqlx::query_scalar("SELECT 'bad' FROM pragma_foreign_key_check")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(fk.is_empty());
 }

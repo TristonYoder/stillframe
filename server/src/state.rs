@@ -377,6 +377,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0032_source_fingerprint.sql"),
     include_str!("../migrations/0033_soundtracks.sql"),
     include_str!("../migrations/0034_playlist_soundtracks.sql"),
+    include_str!("../migrations/0035_beds_to_soundtracks.sql"),
 ];
 
 /// Apply pending migrations; refuse newer schemas; snapshot existing DBs.
