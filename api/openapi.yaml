@@ -5106,6 +5106,7 @@ components:
             properties:
               id: { type: string }
               name: { type: string }
+              theme: { type: string, description: "The space's own theme; absent uses the org's" }
         available_playlist_ids:
           type: array
           description: Every playlist of the screen's spaces; all of them are cached
