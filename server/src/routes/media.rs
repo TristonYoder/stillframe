@@ -789,12 +789,21 @@ pub async fn patch(
         .bind(&m.space_id)
         .fetch_all(&s.db)
         .await?;
-        if !users.is_empty() {
+        let st_users: Vec<String> = sqlx::query_scalar(
+            "SELECT st.id FROM soundtrack_media sm JOIN soundtracks st ON st.id = sm.soundtrack_id
+             WHERE sm.media_id = ? AND st.space_id = ? ORDER BY st.id",
+        )
+        .bind(&m.id)
+        .bind(&m.space_id)
+        .fetch_all(&s.db)
+        .await?;
+        if !users.is_empty() || !st_users.is_empty() {
             return Err(ApiError::conflict(
                 "media_in_use",
-                "playlists in this space use the file; copy it instead",
+                "playlists or soundtracks in this space use the file; copy it instead",
             )
-            .with("playlist_ids", users));
+            .with("playlist_ids", users)
+            .with("soundtrack_ids", st_users));
         }
         if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
             let space = library::space(&s, &dest.space_id).await?;
@@ -1060,6 +1069,7 @@ pub async fn replace(
         library::remove_unreferenced_bucket_blob(&s, t).await?;
     }
     library::bump_playlists_using(&s, &m.id).await?;
+    library::bump_soundtracks_using(&s, &m.id).await?;
     library::notify_media_changed(&s, &m.space_id, Some(&folder));
     Ok(Json(
         library::fetch_media(&s, &id).await?.with_access("edit"),

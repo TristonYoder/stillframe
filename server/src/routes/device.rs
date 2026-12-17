@@ -700,6 +700,7 @@ pub async fn manifest(
     }
     let logos = logos_json(&s, &space_ids).await?;
     let guest_remote_enabled = super::guest_links::enabled_for_screen(&s, &screen.id).await?;
+    let soundtracks = super::soundtracks::summaries_for(&s, &space_ids).await?;
     let fingerprint = json!({
         "theme": theme,
         "logos": logos,
@@ -707,6 +708,7 @@ pub async fn manifest(
             g.playlist_id, g.source, g.display, g.entry_id, (i + 1 < timeline.len()).then_some(g.ends_at),
         ])).collect::<Vec<_>>(),
         "playlists": playlists.iter().map(|pl| json!([pl.id, pl.version])).collect::<Vec<_>>(),
+        "soundtracks": soundtracks.iter().map(|st| json!([st.id, st.version])).collect::<Vec<_>>(),
         "name": screen.name,
         "org": org_name,
         "spaces": spaces,
@@ -804,6 +806,7 @@ pub async fn manifest(
         "picker": picker,
         "timeline": timeline,
         "playlists": playlists,
+        "soundtracks": soundtracks,
         "media": media,
         "assets": assets,
         "guest_remote_enabled": guest_remote_enabled,

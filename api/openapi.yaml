@@ -68,6 +68,7 @@ tags:
   - name: media
   - name: blobs
   - name: playlists
+  - name: soundtracks
   - name: nodes
   - name: screens
   - name: screen-groups
@@ -414,7 +415,7 @@ paths:
       operationId: deleteSpace
       tags: [spaces]
       description: |
-        Org admin. 409 `space_not_empty` while it has media or playlists; 409 `last_space` for the only one.
+        Org admin. 409 `space_not_empty` while it has media, playlists or soundtracks; 409 `last_space` for the only one.
         Empty folders, members, invites and unfinished uploads go with it, as do its `space:<id>` group and groups
         that had no other space.
       responses:
@@ -906,8 +907,8 @@ paths:
       description: |
         Editor in the file's space (and in the target folder's). Renames and moves change only the database; the bucket
         object stays. A `folder_id` in another space moves the file there, refused with 409 `media_in_use`
-        (`params.playlist_ids`) while playlists of the old space use it. 409 `name_taken`; 422 `media_missing`; 507
-        `insufficient_storage`.
+        (`params.playlist_ids`, `params.soundtrack_ids`) while playlists or soundtracks of the old space use it.
+        409 `name_taken`; 422 `media_missing`; 507 `insufficient_storage`.
       requestBody:
         required: true
         content:
@@ -928,9 +929,9 @@ paths:
       operationId: deleteMedia
       tags: [media]
       description: |
-        Editor in the file's space. The bucket object is deleted unless a copy still uses it. If playlists use the
-        file, the record stays with `missing: true`: players skip those items, manifests leave them out, and the last
-        editor of each playlist gets a `media_missing` notice. `getMediaUsage` shows which playlists use it.
+        Editor in the file's space. The bucket object is deleted unless a copy still uses it. If playlists or
+        soundtracks use the file, the record stays with `missing: true`: players skip those items, manifests leave
+        them out, and the last editor of each gets a `media_missing` notice. `getMediaUsage` shows what uses it.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1147,6 +1148,137 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Playlist' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
+
+  /v1/soundtracks:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listSoundtracks
+      tags: [soundtracks]
+      description: Soundtracks of the spaces the caller has a role in; `space_id` narrows to one (404 without a role there).
+      parameters:
+        - name: space_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Soundtrack summaries
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SoundtrackSummary' }
+    post:
+      operationId: createSoundtrack
+      tags: [soundtracks]
+      description: |
+        Editor in `space_id`. At least one audio track from the space. 422 `invalid_soundtrack`
+        (`soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`, `soundtrack_fade`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SoundtrackInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Soundtrack' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/soundtracks/{soundtrackId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/SoundtrackId' }
+    get:
+      operationId: getSoundtrack
+      tags: [soundtracks]
+      description: Any role in the soundtrack's space (404 `soundtrack_not_visible` otherwise).
+      responses:
+        '200':
+          description: Full soundtrack
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Soundtrack' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      operationId: updateSoundtrack
+      tags: [soundtracks]
+      description: |
+        Editor in the space. Replace the soundtrack. `base_version` must equal the current version, else 409
+        with the current soundtrack in `Error.current`. On success the version increments. Tracks keep their order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SoundtrackUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Soundtrack' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    patch:
+      operationId: moveSoundtrack
+      tags: [soundtracks]
+      description: Editor in the space. Moves the soundtrack to a folder of the same space (null = root). Does not bump `version`. 422 `invalid_folder`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SoundtrackPatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Soundtrack' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteSoundtrack
+      tags: [soundtracks]
+      description: Editor in the space. Deletes the soundtrack and its media links.
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/soundtracks/{soundtrackId}/copy:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/SoundtrackId' }
+    post:
+      operationId: copySoundtrack
+      tags: [soundtracks]
+      description: |
+        Any role in the source space and editor in `space_id`. Copies the soundtrack and its audio files, reusing files
+        the destination already holds by object key. The copy gets a new id and version 1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SoundtrackCopyInput' }
+      responses:
+        '201':
+          description: The copy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Soundtrack' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -3104,6 +3236,11 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    SoundtrackId:
+      name: soundtrackId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     EntryId:
       name: entryId
       in: path
@@ -3222,7 +3359,7 @@ components:
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503)
             - `control_needs_input`
             - `file_too_large`
-            - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `space_admin_required`, `space_editor_required`
+            - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `soundtrack_edit_required`, `space_admin_required`, `space_editor_required`
             - `hash_mismatch`: `joined`, `object`
             - `insufficient_storage`
             - `internal`
@@ -3233,18 +3370,19 @@ components:
             - `invalid_outputs`: `output_empty`, `output_repeated`
             - `invalid_override`
             - `invalid_playlist`: `bed_end_unknown`, `bed_needs_track`, `bed_reversed`, `bed_start_unknown`, `bed_volume`, `beds_overlap`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `transition_too_long`
+            - `invalid_soundtrack`: `folder_unknown`, `soundtrack_fade`, `soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`
             - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`
             - `invalid_space`: `space_unknown`
             - `invalid_timezone`
             - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
             - `kind_mismatch`
             - `last_space`
-            - `media_in_use`: playlists of the file's space use it (`params.playlist_ids`)
+            - `media_in_use`: playlists or soundtracks of the file's space use it (`params.playlist_ids`, `params.soundtrack_ids`)
             - `media_changed`: another replace got there first
             - `media_missing`
             - `name_taken`: `file`, `folder`
             - `no_screens`
-            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `space_not_visible`
+            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `soundtrack_not_visible`, `space_not_visible`
             - `not_supported`: `single_organization`
             - `organization_not_found`
             - `output_has_screen`
@@ -3277,7 +3415,7 @@ components:
             - `unknown_screen`
             - `unknown_user`
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`
-            - `version_conflict`: `assignments`, `playlist`
+            - `version_conflict`: `assignments`, `playlist`, `soundtrack`
         reason:
           type: string
           description: Finer cause within `code` (listed under `code`). Absent when the code has one cause.
@@ -3285,19 +3423,20 @@ components:
           type: object
           additionalProperties: true
           description: |
-            Values the message refers to, by reason: `item`/`bed` (0-based index), `item_id`, `media`,
-            `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `screen`,
-            `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
+            Values the message refers to, by reason: `item`/`bed`/`track` (0-based index), `item_id`, `media`,
+            `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `soundtrack`,
+            `soundtrack_ids`, `screen`, `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
             `claim_value`, `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
             on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: English description for logs; not for display. }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
         current:
           description: |
-            Present on `version_conflict`. A playlist conflict returns the current Playlist.
-            An assignment conflict returns the current Assignments.
+            Present on `version_conflict`. A playlist conflict returns the current Playlist, a soundtrack conflict
+            the current Soundtrack. An assignment conflict returns the current Assignments.
           oneOf:
             - { $ref: '#/components/schemas/Playlist' }
+            - { $ref: '#/components/schemas/Soundtrack' }
             - { $ref: '#/components/schemas/Assignments' }
         conflicts:
           type: array
@@ -3986,13 +4125,28 @@ components:
 
     MediaUsage:
       type: object
-      required: [playlists, media_count]
+      required: [playlists, soundtracks, media_count]
       properties:
         media_count: { type: integer, description: Files covered (1 for a file; every file under a folder) }
         playlists:
           type: array
           description: By space name, then playlist name
           items: { $ref: '#/components/schemas/MediaUsagePlaylist' }
+        soundtracks:
+          type: array
+          description: Soundtracks using any of the files
+          items: { $ref: '#/components/schemas/MediaUsageSoundtrack' }
+
+    MediaUsageSoundtrack:
+      type: object
+      required: [id, name, space_id, space_name, media_id, member]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        space_id: { type: string }
+        space_name: { type: string }
+        media_id: { type: string, format: uuid }
+        member: { type: boolean, description: The caller has a role in the soundtrack's space }
 
     FolderAccess:
       type: string
@@ -4212,6 +4366,86 @@ components:
       required: [folder_id]
       properties:
         folder_id: { type: [string, 'null'], format: uuid }
+
+    SoundtrackInput:
+      type: object
+      required: [space_id, name, tracks]
+      properties:
+        space_id: { type: string }
+        name: { type: string, minLength: 1 }
+        folder_id: { type: [string, 'null'], format: uuid, description: A folder of the space; null = root }
+        tracks:
+          type: array
+          minItems: 1
+          description: Audio media ids of the space, in play order.
+          items: { type: string, format: uuid }
+        shuffle: { type: boolean, default: false }
+        volume: { type: number, minimum: 0, maximum: 1, default: 0.8 }
+        duck_volume: { type: number, minimum: 0, maximum: 1, default: 0.2 }
+        fade_ms: { type: integer, minimum: 0, maximum: 60000, default: 1500 }
+
+    SoundtrackCopyInput:
+      type: object
+      required: [space_id]
+      properties:
+        space_id: { type: string }
+        folder_id: { type: [string, 'null'], format: uuid, description: A folder of the destination; null = root }
+        name: { type: string, minLength: 1, description: "The copy's name; the source's when left out" }
+
+    SoundtrackUpdate:
+      type: object
+      required: [base_version, name, shuffle, volume, duck_volume, fade_ms, tracks]
+      properties:
+        base_version: { type: integer, format: int64 }
+        name: { type: string, minLength: 1 }
+        shuffle: { type: boolean }
+        volume: { type: number, minimum: 0, maximum: 1 }
+        duck_volume: { type: number, minimum: 0, maximum: 1 }
+        fade_ms: { type: integer, minimum: 0, maximum: 60000 }
+        tracks:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+
+    SoundtrackPatch:
+      type: object
+      required: [folder_id]
+      properties:
+        folder_id: { type: [string, 'null'], format: uuid }
+
+    SoundtrackSummary:
+      type: object
+      required: [id, space_id, name, version, track_count, updated_at, access]
+      properties:
+        id: { type: string, format: uuid }
+        space_id: { type: string }
+        folder_id: { type: string, format: uuid, description: Absent = root }
+        name: { type: string }
+        version: { type: integer, format: int64 }
+        track_count: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        access: { $ref: '#/components/schemas/FolderAccess' }
+
+    Soundtrack:
+      type: object
+      required: [id, space_id, name, version, shuffle, volume, duck_volume, fade_ms, tracks, updated_at, access]
+      properties:
+        id: { type: string, format: uuid }
+        space_id: { type: string }
+        folder_id: { type: string, format: uuid, description: Absent = root }
+        name: { type: string }
+        version: { type: integer, format: int64 }
+        shuffle: { type: boolean }
+        volume: { type: number, minimum: 0, maximum: 1 }
+        duck_volume: { type: number, minimum: 0, maximum: 1 }
+        fade_ms: { type: integer, minimum: 0, maximum: 60000 }
+        tracks:
+          type: array
+          description: Audio media ids in play order.
+          items: { type: string, format: uuid }
+        updated_at: { type: string, format: date-time }
+        updated_by: { type: string }
+        access: { $ref: '#/components/schemas/FolderAccess' }
 
     PlaylistFolder:
       type: object
@@ -5092,7 +5326,7 @@ components:
 
     Manifest:
       type: object
-      required: [screen_id, screen_name, organization_id, organization_name, theme, logos, timezone, spaces, available_playlist_ids, picker, assets, media, guest_remote_enabled]
+      required: [screen_id, screen_name, organization_id, organization_name, theme, logos, timezone, spaces, available_playlist_ids, picker, playlists, soundtracks, assets, media, guest_remote_enabled]
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
@@ -5130,6 +5364,10 @@ components:
           type: array
           description: Every available playlist (the timeline only references these). Items whose file is missing are left out, as are missing bed tracks; a bed whose start item was left out starts at the next item.
           items: { $ref: '#/components/schemas/Playlist' }
+        soundtracks:
+          type: array
+          description: Summaries of the soundtracks in the screen's spaces, including those in folders.
+          items: { $ref: '#/components/schemas/SoundtrackSummary' }
         media:
           type: array
           description: Every media record referenced by those playlists (never missing ones)

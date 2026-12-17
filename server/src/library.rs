@@ -511,7 +511,7 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
 }
 
 /// Deletes a media file's bytes and record when possible.
-/// If playlists still use the file, the record is marked missing instead.
+/// If playlists or soundtracks still use the file, the record is marked missing instead.
 pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
     let m = fetch_media(s, id).await?;
@@ -524,7 +524,13 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
     .bind(&m.id)
     .fetch_all(&s.db)
     .await?;
-    if users.is_empty() {
+    let st_users: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT st.id, st.space_id, st.updated_by FROM soundtrack_media sm JOIN soundtracks st ON st.id = sm.soundtrack_id WHERE sm.media_id = ?",
+    )
+    .bind(&m.id)
+    .fetch_all(&s.db)
+    .await?;
+    if users.is_empty() && st_users.is_empty() {
         sqlx::query("DELETE FROM media WHERE id = ?")
             .bind(&m.id)
             .execute(&s.db)
@@ -543,6 +549,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
         let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
         let mut subs: Vec<&str> = users
             .iter()
+            .chain(st_users.iter())
             .filter_map(|u| u.2.as_deref())
             .filter(|u| *u != p.subject)
             .collect();
@@ -562,6 +569,9 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
         }
         for (pl, space, _) in &users {
             bump_playlist(s, pl, space).await?;
+        }
+        for (st, _, _) in &st_users {
+            bump_soundtrack(s, st).await?;
         }
     }
     Ok(())
@@ -597,10 +607,41 @@ pub async fn bump_playlists_using(s: &AppState, media_id: &str) -> ApiResult<()>
     Ok(())
 }
 
-/// Drops missing files no playlist uses any more, and resolves their notices.
+/// Bumps every soundtrack using `media_id`.
+pub async fn bump_soundtracks_using(s: &AppState, media_id: &str) -> ApiResult<()> {
+    let users: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT soundtrack_id FROM soundtrack_media WHERE media_id = ?",
+    )
+    .bind(media_id)
+    .fetch_all(&s.db)
+    .await?;
+    for st in &users {
+        bump_soundtrack(s, st).await?;
+    }
+    Ok(())
+}
+
+async fn bump_soundtrack(s: &AppState, soundtrack: &str) -> Result<(), sqlx::Error> {
+    let (version, space): (i64, String) = sqlx::query_as(
+        "UPDATE soundtracks SET version = version + 1 WHERE id = ? RETURNING version, space_id",
+    )
+    .bind(soundtrack)
+    .fetch_one(&s.db)
+    .await?;
+    crate::schedule::notify_screens(s).await;
+    s.hub.broadcast_space(
+        &space,
+        &json!({ "type": "manifest_changed", "version": version }),
+    );
+    Ok(())
+}
+
+/// Drops missing files no playlist or soundtrack uses any more, and resolves their notices.
 pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     let gone: Vec<(String, Option<String>)> = sqlx::query_as(
-        "DELETE FROM media WHERE missing_at IS NOT NULL AND id NOT IN (SELECT media_id FROM playlist_media)
+        "DELETE FROM media WHERE missing_at IS NOT NULL
+           AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT media_id FROM soundtrack_media)
          RETURNING id, thumbnail_sha256",
     )
     .fetch_all(&s.db)
@@ -664,7 +705,22 @@ pub async fn usage(
         .iter()
         .map(|(id, (_, space, _, _))| (id.clone(), p.role_in(space).is_some()))
         .collect();
+    let st_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT st.id, st.name, st.space_id, sp.name, sm.media_id FROM soundtrack_media sm
+         JOIN soundtracks st ON st.id = sm.soundtrack_id JOIN spaces sp ON sp.id = st.space_id
+         WHERE sm.media_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(media_ids)?)
+    .fetch_all(&s.db)
+    .await?;
     let count = media_ids.len();
+    let soundtracks: Vec<serde_json::Value> = st_rows
+        .into_iter()
+        .map(|(id, name, space, space_name, mid)| {
+            json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "media_id": mid,
+                    "member": p.role_in(&space).is_some() })
+        })
+        .collect();
     // CPU-bound token counting on owned rows; run on blocking thread.
     tokio::task::spawn_blocking(move || {
         for (id, entry) in by_playlist.iter_mut() {
@@ -681,7 +737,7 @@ pub async fn usage(
         list.sort_by(|a, b| {
             (a["space_name"].as_str(), a["name"].as_str()).cmp(&(b["space_name"].as_str(), b["name"].as_str()))
         });
-        json!({ "media_count": count, "playlists": list })
+        json!({ "media_count": count, "playlists": list, "soundtracks": soundtracks })
     })
     .await
     .map_err(ApiError::internal)

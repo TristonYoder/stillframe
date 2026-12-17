@@ -9307,7 +9307,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 32",
+        "stillframe_db_schema_version 33",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9432,7 +9432,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v32-"));
+        .starts_with("pre-migrate-v10-to-v33-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9441,7 +9441,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 32);
+    assert_eq!(v, 33);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -15449,4 +15449,559 @@ async fn device_playlist_preview() {
         .call("GET", &format!("/v1/device/playlists/{pid}/preview"), None)
         .await
         .unauthorized();
+}
+
+#[tokio::test]
+async fn soundtracks_lifecycle() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (a1, _) = app.media(&g, "audio", "audio/mp4", b"a1").await;
+    let (a2, _) = app.media(&g, "audio", "audio/mp4", b"a2").await;
+
+    let created = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": g, "name": "Music", "tracks": [a1.clone()],
+                "shuffle": true, "volume": 0.5, "duck_volume": 0.3, "fade_ms": 2000,
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["space_id"], g.as_str());
+    assert_eq!(created["version"], 1);
+    assert_eq!(created["tracks"], json!([a1.clone()]));
+    assert_eq!(created["shuffle"], true);
+    assert_eq!(created["volume"], 0.5);
+    assert_eq!(created["fade_ms"], 2000);
+    assert_eq!(created["access"], "edit");
+    assert!(created.get("folder_id").is_none());
+
+    let list = app
+        .call("GET", &format!("/v1/soundtracks?space_id={g}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], id);
+    assert_eq!(list[0]["track_count"], 1);
+    assert_eq!(list[0]["access"], "edit");
+    assert!(list[0].get("tracks").is_none());
+
+    let got = app
+        .call("GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(got["name"], "Music");
+    assert_eq!(got["tracks"], json!([a1.clone()]));
+
+    let update = |base: i64, name: &str, tracks: Value| {
+        json!({
+            "base_version": base, "name": name, "shuffle": false,
+            "volume": 0.8, "duck_volume": 0.2, "fade_ms": 1500, "tracks": tracks,
+        })
+    };
+    let updated = app
+        .call(
+            "PUT",
+            &format!("/v1/soundtracks/{id}"),
+            Some(update(1, "Music 2", json!([a2.clone(), a1.clone()]))),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["name"], "Music 2");
+    assert_eq!(updated["tracks"], json!([a2.clone(), a1.clone()]));
+
+    let conflict = app
+        .call(
+            "PUT",
+            &format!("/v1/soundtracks/{id}"),
+            Some(update(1, "Stale", json!([a1.clone()]))),
+        )
+        .await
+        .conflict()
+        .json();
+    assert_eq!(conflict["code"], "version_conflict");
+    assert_eq!(conflict["reason"], "soundtrack");
+    assert_eq!(conflict["current"]["version"], 2);
+
+    let linked: Vec<(String,)> =
+        sqlx::query_as("SELECT media_id FROM soundtrack_media WHERE soundtrack_id = ? ORDER BY media_id")
+            .bind(id)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(linked.len(), 2);
+
+    let outer = app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Outer" })),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inner = app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "parent_id": outer.clone(), "name": "Inner" })),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let moved = app
+        .call(
+            "PATCH",
+            &format!("/v1/soundtracks/{id}"),
+            Some(json!({ "folder_id": inner.clone() })),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(moved["folder_id"], inner.as_str());
+    assert_eq!(moved["version"], 2);
+
+    let _r = app
+        .call("DELETE", &format!("/v1/folders/{inner}"), None)
+        .await
+        .no_content();
+    let reparented = app
+        .call("GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(reparented["folder_id"], outer.as_str());
+    assert_eq!(reparented["version"], 2);
+
+    let _r = app
+        .call("DELETE", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .no_content();
+    let gone = app
+        .call("GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .not_found()
+        .json();
+    assert_eq!(gone["reason"], "soundtrack_not_visible");
+}
+
+#[tokio::test]
+async fn soundtrack_validation() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let other = app.space().await;
+    let (audio, _) = app.media(&g, "audio", "audio/mp4", b"a").await;
+    let (video, _) = app.media(&g, "video", "video/mp4", b"v").await;
+    let (foreign, _) = app.media(&other, "audio", "audio/mp4", b"f").await;
+    let foreign_folder = app.folder(&other).await;
+
+    let create = |body: Value| app.call("POST", "/v1/soundtracks", Some(body));
+
+    let r = create(json!({ "space_id": g, "name": "Empty", "tracks": [] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["code"], "invalid_soundtrack");
+    assert_eq!(r.json()["reason"], "soundtrack_needs_track");
+
+    let r = create(json!({ "space_id": g, "name": "Video", "tracks": [video.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_track_invalid");
+    assert_eq!(r.json()["params"]["track"], 0);
+    assert_eq!(r.json()["params"]["kind"], "video");
+
+    let r = create(json!({ "space_id": g, "name": "Far", "tracks": [audio.clone(), foreign.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_track_invalid");
+    assert_eq!(r.json()["params"]["track"], 1);
+    assert_eq!(r.json()["params"]["media"], foreign.as_str());
+
+    let r = create(json!({ "space_id": g, "name": "Loud", "volume": 1.1, "tracks": [audio.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_volume");
+    let r = create(json!({ "space_id": g, "name": "Low duck", "duck_volume": -0.1, "tracks": [audio.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_volume");
+
+    let r = create(json!({ "space_id": g, "name": "Long", "fade_ms": 60001, "tracks": [audio.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_fade");
+    let r = create(json!({ "space_id": g, "name": "Negative", "fade_ms": -1, "tracks": [audio.clone()] }))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "soundtrack_fade");
+
+    let r = create(json!({
+        "space_id": g, "name": "Away", "folder_id": foreign_folder, "tracks": [audio.clone()],
+    }))
+    .await
+    .unprocessable();
+    assert_eq!(r.json()["code"], "invalid_folder");
+    assert_eq!(r.json()["reason"], "folder_unknown");
+
+    let r = create(json!({ "space_id": g, "name": "  ", "tracks": [audio.clone()] }))
+        .await
+        .bad_request();
+    assert_eq!(r.json()["reason"], "name_empty");
+}
+
+#[tokio::test]
+async fn soundtrack_roles_and_copy_permissions() {
+    let o = org().await;
+    let (audio, _) = o.app.media(&o.lobby, "audio", "audio/mp4", b"music").await;
+    let created = o
+        .app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.lobby, "name": "Lobby music", "tracks": [audio.clone()],
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let id = created["id"].as_str().unwrap();
+
+    let seen = o
+        .app
+        .call_as(&o.lo, "GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(seen["access"], "view");
+    let list = o
+        .app
+        .call_as(&o.lo, "GET", &format!("/v1/soundtracks?space_id={}", o.lobby), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(list[0]["access"], "view");
+
+    let update = json!({
+        "base_version": 1, "name": "Changed", "shuffle": false,
+        "volume": 0.8, "duck_volume": 0.2, "fade_ms": 1500, "tracks": [audio.clone()],
+    });
+    let r = o
+        .app
+        .call_as(&o.lo, "PUT", &format!("/v1/soundtracks/{id}"), Some(update))
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "soundtrack_edit_required");
+    let r = o
+        .app
+        .call_as(
+            &o.lo,
+            "PATCH",
+            &format!("/v1/soundtracks/{id}"),
+            Some(json!({ "folder_id": null })),
+        )
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "soundtrack_edit_required");
+    let r = o
+        .app
+        .call_as(&o.lo, "DELETE", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "soundtrack_edit_required");
+
+    let r = o
+        .app
+        .call_as(&o.ke, "GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .not_found();
+    assert_eq!(r.json()["reason"], "soundtrack_not_visible");
+    let r = o
+        .app
+        .call_as(&o.ke, "GET", &format!("/v1/soundtracks?space_id={}", o.lobby), None)
+        .await
+        .not_found();
+    assert_eq!(r.json()["code"], "not_found");
+
+    let copy_uri = format!("/v1/soundtracks/{id}/copy");
+    let copy_body = json!({ "space_id": o.kitchen });
+    let r = o
+        .app
+        .call_as(&o.le, "POST", &copy_uri, Some(copy_body.clone()))
+        .await
+        .not_found();
+    assert_eq!(r.json()["reason"], "space_not_visible");
+    let r = o
+        .app
+        .call_as(&o.ke, "POST", &copy_uri, Some(copy_body.clone()))
+        .await
+        .not_found();
+    assert_eq!(r.json()["reason"], "soundtrack_not_visible");
+
+    let copied = o
+        .app
+        .call_as(&o.app.token, "POST", &copy_uri, Some(copy_body))
+        .await
+        .created()
+        .json();
+    assert_eq!(copied["space_id"], o.kitchen.as_str());
+    assert_eq!(copied["name"], "Lobby music");
+    assert_eq!(copied["version"], 1);
+    assert_ne!(copied["id"], id);
+}
+
+#[tokio::test]
+async fn soundtrack_copy_and_manifest_summary() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Tunes" })),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (audio, _) = app.media(&g, "audio", "audio/mp4", b"music").await;
+    let created = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": g, "folder_id": folder.clone(), "name": "Music",
+                "tracks": [audio.clone()],
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let id = created["id"].as_str().unwrap();
+
+    let (_screen, device) = pair(&app, &g, "Hall", None).await;
+    let first = app
+        .call_as(&device, "GET", "/v1/device/manifest", None)
+        .await
+        .ok();
+    let etag = first.headers[header::ETAG].clone();
+    let manifest = first.json();
+    let summary = &manifest["soundtracks"][0];
+    assert_eq!(summary["id"], id);
+    assert_eq!(summary["space_id"], g.as_str());
+    assert_eq!(summary["folder_id"], folder.as_str());
+    assert_eq!(summary["name"], "Music");
+    assert_eq!(summary["version"], 1);
+    assert_eq!(summary["track_count"], 1);
+    assert_eq!(summary["access"], "view");
+    assert!(summary.get("tracks").is_none());
+
+    let update = json!({
+        "base_version": 1, "name": "Music", "shuffle": false,
+        "volume": 0.8, "duck_volume": 0.2, "fade_ms": 1500, "tracks": [audio.clone()],
+    });
+    let _r = app
+        .call("PUT", &format!("/v1/soundtracks/{id}"), Some(update))
+        .await
+        .ok();
+    let second = app
+        .call_as(&device, "GET", "/v1/device/manifest", None)
+        .await
+        .ok();
+    assert_ne!(second.headers[header::ETAG], etag);
+    assert_eq!(second.json()["soundtracks"][0]["version"], 2);
+
+    let dest = app.space().await;
+    let copied = app
+        .call(
+            "POST",
+            &format!("/v1/soundtracks/{id}/copy"),
+            Some(json!({ "space_id": dest })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(copied["space_id"], dest.as_str());
+    assert_eq!(copied["name"], "Music");
+    assert_eq!(copied["version"], 1);
+    let copied_id = copied["id"].as_str().unwrap();
+    let track = copied["tracks"][0].as_str().unwrap();
+    assert_ne!(track, audio.as_str());
+    let file = app
+        .call("GET", &format!("/v1/media/{track}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(file["kind"], "audio");
+    assert_eq!(file["space_id"], dest.as_str());
+    let linked: Vec<(String,)> =
+        sqlx::query_as("SELECT media_id FROM soundtrack_media WHERE soundtrack_id = ?")
+            .bind(copied_id)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(linked[0].0, track);
+
+    let named = app
+        .call(
+            "POST",
+            &format!("/v1/soundtracks/{id}/copy"),
+            Some(json!({ "space_id": dest, "name": "Other" })),
+        )
+        .await
+        .created()
+        .json();
+    assert_eq!(named["name"], "Other");
+}
+
+#[tokio::test]
+async fn soundtrack_media_use_and_sweeping() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let dest = app.space().await;
+    let folder = app.folder(&g).await;
+    let (audio, _) = app.media(&g, "audio", "audio/mp4", b"first").await;
+    let created = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({ "space_id": g, "name": "Music", "tracks": [audio.clone()] })),
+        )
+        .await
+        .created()
+        .json();
+    let id = created["id"].as_str().unwrap();
+
+    let usage = app
+        .call("GET", &format!("/v1/media/{audio}/usage"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(usage["soundtracks"][0]["id"], id);
+    assert_eq!(usage["soundtracks"][0]["media_id"], audio.as_str());
+    assert_eq!(usage["soundtracks"][0]["member"], true);
+
+    let other_folder = app.folder(&dest).await;
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/media/{audio}"),
+            Some(json!({ "folder_id": other_folder })),
+        )
+        .await
+        .conflict();
+    assert_eq!(r.json()["code"], "media_in_use");
+    assert_eq!(r.json()["params"]["soundtrack_ids"][0], id);
+
+    let new_sha = sha256_hex(b"second");
+    let up = app
+        .call(
+            "POST",
+            "/v1/media/uploads",
+            Some(json!({
+                "folder_id": folder, "name": "next.m4a", "sha256": new_sha,
+                "size": 6, "mime": "audio/mp4", "replaces": audio,
+            })),
+        )
+        .await
+        .ok()
+        .json();
+    assert!(s3_put(&up, b"second").await.status().is_success());
+    let _r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{audio}/replace"),
+            Some(json!({
+                "name": "next.m4a", "kind": "audio", "sha256": new_sha, "mime": "audio/mp4",
+            })),
+        )
+        .await
+        .ok();
+    let bumped = app
+        .call("GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(bumped["version"], 2);
+
+    let _r = app
+        .call("DELETE", &format!("/v1/media/{audio}"), None)
+        .await
+        .no_content();
+    let missing = app
+        .call("GET", &format!("/v1/media/{audio}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(missing["missing"], true);
+    let bumped = app
+        .call("GET", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(bumped["version"], 3);
+    assert_eq!(bumped["tracks"], json!([audio.clone()]));
+
+    let _r = app
+        .call("DELETE", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .no_content();
+    let _r = app
+        .call("GET", &format!("/v1/media/{audio}"), None)
+        .await
+        .not_found();
+}
+
+#[tokio::test]
+async fn soundtrack_blocks_space_delete() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let (audio, _) = app.media(&space, "audio", "audio/mp4", b"a").await;
+    let created = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({ "space_id": space, "name": "Music", "tracks": [audio.clone()] })),
+        )
+        .await
+        .created()
+        .json();
+    let id = created["id"].as_str().unwrap();
+
+    let r = app
+        .call("DELETE", &format!("/v1/spaces/{space}"), None)
+        .await
+        .conflict();
+    assert_eq!(r.json()["code"], "space_not_empty");
+    assert_eq!(r.json()["params"]["soundtracks"], 1);
+
+    let _r = app
+        .call("DELETE", &format!("/v1/soundtracks/{id}"), None)
+        .await
+        .no_content();
+    let _r = app
+        .call("DELETE", &format!("/v1/media/{audio}"), None)
+        .await
+        .no_content();
+    let _r = app
+        .call("DELETE", &format!("/v1/spaces/{space}"), None)
+        .await
+        .no_content();
 }

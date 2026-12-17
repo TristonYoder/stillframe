@@ -251,6 +251,11 @@ pub async fn delete(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE soundtracks SET folder_id = ? WHERE folder_id = ?")
+        .bind(&current.parent_id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM media_folders WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)

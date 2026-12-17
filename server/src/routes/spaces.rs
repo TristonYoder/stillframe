@@ -388,20 +388,21 @@ pub async fn delete(
     let gone = held(&s, &p, &id, SpaceRole::Operator).await?;
     p.require_admin()?;
     library::sweep_missing(&s).await?;
-    let (media, playlists, spaces): (i64, i64, i64) = sqlx::query_as(
+    let (media, playlists, soundtracks, spaces): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
-                (SELECT COUNT(*) FROM spaces)",
+                (SELECT COUNT(*) FROM soundtracks WHERE space_id = ?1), (SELECT COUNT(*) FROM spaces)",
     )
     .bind(&id)
     .fetch_one(&s.db)
     .await?;
-    if media > 0 || playlists > 0 {
+    if media > 0 || playlists > 0 || soundtracks > 0 {
         return Err(ApiError::conflict(
             "space_not_empty",
-            "move or delete the space's media and playlists first",
+            "move or delete the space's media, playlists and soundtracks first",
         )
         .with("media", media)
-        .with("playlists", playlists));
+        .with("playlists", playlists)
+        .with("soundtracks", soundtracks));
     }
     if spaces <= 1 {
         return Err(ApiError::conflict(

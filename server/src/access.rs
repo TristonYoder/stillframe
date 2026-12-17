@@ -282,6 +282,25 @@ pub fn require_edit_playlist(p: &Principal, space: &str, playlist: &str) -> ApiR
     }
 }
 
+pub fn soundtrack_not_visible(soundtrack: &str) -> ApiError {
+    ApiError::not_found()
+        .because("soundtrack_not_visible")
+        .with("soundtrack", soundtrack)
+}
+
+/// Requires editor access in the soundtrack's space; no role returns 404.
+pub fn require_edit_soundtrack(p: &Principal, space: &str, soundtrack: &str) -> ApiResult<()> {
+    match p.role_in(space) {
+        None => Err(soundtrack_not_visible(soundtrack)),
+        Some(r) if r >= SpaceRole::Editor => Ok(()),
+        Some(_) => Err(ApiError::forbidden()
+            .because("soundtrack_edit_required")
+            .with("soundtrack", soundtrack)
+            .with("space", space)
+            .with("role", SpaceRole::Editor)),
+    }
+}
+
 /// Access level for playlists and playlist folders in a space.
 pub fn content_access(p: &Principal, space: &str) -> Access {
     match p.role_in(space) {
