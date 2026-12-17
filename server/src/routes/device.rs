@@ -780,15 +780,7 @@ pub async fn manifest(
                         }
                     }
                 }
-                for bed in pl
-                    .beds
-                    .iter()
-                    .filter(|b| b.start_item_id == item.id.unwrap_or_default())
-                {
-                    for t in &bed.tracks {
-                        add(&t.to_string(), index, &mut media, &mut assets);
-                    }
-                }
+
             }
         }
     }
@@ -817,10 +809,9 @@ pub async fn manifest(
     Ok(([(header::ETAG, etag_value)], Json(body)).into_response())
 }
 
-/// Drops items and bed tracks with missing files. Beds re-range or drop.
+/// Drops items with missing files.
 pub(super) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
     let gone = |m: &uuid::Uuid| missing.contains(&m.to_string());
-    let old: Vec<Option<uuid::Uuid>> = pl.items.iter().map(|i| i.id).collect();
     pl.items.retain_mut(|item| match item.kind {
         ItemKind::Video | ItemKind::Image => !item.media_id.as_ref().is_some_and(gone),
         ItemKind::Sequence => {
@@ -828,30 +819,6 @@ pub(super) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
                 pages.retain(|m| !gone(m));
             }
             item.pages.as_ref().is_some_and(|p| !p.is_empty())
-        }
-    });
-    let kept: HashSet<uuid::Uuid> = pl.items.iter().filter_map(|i| i.id).collect();
-    pl.beds.retain_mut(|bed| {
-        bed.tracks.retain(|t| !gone(t));
-        let (Some(a), Some(b)) = (
-            old.iter().position(|i| *i == Some(bed.start_item_id)),
-            old.iter().position(|i| *i == Some(bed.end_item_id)),
-        ) else {
-            return false;
-        };
-        let range: Vec<uuid::Uuid> = old[a..=b.max(a)]
-            .iter()
-            .flatten()
-            .filter(|i| kept.contains(i))
-            .copied()
-            .collect();
-        match (range.first(), range.last()) {
-            (Some(first), Some(last)) if !bed.tracks.is_empty() => {
-                bed.start_item_id = *first;
-                bed.end_item_id = *last;
-                true
-            }
-            _ => false,
         }
     });
 }

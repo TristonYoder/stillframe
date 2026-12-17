@@ -288,6 +288,29 @@ pub async fn create(
     ))
 }
 
+async fn in_use(s: &AppState, id: &str) -> ApiResult<()> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.id, p.name FROM playlist_soundtracks ps
+         JOIN playlists p ON p.id = ps.playlist_id
+         WHERE ps.soundtrack_id = ? ORDER BY p.name, p.id",
+    )
+    .bind(id)
+    .fetch_all(&s.db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+        .collect();
+    Err(ApiError::conflict(
+        "soundtrack_in_use",
+        "soundtrack is used by playlists",
+    )
+    .with("playlists", list))
+}
+
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
@@ -296,6 +319,17 @@ pub async fn patch(
 ) -> ApiResult<Json<Soundtrack>> {
     let current = editable(&s, &p, &id).await?;
     check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
+    // Moving across spaces is blocked while referenced.
+    let dest_space: Option<String> = match &input.folder_id {
+        Some(f) => sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
+            .bind(f)
+            .fetch_optional(&s.db)
+            .await?,
+        None => Some(current.space_id.clone()),
+    };
+    if dest_space.as_deref() != Some(&current.space_id) {
+        in_use(&s, &id).await?;
+    }
     sqlx::query("UPDATE soundtracks SET folder_id = ? WHERE id = ?")
         .bind(&input.folder_id)
         .bind(&id)
@@ -429,28 +463,18 @@ async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<S
     Ok(id)
 }
 
-/// Copies a soundtrack and its audio files, reusing objects the destination holds.
-pub async fn copy(
-    State(s): State<AppState>,
-    p: Principal,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<CopyInput>,
-) -> ApiResult<(StatusCode, Json<Soundtrack>)> {
-    visible(&s, &p, &id).await?;
-    access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
-    let space = library::space(&s, &input.space_id).await?;
-    check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
-    let name = match &input.name {
-        Some(n) => Some(clean_name(n)?),
-        None => None,
-    };
-    let gate = s.media_gate.lock().await;
-    let mut source = visible(&s, &p, &id).await?;
+/// Copies a soundtrack's tracks into `dest_space`, reusing held objects.
+async fn copy_tracks(
+    s: &AppState,
+    p: &Principal,
+    source: &Soundtrack,
+    dest_space: &crate::library::SpaceRow,
+) -> ApiResult<Vec<Uuid>> {
     let used: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media WHERE id IN (SELECT media_id FROM soundtrack_media WHERE soundtrack_id = ?)
          ORDER BY path"
     )))
-    .bind(&id)
+    .bind(&source.id)
     .fetch_all(&s.db)
     .await?;
     let missing: HashSet<String> = used
@@ -458,23 +482,18 @@ pub async fn copy(
         .filter(|m| m.missing_at.is_some())
         .map(|m| m.id.clone())
         .collect();
-    source.tracks.retain(|t| !missing.contains(&t.to_string()));
-    if let Some(name) = name {
-        source.name = name;
-    }
-
     let mut map: HashMap<String, String> = HashMap::new();
     let mut to_copy: Vec<&Media> = vec![];
     let mut new_bytes: HashMap<&str, i64> = HashMap::new();
     for m in used.iter().filter(|m| m.missing_at.is_none()) {
-        if !access::can_see_space(&p, &m.space_id) {
-            return Err(access::media_not_addable(&m.id, &space.id));
+        if !access::can_see_space(p, &m.space_id) {
+            return Err(access::media_not_addable(&m.id, &dest_space.id));
         }
         let held: Option<String> = sqlx::query_scalar(
             "SELECT id FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL
              ORDER BY id != ?, created_at LIMIT 1",
         )
-        .bind(&space.id)
+        .bind(&dest_space.id)
         .bind(&m.object_key)
         .bind(&m.id)
         .fetch_optional(&s.db)
@@ -490,7 +509,7 @@ pub async fn copy(
         }
     }
     if !to_copy.is_empty() {
-        library::ensure_space(&s, &space, new_bytes.values().sum()).await?;
+        library::ensure_space(s, dest_space, new_bytes.values().sum()).await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
             .fetch_one(&s.db)
             .await?;
@@ -513,29 +532,91 @@ pub async fn copy(
             .with("what", "media files")
             .with("max", max));
         }
-        crate::limits::charge_rows(&s, &p, to_copy.len())?;
-        let folder = landing_folder(&s, &space.id, &folder_name(&source.name)).await?;
-        let tree = Tree::load(&s).await?;
+        crate::limits::charge_rows(s, p, to_copy.len())?;
+        let folder = landing_folder(s, &dest_space.id, &folder_name(&source.name)).await?;
+        let tree = Tree::load(s).await?;
         let path = tree.path(&folder);
         let mut by_key: HashMap<&str, String> = HashMap::new();
         for m in to_copy {
             let new = match by_key.get(m.object_key.as_str()) {
                 Some(new) => new.clone(),
-                None => super::media::copy_row(&s, &p, m, &space.id, &folder, &path).await?,
+                None => super::media::copy_row(s, p, m, &dest_space.id, &folder, &path).await?,
             };
             by_key.insert(&m.object_key, new.clone());
             map.insert(m.id.clone(), new);
         }
-        library::notify_media_changed(&s, &space.id, Some(&folder));
+        library::notify_media_changed(s, &dest_space.id, Some(&folder));
     }
     let mut tracks = vec![];
-    for t in source.tracks {
+    for t in &source.tracks {
+        if missing.contains(&t.to_string()) {
+            continue;
+        }
         let new = map
             .get(&t.to_string())
             .and_then(|n| Uuid::parse_str(n).ok())
-            .ok_or_else(|| access::media_not_addable(&t.to_string(), &space.id))?;
+            .ok_or_else(|| access::media_not_addable(&t.to_string(), &dest_space.id))?;
         tracks.push(new);
     }
+    Ok(tracks)
+}
+
+/// Copies a soundtrack into another space for playlist copy. Reuses `cache`.
+pub async fn copy_for_playlist(
+    s: &AppState,
+    p: &Principal,
+    soundtrack_id: &str,
+    dest_space_id: &str,
+    cache: &mut HashMap<String, String>,
+) -> ApiResult<String> {
+    if let Some(id) = cache.get(soundtrack_id) {
+        return Ok(id.clone());
+    }
+    let source = visible(s, p, soundtrack_id).await?;
+    if source.space_id == dest_space_id {
+        cache.insert(soundtrack_id.to_string(), soundtrack_id.to_string());
+        return Ok(soundtrack_id.to_string());
+    }
+    let space = library::space(s, dest_space_id).await?;
+    let tracks = copy_tracks(s, p, &source, &space).await?;
+    validate_tracks(s, &space.id, &HashSet::new(), &tracks).await?;
+    let new = insert(
+        s,
+        p,
+        NewSoundtrack {
+            space_id: &space.id,
+            folder_id: None,
+            name: &source.name,
+            shuffle: source.shuffle,
+            volume: source.volume,
+            duck_volume: source.duck_volume,
+            fade_ms: source.fade_ms,
+            tracks: &tracks,
+        },
+    )
+    .await?;
+    cache.insert(soundtrack_id.to_string(), new.clone());
+    Ok(new)
+}
+
+/// Copies a soundtrack and its audio files, reusing objects the destination holds.
+pub async fn copy(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<CopyInput>,
+) -> ApiResult<(StatusCode, Json<Soundtrack>)> {
+    visible(&s, &p, &id).await?;
+    access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
+    let space = library::space(&s, &input.space_id).await?;
+    check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
+    let name = match &input.name {
+        Some(n) => clean_name(n)?,
+        None => visible(&s, &p, &id).await?.name,
+    };
+    let gate = s.media_gate.lock().await;
+    let source = visible(&s, &p, &id).await?;
+    let tracks = copy_tracks(&s, &p, &source, &space).await?;
     validate_tracks(&s, &space.id, &HashSet::new(), &tracks).await?;
     let new = insert(
         &s,
@@ -543,7 +624,7 @@ pub async fn copy(
         NewSoundtrack {
             space_id: &space.id,
             folder_id: input.folder_id.as_deref(),
-            name: &source.name,
+            name: &name,
             shuffle: source.shuffle,
             volume: source.volume,
             duck_volume: source.duck_volume,
@@ -566,7 +647,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     editable(&s, &p, &id).await?;
-    // Round B: return 409 here when playlists reference this soundtrack.
+    in_use(&s, &id).await?;
     sqlx::query("DELETE FROM soundtracks WHERE id = ?")
         .bind(&id)
         .execute(&s.db)

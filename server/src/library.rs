@@ -693,12 +693,11 @@ pub async fn usage(
             0,
         ));
         if !items_json.contains_key(id) {
-            let (items, beds): (String, String) =
-                sqlx::query_as("SELECT items, beds FROM playlists WHERE id = ?")
-                    .bind(id)
-                    .fetch_one(&s.db)
-                    .await?;
-            items_json.insert(id.clone(), format!("{items}\n{beds}"));
+            let items: String = sqlx::query_scalar("SELECT items FROM playlists WHERE id = ?")
+                .bind(id)
+                .fetch_one(&s.db)
+                .await?;
+            items_json.insert(id.clone(), items);
         }
     }
     let members: HashMap<String, bool> = by_playlist

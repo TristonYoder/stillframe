@@ -241,34 +241,36 @@ pub struct PlaylistItem {
     pub clip_audio: Option<ClipAudio>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_inherit")]
+    pub soundtrack: Option<SoundtrackCue>,
 }
 
-fn d_volume() -> f64 {
-    0.8
-}
-fn d_duck() -> f64 {
-    0.2
-}
-fn d_fade() -> u64 {
-    1500
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum CueMode {
+    Inherit,
+    Set,
+    Off,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Bed {
-    pub id: Option<Uuid>,
+pub struct SoundtrackCue {
+    pub mode: CueMode,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    pub start_item_id: Uuid,
-    pub end_item_id: Uuid,
-    pub tracks: Vec<Uuid>,
-    #[serde(default)]
-    pub shuffle: bool,
-    #[serde(default = "d_volume")]
-    pub volume: f64,
-    #[serde(default = "d_duck")]
-    pub duck_volume: f64,
-    #[serde(default = "d_fade")]
-    pub fade_ms: u64,
+    pub soundtrack_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+}
+
+fn is_inherit(cue: &Option<SoundtrackCue>) -> bool {
+    matches!(
+        cue,
+        None | Some(SoundtrackCue {
+            mode: CueMode::Inherit,
+            soundtrack_id: None,
+            volume: None,
+        })
+    )
 }
 
 #[derive(Deserialize)]
@@ -283,7 +285,7 @@ pub struct PlaylistInput {
     #[serde(default)]
     pub items: Vec<PlaylistItem>,
     #[serde(default)]
-    pub beds: Vec<Bed>,
+    pub soundtrack: Option<SoundtrackCue>,
 }
 
 #[derive(Deserialize)]
@@ -294,7 +296,8 @@ pub struct PlaylistUpdate {
     pub looping: bool,
     pub defaults: PlaylistDefaults,
     pub items: Vec<PlaylistItem>,
-    pub beds: Vec<Bed>,
+    #[serde(default)]
+    pub soundtrack: Option<SoundtrackCue>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -309,7 +312,8 @@ pub struct Playlist {
     pub looping: bool,
     pub defaults: PlaylistDefaults,
     pub items: Vec<PlaylistItem>,
-    pub beds: Vec<Bed>,
+    #[serde(default, skip_serializing_if = "is_inherit")]
+    pub soundtrack: Option<SoundtrackCue>,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
@@ -328,13 +332,13 @@ pub struct PlaylistRow {
     pub looping: bool,
     pub defaults: String,
     pub items: String,
-    pub beds: String,
+    pub soundtrack: Option<String>,
     pub updated_at: String,
     pub updated_by: Option<String>,
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by";
+    "id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by";
 
 impl PlaylistRow {
     pub fn into_playlist(self) -> Result<Playlist, serde_json::Error> {
@@ -347,7 +351,10 @@ impl PlaylistRow {
             looping: self.looping,
             defaults: serde_json::from_str(&self.defaults)?,
             items: serde_json::from_str(&self.items)?,
-            beds: serde_json::from_str(&self.beds)?,
+            soundtrack: match &self.soundtrack {
+                Some(s) => Some(serde_json::from_str(s)?),
+                None => None,
+            },
             updated_at: self.updated_at,
             updated_by: self.updated_by,
             access: "view",

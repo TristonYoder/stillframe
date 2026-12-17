@@ -1035,18 +1035,28 @@ async fn playlists() {
         .collect();
     assert_eq!(ids.len(), 2);
 
-    let update = |base: i64, items: Value, beds: Value| json!({ "base_version": base, "name": "P2", "loop": false, "defaults": pl["defaults"], "items": items, "beds": beds });
+    // A soundtrack in the same space for cue tests.
+    let st = app
+        .call("POST", "/v1/soundtracks", Some(json!({
+            "space_id": g, "name": "Lobby", "tracks": [aud], "volume": 0.7
+        })))
+        .await.created().json();
+    let sid = st["id"].as_str().unwrap();
+
+    let update = |base: i64, items: Value, soundtrack: Value| json!({
+        "base_version": base, "name": "P2", "loop": false,
+        "defaults": pl["defaults"], "items": items, "soundtrack": soundtrack
+    });
     let items = json!([
-        { "id": ids[0], "kind": "video", "media_id": v1 },
+        { "id": ids[0], "kind": "video", "media_id": v1, "soundtrack": { "mode": "set", "soundtrack_id": sid, "volume": 0.5 } },
         { "id": ids[1], "kind": "image", "media_id": img },
-        { "kind": "video", "media_id": v2 },
+        { "kind": "video", "media_id": v2, "soundtrack": { "mode": "off" } },
     ]);
-    let beds = json!([{ "start_item_id": ids[0], "end_item_id": ids[1], "tracks": [aud] }]);
     let v = app
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(1, items.clone(), beds.clone())),
+            Some(update(1, items.clone(), json!({ "mode": "set", "soundtrack_id": sid }))),
         )
         .await
         .ok()
@@ -1055,14 +1065,16 @@ async fn playlists() {
     assert_eq!(v["loop"], false);
     assert_eq!(v["items"][0]["id"], ids[0]);
     assert!(v["items"][2]["id"].is_string());
-    assert!(v["beds"][0]["id"].is_string());
-    assert_eq!(v["beds"][0]["volume"], 0.8);
+    assert_eq!(v["soundtrack"]["mode"], "set");
+    assert_eq!(v["soundtrack"]["soundtrack_id"], sid);
+    assert_eq!(v["items"][0]["soundtrack"]["volume"], 0.5);
+    assert_eq!(v["items"][2]["soundtrack"]["mode"], "off");
 
     let e = app
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(1, items.clone(), beds.clone())),
+            Some(update(1, items.clone(), json!({ "mode": "set", "soundtrack_id": sid }))),
         )
         .await
         .conflict()
@@ -1070,28 +1082,12 @@ async fn playlists() {
     assert_eq!(e["code"], "version_conflict");
     assert_eq!(e["current"]["version"], 2);
 
-    let third = v["items"][2]["id"].as_str().unwrap().to_string();
-    let overlap = json!([
-        { "start_item_id": ids[0], "end_item_id": ids[1], "tracks": [aud] },
-        { "start_item_id": ids[1], "end_item_id": third, "tracks": [aud] },
-    ]);
-    let r = app
-        .call(
-            "PUT",
-            &format!("/v1/playlists/{pid}"),
-            Some(update(2, v["items"].clone(), overlap)),
-        )
-        .await
-        .unprocessable();
-    assert!(r.json()["message"].as_str().unwrap().contains("overlap"));
-    assert_eq!(r.json()["reason"], "beds_overlap");
-
     let bad_kind = json!([{ "kind": "image", "media_id": v1 }]);
     let r = app
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(2, bad_kind, json!([]))),
+            Some(update(2, bad_kind, json!({ "mode": "set", "soundtrack_id": sid }))),
         )
         .await
         .unprocessable();
@@ -1424,6 +1420,120 @@ async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (St
 }
 
 #[tokio::test]
+async fn playlist_soundtrack_cues() {
+    let o = org().await;
+    let app = &o.app;
+    let (img, _) = app.media(&o.lobby, "image", "image/png", b"img").await;
+    let (aud, _) = app.media(&o.lobby, "audio", "audio/mp4", b"aud").await;
+    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
+        "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
+    }))).await.created().json();
+    let sid = st["id"].as_str().unwrap().to_string();
+
+    // create with playlist-level and item-level cues
+    let pl = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Cue", "soundtrack": { "mode": "set", "soundtrack_id": sid, "volume": 0.4 },
+        "items": [
+            { "kind": "image", "media_id": img, "soundtrack": { "mode": "off" } },
+            { "kind": "image", "media_id": img, "soundtrack": { "mode": "inherit" } }
+        ]
+    }))).await.created().json();
+    let pid = pl["id"].as_str().unwrap().to_string();
+    assert_eq!(pl["soundtrack"]["soundtrack_id"], sid);
+    assert_eq!(pl["items"][0]["soundtrack"]["mode"], "off");
+    // inherit is the default and is omitted from responses.
+    assert!(pl["items"][1].get("soundtrack").is_none());
+
+    // update keeps version bump
+    let upd = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{pid}"), Some(json!({
+        "base_version": 1, "name": "Cue", "loop": true, "defaults": pl["defaults"],
+        "items": pl["items"], "soundtrack": { "mode": "set", "soundtrack_id": sid }
+    }))).await.ok().json();
+    assert_eq!(upd["version"], 2);
+
+    // unknown soundtrack
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Bad", "soundtrack": { "mode": "set", "soundtrack_id": "00000000-0000-4000-8000-000000000099" },
+        "items": [{ "kind": "image", "media_id": img }]
+    }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "soundtrack_unknown");
+
+    // other-space soundtrack
+    let (aud2, _) = app.media(&o.kitchen, "audio", "audio/mp4", b"aud2").await;
+    let other = app.call_as(&o.ke, "POST", "/v1/soundtracks", Some(json!({
+        "space_id": o.kitchen, "name": "Kitchen music", "tracks": [aud2]
+    }))).await.created().json();
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Bad2", "soundtrack": { "mode": "set", "soundtrack_id": other["id"] },
+        "items": [{ "kind": "image", "media_id": img }]
+    }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "soundtrack_wrong_space");
+
+    // volume out of range
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Bad3", "soundtrack": { "mode": "set", "soundtrack_id": sid, "volume": 2.0 },
+        "items": [{ "kind": "image", "media_id": img }]
+    }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "soundtrack_cue_volume");
+
+    // inherit with an id
+    let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Bad4",
+        "items": [{ "kind": "image", "media_id": img, "soundtrack": { "mode": "inherit", "soundtrack_id": sid } }]
+    }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["reason"], "soundtrack_cue_invalid");
+
+    // delete referenced soundtrack gives 409 with playlists listed
+    let r = app.call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let e = r.json();
+    assert_eq!(e["code"], "soundtrack_in_use");
+    assert_eq!(e["params"]["playlists"][0]["id"], pid);
+
+    // deleting the playlist first then succeeds
+    let _r = app.call_as(&o.le, "DELETE", &format!("/v1/playlists/{pid}"), None).await.no_content();
+    let _r = app.call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None).await.no_content();
+}
+
+#[tokio::test]
+async fn playlist_copy_soundtrack_cues() {
+    let o = org().await;
+    let app = &o.app;
+    let (img, _) = app.media(&o.lobby, "image", "image/png", b"img").await;
+    let (aud, _) = app.media(&o.lobby, "audio", "audio/mp4", b"aud").await;
+    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
+        "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
+    }))).await.created().json();
+    let sid = st["id"].as_str().unwrap().to_string();
+    let pl = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
+        "space_id": o.lobby, "name": "Cue", "soundtrack": { "mode": "set", "soundtrack_id": sid },
+        "items": [{ "kind": "image", "media_id": img }]
+    }))).await.created().json();
+    let pid = pl["id"].as_str().unwrap();
+
+    // same-space copy keeps cue
+    let same = app.call_as(&o.le, "POST", &format!("/v1/playlists/{pid}/copy"), Some(json!({
+        "space_id": o.lobby, "name": "Cue copy"
+    }))).await.created().json();
+    assert_eq!(same["soundtrack"]["soundtrack_id"], sid);
+
+    // cross-space copy duplicates soundtrack and rewrites cue
+    let org_editor = o.idp.token("u-org-editor", &["editors"]);
+    let cross = app.call_as(&org_editor, "POST", &format!("/v1/playlists/{pid}/copy"), Some(json!({
+        "space_id": o.kitchen
+    }))).await.created().json();
+    let new_sid = cross["soundtrack"]["soundtrack_id"].as_str().unwrap().to_string();
+    assert_ne!(new_sid, sid);
+    let new_st = app.call_as(&org_editor, "GET", &format!("/v1/soundtracks/{new_sid}"), None).await.ok().json();
+    assert_eq!(new_st["space_id"], o.kitchen.as_str());
+    assert_ne!(new_st["tracks"][0], aud);
+}
+
+#[tokio::test]
 async fn pairing_and_manifest() {
     let app = App::new().await;
     let g = app.space().await;
@@ -1432,7 +1542,7 @@ async fn pairing_and_manifest() {
     let (img, sha_img) = app.media(&g, "image", "image/png", b"image-1").await;
     let (p1, sha_p1) = app.media(&g, "image", "image/png", b"page-1").await;
     let (p2, sha_p2) = app.media(&g, "image", "image/png", b"page-2").await;
-    let (aud, sha_aud) = app.media(&g, "audio", "audio/mp4", b"audio-1").await;
+    let (aud, _sha_aud) = app.media(&g, "audio", "audio/mp4", b"audio-1").await;
 
     let r = app
         .call(
@@ -1449,10 +1559,13 @@ async fn pairing_and_manifest() {
         .await;
     let pl = r.json();
     let pid = pl["id"].as_str().unwrap().to_string();
-    let item_id = |i: usize| pl["items"][i]["id"].as_str().unwrap().to_string();
+    // soundtrack cue at playlist level.
+    let st = app.call("POST", "/v1/soundtracks", Some(json!({
+        "space_id": g, "name": "Bed", "tracks": [aud]
+    }))).await.created().json();
     let put = json!({
         "base_version": 1, "name": "P", "loop": true, "defaults": pl["defaults"], "items": pl["items"],
-        "beds": [{ "start_item_id": item_id(1), "end_item_id": item_id(2), "tracks": [aud] }],
+        "soundtrack": { "mode": "set", "soundtrack_id": st["id"] },
     });
     let _r = app
         .call("PUT", &format!("/v1/playlists/{pid}"), Some(put))
@@ -1484,7 +1597,6 @@ async fn pairing_and_manifest() {
         vec![
             sha_v1.as_str(),
             sha_img.as_str(),
-            sha_aud.as_str(),
             sha_p1.as_str(),
             sha_p2.as_str(),
             sha_v2.as_str()
@@ -1496,10 +1608,10 @@ async fn pairing_and_manifest() {
         .iter()
         .map(|a| a["first_use_index"].as_i64().unwrap())
         .collect();
-    assert_eq!(idx, vec![0, 1, 1, 2, 2, 3]);
+    assert_eq!(idx, vec![0, 1, 2, 2, 3]);
     assert_eq!(m["assets"][0]["path"], format!("/v1/blobs/{sha_v1}"));
     assert_eq!(m["assets"][0]["mime"], "video/mp4");
-    assert_eq!(m["media"].as_array().unwrap().len(), 6);
+    assert_eq!(m["media"].as_array().unwrap().len(), 5);
 
     let _r = app
         .send(
@@ -5555,7 +5667,6 @@ async fn manifest_leaves_out_missing_media() {
     let g = app.space().await;
     let (a, _) = app.media(&g, "image", "image/png", b"a").await;
     let (b, sha_b) = app.media(&g, "image", "image/png", b"b").await;
-    let (track, _) = app.media(&g, "audio", "audio/mp4", b"t").await;
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
     let r = app
@@ -5565,7 +5676,7 @@ async fn manifest_leaves_out_missing_media() {
             Some(json!({ "space_id": g, "name": "P", "items": [
                 { "id": ia, "kind": "image", "media_id": a },
                 { "id": ib, "kind": "image", "media_id": b },
-            ], "beds": [{ "start_item_id": ia, "end_item_id": ib, "tracks": [track] }] })),
+            ] })),
         )
         .await;
     id(&r);
@@ -5578,7 +5689,6 @@ async fn manifest_leaves_out_missing_media() {
     let p = &m["playlists"][0];
     assert_eq!(p["items"].as_array().unwrap().len(), 1);
     assert_eq!(p["items"][0]["media_id"], b.as_str());
-    assert_eq!(p["beds"][0]["start_item_id"], ib);
     let shas: Vec<&str> = m["assets"]
         .as_array()
         .unwrap()
@@ -5881,6 +5991,10 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
         .await);
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
+    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
+        "space_id": o.lobby, "name": "Lobby", "tracks": [track]
+    }))).await.created().json();
+    let sid = st["id"].as_str().unwrap().to_string();
     let r = app
         .call_as(
             &o.le,
@@ -5889,7 +6003,7 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
             Some(json!({ "space_id": o.lobby, "name": "Welcome", "items": [
                 { "id": ia, "kind": "image", "media_id": a },
                 { "id": ib, "kind": "sequence", "pages": [b, a] },
-            ], "beds": [{ "start_item_id": ia, "end_item_id": ib, "tracks": [track] }] })),
+            ], "soundtrack": { "mode": "set", "soundtrack_id": sid } })),
         )
         .await;
     let source = id(&r);
@@ -5910,7 +6024,11 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     let new_a = pl["items"][0]["media_id"].as_str().unwrap().to_string();
     assert_ne!(new_a, a);
     assert_eq!(pl["items"][1]["pages"], json!([held, new_a]), "reused");
-    let new_track = pl["beds"][0]["tracks"][0].as_str().unwrap().to_string();
+    let new_st = pl["soundtrack"]["soundtrack_id"].as_str().unwrap().to_string();
+    assert_ne!(new_st, sid);
+    let new_st_obj = app.call_as(&org_editor, "GET", &format!("/v1/soundtracks/{new_st}"), None).await.ok().json();
+    assert_eq!(new_st_obj["space_id"], o.kitchen.as_str());
+    let new_track = new_st_obj["tracks"][0].as_str().unwrap().to_string();
     assert_ne!(new_track, track);
     assert_eq!(object_key(app, &new_a).await, object_key(app, &a).await);
     assert_eq!(app.store.lock().unwrap().len(), objects, "no new objects");
@@ -6020,9 +6138,12 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     let app = &o.app;
     let (a, _) = app.media(&o.lobby, "image", "image/png", b"first").await;
     let (track, _) = app.media(&o.lobby, "audio", "audio/mp4", b"track").await;
+    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
+        "space_id": o.lobby, "name": "Lounge", "tracks": [track], "volume": 0.5
+    }))).await.created().json();
+    let sid = st["id"].as_str().unwrap();
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
-    let bed = "00000000-0000-4000-8000-00000000000c";
     let source = app
         .call_as(
             &o.le,
@@ -6035,10 +6156,10 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
                 "items": [
                     { "id": ia, "kind": "image", "media_id": a, "label": "Hello", "duration_ms": 2500,
                       "transition": { "type": "dissolve", "duration_ms": 300 } },
-                    { "id": ib, "kind": "sequence", "pages": [a], "play_count": 3 },
+                    { "id": ib, "kind": "sequence", "pages": [a], "play_count": 3,
+                      "soundtrack": { "mode": "set", "soundtrack_id": sid, "volume": 0.3 } },
                 ],
-                "beds": [{ "id": bed, "label": "Lounge", "start_item_id": ib, "end_item_id": ib,
-                    "tracks": [track], "shuffle": true, "volume": 0.5, "duck_volume": 0.1, "fade_ms": 900 }] })),
+                "soundtrack": { "mode": "set", "soundtrack_id": sid } })),
         )
         .await.created().json();
     let url = format!("/v1/playlists/{}", source["id"].as_str().unwrap());
@@ -6068,24 +6189,17 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     assert_ne!(made["id"], source["id"]);
     assert_eq!(made["loop"], false);
     assert_eq!(made["defaults"], source["defaults"]);
-    // Everything but ids same. Bed covers same item.
     let bare = |pl: &serde_json::Value, list: &str| {
         let mut v = pl[list].clone();
         for x in v.as_array_mut().unwrap() {
-            let x = x.as_object_mut().unwrap();
-            for key in ["id", "start_item_id", "end_item_id"] {
-                x.remove(key);
-            }
+            x.as_object_mut().unwrap().remove("id");
         }
         v
     };
     assert_eq!(bare(&made, "items"), bare(&source, "items"));
-    assert_eq!(bare(&made, "beds"), bare(&source, "beds"));
+    assert_eq!(made["soundtrack"], source["soundtrack"]);
     assert_ne!(made["items"][0]["id"], source["items"][0]["id"]);
     assert_ne!(made["items"][1]["id"], source["items"][1]["id"]);
-    assert_ne!(made["beds"][0]["id"], source["beds"][0]["id"]);
-    assert_eq!(made["beds"][0]["start_item_id"], made["items"][1]["id"]);
-    assert_eq!(made["beds"][0]["end_item_id"], made["items"][1]["id"]);
 
     // Deleting source leaves copy whole.
     let _r = app.call_as(&o.le, "DELETE", &url, None).await.no_content();
@@ -9307,7 +9421,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 33",
+        "stillframe_db_schema_version 34",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9432,7 +9546,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v33-"));
+        .starts_with("pre-migrate-v10-to-v34-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9441,7 +9555,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 33);
+    assert_eq!(v, 34);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -15297,7 +15411,6 @@ async fn device_playlist_preview() {
     let (vid, _) = app.media(&g, "video", "video/mp4", b"vid1").await;
     let (img2, _) = app.media(&g, "image", "image/png", b"img2").await;
     let (img3, _) = app.media(&g, "image", "image/png", b"img3").await;
-    let (aud, _) = app.media(&g, "audio", "audio/mpeg", b"aud1").await;
 
     // give img a thumbnail so preview_thumbnails is exercised
     sqlx::query("UPDATE media SET thumbnail_sha256 = ? WHERE id = ?")
@@ -15337,8 +15450,7 @@ async fn device_playlist_preview() {
         "name": "Preview",
         "loop": pl["loop"],
         "defaults": pl["defaults"],
-        "items": pl["items"],
-        "beds": [{ "start_item_id": item_ids[0], "end_item_id": item_ids[1], "tracks": [aud] }]
+        "items": pl["items"]
     });
     let _r = app
         .call("PUT", &format!("/v1/playlists/{pid}"), Some(upd))
