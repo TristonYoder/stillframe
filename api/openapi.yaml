@@ -154,6 +154,19 @@ paths:
               schema: { $ref: '#/components/schemas/Me' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteMe
+      tags: [auth]
+      description: |
+        Delete the caller's account: memberships, the account and the sign-in provider's user. Someone
+        who is the only admin of an organization must hand it over or delete it first (`409`
+        `sole_admin`). Hosted only: a self-hosted server answers `403` `not_supported`, because its
+        accounts belong to its own sign-in provider.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /v1/me/organizations:
     get:
@@ -207,6 +220,144 @@ paths:
               schema: { $ref: '#/components/schemas/Organization' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/members:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationMembers
+      tags: [organizations]
+      description: |
+        People in the organization and their org roles. Org admins only. Hosted only: a self-hosted
+        server answers `403` `not_supported`, because its org roles come from sign-in groups.
+      responses:
+        '200':
+          description: Members
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/organization/members/{memberId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/MemberId' }
+    put:
+      operationId: updateOrganizationMember
+      tags: [organizations]
+      description: |
+        Change a person's org role. Org admins only. The last admin can't be demoted (`409`
+        `last_admin`). Hosted only: a self-hosted server answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationMemberInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMember' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: removeOrganizationMember
+      tags: [organizations]
+      description: |
+        Remove a person from the organization and all its spaces, and close their connections.
+        Lists the API keys they made so an admin can revoke them. The last admin can't be removed
+        (`409` `last_admin`). Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Removed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberRemoved' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/organization/invites:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: inviteToOrganization
+      tags: [organizations]
+      description: |
+        Invite someone by email as an org admin or editor. Org admins only. Hosted only: a
+        self-hosted server answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationInviteInput' }
+      responses:
+        '201':
+          description: Invited
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationInvite' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/organization/storage:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getOrganizationStorage
+      tags: [organizations]
+      description: |
+        Where the organization's files are kept: the host's storage or its own bucket. Never returns
+        the secret. Org admins only. Hosted only: a self-hosted server answers `403` `not_supported`,
+        because its storage is set in its own configuration.
+      responses:
+        '200':
+          description: Storage
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      operationId: setOrganizationStorage
+      tags: [organizations]
+      description: |
+        Check a bucket, then move the organization's files to it. A failed check answers `422`
+        `storage_check_failed` with the `step` that failed, and changes nothing. Hosted only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationStorageInput' }
+      responses:
+        '202':
+          description: Check passed; the move has started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: resetOrganizationStorage
+      tags: [organizations]
+      description: |
+        Move the organization's files back to the host's storage, if its plan includes it. Hosted
+        only.
+      responses:
+        '202':
+          description: The move has started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/settings:
     parameters:
@@ -3206,6 +3357,11 @@ components:
         The org this request is for. Optional on a self-hosted server; if present it must match,
         else `404 organization_not_found`. A hosting gateway requires it and routes by it.
       schema: { type: string }
+    MemberId:
+      name: memberId
+      in: path
+      required: true
+      schema: { type: string }
     InviteId:
       name: inviteId
       in: path
@@ -3518,6 +3674,87 @@ components:
           type: array
           description: Pending invites (always empty self-hosted)
           items: { $ref: '#/components/schemas/Invite' }
+
+    OrganizationMember:
+      type: object
+      required: [id, role]
+      properties:
+        id: { type: string }
+        name: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        role: { type: string, enum: [admin, editor, member] }
+        joined_at: { type: string, format: date-time }
+
+    OrganizationMemberList:
+      type: object
+      required: [members]
+      properties:
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationMember' }
+
+    OrganizationMemberInput:
+      type: object
+      required: [role]
+      properties:
+        role: { type: string, enum: [admin, editor, member] }
+
+    OrganizationMemberRemoved:
+      type: object
+      required: [api_keys]
+      properties:
+        api_keys:
+          type: array
+          description: Keys the person made, still valid, for an admin to revoke
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+
+    OrganizationInviteInput:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string, format: email }
+        role: { type: string, enum: [admin, editor] }
+
+    OrganizationInvite:
+      type: object
+      required: [id, email, role, expires_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [admin, editor] }
+        expires_at: { type: string, format: date-time }
+
+    OrganizationStorage:
+      type: object
+      required: [kind, own_allowed]
+      properties:
+        kind: { type: string, enum: [ours, own], description: The host's storage or the organization's own bucket }
+        own_allowed: { type: boolean, description: Whether this organization may use its own bucket }
+        status: { type: string, enum: [ok, moving, unreachable], description: Own bucket only }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean }
+        access_key_hint: { type: string, description: Last 4 characters of the access key id }
+        checked_at: { type: string, format: date-time, nullable: true }
+
+    OrganizationStorageInput:
+      type: object
+      required: [endpoint, region, bucket, access_key_id, secret_access_key]
+      properties:
+        endpoint: { type: string, description: https URL of the S3-compatible service }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean, default: false }
+        access_key_id: { type: string }
+        secret_access_key: { type: string, writeOnly: true }
 
     OrganizationInput:
       type: object

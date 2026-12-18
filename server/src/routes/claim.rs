@@ -115,10 +115,14 @@ pub async fn page_for(
         }
         return r;
     }
+    claim_page(query.as_deref())
+}
+
+/// The `/claim` page for a raw query string, without rate limiting. Hosted gateways serve it too.
+pub fn claim_page(query: Option<&str>) -> Response {
     let editor = escape(BRAND_EDITOR_NAME);
     // Anything not code-shaped gets the same calm message.
     let code = query
-        .as_deref()
         .and_then(|q| serde_urlencoded::from_str::<Query>(q).ok())
         .and_then(|q| q.code)
         .filter(|c| c.len() <= MAX_RAW)

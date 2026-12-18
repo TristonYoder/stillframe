@@ -694,6 +694,56 @@ async fn organizations() {
 }
 
 #[tokio::test]
+async fn hosted_only_operations_are_not_supported() {
+    let app = App::new().await;
+    let id = "00000000-0000-4000-8000-000000000000";
+    let calls: [(&str, String, Option<Value>); 8] = [
+        ("GET", "/v1/organization/members".into(), None),
+        (
+            "PUT",
+            format!("/v1/organization/members/{id}"),
+            Some(json!({ "role": "admin" })),
+        ),
+        ("DELETE", format!("/v1/organization/members/{id}"), None),
+        (
+            "POST",
+            "/v1/organization/invites".into(),
+            Some(json!({ "email": "a@example.org", "role": "editor" })),
+        ),
+        ("GET", "/v1/organization/storage".into(), None),
+        ("PUT", "/v1/organization/storage".into(), Some(json!({}))),
+        ("DELETE", "/v1/organization/storage".into(), None),
+        ("DELETE", "/v1/me".into(), None),
+    ];
+    for (method, uri, body) in calls {
+        let r = app.call(method, &uri, body).await.forbidden();
+        assert_eq!(r.json()["code"], "not_supported", "{method} {uri}");
+        assert_eq!(r.json()["reason"], "hosted_only", "{method} {uri}");
+    }
+    // Deleting the account changed nothing.
+    let _r = app.call("GET", "/v1/me", None).await.ok();
+}
+
+#[tokio::test]
+async fn the_claim_page_function_matches_the_route() {
+    let app = App::new().await;
+    let page = screen_server::claim_page(Some("code=h7k-4pw"));
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = page.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&html);
+    assert!(html.contains("H7K"));
+    assert!(html.contains("4PW"));
+    let routed = app.public("GET", "/claim?code=h7k-4pw").await.ok();
+    // Only the per-response nonce differs.
+    let strip = |h: &str| {
+        let start = h.find("nonce=\"").unwrap() + 7;
+        let nonce = &h[start..start + h[start..].find('"').unwrap()];
+        h.replace(nonce, "N")
+    };
+    assert_eq!(strip(&html), strip(&String::from_utf8_lossy(&routed.body)));
+}
+
+#[tokio::test]
 async fn org_settings_first_run() {
     let app = App::new().await;
     let v = app.call("GET", "/v1/settings", None).await.ok().json();
@@ -1037,16 +1087,24 @@ async fn playlists() {
 
     // A soundtrack in the same space for cue tests.
     let st = app
-        .call("POST", "/v1/soundtracks", Some(json!({
-            "space_id": g, "name": "Lobby", "tracks": [aud], "volume": 0.7
-        })))
-        .await.created().json();
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": g, "name": "Lobby", "tracks": [aud], "volume": 0.7
+            })),
+        )
+        .await
+        .created()
+        .json();
     let sid = st["id"].as_str().unwrap();
 
-    let update = |base: i64, items: Value, soundtrack: Value| json!({
-        "base_version": base, "name": "P2", "loop": false,
-        "defaults": pl["defaults"], "items": items, "soundtrack": soundtrack
-    });
+    let update = |base: i64, items: Value, soundtrack: Value| {
+        json!({
+            "base_version": base, "name": "P2", "loop": false,
+            "defaults": pl["defaults"], "items": items, "soundtrack": soundtrack
+        })
+    };
     let items = json!([
         { "id": ids[0], "kind": "video", "media_id": v1, "soundtrack": { "mode": "set", "soundtrack_id": sid, "volume": 0.5 } },
         { "id": ids[1], "kind": "image", "media_id": img },
@@ -1056,7 +1114,11 @@ async fn playlists() {
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(1, items.clone(), json!({ "mode": "set", "soundtrack_id": sid }))),
+            Some(update(
+                1,
+                items.clone(),
+                json!({ "mode": "set", "soundtrack_id": sid }),
+            )),
         )
         .await
         .ok()
@@ -1074,7 +1136,11 @@ async fn playlists() {
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(1, items.clone(), json!({ "mode": "set", "soundtrack_id": sid }))),
+            Some(update(
+                1,
+                items.clone(),
+                json!({ "mode": "set", "soundtrack_id": sid }),
+            )),
         )
         .await
         .conflict()
@@ -1087,7 +1153,11 @@ async fn playlists() {
         .call(
             "PUT",
             &format!("/v1/playlists/{pid}"),
-            Some(update(2, bad_kind, json!({ "mode": "set", "soundtrack_id": sid }))),
+            Some(update(
+                2,
+                bad_kind,
+                json!({ "mode": "set", "soundtrack_id": sid }),
+            )),
         )
         .await
         .unprocessable();
@@ -1117,7 +1187,12 @@ async fn playlist_preview_media_ids() {
     let p0 = app.playlist(&app.token, &g, "p0", json!([])).await;
     // 1 item
     let p1 = app
-        .playlist(&app.token, &g, "p1", json!([{ "kind": "video", "media_id": m1 }]))
+        .playlist(
+            &app.token,
+            &g,
+            "p1",
+            json!([{ "kind": "video", "media_id": m1 }]),
+        )
         .await;
     // 3 items
     let p3 = app
@@ -1212,7 +1287,9 @@ async fn playlist_preview_media_ids() {
         if kind != "video" && kind != "image" {
             continue;
         }
-        let Some(id) = item["media_id"].as_str() else { continue };
+        let Some(id) = item["media_id"].as_str() else {
+            continue;
+        };
         if !expect.iter().any(|x: &String| x == id) {
             expect.push(id.to_string());
         }
@@ -1425,9 +1502,18 @@ async fn playlist_soundtrack_cues() {
     let app = &o.app;
     let (img, _) = app.media(&o.lobby, "image", "image/png", b"img").await;
     let (aud, _) = app.media(&o.lobby, "audio", "audio/mp4", b"aud").await;
-    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
-        "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
-    }))).await.created().json();
+    let st = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
+            })),
+        )
+        .await
+        .created()
+        .json();
     let sid = st["id"].as_str().unwrap().to_string();
 
     // create with playlist-level and item-level cues
@@ -1445,10 +1531,19 @@ async fn playlist_soundtrack_cues() {
     assert!(pl["items"][1].get("soundtrack").is_none());
 
     // update keeps version bump
-    let upd = app.call_as(&o.le, "PUT", &format!("/v1/playlists/{pid}"), Some(json!({
-        "base_version": 1, "name": "Cue", "loop": true, "defaults": pl["defaults"],
-        "items": pl["items"], "soundtrack": { "mode": "set", "soundtrack_id": sid }
-    }))).await.ok().json();
+    let upd = app
+        .call_as(
+            &o.le,
+            "PUT",
+            &format!("/v1/playlists/{pid}"),
+            Some(json!({
+                "base_version": 1, "name": "Cue", "loop": true, "defaults": pl["defaults"],
+                "items": pl["items"], "soundtrack": { "mode": "set", "soundtrack_id": sid }
+            })),
+        )
+        .await
+        .ok()
+        .json();
     assert_eq!(upd["version"], 2);
 
     // unknown soundtrack
@@ -1461,9 +1556,18 @@ async fn playlist_soundtrack_cues() {
 
     // other-space soundtrack
     let (aud2, _) = app.media(&o.kitchen, "audio", "audio/mp4", b"aud2").await;
-    let other = app.call_as(&o.ke, "POST", "/v1/soundtracks", Some(json!({
-        "space_id": o.kitchen, "name": "Kitchen music", "tracks": [aud2]
-    }))).await.created().json();
+    let other = app
+        .call_as(
+            &o.ke,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.kitchen, "name": "Kitchen music", "tracks": [aud2]
+            })),
+        )
+        .await
+        .created()
+        .json();
     let r = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
         "space_id": o.lobby, "name": "Bad2", "soundtrack": { "mode": "set", "soundtrack_id": other["id"] },
         "items": [{ "kind": "image", "media_id": img }]
@@ -1488,15 +1592,23 @@ async fn playlist_soundtrack_cues() {
     assert_eq!(r.json()["reason"], "soundtrack_cue_invalid");
 
     // delete referenced soundtrack gives 409 with playlists listed
-    let r = app.call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None).await;
+    let r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None)
+        .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     let e = r.json();
     assert_eq!(e["code"], "soundtrack_in_use");
     assert_eq!(e["params"]["playlists"][0]["id"], pid);
 
     // deleting the playlist first then succeeds
-    let _r = app.call_as(&o.le, "DELETE", &format!("/v1/playlists/{pid}"), None).await.no_content();
-    let _r = app.call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None).await.no_content();
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/playlists/{pid}"), None)
+        .await
+        .no_content();
+    let _r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/soundtracks/{sid}"), None)
+        .await
+        .no_content();
 }
 
 #[tokio::test]
@@ -1505,9 +1617,18 @@ async fn playlist_copy_soundtrack_cues() {
     let app = &o.app;
     let (img, _) = app.media(&o.lobby, "image", "image/png", b"img").await;
     let (aud, _) = app.media(&o.lobby, "audio", "audio/mp4", b"aud").await;
-    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
-        "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
-    }))).await.created().json();
+    let st = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.lobby, "name": "Lobby music", "tracks": [aud]
+            })),
+        )
+        .await
+        .created()
+        .json();
     let sid = st["id"].as_str().unwrap().to_string();
     let pl = app.call_as(&o.le, "POST", "/v1/playlists", Some(json!({
         "space_id": o.lobby, "name": "Cue", "soundtrack": { "mode": "set", "soundtrack_id": sid },
@@ -1516,19 +1637,49 @@ async fn playlist_copy_soundtrack_cues() {
     let pid = pl["id"].as_str().unwrap();
 
     // same-space copy keeps cue
-    let same = app.call_as(&o.le, "POST", &format!("/v1/playlists/{pid}/copy"), Some(json!({
-        "space_id": o.lobby, "name": "Cue copy"
-    }))).await.created().json();
+    let same = app
+        .call_as(
+            &o.le,
+            "POST",
+            &format!("/v1/playlists/{pid}/copy"),
+            Some(json!({
+                "space_id": o.lobby, "name": "Cue copy"
+            })),
+        )
+        .await
+        .created()
+        .json();
     assert_eq!(same["soundtrack"]["soundtrack_id"], sid);
 
     // cross-space copy duplicates soundtrack and rewrites cue
     let org_editor = o.idp.token("u-org-editor", &["editors"]);
-    let cross = app.call_as(&org_editor, "POST", &format!("/v1/playlists/{pid}/copy"), Some(json!({
-        "space_id": o.kitchen
-    }))).await.created().json();
-    let new_sid = cross["soundtrack"]["soundtrack_id"].as_str().unwrap().to_string();
+    let cross = app
+        .call_as(
+            &org_editor,
+            "POST",
+            &format!("/v1/playlists/{pid}/copy"),
+            Some(json!({
+                "space_id": o.kitchen
+            })),
+        )
+        .await
+        .created()
+        .json();
+    let new_sid = cross["soundtrack"]["soundtrack_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(new_sid, sid);
-    let new_st = app.call_as(&org_editor, "GET", &format!("/v1/soundtracks/{new_sid}"), None).await.ok().json();
+    let new_st = app
+        .call_as(
+            &org_editor,
+            "GET",
+            &format!("/v1/soundtracks/{new_sid}"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
     assert_eq!(new_st["space_id"], o.kitchen.as_str());
     assert_ne!(new_st["tracks"][0], aud);
 }
@@ -1559,9 +1710,17 @@ async fn pairing_and_manifest() {
     let pl = r.json();
     let pid = pl["id"].as_str().unwrap().to_string();
     // soundtrack cue at playlist level.
-    let st = app.call("POST", "/v1/soundtracks", Some(json!({
-        "space_id": g, "name": "Bed", "tracks": [aud]
-    }))).await.created().json();
+    let st = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": g, "name": "Bed", "tracks": [aud]
+            })),
+        )
+        .await
+        .created()
+        .json();
     let put = json!({
         "base_version": 1, "name": "P", "loop": true, "defaults": pl["defaults"], "items": pl["items"],
         "soundtrack": { "mode": "set", "soundtrack_id": st["id"] },
@@ -5991,9 +6150,18 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
         .await);
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
-    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
-        "space_id": o.lobby, "name": "Lobby", "tracks": [track]
-    }))).await.created().json();
+    let st = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.lobby, "name": "Lobby", "tracks": [track]
+            })),
+        )
+        .await
+        .created()
+        .json();
     let sid = st["id"].as_str().unwrap().to_string();
     let r = app
         .call_as(
@@ -6024,9 +6192,21 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
     let new_a = pl["items"][0]["media_id"].as_str().unwrap().to_string();
     assert_ne!(new_a, a);
     assert_eq!(pl["items"][1]["pages"], json!([held, new_a]), "reused");
-    let new_st = pl["soundtrack"]["soundtrack_id"].as_str().unwrap().to_string();
+    let new_st = pl["soundtrack"]["soundtrack_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(new_st, sid);
-    let new_st_obj = app.call_as(&org_editor, "GET", &format!("/v1/soundtracks/{new_st}"), None).await.ok().json();
+    let new_st_obj = app
+        .call_as(
+            &org_editor,
+            "GET",
+            &format!("/v1/soundtracks/{new_st}"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
     assert_eq!(new_st_obj["space_id"], o.kitchen.as_str());
     let new_track = new_st_obj["tracks"][0].as_str().unwrap().to_string();
     assert_ne!(new_track, track);
@@ -6138,9 +6318,18 @@ async fn duplicating_a_playlist_makes_an_independent_one() {
     let app = &o.app;
     let (a, _) = app.media(&o.lobby, "image", "image/png", b"first").await;
     let (track, _) = app.media(&o.lobby, "audio", "audio/mp4", b"track").await;
-    let st = app.call_as(&o.le, "POST", "/v1/soundtracks", Some(json!({
-        "space_id": o.lobby, "name": "Lounge", "tracks": [track], "volume": 0.5
-    }))).await.created().json();
+    let st = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({
+                "space_id": o.lobby, "name": "Lounge", "tracks": [track], "volume": 0.5
+            })),
+        )
+        .await
+        .created()
+        .json();
     let sid = st["id"].as_str().unwrap();
     let ia = "00000000-0000-4000-8000-00000000000a";
     let ib = "00000000-0000-4000-8000-00000000000b";
@@ -6544,11 +6733,12 @@ async fn the_unified_folders_migration_merges_playlist_folders_into_media_folder
     assert_eq!(row, ("PlayOnly".to_string(), None, 2));
 
     // Playlist-only child kept id and its parent mapped to itself (also inserted).
-    let row: (String, Option<String>, i64) =
-        sqlx::query_as("SELECT name, parent_id, position FROM media_folders WHERE id='ponly_child'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let row: (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT name, parent_id, position FROM media_folders WHERE id='ponly_child'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(row, ("Inner".to_string(), Some("ponly".to_string()), 1));
 
     // Merged root: playlist folder mapped to existing media folder (differing case/whitespace).
@@ -6641,12 +6831,11 @@ async fn the_unified_folders_migration_merges_playlist_folders_into_media_folder
     assert!(fk.is_empty());
 
     // playlists.folder_id now references media_folders.
-    let sql: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='playlists'",
-    )
-    .fetch_one(&db)
-    .await
-    .unwrap();
+    let sql: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='playlists'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert!(sql.contains("REFERENCES media_folders"), "{sql}");
     assert!(!sql.contains("playlist_folders"), "{sql}");
 }
@@ -6658,41 +6847,75 @@ async fn folder_names_clash_as_conflicts_not_server_errors() {
     for path in ["/v1/folders", "/v1/playlist-folders"] {
         let name = format!("Clash{path}");
         let body = json!({ "space_id": o.lobby, "name": name });
-        app.call_as(&o.le, "POST", path, Some(body.clone())).await.created();
+        app.call_as(&o.le, "POST", path, Some(body.clone()))
+            .await
+            .created();
         let r = app.call_as(&o.le, "POST", path, Some(body)).await;
         assert_eq!(r.conflict().error_code(), "name_taken");
     }
 
     let a = app
-        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Alpha" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Alpha" })),
+        )
         .await
         .created()
         .json();
     let b = app
-        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Beta" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Beta" })),
+        )
         .await
         .created()
         .json();
     let r = app
-        .call_as(&o.le, "PATCH", &format!("/v1/folders/{}", b["id"].as_str().unwrap()), Some(json!({ "name": "alpha" })))
+        .call_as(
+            &o.le,
+            "PATCH",
+            &format!("/v1/folders/{}", b["id"].as_str().unwrap()),
+            Some(json!({ "name": "alpha" })),
+        )
         .await;
     assert_eq!(r.conflict().error_code(), "name_taken");
 
     // Deleting a folder whose child clashes with a name one level up is a conflict, and nothing is lost.
     let parent = app
-        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Holder" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Holder" })),
+        )
         .await
         .created()
         .json();
     let pid = parent["id"].as_str().unwrap();
-    app.call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Alpha", "parent_id": pid })))
-        .await
-        .created();
-    let r = app.call_as(&o.le, "DELETE", &format!("/v1/folders/{pid}"), None).await;
+    app.call_as(
+        &o.le,
+        "POST",
+        "/v1/folders",
+        Some(json!({ "space_id": o.lobby, "name": "Alpha", "parent_id": pid })),
+    )
+    .await
+    .created();
+    let r = app
+        .call_as(&o.le, "DELETE", &format!("/v1/folders/{pid}"), None)
+        .await;
     assert_eq!(r.conflict().error_code(), "name_taken");
-    app.call_as(&o.le, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
-        .await
-        .ok();
+    app.call_as(
+        &o.le,
+        "GET",
+        &format!("/v1/folders?space_id={}", o.lobby),
+        None,
+    )
+    .await
+    .ok();
     assert_eq!(a["name"], "Alpha");
 }
 
@@ -6703,7 +6926,12 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // Create via /v1/folders
     let r = app
-        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Top" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Top" })),
+        )
         .await
         .created();
     let top = r.json();
@@ -6715,7 +6943,12 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
     assert_eq!(top["access"], "edit");
 
     let r = app
-        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Child", "parent_id": top_id })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Child", "parent_id": top_id })),
+        )
         .await
         .created();
     let child = r.json();
@@ -6724,16 +6957,31 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // List
     let list = app
-        .call_as(&o.le, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .call_as(
+            &o.le,
+            "GET",
+            &format!("/v1/folders?space_id={}", o.lobby),
+            None,
+        )
         .await
         .ok()
         .json();
-    let ids: Vec<String> = list.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect();
+    let ids: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
     assert!(ids.contains(&top_id) && ids.contains(&child_id));
 
     // Patch rename/reposition
     let r = app
-        .call_as(&o.le, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "Top2", "position": 5 })))
+        .call_as(
+            &o.le,
+            "PATCH",
+            &format!("/v1/folders/{top_id}"),
+            Some(json!({ "name": "Top2", "position": 5 })),
+        )
         .await
         .ok();
     assert_eq!(r.json()["name"], "Top2");
@@ -6741,17 +6989,32 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // A view-only caller (operator) can list but cannot create/patch/delete.
     let listed = app
-        .call_as(&o.lo, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .call_as(
+            &o.lo,
+            "GET",
+            &format!("/v1/folders?space_id={}", o.lobby),
+            None,
+        )
         .await
         .ok()
         .json();
     assert_eq!(listed.as_array().unwrap()[0]["access"], "view");
     let _r = app
-        .call_as(&o.lo, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Nope" })))
+        .call_as(
+            &o.lo,
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": o.lobby, "name": "Nope" })),
+        )
         .await
         .forbidden();
     let _r = app
-        .call_as(&o.lo, "PATCH", &format!("/v1/folders/{top_id}"), Some(json!({ "name": "X" })))
+        .call_as(
+            &o.lo,
+            "PATCH",
+            &format!("/v1/folders/{top_id}"),
+            Some(json!({ "name": "X" })),
+        )
         .await
         .forbidden();
     let _r = app
@@ -6761,12 +7024,20 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // Put a playlist and media in the child folder, then delete child -> moved up to top.
     let pl = app
-        .call_as(&o.le, "POST", "/v1/playlists", Some(json!({
-            "space_id": o.lobby, "name": "P", "items": [], "folder_id": child_id
-        })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlists",
+            Some(json!({
+                "space_id": o.lobby, "name": "P", "items": [], "folder_id": child_id
+            })),
+        )
         .await
         .created()
-        .json()["id"].as_str().unwrap().to_string();
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sqlx::query("INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('m1', ?, ?, 'pic.png', 'Top2/Child/pic.png', 'k1', 'image', 's1', 'image/png', 1, 'now')")
         .bind(&o.lobby).bind(&child_id).execute(&app.state.db).await.unwrap();
 
@@ -6776,17 +7047,29 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
         .no_content();
 
     // Playlist moved up to top (child's parent).
-    let plr = app.call_as(&o.le, "GET", &format!("/v1/playlists/{pl}"), None).await.ok().json();
+    let plr = app
+        .call_as(&o.le, "GET", &format!("/v1/playlists/{pl}"), None)
+        .await
+        .ok()
+        .json();
     assert_eq!(plr["folder_id"], top_id);
     // Media moved up to top and path rewritten.
-    let row: (Option<String>, String) = sqlx::query_as("SELECT folder_id, path FROM media WHERE id='m1'")
-        .fetch_one(&app.state.db).await.unwrap();
+    let row: (Option<String>, String) =
+        sqlx::query_as("SELECT folder_id, path FROM media WHERE id='m1'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
     assert_eq!(row.0.as_deref(), Some(top_id.as_str()));
     assert_eq!(row.1, "Top2/pic.png");
 
     // Alias: /v1/playlist-folders returns same shape.
     let a = app
-        .call_as(&o.le, "POST", "/v1/playlist-folders", Some(json!({ "space_id": o.lobby, "name": "Alias" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlist-folders",
+            Some(json!({ "space_id": o.lobby, "name": "Alias" })),
+        )
         .await
         .created()
         .json();
@@ -6794,7 +7077,12 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
         assert!(a.get(key).is_some(), "missing {key}");
     }
     let alist = app
-        .call_as(&o.le, "GET", &format!("/v1/playlist-folders?space_id={}", o.lobby), None)
+        .call_as(
+            &o.le,
+            "GET",
+            &format!("/v1/playlist-folders?space_id={}", o.lobby),
+            None,
+        )
         .await
         .ok()
         .json();
@@ -6804,26 +7092,46 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
     }
     let aid = a["id"].as_str().unwrap();
     let patched = app
-        .call_as(&o.le, "PATCH", &format!("/v1/playlist-folders/{aid}"), Some(json!({ "name": "Alias2" })))
+        .call_as(
+            &o.le,
+            "PATCH",
+            &format!("/v1/playlist-folders/{aid}"),
+            Some(json!({ "name": "Alias2" })),
+        )
         .await
         .ok()
         .json();
     assert_eq!(patched["name"], "Alias2");
     let _r = app
-        .call_as(&o.le, "DELETE", &format!("/v1/playlist-folders/{aid}"), None)
+        .call_as(
+            &o.le,
+            "DELETE",
+            &format!("/v1/playlist-folders/{aid}"),
+            None,
+        )
         .await
         .no_content();
 
     // Media-folder alias routes still work (different shape/behavior).
     let m = app
-        .call_as(&o.le, "POST", "/v1/media-folders", Some(json!({ "space_id": o.lobby, "name": "MF" })))
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/media-folders",
+            Some(json!({ "space_id": o.lobby, "name": "MF" })),
+        )
         .await
         .created()
         .json();
     assert!(m.get("path").is_some());
     assert!(m.get("position").is_none());
     let mlist = app
-        .call_as(&o.le, "GET", &format!("/v1/media-folders?space_id={}", o.lobby), None)
+        .call_as(
+            &o.le,
+            "GET",
+            &format!("/v1/media-folders?space_id={}", o.lobby),
+            None,
+        )
         .await
         .ok()
         .json();
@@ -8222,7 +8530,6 @@ async fn media_source_fingerprint_lookup_and_validation() {
         )
         .await;
     assert_eq!(bad.status, 400);
-
 }
 
 #[tokio::test]
@@ -8246,11 +8553,21 @@ async fn media_source_fingerprint_scoped_to_visible_spaces() {
 
     // lobby editor sees it, kitchen editor does not
     let r = app
-        .call_as(&o.le, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .call_as(
+            &o.le,
+            "GET",
+            &format!("/v1/media?source_fingerprint={fp}"),
+            None,
+        )
         .await;
     assert_eq!(r.json().as_array().unwrap().len(), 1);
     let r = app
-        .call_as(&o.ke, "GET", &format!("/v1/media?source_fingerprint={fp}"), None)
+        .call_as(
+            &o.ke,
+            "GET",
+            &format!("/v1/media?source_fingerprint={fp}"),
+            None,
+        )
         .await;
     assert!(r.json().as_array().unwrap().is_empty());
 }
@@ -8275,7 +8592,10 @@ async fn media_replace_updates_source_fingerprint() {
         )
         .await
         .ok();
-    assert!(s3_put(&r.json(), b"fp-replace-2").await.status().is_success());
+    assert!(s3_put(&r.json(), b"fp-replace-2")
+        .await
+        .status()
+        .is_success());
 
     let fp = "d".repeat(64);
     let r = app
@@ -15270,18 +15590,16 @@ async fn quality_profiles_crud_and_space_assignment() {
         (
             "POST",
             "/v1/quality-profiles".to_string(),
-            Some(json!({"name":"X","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+            Some(
+                json!({"name":"X","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"}),
+            ),
         ),
         (
             "PATCH",
             "/v1/quality-profiles/standard-1080p".to_string(),
             Some(json!({"name":"Y"})),
         ),
-        (
-            "DELETE",
-            "/v1/quality-profiles/high-4k".to_string(),
-            None,
-        ),
+        ("DELETE", "/v1/quality-profiles/high-4k".to_string(), None),
     ] {
         let r = app.call_as(&o.le, method, &path, body).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
@@ -15296,7 +15614,9 @@ async fn quality_profiles_crud_and_space_assignment() {
         json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":200000001,"codec":"hevc"}),
         json!({"name":"Ok","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"vp9"}),
     ] {
-        let r = app.call("POST", "/v1/quality-profiles", Some(body.clone())).await;
+        let r = app
+            .call("POST", "/v1/quality-profiles", Some(body.clone()))
+            .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
     }
 
@@ -15334,7 +15654,11 @@ async fn quality_profiles_crud_and_space_assignment() {
         .await
         .ok();
     assert_eq!(r.json()["is_default"], true);
-    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    let list = app
+        .call("GET", "/v1/quality-profiles", None)
+        .await
+        .ok()
+        .json();
     let defaults: Vec<_> = list
         .as_array()
         .unwrap()
@@ -15428,7 +15752,11 @@ async fn quality_profiles_crud_and_space_assignment() {
         .call("DELETE", "/v1/quality-profiles/high-4k", None)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let list = app.call("GET", "/v1/quality-profiles", None).await.ok().json();
+    let list = app
+        .call("GET", "/v1/quality-profiles", None)
+        .await
+        .ok()
+        .json();
     assert!(list
         .as_array()
         .unwrap()
@@ -15502,9 +15830,30 @@ async fn device_playlist_preview() {
         .await
         .ok();
 
-    let img_name = app.call("GET", &format!("/v1/media/{img}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
-    let vid_name = app.call("GET", &format!("/v1/media/{vid}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
-    let img2_name = app.call("GET", &format!("/v1/media/{img2}"), None).await.ok().json()["name"].as_str().unwrap().to_string();
+    let img_name = app
+        .call("GET", &format!("/v1/media/{img}"), None)
+        .await
+        .ok()
+        .json()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let vid_name = app
+        .call("GET", &format!("/v1/media/{vid}"), None)
+        .await
+        .ok()
+        .json()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let img2_name = app
+        .call("GET", &format!("/v1/media/{img2}"), None)
+        .await
+        .ok()
+        .json()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let foreign = app.playlist(&app.token, &other, "X", json!([])).await;
     let (_screen_id, token) = pair(&app, &g, "Hall", Some(&pid)).await;
@@ -15688,12 +16037,13 @@ async fn soundtracks_lifecycle() {
     assert_eq!(conflict["reason"], "soundtrack");
     assert_eq!(conflict["current"]["version"], 2);
 
-    let linked: Vec<(String,)> =
-        sqlx::query_as("SELECT media_id FROM soundtrack_media WHERE soundtrack_id = ? ORDER BY media_id")
-            .bind(id)
-            .fetch_all(&app.state.db)
-            .await
-            .unwrap();
+    let linked: Vec<(String,)> = sqlx::query_as(
+        "SELECT media_id FROM soundtrack_media WHERE soundtrack_id = ? ORDER BY media_id",
+    )
+    .bind(id)
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap();
     assert_eq!(linked.len(), 2);
 
     let outer = app
@@ -15781,29 +16131,35 @@ async fn soundtrack_validation() {
     assert_eq!(r.json()["params"]["track"], 0);
     assert_eq!(r.json()["params"]["kind"], "video");
 
-    let r = create(json!({ "space_id": g, "name": "Far", "tracks": [audio.clone(), foreign.clone()] }))
-        .await
-        .unprocessable();
+    let r =
+        create(json!({ "space_id": g, "name": "Far", "tracks": [audio.clone(), foreign.clone()] }))
+            .await
+            .unprocessable();
     assert_eq!(r.json()["reason"], "soundtrack_track_invalid");
     assert_eq!(r.json()["params"]["track"], 1);
     assert_eq!(r.json()["params"]["media"], foreign.as_str());
 
-    let r = create(json!({ "space_id": g, "name": "Loud", "volume": 1.1, "tracks": [audio.clone()] }))
-        .await
-        .unprocessable();
+    let r =
+        create(json!({ "space_id": g, "name": "Loud", "volume": 1.1, "tracks": [audio.clone()] }))
+            .await
+            .unprocessable();
     assert_eq!(r.json()["reason"], "soundtrack_volume");
     let r = create(json!({ "space_id": g, "name": "Low duck", "duck_volume": -0.1, "tracks": [audio.clone()] }))
         .await
         .unprocessable();
     assert_eq!(r.json()["reason"], "soundtrack_volume");
 
-    let r = create(json!({ "space_id": g, "name": "Long", "fade_ms": 60001, "tracks": [audio.clone()] }))
-        .await
-        .unprocessable();
+    let r = create(
+        json!({ "space_id": g, "name": "Long", "fade_ms": 60001, "tracks": [audio.clone()] }),
+    )
+    .await
+    .unprocessable();
     assert_eq!(r.json()["reason"], "soundtrack_fade");
-    let r = create(json!({ "space_id": g, "name": "Negative", "fade_ms": -1, "tracks": [audio.clone()] }))
-        .await
-        .unprocessable();
+    let r = create(
+        json!({ "space_id": g, "name": "Negative", "fade_ms": -1, "tracks": [audio.clone()] }),
+    )
+    .await
+    .unprocessable();
     assert_eq!(r.json()["reason"], "soundtrack_fade");
 
     let r = create(json!({
@@ -15848,7 +16204,12 @@ async fn soundtrack_roles_and_copy_permissions() {
     assert_eq!(seen["access"], "view");
     let list = o
         .app
-        .call_as(&o.lo, "GET", &format!("/v1/soundtracks?space_id={}", o.lobby), None)
+        .call_as(
+            &o.lo,
+            "GET",
+            &format!("/v1/soundtracks?space_id={}", o.lobby),
+            None,
+        )
         .await
         .ok()
         .json();
@@ -15890,7 +16251,12 @@ async fn soundtrack_roles_and_copy_permissions() {
     assert_eq!(r.json()["reason"], "soundtrack_not_visible");
     let r = o
         .app
-        .call_as(&o.ke, "GET", &format!("/v1/soundtracks?space_id={}", o.lobby), None)
+        .call_as(
+            &o.ke,
+            "GET",
+            &format!("/v1/soundtracks?space_id={}", o.lobby),
+            None,
+        )
         .await
         .not_found();
     assert_eq!(r.json()["code"], "not_found");
@@ -16099,7 +16465,10 @@ async fn manifest_soundtracks_embed_and_prune() {
     let pl2_id = pl2["id"].as_str().unwrap().to_string();
 
     let (_s1, dev1) = pair(&app, &g, "Hall", Some(&pl1_id)).await;
-    let r = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok();
+    let r = app
+        .call_as(&dev1, "GET", "/v1/device/manifest", None)
+        .await
+        .ok();
     let etag = r.headers[header::ETAG].clone();
     let m = r.json();
 
@@ -16140,12 +16509,19 @@ async fn manifest_soundtracks_embed_and_prune() {
         )
         .await
         .ok();
-    let r2 = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok();
+    let r2 = app
+        .call_as(&dev1, "GET", "/v1/device/manifest", None)
+        .await
+        .ok();
     assert_ne!(r2.headers[header::ETAG], etag);
 
     // second screen sharing the soundtrack gets it too
     let (_s2, dev2) = pair(&app, &g, "Hall 2", Some(&pl2_id)).await;
-    let m2 = app.call_as(&dev2, "GET", "/v1/device/manifest", None).await.ok().json();
+    let m2 = app
+        .call_as(&dev2, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
     let sts2 = m2["soundtracks"].as_array().unwrap();
     assert_eq!(sts2.len(), 1);
     assert_eq!(sts2[0]["id"], st1_id);
@@ -16157,7 +16533,11 @@ async fn manifest_soundtracks_embed_and_prune() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let m3 = app.call_as(&dev1, "GET", "/v1/device/manifest", None).await.ok().json();
+    let m3 = app
+        .call_as(&dev1, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
     let st = &m3["soundtracks"][0];
     let tracks: Vec<String> = st["tracks"]
         .as_array()
@@ -16374,7 +16754,20 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
     c.bonjour = false;
     let db = build_state(c).await.unwrap().db.clone();
 
-    type SoundtrackRowTuple = (String, String, String, Option<String>, i64, i64, f64, f64, i64, String, String, Option<String>);
+    type SoundtrackRowTuple = (
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        f64,
+        f64,
+        i64,
+        String,
+        String,
+        Option<String>,
+    );
     let sts: Vec<SoundtrackRowTuple> =
         sqlx::query_as("SELECT id, space_id, name, folder_id, version, shuffle, volume, duck_volume, fade_ms, tracks, updated_at, updated_by FROM soundtracks ORDER BY name")
             .fetch_all(&db).await.unwrap();
@@ -16408,7 +16801,9 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
     for id in [id_full, id_intro, id_music] {
         assert_eq!(id.len(), 36);
         assert_eq!(id.chars().nth(14), Some('4'));
-        assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
     }
 
     let sm: Vec<(String, String)> = sqlx::query_as(
@@ -16433,19 +16828,28 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
     assert_eq!(p1_items[0]["kind"], "image");
     assert_eq!(p1_items[0]["media_id"], "img1");
     assert_eq!(p1_items[0]["label"], "one");
-    assert_eq!(p1_items[0]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_intro}));
+    assert_eq!(
+        p1_items[0]["soundtrack"],
+        serde_json::json!({"mode":"set","soundtrack_id": id_intro})
+    );
     assert_eq!(p1_items[1], orig4[1]);
     assert_eq!(p1_items[2]["id"], "i3");
     assert_eq!(p1_items[2]["kind"], "image");
     assert_eq!(p1_items[2]["media_id"], "img1");
-    assert_eq!(p1_items[2]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_music}));
+    assert_eq!(
+        p1_items[2]["soundtrack"],
+        serde_json::json!({"mode":"set","soundtrack_id": id_music})
+    );
     assert_eq!(p1_items[3]["id"], "i4");
     assert_eq!(p1_items[3]["label"], "four");
     assert_eq!(p1_items[3]["kind"], "image");
     assert_eq!(p1_items[3]["media_id"], "img2");
     assert_eq!(p1_items[3]["soundtrack"], serde_json::json!({"mode":"off"}));
     let p1_st: serde_json::Value = serde_json::from_str(p1.1.as_deref().unwrap()).unwrap();
-    assert_eq!(p1_st, serde_json::json!({"mode":"set","soundtrack_id": id_intro}));
+    assert_eq!(
+        p1_st,
+        serde_json::json!({"mode":"set","soundtrack_id": id_intro})
+    );
 
     let p2: (String, Option<String>) =
         sqlx::query_as("SELECT items, soundtrack FROM playlists WHERE id = 'p2'")
@@ -16455,10 +16859,16 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
     let p2_items: Vec<serde_json::Value> = serde_json::from_str(&p2.0).unwrap();
     let orig2 = items2.as_array().unwrap();
     assert_eq!(p2_items[0]["id"], "j1");
-    assert_eq!(p2_items[0]["soundtrack"], serde_json::json!({"mode":"set","soundtrack_id": id_full}));
+    assert_eq!(
+        p2_items[0]["soundtrack"],
+        serde_json::json!({"mode":"set","soundtrack_id": id_full})
+    );
     assert_eq!(p2_items[1], orig2[1]);
     let p2_st: serde_json::Value = serde_json::from_str(p2.1.as_deref().unwrap()).unwrap();
-    assert_eq!(p2_st, serde_json::json!({"mode":"set","soundtrack_id": id_full}));
+    assert_eq!(
+        p2_st,
+        serde_json::json!({"mode":"set","soundtrack_id": id_full})
+    );
 
     let refs: Vec<(String, String)> = sqlx::query_as(
         "SELECT playlist_id, soundtrack_id FROM playlist_soundtracks ORDER BY playlist_id, soundtrack_id",
@@ -16471,12 +16881,16 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
     assert!(refs.contains(&("p2".into(), id_full.clone())));
     assert!(!refs.iter().any(|(p, _)| p == "p3"));
 
-    let p3: (String, Option<String>, String, Option<String>, i64) =
-        sqlx::query_as("SELECT items, soundtrack, defaults, updated_by, version FROM playlists WHERE id = 'p3'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&p3.0).unwrap(), items_plain);
+    let p3: (String, Option<String>, String, Option<String>, i64) = sqlx::query_as(
+        "SELECT items, soundtrack, defaults, updated_by, version FROM playlists WHERE id = 'p3'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&p3.0).unwrap(),
+        items_plain
+    );
     assert_eq!(p3.1, None);
     assert_eq!(p3.2, "{\"x\":1}");
     assert_eq!(p3.3.as_deref(), Some("u3"));

@@ -96,7 +96,9 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     let space = held(&s, &p, &id, SpaceRole::Operator).await?;
     let default_profile = super::quality_profiles::default_id(&s).await?;
-    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
+    Ok(Json(
+        to_json(&s, &p, &space, default_profile.as_deref()).await?,
+    ))
 }
 
 fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
@@ -352,7 +354,9 @@ pub async fn patch(
     broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
     let default_profile = super::quality_profiles::default_id(&s).await?;
-    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
+    Ok(Json(
+        to_json(&s, &p, &space, default_profile.as_deref()).await?,
+    ))
 }
 
 /// Cancels pending and partially uploaded content for a space being deleted.

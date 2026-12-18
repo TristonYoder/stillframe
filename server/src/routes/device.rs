@@ -690,13 +690,18 @@ pub async fn manifest(
     let theme = theme_for(&s, &space_ids).await?;
     // Each space's own theme, so the screen can show it when that space is chosen.
     let own_themes: std::collections::HashMap<String, String> =
-        sqlx::query_as::<_, (String, String)>("SELECT id, theme FROM spaces WHERE theme IS NOT NULL")
-            .fetch_all(&s.db)
-            .await?
-            .into_iter()
-            .collect();
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT id, theme FROM spaces WHERE theme IS NOT NULL",
+        )
+        .fetch_all(&s.db)
+        .await?
+        .into_iter()
+        .collect();
     for space in &mut spaces {
-        let own = space["id"].as_str().and_then(|id| own_themes.get(id)).cloned();
+        let own = space["id"]
+            .as_str()
+            .and_then(|id| own_themes.get(id))
+            .cloned();
         if let (Some(theme), Some(obj)) = (own, space.as_object_mut()) {
             obj.insert("theme".into(), json!(theme));
         }
@@ -848,8 +853,10 @@ pub async fn manifest(
             }
         }
     }
-    let soundtracks: Vec<serde_json::Value> =
-        embedded.iter().map(soundtrack_json).collect::<ApiResult<_>>()?;
+    let soundtracks: Vec<serde_json::Value> = embedded
+        .iter()
+        .map(soundtrack_json)
+        .collect::<ApiResult<_>>()?;
 
     let mut body = json!({
         "screen_id": screen.id,

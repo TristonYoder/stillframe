@@ -37,8 +37,6 @@ pub struct Summary {
     access: &'static str,
 }
 
-
-
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
@@ -289,11 +287,10 @@ async fn in_use(s: &AppState, id: &str) -> ApiResult<()> {
         .iter()
         .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
         .collect();
-    Err(ApiError::conflict(
-        "soundtrack_in_use",
-        "soundtrack is used by playlists",
+    Err(
+        ApiError::conflict("soundtrack_in_use", "soundtrack is used by playlists")
+            .with("playlists", list),
     )
-    .with("playlists", list))
 }
 
 pub async fn patch(
@@ -306,10 +303,12 @@ pub async fn patch(
     check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     // Moving across spaces is blocked while referenced.
     let dest_space: Option<String> = match &input.folder_id {
-        Some(f) => sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
-            .bind(f)
-            .fetch_optional(&s.db)
-            .await?,
+        Some(f) => {
+            sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
+                .bind(f)
+                .fetch_optional(&s.db)
+                .await?
+        }
         None => Some(current.space_id.clone()),
     };
     if dest_space.as_deref() != Some(&current.space_id) {

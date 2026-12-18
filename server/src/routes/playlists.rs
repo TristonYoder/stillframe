@@ -229,8 +229,19 @@ fn invalid(msg: impl Into<String>) -> ApiError {
 }
 
 /// Checks a cue against the playlist's space.
-fn check_cue(space_id: &str, cue: &SoundtrackCue, known: &HashMap<String, String>, item: Option<usize>) -> ApiResult<()> {
-    let bad = |e: ApiError| if let Some(i) = item { e.with("item", i) } else { e };
+fn check_cue(
+    space_id: &str,
+    cue: &SoundtrackCue,
+    known: &HashMap<String, String>,
+    item: Option<usize>,
+) -> ApiResult<()> {
+    let bad = |e: ApiError| {
+        if let Some(i) = item {
+            e.with("item", i)
+        } else {
+            e
+        }
+    };
     if let Some(v) = cue.volume {
         if !(0.0..=1.0).contains(&v) {
             return Err(bad(invalid("soundtrack cue volume must be within 0..1")
@@ -240,23 +251,30 @@ fn check_cue(space_id: &str, cue: &SoundtrackCue, known: &HashMap<String, String
     match cue.mode {
         CueMode::Set => {
             let id = cue.soundtrack_id.ok_or_else(|| {
-                bad(invalid("soundtrack cue needs a soundtrack_id").because("soundtrack_cue_invalid"))
+                bad(invalid("soundtrack cue needs a soundtrack_id")
+                    .because("soundtrack_cue_invalid"))
             })?;
             let key = id.to_string();
             match known.get(&key) {
-                None => Err(bad(invalid("soundtrack cue references an unknown soundtrack")
-                    .because("soundtrack_unknown")
-                    .with("soundtrack", id))),
+                None => Err(bad(invalid(
+                    "soundtrack cue references an unknown soundtrack",
+                )
+                .because("soundtrack_unknown")
+                .with("soundtrack", id))),
                 Some(space) if space == space_id => Ok(()),
-                Some(_) => Err(bad(invalid("soundtrack cue references a soundtrack from another space")
-                    .because("soundtrack_wrong_space")
-                    .with("soundtrack", id))),
+                Some(_) => Err(bad(invalid(
+                    "soundtrack cue references a soundtrack from another space",
+                )
+                .because("soundtrack_wrong_space")
+                .with("soundtrack", id))),
             }
         }
         CueMode::Inherit | CueMode::Off => {
             if cue.soundtrack_id.is_some() || cue.volume.is_some() {
-                return Err(bad(invalid("inherit/off cue must not carry soundtrack_id or volume")
-                    .because("soundtrack_cue_invalid")));
+                return Err(bad(invalid(
+                    "inherit/off cue must not carry soundtrack_id or volume",
+                )
+                .because("soundtrack_cue_invalid")));
             }
             Ok(())
         }
@@ -385,11 +403,19 @@ fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
     set
 }
 
-fn referenced_soundtracks(soundtrack: &Option<SoundtrackCue>, items: &[PlaylistItem]) -> HashSet<String> {
+fn referenced_soundtracks(
+    soundtrack: &Option<SoundtrackCue>,
+    items: &[PlaylistItem],
+) -> HashSet<String> {
     let mut set = HashSet::new();
     let one = |c: &SoundtrackCue| c.soundtrack_id.map(|id| id.to_string());
     set.extend(soundtrack.as_ref().and_then(one));
-    set.extend(items.iter().filter_map(|i| i.soundtrack.as_ref()).filter_map(one));
+    set.extend(
+        items
+            .iter()
+            .filter_map(|i| i.soundtrack.as_ref())
+            .filter_map(one),
+    );
     set
 }
 
@@ -715,7 +741,10 @@ pub async fn copy(
         let rewrite = |cue: &mut Option<SoundtrackCue>| {
             if let Some(c) = cue {
                 if let Some(id) = c.soundtrack_id.as_mut() {
-                    if let Some(new) = st_map.get(&id.to_string()).and_then(|n| Uuid::parse_str(n).ok()) {
+                    if let Some(new) = st_map
+                        .get(&id.to_string())
+                        .and_then(|n| Uuid::parse_str(n).ok())
+                    {
                         *id = new;
                     }
                 }

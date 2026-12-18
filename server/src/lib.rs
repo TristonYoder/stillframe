@@ -24,5 +24,6 @@ pub const BRAND_EDITOR_NAME: &str = env!("BRAND_EDITOR_NAME");
 pub const BRAND_BONJOUR_TYPE: &str = env!("BRAND_BONJOUR_TYPE");
 pub const BRAND_DEFAULT_PORT: &str = env!("BRAND_DEFAULT_PORT");
 
+pub use routes::claim::claim_page;
 pub use routes::router;
 pub use state::{build_state, AppState};

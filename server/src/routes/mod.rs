@@ -1,7 +1,7 @@
 mod api_keys;
 mod assignments;
 mod blobs;
-mod claim;
+pub mod claim;
 mod device;
 pub(crate) mod device_auth;
 mod floor_plans;
@@ -15,10 +15,10 @@ mod org;
 mod pairing;
 mod playlists;
 pub mod quality_profiles;
-mod soundtracks;
 mod schedule;
 mod screen_groups;
 mod screens;
+mod soundtracks;
 mod spaces;
 mod system;
 mod ws;
@@ -49,10 +49,27 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/info", get(system::info))
         .route("/v1/info/logo/{variant}", get(system::logo))
         .route("/v1/auth/config", get(system::auth_config))
-        .route("/v1/me", get(system::me).patch(system::patch_me))
+        .route(
+            "/v1/me",
+            get(system::me)
+                .patch(system::patch_me)
+                .delete(org::hosted_only),
+        )
         .route("/v1/me/organizations", get(org::mine))
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
+        .route("/v1/organization/members", get(org::hosted_only))
+        .route(
+            "/v1/organization/members/{id}",
+            axum::routing::put(org::hosted_only).delete(org::hosted_only),
+        )
+        .route("/v1/organization/invites", post(org::hosted_only))
+        .route(
+            "/v1/organization/storage",
+            get(org::hosted_only)
+                .put(org::hosted_only)
+                .delete(org::hosted_only),
+        )
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
         .route(
             "/v1/quality-profiles",
