@@ -950,8 +950,9 @@ paths:
         back with `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
         `completeMediaUpload`. `already_present` means the bytes are already there and no upload is needed. Then call
         `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are limited to 5 TiB); 422
-        `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota, counting
-        uploads that were signed but not registered yet.
+        `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota (reason
+        `space`) or the server's storage cap (reason `organization`), counting uploads that were signed but not
+        registered yet.
       requestBody:
         required: true
         content:
@@ -3489,7 +3490,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     InsufficientStorage:
-      description: 'Not enough space in the space''s quota (code `insufficient_storage`; `free_bytes` says how much is left)'
+      description: 'Not enough room (code `insufficient_storage`; reason `space` for the space''s quota or `organization` for the server''s storage cap; `free_bytes` says how much is left)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -3812,6 +3813,15 @@ components:
           items: { $ref: '#/components/schemas/SettingName' }
         configured: { type: boolean, description: 'False until the org name has been set (by env var or PATCH): drives first-run setup' }
         storage_configured: { type: boolean, description: Whether the server configuration provides S3 storage }
+        storage:
+          type: object
+          properties:
+            limit_bytes:
+              type: [integer, 'null']
+              description: 'Server-wide storage cap in bytes (STILLFRAME_MAX_STORAGE_BYTES); null when there is none'
+            used_bytes:
+              type: integer
+              description: 'Bytes stored and signed for upload across every space; a file shared by spaces counts once'
         image_sha256: { type: string, description: The org picture, fetched with `getBlob` }
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }

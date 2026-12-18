@@ -16908,3 +16908,81 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
         .unwrap();
     assert!(fk.is_empty());
 }
+
+#[tokio::test]
+async fn server_storage_cap_refuses_uploads_past_it() {
+    let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
+    let space = app.space().await;
+    let folder = app.folder(&space).await;
+    s3_target(&app, &folder, "A.png", &sha256_hex(b"a"), 60)
+        .await
+        .ok();
+    let r = s3_target(&app, &folder, "B.png", &sha256_hex(b"b"), 41)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.error_code(), "insufficient_storage");
+    assert_eq!(r.json()["reason"], "organization");
+    assert_eq!(r.json()["free_bytes"], 40);
+    // Asking again for the same file reuses its signed bytes.
+    s3_target(&app, &folder, "A.png", &sha256_hex(b"a"), 60)
+        .await
+        .ok();
+    s3_target(&app, &folder, "C.png", &sha256_hex(b"c"), 40)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn server_storage_cap_counts_a_shared_file_once() {
+    let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
+    let first = app.space().await;
+    let (media, _) = app.media(&first, "image", "image/png", &[7u8; 50]).await;
+    let second = app.space().await;
+    let folder = app.folder(&second).await;
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/media/{media}/copy"),
+            Some(json!({ "folder_id": folder })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
+    s3_target(&app, &folder, "Rest.png", &sha256_hex(b"rest"), 50)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn settings_report_the_storage_cap() {
+    let app = App::new().await;
+    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    assert!(v["storage"]["limit_bytes"].is_null(), "{v}");
+    assert_eq!(v["storage"]["used_bytes"], 0);
+
+    let app = App::with(|c| c.max_storage_bytes = Some(500)).await;
+    let space = app.space().await;
+    app.media(&space, "image", "image/png", &[1u8; 30]).await;
+    let folder = app.folder(&space).await;
+    s3_target(&app, &folder, "Pending.png", &sha256_hex(b"p"), 20)
+        .await
+        .ok();
+    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    assert_eq!(v["storage"]["limit_bytes"], 500);
+    assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
+}
+
+#[tokio::test]
+async fn space_quota_refusals_say_space() {
+    let app = App::with(|c| c.max_storage_bytes = Some(10_000)).await;
+    let space = app
+        .new_space(json!({ "name": "Q", "quota_bytes": 50 }))
+        .await;
+    let folder = app.folder(&space).await;
+    let r = s3_target(&app, &folder, "Big.png", &sha256_hex(b"big"), 60)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "space");
+    assert_eq!(r.json()["free_bytes"], 50);
+}

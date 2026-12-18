@@ -56,6 +56,8 @@ pub struct Config {
     pub max_schedule_entries_per_space: i64,
     pub max_media_per_person: i64,
     pub max_nodes_per_person: i64,
+    /// Server-wide storage cap in bytes (`<SLUG>_MAX_STORAGE_BYTES`); None = no cap.
+    pub max_storage_bytes: Option<i64>,
     /// Open sockets per person, shared across sessions + keys; tests lower it.
     pub max_user_sockets: usize,
     /// Unix socket permission bits (`<SLUG>_LISTEN_MODE`, octal); default 666.
@@ -92,6 +94,7 @@ impl Config {
             max_user_sockets: crate::limits::MAX_USER_SOCKETS,
             listen_mode: 0o666,
             trust_forwarded_for: false,
+            max_storage_bytes: None,
             default_timezone: iana_time_zone::get_timezone()
                 .ok()
                 .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
@@ -266,6 +269,11 @@ impl Config {
                 cfg.listen_mode & 0o600 == 0o600,
                 "listen_mode must at least give the owner read and write (e.g. 660)"
             );
+        }
+        if let Some(v) = get("max_storage_bytes") {
+            let v: i64 = v.parse()?;
+            anyhow::ensure!(v > 0, "max_storage_bytes must be positive if set");
+            cfg.max_storage_bytes = Some(v);
         }
         Ok(cfg)
     }

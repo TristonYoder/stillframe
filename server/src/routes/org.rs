@@ -130,7 +130,12 @@ pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<
     if p.is_device() {
         return Err(ApiError::forbidden());
     }
-    Ok(Json(settings_json(&s)))
+    let mut settings = settings_json(&s);
+    settings["storage"] = json!({
+        "limit_bytes": s.cfg.max_storage_bytes,
+        "used_bytes": library::server_used_bytes(&s, None).await?,
+    });
+    Ok(Json(settings))
 }
 
 #[derive(Deserialize)]

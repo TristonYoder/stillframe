@@ -69,6 +69,21 @@ pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
     Ok(n.unwrap_or(0))
 }
 
+/// Bytes stored and signed across every space; a shared object counts once.
+pub async fn server_used_bytes(s: &AppState, exclude_key: Option<&str>) -> ApiResult<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
+                WHERE missing_at IS NULL GROUP BY object_key)), 0)
+              + COALESCE((SELECT SUM(size) FROM media_upload_targets
+                WHERE object_key IS NOT NULL AND object_key IS NOT ?1), 0)
+              + COALESCE((SELECT SUM(size) FROM media_uploads), 0)",
+    )
+    .bind(exclude_key)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(n)
+}
+
 /// Whether the space already holds a file with this object.
 pub async fn space_holds_object(s: &AppState, space_id: &str, object_key: &str) -> ApiResult<bool> {
     let found: bool = sqlx::query_scalar(
@@ -102,7 +117,7 @@ pub fn insufficient(free: i64) -> ApiError {
 
 pub async fn ensure_space(s: &AppState, space: &SpaceRow, size: i64) -> ApiResult<()> {
     match free_bytes(s, space).await? {
-        Some(free) if free < size => Err(insufficient(free)),
+        Some(free) if free < size => Err(insufficient(free).because("space")),
         _ => Ok(()),
     }
 }
@@ -131,19 +146,24 @@ pub async fn ensure_space_for_upload(
     size: i64,
     exclude_key: Option<&str>,
 ) -> ApiResult<()> {
-    match space.quota_bytes {
-        Some(q) => {
-            let used = used_bytes(s, &space.id).await?;
-            let pending = pending_bytes(s, &space.id, exclude_key).await?;
-            let free = (q - used - pending).max(0);
-            if free < size {
-                Err(insufficient(free))
-            } else {
-                Ok(())
-            }
+    if let Some(q) = space.quota_bytes {
+        let used = used_bytes(s, &space.id).await?;
+        let pending = pending_bytes(s, &space.id, exclude_key).await?;
+        let free = (q - used - pending).max(0);
+        if free < size {
+            return Err(insufficient(free).because("space"));
         }
-        None => Ok(()),
     }
+    // Copies and moves reuse stored objects, so only new uploads count against the server cap.
+    if let Some(max) = s.cfg.max_storage_bytes {
+        let free = (max - server_used_bytes(s, exclude_key).await?).max(0);
+        if free < size {
+            let mut e = insufficient(free).because("organization");
+            e.message = "not enough storage left for this organization".into();
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// File/folder names: one component, not hidden, no separators.
