@@ -25,7 +25,6 @@ fn string_cap(key: Option<&str>) -> usize {
 fn array_cap(key: Option<&str>) -> usize {
     match key {
         Some("items") => 2000,
-        Some("beds") => 100,
         Some("pages") => 500,
         Some("skip_dates") => 3660,
         Some("oidc_bindings") => 100,

@@ -15,8 +15,8 @@ use crate::{
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Tree},
     models::{
-        Bed, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem, PlaylistRow,
-        PlaylistUpdate, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
+        CueMode, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem,
+        PlaylistRow, PlaylistUpdate, SoundtrackCue, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
     schedule,
     state::AppState,
@@ -228,14 +228,49 @@ fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_playlist", msg)
 }
 
-/// Checks items and beds in `space_id`. `existing` is media the playlist already holds.
+/// Checks a cue against the playlist's space.
+fn check_cue(space_id: &str, cue: &SoundtrackCue, known: &HashMap<String, String>, item: Option<usize>) -> ApiResult<()> {
+    let bad = |e: ApiError| if let Some(i) = item { e.with("item", i) } else { e };
+    if let Some(v) = cue.volume {
+        if !(0.0..=1.0).contains(&v) {
+            return Err(bad(invalid("soundtrack cue volume must be within 0..1")
+                .because("soundtrack_cue_volume")));
+        }
+    }
+    match cue.mode {
+        CueMode::Set => {
+            let id = cue.soundtrack_id.ok_or_else(|| {
+                bad(invalid("soundtrack cue needs a soundtrack_id").because("soundtrack_cue_invalid"))
+            })?;
+            let key = id.to_string();
+            match known.get(&key) {
+                None => Err(bad(invalid("soundtrack cue references an unknown soundtrack")
+                    .because("soundtrack_unknown")
+                    .with("soundtrack", id))),
+                Some(space) if space == space_id => Ok(()),
+                Some(_) => Err(bad(invalid("soundtrack cue references a soundtrack from another space")
+                    .because("soundtrack_wrong_space")
+                    .with("soundtrack", id))),
+            }
+        }
+        CueMode::Inherit | CueMode::Off => {
+            if cue.soundtrack_id.is_some() || cue.volume.is_some() {
+                return Err(bad(invalid("inherit/off cue must not carry soundtrack_id or volume")
+                    .because("soundtrack_cue_invalid")));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Checks items and cues in `space_id`. `existing` is media the playlist already holds.
 async fn validate(
     s: &AppState,
     space_id: &str,
     existing: &HashSet<String>,
     defaults: &PlaylistDefaults,
     items: &mut [PlaylistItem],
-    beds: &mut [Bed],
+    soundtrack: &Option<SoundtrackCue>,
 ) -> ApiResult<()> {
     let rows: Vec<(String, String, String, bool)> =
         sqlx::query_as("SELECT id, kind, space_id, missing_at IS NOT NULL FROM media")
@@ -267,10 +302,10 @@ async fn validate(
             invalid("transition duration_ms must be <= 10000").because("transition_too_long")
         );
     }
-    let mut index: HashMap<Uuid, usize> = HashMap::new();
+    let mut ids: HashSet<Uuid> = HashSet::new();
     for (i, item) in items.iter_mut().enumerate() {
         let id = *item.id.get_or_insert_with(Uuid::new_v4);
-        if index.insert(id, i).is_some() {
+        if !ids.insert(id) {
             return Err(invalid(format!("duplicate item id {id}"))
                 .because("item_repeated")
                 .with("item_id", id));
@@ -326,58 +361,56 @@ async fn validate(
         }
     }
 
-    let mut ranges: Vec<(usize, usize)> = vec![];
-    for (b, bed) in beds.iter_mut().enumerate() {
-        bed.id.get_or_insert_with(Uuid::new_v4);
-        if bed.tracks.is_empty() {
-            return Err(invalid(format!("bed {b} requires at least one track"))
-                .because("bed_needs_track")
-                .with("bed", b));
-        }
-        for t in &bed.tracks {
-            check(t, "audio")?;
-        }
-        for v in [bed.volume, bed.duck_volume] {
-            if !(0.0..=1.0).contains(&v) {
-                return Err(invalid(format!("bed {b} volumes must be within 0..1"))
-                    .because("bed_volume")
-                    .with("bed", b));
-            }
-        }
-        let start = *index.get(&bed.start_item_id).ok_or_else(|| {
-            invalid(format!("bed {b} start item unknown"))
-                .because("bed_start_unknown")
-                .with("bed", b)
-        })?;
-        let end = *index.get(&bed.end_item_id).ok_or_else(|| {
-            invalid(format!("bed {b} end item unknown"))
-                .because("bed_end_unknown")
-                .with("bed", b)
-        })?;
-        if start > end {
-            return Err(invalid(format!("bed {b} start item comes after end item"))
-                .because("bed_reversed")
-                .with("bed", b));
-        }
-        ranges.push((start, end));
+    let cue_rows: Vec<(String, String)> = sqlx::query_as("SELECT id, space_id FROM soundtracks")
+        .fetch_all(&s.db)
+        .await?;
+    let known: HashMap<String, String> = cue_rows.into_iter().collect();
+    if let Some(c) = soundtrack {
+        check_cue(space_id, c, &known, None)?;
     }
-    ranges.sort();
-    if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
-        return Err(invalid("bed ranges overlap").because("beds_overlap"));
+    for (i, item) in items.iter().enumerate() {
+        if let Some(c) = &item.soundtrack {
+            check_cue(space_id, c, &known, Some(i))?;
+        }
     }
     Ok(())
 }
 
-fn referenced_media(items: &[PlaylistItem], beds: &[Bed]) -> HashSet<String> {
+fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
     let mut set = HashSet::new();
     for item in items {
         set.extend(item.media_id.iter().map(|m| m.to_string()));
         set.extend(item.pages.iter().flatten().map(|m| m.to_string()));
     }
-    for bed in beds {
-        set.extend(bed.tracks.iter().map(|m| m.to_string()));
-    }
     set
+}
+
+fn referenced_soundtracks(soundtrack: &Option<SoundtrackCue>, items: &[PlaylistItem]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let one = |c: &SoundtrackCue| c.soundtrack_id.map(|id| id.to_string());
+    set.extend(soundtrack.as_ref().and_then(one));
+    set.extend(items.iter().filter_map(|i| i.soundtrack.as_ref()).filter_map(one));
+    set
+}
+
+async fn sync_soundtrack_refs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    playlist_id: &str,
+    soundtrack: &Option<SoundtrackCue>,
+    items: &[PlaylistItem],
+) -> ApiResult<()> {
+    sqlx::query("DELETE FROM playlist_soundtracks WHERE playlist_id = ?")
+        .bind(playlist_id)
+        .execute(&mut **tx)
+        .await?;
+    for id in referenced_soundtracks(soundtrack, items) {
+        sqlx::query("INSERT INTO playlist_soundtracks (playlist_id, soundtrack_id) VALUES (?, ?)")
+            .bind(playlist_id)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Checks room for one more playlist in the space.
@@ -407,14 +440,18 @@ struct NewPlaylist<'a> {
     looping: bool,
     defaults: &'a PlaylistDefaults,
     items: &'a [PlaylistItem],
-    beds: &'a [Bed],
+    soundtrack: &'a Option<SoundtrackCue>,
 }
 
 async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<String> {
     let id = new_id();
     let mut tx = s.db.begin().await?;
+    let soundtrack = match n.soundtrack {
+        Some(c) => Some(serde_json::to_string(c)?),
+        None => None,
+    };
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, beds, updated_at, updated_by)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by)
          VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
@@ -424,18 +461,19 @@ async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<St
     .bind(n.looping)
     .bind(serde_json::to_string(n.defaults)?)
     .bind(serde_json::to_string(n.items)?)
-    .bind(serde_json::to_string(n.beds)?)
+    .bind(soundtrack)
     .bind(now())
     .bind(&p.subject)
     .execute(&mut *tx)
     .await?;
-    for m in referenced_media(n.items, n.beds) {
+    for m in referenced_media(n.items) {
         sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
             .bind(&id)
             .bind(m)
             .execute(&mut *tx)
             .await?;
     }
+    sync_soundtrack_refs(&mut tx, &id, n.soundtrack, n.items).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -463,7 +501,7 @@ pub async fn create(
         &HashSet::new(),
         &defaults,
         &mut input.items,
-        &mut input.beds,
+        &input.soundtrack,
     )
     .await?;
     let id = insert(
@@ -476,7 +514,7 @@ pub async fn create(
             looping: input.looping.unwrap_or(true),
             defaults: &defaults,
             items: &input.items,
-            beds: &input.beds,
+            soundtrack: &input.soundtrack,
         },
     )
     .await?;
@@ -544,22 +582,10 @@ async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<S
     Ok(id)
 }
 
-/// Gives copied items and beds new ids so they can't be confused with source.
+/// Gives copied items new ids so they can't be confused with source.
 fn renumber(pl: &mut Playlist) {
-    let mut ids: HashMap<Uuid, Uuid> = HashMap::new();
     for item in &mut pl.items {
-        let new = Uuid::new_v4();
-        if let Some(old) = item.id.replace(new) {
-            ids.insert(old, new);
-        }
-    }
-    for bed in &mut pl.beds {
-        bed.id = Some(Uuid::new_v4());
-        for end in [&mut bed.start_item_id, &mut bed.end_item_id] {
-            if let Some(new) = ids.get(end) {
-                *end = *new;
-            }
-        }
+        item.id = Some(Uuid::new_v4());
     }
 }
 
@@ -678,8 +704,27 @@ pub async fn copy(
         item.media_id.iter_mut().for_each(swap);
         item.pages.iter_mut().flatten().for_each(swap);
     }
-    for bed in &mut source.beds {
-        bed.tracks.iter_mut().for_each(swap);
+    if source.space_id != space.id {
+        let mut st_map: HashMap<String, String> = HashMap::new();
+        let ids = referenced_soundtracks(&source.soundtrack, &source.items);
+        for sid in ids {
+            let copied =
+                super::soundtracks::copy_for_playlist(&s, &p, &sid, &space.id, &mut st_map).await?;
+            st_map.insert(sid, copied);
+        }
+        let rewrite = |cue: &mut Option<SoundtrackCue>| {
+            if let Some(c) = cue {
+                if let Some(id) = c.soundtrack_id.as_mut() {
+                    if let Some(new) = st_map.get(&id.to_string()).and_then(|n| Uuid::parse_str(n).ok()) {
+                        *id = new;
+                    }
+                }
+            }
+        };
+        rewrite(&mut source.soundtrack);
+        for item in &mut source.items {
+            rewrite(&mut item.soundtrack);
+        }
     }
     renumber(&mut source);
     let new = insert(
@@ -692,7 +737,7 @@ pub async fn copy(
             looping: source.looping,
             defaults: &source.defaults,
             items: &source.items,
-            beds: &source.beds,
+            soundtrack: &source.soundtrack,
         },
     )
     .await?;
@@ -738,20 +783,24 @@ pub async fn update(
         &existing,
         &input.defaults,
         &mut input.items,
-        &mut input.beds,
+        &input.soundtrack,
     )
     .await?;
 
     let mut tx = s.db.begin().await?;
+    let soundtrack = match &input.soundtrack {
+        Some(c) => Some(serde_json::to_string(c)?),
+        None => None,
+    };
     let res = sqlx::query(
-        "UPDATE playlists SET name = ?, loop = ?, defaults = ?, items = ?, beds = ?, version = version + 1,
+        "UPDATE playlists SET name = ?, loop = ?, defaults = ?, items = ?, soundtrack = ?, version = version + 1,
             updated_at = ?, updated_by = ? WHERE id = ? AND version = ?",
     )
     .bind(&name)
     .bind(input.looping)
     .bind(serde_json::to_string(&input.defaults)?)
     .bind(serde_json::to_string(&input.items)?)
-    .bind(serde_json::to_string(&input.beds)?)
+    .bind(soundtrack)
     .bind(now())
     .bind(&p.subject)
     .bind(&id)
@@ -766,13 +815,14 @@ pub async fn update(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
-    for m in referenced_media(&input.items, &input.beds) {
+    for m in referenced_media(&input.items) {
         sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
             .bind(&id)
             .bind(m)
             .execute(&mut *tx)
             .await?;
     }
+    sync_soundtrack_refs(&mut tx, &id, &input.soundtrack, &input.items).await?;
     tx.commit().await?;
     drop(gate);
     library::sweep_missing(&s).await?;

@@ -15,6 +15,7 @@ mod org;
 mod pairing;
 mod playlists;
 pub mod quality_profiles;
+mod soundtracks;
 mod schedule;
 mod screen_groups;
 mod screens;
@@ -93,6 +94,15 @@ pub fn router(state: AppState) -> Router {
             get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
         )
         .route("/v1/playlists/{id}/copy", post(playlists::copy))
+        .route("/v1/soundtracks", get(soundtracks::list).post(soundtracks::create))
+        .route(
+            "/v1/soundtracks/{id}",
+            get(soundtracks::get)
+                .put(soundtracks::update)
+                .patch(soundtracks::patch)
+                .delete(soundtracks::delete),
+        )
+        .route("/v1/soundtracks/{id}/copy", post(soundtracks::copy))
         .route("/v1/folders", get(folders::list).post(folders::create))
         .route("/v1/folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))
