@@ -29,7 +29,7 @@ fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
     v
 }
 
-fn name_taken(e: sqlx::Error) -> ApiError {
+pub(super) fn name_taken(e: sqlx::Error) -> ApiError {
     match &e {
         sqlx::Error::Database(d) if d.is_unique_violation() => {
             ApiError::conflict("name_taken", "that name is already used here").because("folder")

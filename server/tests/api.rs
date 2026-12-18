@@ -6652,6 +6652,51 @@ async fn the_unified_folders_migration_merges_playlist_folders_into_media_folder
 }
 
 #[tokio::test]
+async fn folder_names_clash_as_conflicts_not_server_errors() {
+    let o = org().await;
+    let app = &o.app;
+    for path in ["/v1/folders", "/v1/playlist-folders"] {
+        let name = format!("Clash{path}");
+        let body = json!({ "space_id": o.lobby, "name": name });
+        app.call_as(&o.le, "POST", path, Some(body.clone())).await.created();
+        let r = app.call_as(&o.le, "POST", path, Some(body)).await;
+        assert_eq!(r.conflict().error_code(), "name_taken");
+    }
+
+    let a = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Alpha" })))
+        .await
+        .created()
+        .json();
+    let b = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Beta" })))
+        .await
+        .created()
+        .json();
+    let r = app
+        .call_as(&o.le, "PATCH", &format!("/v1/folders/{}", b["id"].as_str().unwrap()), Some(json!({ "name": "alpha" })))
+        .await;
+    assert_eq!(r.conflict().error_code(), "name_taken");
+
+    // Deleting a folder whose child clashes with a name one level up is a conflict, and nothing is lost.
+    let parent = app
+        .call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Holder" })))
+        .await
+        .created()
+        .json();
+    let pid = parent["id"].as_str().unwrap();
+    app.call_as(&o.le, "POST", "/v1/folders", Some(json!({ "space_id": o.lobby, "name": "Alpha", "parent_id": pid })))
+        .await
+        .created();
+    let r = app.call_as(&o.le, "DELETE", &format!("/v1/folders/{pid}"), None).await;
+    assert_eq!(r.conflict().error_code(), "name_taken");
+    app.call_as(&o.le, "GET", &format!("/v1/folders?space_id={}", o.lobby), None)
+        .await
+        .ok();
+    assert_eq!(a["name"], "Alpha");
+}
+
+#[tokio::test]
 async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
     let o = org().await;
     let app = &o.app;

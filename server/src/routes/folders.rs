@@ -166,7 +166,8 @@ pub async fn create(
         .bind(position)
         .bind(now())
         .execute(&s.db)
-        .await?;
+        .await
+        .map_err(super::media_folders::name_taken)?;
     notify_folders_changed(&s).await;
     Ok((
         StatusCode::CREATED,
@@ -208,7 +209,8 @@ pub async fn patch(
         .bind(input.position.unwrap_or(current.position))
         .bind(&id)
         .execute(&s.db)
-        .await?;
+        .await
+        .map_err(super::media_folders::name_taken)?;
     notify_folders_changed(&s).await;
     Ok(Json(fetch(&s, &id).await?.for_caller(&p)))
 }
@@ -245,7 +247,8 @@ pub async fn delete(
         .bind(&current.parent_id)
         .bind(&id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(super::media_folders::name_taken)?;
     sqlx::query("UPDATE playlists SET folder_id = ? WHERE folder_id = ?")
         .bind(&current.parent_id)
         .bind(&id)
