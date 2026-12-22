@@ -3643,6 +3643,7 @@ components:
         api_version: { type: integer, description: Major API version (1) }
         server_id: { type: string, format: uuid, description: Stable per-installation ID }
         oidc_enabled: { type: boolean }
+        hosted: { type: boolean, description: 'True on the hosted service (its gateway answers this), where the hosted-only routes exist. Absent on a self-hosted server.' }
         public_url: { type: string, description: 'Externally reachable base URL, when configured (`<SLUG>_PUBLIC_URL`)' }
         public_claim_url: { type: string, format: uri, description: 'The public claim page (`<public_url>/claim`), for a QR code. Present only when the server has a public URL (`<SLUG>_PUBLIC_URL`); without it the TV and Mac show the code only.' }
 
