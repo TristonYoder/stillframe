@@ -63,6 +63,7 @@ tags:
   - name: system
   - name: auth
   - name: organizations
+  - name: billing
   - name: settings
   - name: spaces
   - name: media
@@ -206,6 +207,193 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Organization' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/invites:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationInvites
+      tags: [organizations]
+      description: |
+        Hosted-only. Lists pending organization invites, newest first. A self-hosted server answers
+        `404` with code `hosted_only`. Org admin only.
+      responses:
+        '200':
+          description: Pending invites
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationInviteList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/invites/{inviteId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/InviteId' }
+    delete:
+      operationId: revokeOrganizationInvite
+      tags: [organizations]
+      description: |
+        Hosted-only. Revokes a pending organization invite for this org. A self-hosted server answers
+        `404` with code `hosted_only`. Org admin only.
+      responses:
+        '204':
+          description: Revoked
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/membership:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    delete:
+      operationId: leaveOrganization
+      tags: [organizations]
+      description: |
+        Hosted-only. The caller leaves the organization. A self-hosted server answers `404` with
+        code `hosted_only`. Any role may call this; `409` with code `last_admin` if the caller is
+        the only admin.
+      responses:
+        '200':
+          description: Left
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LeaveOrganizationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/organization:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    delete:
+      operationId: deleteOrganization
+      tags: [organizations]
+      description: |
+        Hosted-only. Schedules the organization for deletion. A self-hosted server answers `404`
+        with code `hosted_only`. Org admin only. `422` with code `confirm_mismatch` if `confirm`
+        does not exactly match the organization name.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeleteOrganizationRequest' }
+      responses:
+        '200':
+          description: Deletion scheduled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeleteOrganizationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/organization/billing:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getBilling
+      tags: [billing]
+      description: |
+        Hosted-only. Billing summary for the organization. A self-hosted server answers `404` with
+        code `hosted_only`. Org admin only.
+      responses:
+        '200':
+          description: Billing summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/billing/checkout:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: startCheckout
+      tags: [billing]
+      description: |
+        Hosted-only. Starts a Stripe checkout session. A self-hosted server answers `404` with code
+        `hosted_only`. Org admin only.
+      responses:
+        '200':
+          description: Checkout URL
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingRedirect' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/billing/portal:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: openBillingPortal
+      tags: [billing]
+      description: |
+        Hosted-only. Opens the Stripe billing portal. A self-hosted server answers `404` with code
+        `hosted_only`. Org admin only.
+      responses:
+        '200':
+          description: Portal URL
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingRedirect' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/billing/invoices:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listInvoices
+      tags: [billing]
+      description: |
+        Hosted-only. Lists recent Stripe invoices for the organization, newest first. A self-hosted
+        server answers `404` with code `hosted_only`. Org admin only.
+      responses:
+        '200':
+          description: Invoices
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InvoiceList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/audit-log:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationAuditLog
+      tags: [organizations]
+      description: |
+        Hosted-only. Gateway audit log for the organization (members, invites, billing, deletion),
+        newest first. A self-hosted server answers `404` with code `hosted_only`. Org admin only.
+      parameters:
+        - name: before
+          in: query
+          required: false
+          description: Return entries older than this id.
+          schema: { type: integer }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationAuditLog' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/settings:
@@ -3526,6 +3714,145 @@ components:
         name: { type: string, minLength: 1 }
         timezone: { type: string, description: IANA zone }
         first_space_name: { type: string, minLength: 1 }
+
+    OrganizationInvite:
+      type: object
+      required: [id, email, role, invited_by, created_at, expires_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { $ref: '#/components/schemas/OrganizationRole' }
+        invited_by: { $ref: '#/components/schemas/OrganizationInviteActor' }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+
+    OrganizationInviteActor:
+      type: object
+      required: [id, name, email]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string }
+
+    OrganizationInviteList:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationInvite' }
+
+    LeaveOrganizationResult:
+      type: object
+      required: [api_keys]
+      properties:
+        api_keys:
+          type: array
+          description: API keys the caller created that still work.
+          items: { $ref: '#/components/schemas/ApiKeyRef' }
+
+    ApiKeyRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+
+    DeleteOrganizationRequest:
+      type: object
+      required: [confirm]
+      properties:
+        confirm:
+          type: string
+          description: The exact organization name.
+
+    DeleteOrganizationResult:
+      type: object
+      required: [delete_after]
+      properties:
+        delete_after: { type: string, format: date-time }
+        billing:
+          type: object
+          description: Billing warning, when present.
+
+    BillingStorage:
+      type: object
+      required: [used_bytes, allowance_bytes]
+      properties:
+        used_bytes: { type: [integer, 'null'] }
+        allowance_bytes: { type: [integer, 'null'] }
+
+    BillingSummary:
+      type: object
+      required: [enabled, plan, status, trial_ends_at, screens]
+      properties:
+        enabled: { type: boolean }
+        plan: { type: string }
+        status:
+          type: string
+          enum: [trialing, active, past_due, read_only, suspended]
+        trial_ends_at: { type: [string, 'null'], format: date-time }
+        screens: { type: integer }
+        storage: { $ref: '#/components/schemas/BillingStorage' }
+
+    BillingRedirect:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string }
+
+    Invoice:
+      type: object
+      required: [id, number, created, status, total, currency, period_start, period_end, hosted_invoice_url, invoice_pdf]
+      properties:
+        id: { type: string }
+        number: { type: [string, 'null'] }
+        created: { type: string, format: date-time }
+        status: { type: [string, 'null'] }
+        total: { type: integer }
+        currency: { type: string }
+        period_start: { type: [string, 'null'], format: date-time }
+        period_end: { type: [string, 'null'], format: date-time }
+        hosted_invoice_url: { type: [string, 'null'] }
+        invoice_pdf: { type: [string, 'null'] }
+
+    InvoiceList:
+      type: object
+      required: [invoices]
+      properties:
+        invoices:
+          type: array
+          items: { $ref: '#/components/schemas/Invoice' }
+
+    OrganizationAuditActor:
+      type: object
+      required: [id, name, email]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string }
+
+    OrganizationAuditLogEntry:
+      type: object
+      required: [id, at, action, actor, detail]
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        action: { type: string }
+        actor:
+          anyOf:
+            - { $ref: '#/components/schemas/OrganizationAuditActor' }
+            - type: 'null'
+        detail: { type: string }
+
+    OrganizationAuditLog:
+      type: object
+      required: [entries, next_before]
+      properties:
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationAuditLogEntry' }
+        next_before: { type: [integer, 'null'] }
 
     SettingName:
       type: string
