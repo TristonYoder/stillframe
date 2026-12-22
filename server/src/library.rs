@@ -76,12 +76,30 @@ pub async fn server_used_bytes(s: &AppState, exclude_key: Option<&str>) -> ApiRe
                 WHERE missing_at IS NULL GROUP BY object_key)), 0)
               + COALESCE((SELECT SUM(size) FROM media_upload_targets
                 WHERE object_key IS NOT NULL AND object_key IS NOT ?1), 0)
-              + COALESCE((SELECT SUM(size) FROM media_uploads), 0)",
+              + COALESCE((SELECT SUM(size) FROM media_uploads), 0)
+              + COALESCE((SELECT SUM(size) FROM bucket_blobs), 0)",
     )
     .bind(exclude_key)
     .fetch_one(&s.db)
     .await?;
     Ok(n)
+}
+
+/// Room for `size` new bytes under the server-wide cap, if one is set.
+pub async fn ensure_server_room(
+    s: &AppState,
+    size: i64,
+    exclude_key: Option<&str>,
+) -> ApiResult<()> {
+    if let Some(max) = s.cfg.max_storage_bytes {
+        let free = (max - server_used_bytes(s, exclude_key).await?).max(0);
+        if free < size {
+            let mut e = insufficient(free).because("organization");
+            e.message = "not enough storage left for this organization".into();
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Whether the space already holds a file with this object.
@@ -155,15 +173,7 @@ pub async fn ensure_space_for_upload(
         }
     }
     // Copies and moves reuse stored objects, so only new uploads count against the server cap.
-    if let Some(max) = s.cfg.max_storage_bytes {
-        let free = (max - server_used_bytes(s, exclude_key).await?).max(0);
-        if free < size {
-            let mut e = insufficient(free).because("organization");
-            e.message = "not enough storage left for this organization".into();
-            return Err(e);
-        }
-    }
-    Ok(())
+    ensure_server_room(s, size, exclude_key).await
 }
 
 /// File/folder names: one component, not hidden, no separators.
@@ -252,18 +262,18 @@ impl Tree {
         parts.join("/")
     }
 
-    /// `id` and every folder under it.
+    /// `id` and every folder under it. Each folder appears once, even if the tree has a cycle.
     pub fn subtree(&self, id: &str) -> Vec<String> {
         let mut out = vec![id.to_string()];
+        let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
         let mut i = 0;
         while i < out.len() {
             let cur = out[i].clone();
-            out.extend(
-                self.folders
-                    .values()
-                    .filter(|f| f.parent_id.as_deref() == Some(&cur))
-                    .map(|f| f.id.clone()),
-            );
+            for f in self.folders.values() {
+                if f.parent_id.as_deref() == Some(&cur) && seen.insert(f.id.clone()) {
+                    out.push(f.id.clone());
+                }
+            }
             i += 1;
         }
         out
@@ -330,10 +340,11 @@ async fn blob_in_scope(
     scope: &str,
     who: &str,
 ) -> ApiResult<Option<String>> {
-    // Oldest readable row; stable, never another space's same-hash upload.
+    // Oldest readable row; stable, never another space's same-hash upload. A hash S3 checked
+    // wins over a multipart upload's unchecked claim, so a planted file can't shadow a real one.
     let file: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
-         ORDER BY m.created_at, m.rowid LIMIT 1"
+         ORDER BY m.sha_verified DESC, m.created_at, m.rowid LIMIT 1"
     )))
     .bind(sha)
     .bind(who)
@@ -453,16 +464,30 @@ pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
     if s.cfg.default_storage.is_none() {
         return Ok(false);
     }
-    Ok(s.storage()?
-        .head(&bucket_blob_key(sha))
-        .await?
-        .is_some_and(|(actual, _)| actual == size))
+    match s.storage()?.head(&bucket_blob_key(sha)).await? {
+        // The object's own hash proves its bytes; correct a size someone claimed wrongly.
+        Some((actual, Some(found))) if found == sha => {
+            if actual != size {
+                sqlx::query("UPDATE bucket_blobs SET size = ? WHERE sha256 = ?")
+                    .bind(actual)
+                    .bind(sha)
+                    .execute(&s.db)
+                    .await?;
+            }
+            Ok(true)
+        }
+        Some((actual, None)) => Ok(actual == size),
+        _ => Ok(false),
+    }
 }
 
 /// Deletes a bucket blob object and its database row.
 /// If object deletion fails, the row is kept for a later retry.
 async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
-    let result = async { s.storage()?.delete(&bucket_blob_key(sha)).await }.await;
+    let key = bucket_blob_key(sha);
+    // A URL signed for this blob may still work; the tombstone deletes what a replay leaves.
+    remember_deleted(s, &key).await?;
+    let result = async { s.storage()?.delete(&key).await }.await;
     if let Err(e) = result {
         tracing::warn!("deleting bucket blob {sha}: {}", e.message);
         return Ok(());
@@ -472,6 +497,78 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
         .execute(&s.db)
         .await?;
     Ok(())
+}
+
+/// How long after a delete a presigned PUT for the key may still work, with room for clock skew.
+fn tombstone_ttl() -> chrono::Duration {
+    chrono::Duration::from_std(crate::storage::PRESIGN_TTL).unwrap_or_default()
+        + chrono::Duration::minutes(5)
+}
+
+/// Records that `object_key` was deleted while a URL signed for it may still be live.
+pub async fn remember_deleted(s: &AppState, object_key: &str) -> ApiResult<()> {
+    let expires =
+        (chrono::Utc::now() + tombstone_ttl()).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query(
+        "INSERT INTO object_tombstones (object_key, expires_at) VALUES (?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)",
+    )
+    .bind(object_key)
+    .bind(expires)
+    .execute(&s.db)
+    .await?;
+    Ok(())
+}
+
+/// Deletes an object now and again once every URL signed for it has expired.
+pub async fn delete_object(s: &AppState, object_key: &str) -> ApiResult<()> {
+    remember_deleted(s, object_key).await?;
+    s.storage()?.delete(object_key).await
+}
+
+/// Deletes tombstoned keys whose signed URLs have expired, unless a row owns the key again.
+pub async fn sweep_tombstones_once(s: &AppState) {
+    let due: Vec<String> =
+        match sqlx::query_scalar("SELECT object_key FROM object_tombstones WHERE expires_at < ?")
+            .bind(now())
+            .fetch_all(&s.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+    for key in due {
+        let _gate = s.media_gate.lock().await;
+        let blob = key
+            .strip_prefix(".stillframe/blobs/")
+            .unwrap_or_default()
+            .to_string();
+        let owned: bool = match sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND missing_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
+                 OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
+                 OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
+        )
+        .bind(&key)
+        .bind(&blob)
+        .fetch_one(&s.db)
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if !owned {
+            let Ok(b) = s.storage() else { continue };
+            if let Err(e) = b.delete(&key).await {
+                tracing::warn!("deleting tombstoned object {key}: {}", e.message);
+                continue;
+            }
+        }
+        let _ = sqlx::query("DELETE FROM object_tombstones WHERE object_key = ?")
+            .bind(&key)
+            .execute(&s.db)
+            .await;
+    }
 }
 
 /// Removes a bucket blob when no record references it anymore.
@@ -525,7 +622,7 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
     .fetch_one(&s.db)
     .await?;
     if !shared {
-        s.storage()?.delete(object_key).await?;
+        delete_object(s, object_key).await?;
     }
     Ok(())
 }
@@ -760,4 +857,39 @@ pub async fn usage(
     })
     .await
     .map_err(ApiError::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(id: &str, parent: Option<&str>) -> (String, FolderRow) {
+        (
+            id.into(),
+            FolderRow {
+                id: id.into(),
+                space_id: "s".into(),
+                parent_id: parent.map(String::from),
+                name: id.into(),
+                created_at: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_folder_cycle_ends_the_subtree_walk() {
+        let tree = Tree {
+            folders: [
+                folder("a", Some("c")),
+                folder("b", Some("a")),
+                folder("c", Some("b")),
+                folder("d", Some("b")),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut sub = tree.subtree("a");
+        sub.sort();
+        assert_eq!(sub, ["a", "b", "c", "d"]);
+    }
 }

@@ -217,9 +217,10 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             let on = |v: &Option<String>| -> ApiResult<Option<chrono::NaiveDate>> {
                 match v {
                     None => Ok(None),
-                    Some(d) => schedule::parse_date(d)
-                        .map(Some)
-                        .ok_or_else(|| invalid("dates must be YYYY-MM-DD").because("date_invalid")),
+                    Some(d) => schedule::parse_date(d).map(Some).ok_or_else(|| {
+                        invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
+                            .because("date_invalid")
+                    }),
                 }
             };
             for d in &input.skip_dates {
@@ -227,6 +228,7 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             }
             input.skip_dates.sort();
             input.skip_dates.dedup();
+            check_skip_count(&input.skip_dates)?;
             if let (Some(a), Some(b)) = (on(&input.starts_on)?, on(&input.ends_on)?) {
                 if b < a {
                     return Err(
@@ -243,7 +245,7 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
                 input.ends_at.as_deref().and_then(schedule::parse_local),
             ) else {
                 return Err(invalid(
-                    "starts_at and ends_at must be YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS",
+                    "starts_at and ends_at must be YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, in the years 2000 to 2200",
                 )
                 .because("datetime_invalid"));
             };
@@ -259,6 +261,18 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             input.ends_on = None;
             input.skip_dates.clear();
         }
+    }
+    Ok(())
+}
+
+/// The most skip dates one weekly entry may keep.
+pub const MAX_SKIP_DATES: usize = 500;
+
+fn check_skip_count(dates: &[String]) -> ApiResult<()> {
+    if dates.len() > MAX_SKIP_DATES {
+        return Err(invalid("a weekly entry can skip at most 500 dates")
+            .because("too_many_skip_dates")
+            .with("max", MAX_SKIP_DATES));
     }
     Ok(())
 }
@@ -606,13 +620,17 @@ pub async fn patch(
         }
         for d in input.skip_add.iter().chain(&input.skip_remove) {
             if schedule::parse_date(d).is_none() {
-                return Err(invalid("dates must be YYYY-MM-DD").because("date_invalid"));
+                return Err(
+                    invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
+                        .because("date_invalid"),
+                );
             }
         }
         entry.skip_dates.retain(|d| !input.skip_remove.contains(d));
         entry.skip_dates.extend(input.skip_add.iter().cloned());
         entry.skip_dates.sort();
         entry.skip_dates.dedup();
+        check_skip_count(&entry.skip_dates)?;
     }
     let replaced = if widens {
         resolve_conflicts(&s, &w, &mut entry, input.resolution).await?

@@ -43,7 +43,20 @@ pub(super) async fn enabled_for_screen(s: &AppState, screen_id: &str) -> ApiResu
     Ok(effective_enabled_duration(s, screen_id).await?.0)
 }
 
-async fn effective_enabled_duration(s: &AppState, screen_id: &str) -> ApiResult<(bool, i64)> {
+/// The longest a guest link lives, however often it is extended.
+pub const GUEST_LINK_MAX_LIFETIME: chrono::Duration = chrono::Duration::days(30);
+
+/// When a link made at `created_at` stops working at the latest.
+pub(crate) fn lifetime_end(created_at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(created_at)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc) + GUEST_LINK_MAX_LIFETIME)
+}
+
+pub(crate) async fn effective_enabled_duration(
+    s: &AppState,
+    screen_id: &str,
+) -> ApiResult<(bool, i64)> {
     // Per-space overrides replace org defaults when explicitly set.
     let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT sp.guest_remote_enabled, sp.guest_remote_duration_minutes
@@ -136,8 +149,12 @@ pub async fn create_for_device_screen(
     let node_id = super::device::device_node(&p)?;
     let screen = super::screens::fetch_row(&s, &screen_id).await?;
     if screen.node_id.as_deref() != Some(node_id) {
-        // Nodes with control/confidence on this screen are accepted too.
-        if !crate::assignments::targets(&s, node_id, &screen_id, true).await? {
+        // A node controlling the screen may too. Confidence only watches, so its guests would
+        // get more than it has.
+        if !crate::assignments::targets(&s, node_id, &screen_id, false).await? {
+            if crate::assignments::targets(&s, node_id, &screen_id, true).await? {
+                return Err(ApiError::forbidden().because("screen_not_controlled"));
+            }
             return Err(ApiError::not_found());
         }
     }
@@ -240,20 +257,31 @@ pub async fn extend_self(State(s): State<AppState>, p: Principal) -> ApiResult<J
         .strip_prefix("guest:")
         .unwrap_or(&p.subject)
         .to_string();
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT expires_at, revoked_at FROM guest_links WHERE id = ?")
+    let row: Option<(String, Option<String>, String)> =
+        sqlx::query_as("SELECT expires_at, revoked_at, created_at FROM guest_links WHERE id = ?")
             .bind(&link_id)
             .fetch_optional(&s.db)
             .await?;
-    let Some((expires_at, revoked_at)) = row else {
+    let Some((expires_at, revoked_at, created_at)) = row else {
         return Err(ApiError::unauthorized());
     };
     if revoked_at.is_some() || expires_at.as_str() <= now().as_str() {
         return Err(ApiError::unauthorized());
     }
-    let (_enabled, duration_minutes) = effective_enabled_duration(&s, &screen_id).await?;
-    let new_expires = (chrono::Utc::now() + chrono::Duration::minutes(duration_minutes))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (enabled, duration_minutes) = effective_enabled_duration(&s, &screen_id).await?;
+    if !enabled {
+        return Err(ApiError::unauthorized().because("guest_remote_disabled"));
+    }
+    // Extending never takes a link past its maximum lifetime.
+    let Some(end) = lifetime_end(&created_at) else {
+        return Err(ApiError::unauthorized());
+    };
+    let wanted = chrono::Utc::now() + chrono::Duration::minutes(duration_minutes);
+    let new_expires = wanted.min(end);
+    if new_expires <= chrono::Utc::now() {
+        return Err(ApiError::unauthorized().because("guest_link_too_old"));
+    }
+    let new_expires = new_expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query("UPDATE guest_links SET expires_at = ? WHERE id = ?")
         .bind(&new_expires)
         .bind(&link_id)

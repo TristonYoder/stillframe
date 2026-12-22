@@ -160,6 +160,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<FolderPatch>,
 ) -> ApiResult<Json<Value>> {
+    // Read the tree and move under one lock, so two moves can't make a cycle between them.
+    let _gate = s.folder_gate.lock().await;
     let tree = held(&s, &p, &id, Access::Edit).await?;
     let folder = tree.get(&id)?.clone();
     let name = match &input.name {
@@ -226,6 +228,7 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _gate = s.folder_gate.lock().await;
     let tree = held(&s, &p, &id, Access::Edit).await?;
     let space_id = tree.get(&id)?.space_id.clone();
     let sub = tree.subtree(&id);

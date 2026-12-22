@@ -77,6 +77,14 @@ pub async fn tombstone(
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
+    // Guest links the device made stop with it; they can't outlive its own access.
+    sqlx::query(
+        "UPDATE guest_links SET revoked_at = ? WHERE created_by = ? AND revoked_at IS NULL",
+    )
+    .bind(crate::util::now())
+    .bind(node_id)
+    .execute(&mut *tx)
+    .await?;
     // A device that never collected its token has nothing to be told.
     if let Some(h) = hash.filter(|h| !h.starts_with("pending:")) {
         sqlx::query("INSERT OR REPLACE INTO revoked_tokens (token_hash, reason, created_at) VALUES (?, ?, ?)")
@@ -249,6 +257,10 @@ pub async fn delete(
     .await?;
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
+    // Deleting screens needs what `DELETE /v1/screens/{id}` needs.
+    if !keep && !rows.is_empty() {
+        p.require_admin()?;
+    }
     let removed_by_helper = if keep {
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
         tombstone(&mut tx, &id, reason).await?;
@@ -556,6 +568,33 @@ pub async fn assign_output(
                 .ok_or_else(|| ApiError::bad_request("name is required for a new screen"))?;
             if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
                 return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+            }
+            // Like deleting the device: an org admin, or an admin of every space it is in.
+            let audience = s.node_spaces(&id).await;
+            access::require_device_admin(
+                &p,
+                &crate::reach::without_everyone(&s, &audience).await?,
+            )?;
+            // The output's current job goes, so changing it needs what any assignment change needs.
+            let mut after = current.clone();
+            let placeholder = crate::assignments::Assignment {
+                output_key: output_key.clone(),
+                job: crate::assignments::Job::Program,
+                screen_id: None,
+                mirror_of: None,
+                settings: Default::default(),
+                updated_by: None,
+                updated_at: None,
+            };
+            match after.iter_mut().find(|a| a.output_key == output_key) {
+                Some(slot) => *slot = placeholder,
+                None => after.push(placeholder),
+            }
+            if existing
+                .as_ref()
+                .is_some_and(|a| a.job != crate::assignments::Job::Off)
+            {
+                super::assignments::check_changes(&p, &w, &current, &after)?;
             }
             let mut space_ids = input.space_ids.clone().unwrap_or_default();
             space_ids.sort();

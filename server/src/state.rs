@@ -48,6 +48,8 @@ pub struct Inner {
     pub org: Mutex<StoredOrg>,
     /// Serialises checks for unreferenced bucket objects across media changes + playlist saves.
     pub media_gate: tokio::sync::Mutex<()>,
+    /// Serialises folder moves so two can't make a cycle.
+    pub folder_gate: tokio::sync::Mutex<()>,
     /// Serialises conflict check + write for schedule entries + group backgrounds.
     pub schedule_gate: tokio::sync::Mutex<()>,
     /// Serializes `PATCH /v1/settings` across read, write + in-memory update.
@@ -317,6 +319,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         schedule_wake: Notify::new(),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
+        folder_gate: tokio::sync::Mutex::new(()),
         schedule_gate: tokio::sync::Mutex::new(()),
         settings_write: tokio::sync::Mutex::new(()),
     })))
@@ -378,6 +381,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0033_soundtracks.sql"),
     include_str!("../migrations/0034_playlist_soundtracks.sql"),
     include_str!("../migrations/0035_beds_to_soundtracks.sql"),
+    include_str!("../migrations/0036_upload_hardening.sql"),
 ];
 
 /// Apply pending migrations; refuse newer schemas; snapshot existing DBs.

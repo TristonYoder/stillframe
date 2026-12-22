@@ -7655,6 +7655,13 @@ async fn s3_multipart_uploads_copies_and_moves() {
     assert_eq!(r.json()["size"], data.len());
     let key = object_key(app, &media).await;
     assert_eq!(store.lock().unwrap().get(&key).unwrap(), &data);
+    // S3 never checked a joined file's SHA-256, so the row says so.
+    let verified: bool = sqlx::query_scalar("SELECT sha_verified FROM media WHERE id = ?")
+        .bind(&media)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert!(!verified);
 
     let r = app
         .call_as(&o.le, "POST", "/v1/media/uploads", Some(input.clone()))
@@ -8073,7 +8080,7 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
         .ok();
     assert_eq!(r.json()["already_present"], true);
 
-    // 25 MiB limit. Invalid hash refused.
+    // 25 MiB limit for an org admin's floor plans. Invalid hash refused.
     let _r = app
         .call(
             "POST",
@@ -8082,6 +8089,18 @@ async fn blob_uploads_use_the_default_bucket_and_serve_a_redirect() {
         )
         .await
         .expect(StatusCode::PAYLOAD_TOO_LARGE);
+    // A thumbnail is held to 5 MiB, even for an org admin.
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": 5 * 1024 * 1024 + 1, "folder_id": folder })),
+        )
+        .await
+        .expect(StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.json()["params"]["max_bytes"], 5 * 1024 * 1024);
     let _r = app
         .call(
             "POST",
@@ -8187,22 +8206,6 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .await
         .found();
 
-    // Recorded size no longer matches. Registration refused.
-    sqlx::query("UPDATE bucket_blobs SET size = size + 1 WHERE sha256 = ?")
-        .bind(&thumb_sha)
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    let r = app
-        .call("POST", "/v1/media", Some(body("Two.png", &thumb_sha)))
-        .await;
-    assert_eq!(r.unprocessable().error_code(), "blob_missing");
-    sqlx::query("UPDATE bucket_blobs SET size = size - 1 WHERE sha256 = ?")
-        .bind(&thumb_sha)
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-
     // Replacement needs new thumbnail. Frees old.
     let new_thumb = b"new thumbnail";
     let new_thumb_sha = sha256_hex(new_thumb);
@@ -8296,7 +8299,7 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
     let old_key = format!("signage/.stillframe/blobs/{plan_sha}");
     assert!(!store.lock().unwrap().contains_key(&old_key));
 
-    // Wrong recorded size refuses update.
+    // A wrongly recorded size is corrected from the stored object, whose hash vouches for it.
     let bad = b"bad plan image";
     let bad_sha = sha256_hex(bad);
     let up = app
@@ -8313,24 +8316,29 @@ async fn thumbnails_and_floor_plan_images_must_be_bucket_blobs() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let r = app
-        .call(
-            "PUT",
-            &format!("/v1/floor-plans/{plan_id}"),
-            Some(plan_body(&bad_sha)),
-        )
-        .await;
-    assert_eq!(r.unprocessable().error_code(), "blob_missing");
+    app.call(
+        "PUT",
+        &format!("/v1/floor-plans/{plan_id}"),
+        Some(plan_body(&bad_sha)),
+    )
+    .await
+    .ok();
+    let size: i64 = sqlx::query_scalar("SELECT size FROM bucket_blobs WHERE sha256 = ?")
+        .bind(&bad_sha)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(size, bad.len() as i64);
 
     // Deleting plan frees image.
     let _r = app
         .call("DELETE", &format!("/v1/floor-plans/{plan_id}"), None)
         .await
         .no_content();
-    let key = format!("signage/.stillframe/blobs/{new_plan_sha}");
+    let key = format!("signage/.stillframe/blobs/{bad_sha}");
     assert!(!store.lock().unwrap().contains_key(&key));
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs WHERE sha256 = ?")
-        .bind(&new_plan_sha)
+        .bind(&bad_sha)
         .fetch_one(&app.state.db)
         .await
         .unwrap();
@@ -9786,7 +9794,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 35",
+        "stillframe_db_schema_version 36",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9911,7 +9919,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v35-"));
+        .starts_with("pre-migrate-v10-to-v36-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9920,7 +9928,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 35);
+    assert_eq!(v, 36);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -16985,4 +16993,872 @@ async fn space_quota_refusals_say_space() {
         .expect(StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["reason"], "space");
     assert_eq!(r.json()["free_bytes"], 50);
+}
+
+// MARK: Security hardening (round 1)
+
+/// A node paired by the org admin into `spaces`, with outputs a, b, dl, v.
+async fn node_in(app: &App, name: &str, spaces: Value) -> (String, String) {
+    let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
+    let poll = pairing_poll(&s);
+    let node = app
+        .call(
+            "POST",
+            "/v1/pairing/claim",
+            Some(json!({ "code": s["code"], "name": name, "space_ids": spaces })),
+        )
+        .await
+        .created()
+        .json();
+    let token = app.public("GET", &poll).await.json()["device_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    outputs(app, &token).await;
+    (node["id"].as_str().unwrap().to_string(), token)
+}
+
+#[tokio::test]
+async fn blobs_count_against_the_storage_cap() {
+    let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
+    let first = vec![1u8; 60];
+    let sha = app.upload_bucket(&first).await;
+    let used = app.call("GET", "/v1/settings", None).await.ok().json()["storage"]["used_bytes"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(used, 60, "a blob takes storage like a file");
+
+    // A second blob doesn't fit, whether or not its bytes were sent yet.
+    let second = vec![2u8; 60];
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha256_hex(&second), "size": second.len() })),
+        )
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "organization");
+
+    // Asking again for a blob already counted costs nothing, and keeps its first `created_at`.
+    sqlx::query("UPDATE bucket_blobs SET created_at = '2001-01-01T00:00:00.000Z' WHERE sha256 = ?")
+        .bind(&sha)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha, "size": first.len() })),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["already_present"], true);
+    let created: String =
+        sqlx::query_scalar("SELECT created_at FROM bucket_blobs WHERE sha256 = ?")
+            .bind(&sha)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(created, "2001-01-01T00:00:00.000Z");
+    // So the unused blob is still swept on time.
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &format!(".stillframe/blobs/{sha}")).is_none());
+}
+
+#[tokio::test]
+async fn blobs_without_a_folder_are_for_admins() {
+    let o = org().await;
+    let app = &o.app;
+    let data = b"a logo";
+    let body = json!({ "sha256": sha256_hex(data), "size": data.len() });
+    let r = app
+        .call_as(&o.le, "POST", "/v1/blobs/uploads", Some(body.clone()))
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "admin_required");
+    // A space admin sets space logos, up to 5 MiB.
+    let admin = space_admin(&o).await;
+    app.call_as(&admin, "POST", "/v1/blobs/uploads", Some(body))
+        .await
+        .ok();
+    app.call_as(
+        &admin,
+        "POST",
+        "/v1/blobs/uploads",
+        Some(json!({ "sha256": sha256_hex(b"big"), "size": 5 * 1024 * 1024 + 1 })),
+    )
+    .await
+    .expect(StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn deleted_objects_are_deleted_again_after_signed_urls_expire() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let expire = |app: &App| {
+        let db = app.state.db.clone();
+        async move {
+            sqlx::query("UPDATE object_tombstones SET expires_at = '2001-01-01T00:00:00.000Z'")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+
+    // A file is registered and deleted, then its upload URL is replayed.
+    let data = b"replayed file";
+    let sha = sha256_hex(data);
+    let up = s3_target(&app, &folder, "Replay.png", &sha, data.len() as i64)
+        .await
+        .ok()
+        .json();
+    assert!(s3_put(&up, data).await.status().is_success());
+    let media = id(&app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Replay.png", "kind": "image", "sha256": sha, "mime": "image/png" })),
+        )
+        .await);
+    let key = object_key(&app, &media).await;
+    app.call("DELETE", &format!("/v1/media/{media}"), None)
+        .await
+        .no_content();
+    assert!(stored(&app, &key).is_none());
+    assert!(s3_put(&up, data).await.status().is_success());
+    assert!(stored(&app, &key).is_some());
+
+    // Kept while the URL may still work, then deleted once it can't.
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &key).is_some());
+    expire(&app).await;
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &key).is_none());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM object_tombstones")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // A file kept as missing (a playlist still uses it) doesn't own its deleted bytes.
+    let data = b"missing file";
+    let sha = sha256_hex(data);
+    let up = s3_target(&app, &folder, "Missing.png", &sha, data.len() as i64)
+        .await
+        .ok()
+        .json();
+    assert!(s3_put(&up, data).await.status().is_success());
+    let media = id(&app
+        .call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": folder, "name": "Missing.png", "kind": "image", "sha256": sha, "mime": "image/png" })),
+        )
+        .await);
+    app.playlist(
+        &app.token,
+        &g,
+        "Uses it",
+        json!([{ "kind": "image", "media_id": media }]),
+    )
+    .await;
+    let key = object_key(&app, &media).await;
+    app.call("DELETE", &format!("/v1/media/{media}"), None)
+        .await
+        .no_content();
+    assert!(s3_put(&up, data).await.status().is_success());
+    expire(&app).await;
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &key).is_none());
+
+    // The same for a swept blob.
+    let blob = b"swept blob";
+    let blob_sha = sha256_hex(blob);
+    let up = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": blob_sha, "size": blob.len() })),
+        )
+        .await
+        .ok()
+        .json();
+    assert!(s3_put(&up, blob).await.status().is_success());
+    let blob_key = format!(".stillframe/blobs/{blob_sha}");
+    sqlx::query("UPDATE bucket_blobs SET created_at = '2001-01-01T00:00:00.000Z'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &blob_key).is_none());
+    assert!(s3_put(&up, blob).await.status().is_success());
+    assert!(stored(&app, &blob_key).is_some(), "the replay put it back");
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &blob_key).is_some());
+    expire(&app).await;
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(
+        stored(&app, &blob_key).is_none(),
+        "and the sweep took it again"
+    );
+
+    // A key someone owns again by the time its tombstone expires is kept.
+    app.upload_bucket(blob).await;
+    library_remember_deleted(&app, &blob_key).await;
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(&app, &blob_key).is_some());
+}
+
+async fn library_remember_deleted(app: &App, key: &str) {
+    sqlx::query("INSERT INTO object_tombstones (object_key, expires_at) VALUES (?, '2001-01-01T00:00:00.000Z')")
+        .bind(key)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn parallel_uploads_cannot_all_pass_the_quota() {
+    let app = App::with(|c| c.max_storage_bytes = Some(1000)).await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let asks = (0..6).map(|n| {
+        let name = format!("Big {n}.png");
+        let sha = sha256_hex(name.as_bytes());
+        let app = &app;
+        let folder = folder.clone();
+        async move { s3_target(app, &folder, &name, &sha, 600).await.status }
+    });
+    let statuses = futures_util::future::join_all(asks).await;
+    let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    assert_eq!(ok, 1, "{statuses:?}");
+    assert!(statuses
+        .iter()
+        .all(|s| *s == StatusCode::OK || *s == StatusCode::INSUFFICIENT_STORAGE));
+}
+
+#[tokio::test]
+async fn a_multipart_reservation_goes_when_s3_refuses() {
+    let mut storage = default_storage("http://127.0.0.1:1");
+    storage.s3.part_size_mib = Some(5);
+    let app = App::with(|c| c.default_storage = Some(storage)).await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let r = s3_target(&app, &folder, "Big.mov", &sha256_hex(b"x"), 6 * 1024 * 1024)
+        .await
+        .unprocessable();
+    assert_eq!(r.error_code(), "storage_unreachable");
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_uploads")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_checked_hash_wins_over_an_unchecked_one() {
+    let app = App::new().await;
+    let (a, b) = (app.space().await, app.space().await);
+    let data = b"same bytes in two spaces";
+    let (first, sha) = app.media(&a, "image", "image/png", data).await;
+    let (second, _) = app.media(&b, "image", "image/png", data).await;
+    let (first_key, second_key) = (
+        object_key(&app, &first).await,
+        object_key(&app, &second).await,
+    );
+    let url = format!("/v1/blobs/{sha}");
+    let location = || async {
+        let r = app.call("GET", &url, None).await.found();
+        r.headers[header::LOCATION].to_str().unwrap().to_string()
+    };
+    let enc = |k: &str| k.replace(' ', "%20");
+    assert!(location().await.contains(&enc(&first_key)), "oldest first");
+    // The older file came from a multipart upload, so its hash is only a claim.
+    sqlx::query("UPDATE media SET sha_verified = 0 WHERE id = ?")
+        .bind(&first)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert!(location().await.contains(&enc(&second_key)));
+}
+
+#[tokio::test]
+async fn schedule_dates_stay_in_a_sane_range() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (a, _) = pair(&app, &g, "Hall", None).await;
+    let weekly = || {
+        json!({
+            "playlist_id": null, "screen_ids": [a], "kind": "weekly",
+            "days": [1, 2, 3], "start_time": "08:00", "end_time": "09:00",
+        })
+    };
+    let id = id(&app.call("POST", "/v1/schedule", Some(weekly())).await);
+    let url = format!("/v1/schedule/{id}");
+    let patch = |dates: Value| app.call("PATCH", &url, Some(json!({ "skip_add": dates })));
+    for far in ["+262142-12-31", "2201-01-01", "1999-12-31"] {
+        let r = patch(json!([far])).await;
+        assert_eq!(r.unprocessable().error_code(), "invalid_schedule", "{far}");
+    }
+    patch(json!(["2200-12-31", "2000-01-01"])).await.ok();
+    let mut body = weekly();
+    body["starts_on"] = json!("9999-01-01");
+    app.call("POST", "/v1/schedule", Some(body))
+        .await
+        .unprocessable();
+
+    // A far-off date stored before this check is skipped; clash checks still run.
+    sqlx::query("UPDATE schedule_entries SET skip_dates = '[\"+262142-12-31\"]' WHERE id = ?")
+        .bind(&id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    app.call("POST", "/v1/schedule", Some(weekly()))
+        .await
+        .expect(StatusCode::CONFLICT);
+    patch(json!(["2027-01-04"])).await.ok();
+
+    // At most 500 skip dates stay on an entry.
+    let start = chrono::NaiveDate::from_ymd_opt(2030, 1, 1).unwrap();
+    let dates: Vec<String> = (0..501)
+        .map(|n| {
+            (start + chrono::Duration::days(n))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .collect();
+    let r = patch(json!(dates)).await;
+    assert_eq!(r.unprocessable().json()["reason"], "too_many_skip_dates");
+}
+
+#[tokio::test]
+async fn confidence_needs_a_screen_that_plays() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (player_node, _pt, screen) = player(&app, &g, "Mini").await;
+    let (node, token) = pair_mode(&app, &g, "iPad", "controller").await;
+    outputs(&app, &token).await;
+
+    // Watching a played screen is fine.
+    put_n(
+        &app,
+        &node,
+        0,
+        json!([{ "output_key": "b", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+
+    // Once nothing plays it, the kept output stays through other edits...
+    let pv: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&player_node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    put_n(
+        &app,
+        &player_node,
+        pv,
+        json!([{ "output_key": "a", "job": "off" }]),
+    )
+    .await
+    .ok();
+    let nv: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    put_n(
+        &app,
+        &node,
+        nv,
+        json!([
+            { "output_key": "b", "job": "confidence", "screen_id": screen },
+            { "output_key": "a", "job": "off", "settings": { "clock": 24 } },
+        ]),
+    )
+    .await
+    .ok();
+
+    // ...but no other device can start watching it.
+    let (other, other_token) = pair_mode(&app, &g, "iPad 2", "controller").await;
+    outputs(&app, &other_token).await;
+    let r = put_n(
+        &app,
+        &other,
+        0,
+        json!([
+            { "output_key": "a", "job": "confidence", "screen_id": screen },
+        ]),
+    )
+    .await;
+    assert_eq!(r.unprocessable().error_code(), "screen_not_played");
+    let r = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{other}/outputs/a/assign"),
+            Some(json!({ "action": "confidence", "screen_id": screen })),
+        )
+        .await;
+    assert_eq!(r.unprocessable().error_code(), "screen_not_played");
+}
+
+#[tokio::test]
+async fn a_device_cannot_raise_its_own_job() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (_p, _pt, screen) = player(&app, &g, "Mini").await;
+    let (node, token) = pair_mode(&app, &g, "iPad", "controller").await;
+    outputs(&app, &token).await;
+    put_n(
+        &app,
+        &node,
+        0,
+        json!([{ "output_key": "b", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    let r = put_a(
+        &app,
+        &token,
+        1,
+        json!([{ "output_key": "b", "job": "control", "screen_id": screen }]),
+    )
+    .await
+    .forbidden();
+    assert_eq!(r.error_code(), "job_not_allowed");
+    let r = put_a(
+        &app,
+        &token,
+        1,
+        json!([
+            { "output_key": "b", "job": "confidence", "screen_id": screen },
+            { "output_key": "a", "job": "control", "screen_id": screen },
+        ]),
+    )
+    .await
+    .forbidden();
+    assert_eq!(r.json()["params"]["screen"], screen);
+    // Rearranging what it has is still fine.
+    put_a(
+        &app,
+        &token,
+        1,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    // A controlling device may watch instead.
+    put_n(
+        &app,
+        &node,
+        2,
+        json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    put_a(
+        &app,
+        &token,
+        3,
+        json!([{ "output_key": "b", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+}
+
+#[tokio::test]
+async fn new_screen_needs_admin_over_all_the_devices_spaces() {
+    let o = org().await;
+    let app = &o.app;
+    let admin = space_admin(&o).await;
+    let (node, _) = node_in(app, "Mac", json!([o.lobby, o.kitchen])).await;
+    let body = json!({ "action": "new_screen", "name": "Lobby", "space_ids": [o.lobby] });
+    let r = app
+        .call_as(
+            &admin,
+            "POST",
+            &format!("/v1/nodes/{node}/outputs/a/assign"),
+            Some(body.clone()),
+        )
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "admin_required");
+    let (lobby_node, _) = node_in(app, "Mac 2", json!([o.lobby])).await;
+    app.call_as(
+        &admin,
+        "POST",
+        &format!("/v1/nodes/{lobby_node}/outputs/a/assign"),
+        Some(body.clone()),
+    )
+    .await
+    .created();
+
+    // Replacing an output's job needs editor on what it showed.
+    let (kitchen_screen, _) = pair_into(app, "Kitchen TV", json!([o.kitchen])).await;
+    let v: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(&lobby_node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    put_n(app, &lobby_node, v, json!([
+        { "output_key": "a", "job": "program", "screen_id": lobby_screen(app, &lobby_node).await },
+        { "output_key": "b", "job": "confidence", "screen_id": kitchen_screen },
+    ]))
+    .await
+    .ok();
+    let r = app
+        .call_as(
+            &admin,
+            "POST",
+            &format!("/v1/nodes/{lobby_node}/outputs/b/assign"),
+            Some(body),
+        )
+        .await;
+    assert!(r.status == StatusCode::FORBIDDEN, "{:?}", r.body);
+}
+
+async fn lobby_screen(app: &App, node: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM screens WHERE node_id = ?")
+        .bind(node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn guest_links_honour_the_switch_lifetime_and_device() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen, device) = pair(&app, &g, "Hall", None).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true, "guest_remote_duration_minutes": 60 })),
+    )
+    .await
+    .ok();
+    let mint_url = format!("/v1/device/screens/{screen}/guest-link");
+    let mint = || app.call_as(&device, "POST", &mint_url, Some(json!({})));
+    let link = mint().await.created().json();
+    let guest = link["token"].as_str().unwrap().to_string();
+    let link_id = link["id"].as_str().unwrap().to_string();
+    let status = format!("/v1/device/screens/{screen}/status");
+    app.call_as(&guest, "GET", &status, None).await.ok();
+
+    // Turning guest remote off stops the link and its extension.
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": false })),
+    )
+    .await
+    .ok();
+    app.call_as(&guest, "GET", &status, None)
+        .await
+        .unauthorized();
+    app.call_as(&guest, "POST", "/v1/guest-link/extend", Some(json!({})))
+        .await
+        .unauthorized();
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    app.call_as(&guest, "GET", &status, None).await.ok();
+
+    // Extending never goes past 30 days from when the link was made.
+    let made = (chrono::Utc::now() - chrono::Duration::days(30) + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE guest_links SET created_at = ? WHERE id = ?")
+        .bind(&made)
+        .bind(&link_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let extended = app
+        .call_as(&guest, "POST", "/v1/guest-link/extend", Some(json!({})))
+        .await
+        .ok()
+        .json();
+    let end = chrono::DateTime::parse_from_rfc3339(&made).unwrap() + chrono::Duration::days(30);
+    let got =
+        chrono::DateTime::parse_from_rfc3339(extended["expires_at"].as_str().unwrap()).unwrap();
+    assert!(got <= end, "{got} after {end}");
+    let old = (chrono::Utc::now() - chrono::Duration::days(31))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE guest_links SET created_at = ? WHERE id = ?")
+        .bind(&old)
+        .bind(&link_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    app.call_as(&guest, "GET", &status, None)
+        .await
+        .unauthorized();
+
+    // Unpairing the device revokes the links it made.
+    let second = mint().await.created().json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call_as(&second, "GET", &status, None).await.ok();
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    app.call("DELETE", &format!("/v1/nodes/{node}"), None)
+        .await
+        .no_content();
+    app.call_as(&second, "GET", &status, None)
+        .await
+        .unauthorized();
+}
+
+#[tokio::test]
+async fn a_confidence_device_cannot_mint_guest_links() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (_p, _pt, screen) = player(&app, &g, "Mini").await;
+    let (node, token) = pair_mode(&app, &g, "iPad", "controller").await;
+    outputs(&app, &token).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    put_n(
+        &app,
+        &node,
+        0,
+        json!([{ "output_key": "b", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    let mint_url = format!("/v1/device/screens/{screen}/guest-link");
+    let mint = || app.call_as(&token, "POST", &mint_url, Some(json!({})));
+    assert_eq!(
+        mint().await.forbidden().json()["reason"],
+        "screen_not_controlled"
+    );
+    put_n(
+        &app,
+        &node,
+        1,
+        json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    mint().await.created();
+}
+
+#[tokio::test]
+async fn folder_cycles_cannot_hang_the_server() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let top = id(&app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Top" })),
+        )
+        .await);
+    let child = id(&app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Child", "parent_id": top })),
+        )
+        .await);
+    let other = id(&app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Other" })),
+        )
+        .await);
+    // A cycle left by an older server.
+    sqlx::query("UPDATE media_folders SET parent_id = ? WHERE id = ?")
+        .bind(&child)
+        .bind(&top)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/folders/{other}"),
+            Some(json!({ "parent_id": child })),
+        )
+        .await;
+    assert_eq!(r.unprocessable().json()["reason"], "folder_cycle");
+    app.call("GET", "/v1/media-folders", None).await.ok();
+    app.call("GET", &format!("/v1/media-folders/{top}/usage"), None)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn deleting_a_top_level_folder_deletes_its_files() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let (media, _) = app.media(&g, "image", "image/png", b"top level file").await;
+    let key = object_key(&app, &media).await;
+    let sub = id(&app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "Sub", "parent_id": folder })),
+        )
+        .await);
+    let (kept, _) = app
+        .media_in(&sub, "image", "image/png", b"nested file")
+        .await;
+    app.call("DELETE", &format!("/v1/folders/{folder}"), None)
+        .await
+        .no_content();
+    app.call("GET", &format!("/v1/media/{media}"), None)
+        .await
+        .not_found();
+    assert!(!app.store.lock().unwrap().contains_key(&key));
+    // A subfolder moves up with its files.
+    let m = app
+        .call("GET", &format!("/v1/media/{kept}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(m["folder_id"], sub);
+}
+
+#[tokio::test]
+async fn deleting_a_devices_screens_needs_an_org_admin() {
+    let o = org().await;
+    let app = &o.app;
+    let admin = space_admin(&o).await;
+    let (screen, _) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let r = app
+        .call_as(
+            &admin,
+            "DELETE",
+            &format!("/v1/nodes/{node}?screens=delete"),
+            None,
+        )
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "admin_required");
+    app.call_as(
+        &admin,
+        "DELETE",
+        &format!("/v1/nodes/{node}?screens=keep"),
+        None,
+    )
+    .await
+    .no_content();
+    app.call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn replacing_a_device_needs_rights_over_all_its_spaces() {
+    let o = org().await;
+    let app = &o.app;
+    let admin = space_admin(&o).await;
+    let (screen, _) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&screen)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    // The old device also serves the kitchen.
+    sqlx::query("INSERT INTO node_spaces (node_id, space_id) VALUES (?, ?)")
+        .bind(&node)
+        .bind(&o.kitchen)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (code, _, _) = raw_pairing(app, "single").await;
+    let r = app
+        .call_as(
+            &admin,
+            "POST",
+            "/v1/pairing/claim",
+            Some(json!({ "code": code, "replace_screen_id": screen, "confirm_screen_name": "Lobby TV" })),
+        )
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "admin_required");
+    app.call(
+        "POST",
+        "/v1/pairing/claim",
+        Some(
+            json!({ "code": code, "replace_screen_id": screen, "confirm_screen_name": "Lobby TV" }),
+        ),
+    )
+    .await
+    .created();
+}
+
+#[tokio::test]
+async fn api_keys_cannot_manage_space_members() {
+    let o = org().await;
+    let app = &o.app;
+    let admin = space_admin(&o).await;
+    let key = app
+        .call_as(
+            &admin,
+            "POST",
+            "/v1/api-keys",
+            Some(json!({ "name": "Ops", "role": "admin", "space_ids": [o.lobby] })),
+        )
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = me(app, &o.le).await;
+    let members = format!("/v1/spaces/{}/members", o.lobby);
+    app.call_as(&key, "GET", &members, None).await.ok();
+    let r = app
+        .call_as(
+            &key,
+            "PUT",
+            &format!("{members}/u-lobby"),
+            Some(json!({ "role": "admin" })),
+        )
+        .await
+        .forbidden();
+    assert_eq!(r.json()["reason"], "person_required");
+    app.call_as(
+        &key,
+        "POST",
+        &format!("/v1/spaces/{}/invites", o.lobby),
+        Some(json!({ "email": "a@example.com", "role": "admin" })),
+    )
+    .await
+    .forbidden();
+    // People still can.
+    app.call_as(
+        &admin,
+        "POST",
+        &format!("/v1/spaces/{}/invites", o.lobby),
+        Some(json!({ "email": "a@example.com", "role": "editor" })),
+    )
+    .await
+    .created();
 }

@@ -96,7 +96,12 @@ async fn check_parent(
     moving: Option<&str>,
 ) -> ApiResult<()> {
     let mut cur = parent.map(String::from);
+    let mut seen = std::collections::HashSet::new();
     while let Some(id) = cur {
+        // A cycle already in the data must not loop forever.
+        if !seen.insert(id.clone()) {
+            return Err(invalid("the folder tree has a loop").because("folder_cycle"));
+        }
         if Some(id.as_str()) == moving {
             return Err(invalid("a folder can't move into itself or a descendant")
                 .because("move_into_self"));
@@ -196,6 +201,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<FolderPatch>,
 ) -> ApiResult<Json<Folder>> {
+    // Check and move under one lock, so two moves can't make a cycle between them.
+    let _gate = s.folder_gate.lock().await;
     let current = editable(&s, &p, &id).await?;
     let name = match &input.name {
         Some(n) => clean_name(n)?,
@@ -220,7 +227,19 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _gate = s.folder_gate.lock().await;
     let current = editable(&s, &p, &id).await?;
+    // Media lives in folders, so a top-level folder's own files have nowhere to move up to:
+    // they are deleted as `DELETE /v1/media/{id}` would (kept as missing if a playlist uses them).
+    if current.parent_id.is_none() {
+        let files: Vec<String> = sqlx::query_scalar("SELECT id FROM media WHERE folder_id = ?")
+            .bind(&id)
+            .fetch_all(&s.db)
+            .await?;
+        for file in &files {
+            crate::library::delete_media(&s, &p, file).await?;
+        }
+    }
     let tree = Tree::load(&s).await?;
     let sub = tree.subtree(&id);
     let old_path = tree.path(&id);

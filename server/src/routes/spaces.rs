@@ -82,6 +82,14 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(out))
 }
 
+/// Only people grant access to people: a leaked API key must not add members that outlive it.
+fn require_person(p: &Principal) -> ApiResult<()> {
+    if p.is_key() {
+        return Err(ApiError::forbidden().because("person_required"));
+    }
+    Ok(())
+}
+
 /// The space, for a caller holding at least `min` there.
 async fn held(s: &AppState, p: &Principal, id: &str, min: SpaceRole) -> ApiResult<SpaceRow> {
     super::assignments::require_user(p)?;
@@ -375,10 +383,11 @@ async fn drop_uploads(s: &AppState, space_id: &str) -> ApiResult<()> {
         return Ok(());
     }
     let bucket = s.storage()?;
-    for (key, upload_id) in uploads {
+    for (key, upload_id) in uploads.into_iter().filter(|(_, u)| !u.is_empty()) {
         bucket.abort_multipart(&key, &upload_id).await?;
     }
     for key in targets {
+        library::remember_deleted(s, &key).await?;
         bucket.delete(&key).await?;
     }
     Ok(())
@@ -502,6 +511,7 @@ pub async fn put_member(
     Path((id, subject)): Path<(String, String)>,
     ApiJson(input): ApiJson<RoleInput>,
 ) -> ApiResult<Json<Member>> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let known: Option<String> = sqlx::query_scalar("SELECT subject FROM users WHERE subject = ?")
         .bind(&subject)
@@ -546,6 +556,7 @@ pub async fn delete_member(
     p: Principal,
     Path((id, subject)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let gone = sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = ?")
         .bind(&id)
@@ -609,6 +620,7 @@ pub async fn create_invite(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<InviteInput>,
 ) -> ApiResult<(StatusCode, Json<Invite>)> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let email = input.email.trim().to_lowercase();
     let shaped = email
@@ -661,6 +673,7 @@ pub async fn delete_invite(
     p: Principal,
     Path((id, invite)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let gone = sqlx::query("DELETE FROM space_invites WHERE id = ? AND space_id = ?")
         .bind(&invite)

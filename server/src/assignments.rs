@@ -410,6 +410,7 @@ async fn check(
     }
 
     let mut keys = HashSet::new();
+    let mut kept_confidence: Option<HashSet<String>> = None;
     for a in set {
         if a.output_key.trim().is_empty() {
             return Err(invalid("output_key must not be empty").because("output_key_empty"));
@@ -506,6 +507,37 @@ async fn check(
         let Some(owner) = screen_owner(s, screen_id).await? else {
             return Err(unknown_screen());
         };
+        // A confidence output watches a screen some output plays; it doesn't make one of its own.
+        if a.job == Job::Confidence {
+            let played_here = set
+                .iter()
+                .any(|x| x.job == Job::Program && x.screen_id.as_deref() == Some(screen_id));
+            let played_elsewhere = owner.as_deref().is_some_and(|o| o != node.id);
+            if !played_here && !played_elsewhere && !releasing.contains(screen_id) {
+                // A confidence output kept from before stays, so other edits to the node still save.
+                if kept_confidence.is_none() {
+                    kept_confidence = Some(
+                        load(s, &node.id)
+                            .await?
+                            .into_iter()
+                            .filter(|x| x.job == Job::Confidence)
+                            .filter_map(|x| x.screen_id)
+                            .collect(),
+                    );
+                }
+                if !kept_confidence
+                    .as_ref()
+                    .is_some_and(|k| k.contains(screen_id))
+                {
+                    return Err(ApiError::unprocessable(
+                        "screen_not_played",
+                        "a confidence output can only show a screen that a device plays",
+                    )
+                    .because("confidence_needs_program")
+                    .with("screen", screen_id));
+                }
+            }
+        }
         // Every program output of a screen is on one node.
         if a.job == Job::Program
             && owner.as_deref().is_some_and(|o| o != node.id)
@@ -598,6 +630,23 @@ pub fn changes(old: &[Assignment], new: &[Assignment]) -> Vec<(String, HashSet<S
         out.push((key.to_string(), screens));
     }
     out
+}
+
+/// A screen `new` gives more control over than `old` did: control needs control or program
+/// there before, and program needs program. Confidence and mirror only watch.
+pub fn raised_job(old: &[Assignment], new: &[Assignment]) -> Option<String> {
+    let held = |screen: &str, jobs: &[Job]| {
+        old.iter()
+            .any(|a| jobs.contains(&a.job) && a.screen_id.as_deref() == Some(screen))
+    };
+    new.iter()
+        .filter_map(|a| Some((a.job, a.screen_id.as_deref()?)))
+        .find(|(job, screen)| match job {
+            Job::Program => !held(screen, &[Job::Program]),
+            Job::Control => !held(screen, &[Job::Program, Job::Control]),
+            _ => false,
+        })
+        .map(|(_, screen)| screen.to_string())
 }
 
 /// Screens a node is assigned to (any job): all a change made on the device may reference.
@@ -920,4 +969,48 @@ pub async fn set_mode(
     tx.commit().await?;
     announce(s, &node, &applied).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(key: &str, job: Job, screen: &str) -> Assignment {
+        Assignment {
+            output_key: key.into(),
+            job,
+            screen_id: Some(screen.into()),
+            mirror_of: None,
+            settings: AssignmentSettings::default(),
+            updated_by: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn a_device_keeps_or_lowers_its_jobs_but_never_raises_them() {
+        let watching = [job("a", Job::Confidence, "s")];
+        assert_eq!(
+            raised_job(&watching, &[job("a", Job::Control, "s")]).as_deref(),
+            Some("s")
+        );
+        assert_eq!(
+            raised_job(&watching, &[job("b", Job::Program, "s")]).as_deref(),
+            Some("s")
+        );
+        assert_eq!(
+            raised_job(&watching, &[job("b", Job::Confidence, "s")]),
+            None
+        );
+        let controlling = [job("a", Job::Control, "s")];
+        assert_eq!(
+            raised_job(&controlling, &[job("b", Job::Control, "s")]),
+            None
+        );
+        assert!(raised_job(&controlling, &[job("a", Job::Program, "s")]).is_some());
+        let playing = [job("a", Job::Program, "s")];
+        assert_eq!(raised_job(&playing, &[job("b", Job::Program, "s")]), None);
+        assert_eq!(raised_job(&playing, &[job("b", Job::Control, "s")]), None);
+        assert!(raised_job(&playing, &[job("b", Job::Control, "t")]).is_some());
+    }
 }

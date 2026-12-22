@@ -206,14 +206,22 @@ pub fn format_local(dt: NaiveDateTime) -> String {
     .to_string()
 }
 
+/// Years a schedule date may fall in. Far-off years would overflow date arithmetic.
+pub const YEARS: std::ops::RangeInclusive<i32> = 2000..=2200;
+
+/// A `YYYY-MM-DD` date in `YEARS`. A stored date outside them reads as no date.
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(s, DATE_FORMAT).ok()
+    NaiveDate::parse_from_str(s, DATE_FORMAT)
+        .ok()
+        .filter(|d| YEARS.contains(&d.year()))
 }
 
+/// A local date and time in `YEARS`.
 pub fn parse_local(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s, LOCAL_FORMAT_SECONDS)
         .ok()
         .or_else(|| NaiveDateTime::parse_from_str(s, LOCAL_FORMAT).ok())
+        .filter(|d| YEARS.contains(&d.year()))
 }
 
 /// Local time to UTC; DST gap moves forward; repeated time picks first.
@@ -712,16 +720,26 @@ pub fn overlap(
     anchors.dedup();
     // Scan two days before to ten after each anchor; occurrences spill.
     let mut done: Option<NaiveDate> = None;
+    let days = |d: NaiveDate, n: i64| d.checked_add_signed(Duration::days(n));
     for anchor in anchors {
-        if done.is_some_and(|d| anchor + Duration::days(8) <= d) {
+        // Dates are parsed within `YEARS`, so these never overflow; skip an anchor rather than panic.
+        let (Some(skip_to), Some(start), Some(end), Some(next)) = (
+            days(anchor, 8),
+            days(anchor, -2),
+            days(anchor, 10),
+            days(anchor, 9),
+        ) else {
+            continue;
+        };
+        if done.is_some_and(|d| skip_to <= d) {
             continue;
         }
-        let from = local_to_utc(tz, (anchor - Duration::days(2)).and_time(NaiveTime::MIN));
-        let to = local_to_utc(tz, (anchor + Duration::days(10)).and_time(NaiveTime::MIN));
+        let from = local_to_utc(tz, start.and_time(NaiveTime::MIN));
+        let to = local_to_utc(tz, end.and_time(NaiveTime::MIN));
         if let Some(found) = meet(&occurrences(a, tz, from, to), &occurrences(b, tz, from, to)) {
             return Some(found);
         }
-        done = Some(anchor + Duration::days(9));
+        done = Some(next);
     }
     None
 }
@@ -1417,6 +1435,14 @@ mod tests {
             overlap(&skipping, &b, &Tz::UTC, now).unwrap().0,
             utc("2031-03-21T10:00:00Z")
         );
+        // A far-off stored date is no date: no overflow, and the overlap is still found.
+        assert_eq!(parse_date("+262142-12-31"), None);
+        assert_eq!(parse_date("2201-01-01"), None);
+        assert!(parse_date("2200-12-31").is_some());
+        assert_eq!(parse_local("+262142-12-31T09:00"), None);
+        let mut far = a.clone();
+        far.skip_dates = vec!["+262142-12-31".into(), "2200-12-31".into()];
+        assert!(overlap(&far, &b, &Tz::UTC, now).is_some());
         // Back to back is not a clash; running past midnight is.
         let next = weekly("3", "c", &all, "11:00", "12:00");
         assert_eq!(overlap(&a, &next, &Tz::UTC, now), None);

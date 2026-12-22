@@ -542,6 +542,10 @@ async fn claim_replace(
         Some(n) => s.node_spaces(n).await,
         None => vec![],
     };
+    // The old device's other jobs go too, so the caller needs rights over all its spaces.
+    if old_node.is_some() {
+        access::require_device_admin(p, &reach::without_everyone(s, &audience).await?)?;
+    }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(old) = &old_node {
         super::nodes::tombstone(&mut tx, old, "replaced").await?;

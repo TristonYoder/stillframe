@@ -155,6 +155,7 @@ struct TargetRow {
     object_key: String,
     sha256: String,
     size: i64,
+    sha_verified: bool,
 }
 
 /// This person's pending uploads of these bytes for `name`, or any name when replacing `replaces`.
@@ -167,7 +168,7 @@ async fn own_targets(
     sha: &str,
 ) -> ApiResult<Vec<TargetRow>> {
     Ok(sqlx::query_as(
-        "SELECT object_key, sha256, size FROM media_upload_targets
+        "SELECT object_key, sha256, size, sha_verified FROM media_upload_targets
          WHERE created_by = ?1 AND folder_id = ?2 AND (?3 IS NULL OR name = ?3) AND replaces IS ?4 AND sha256 = ?5
          ORDER BY created_at DESC, rowid DESC",
     )
@@ -189,12 +190,14 @@ struct NewTarget<'a> {
     sha256: &'a str,
     size: i64,
     by: &'a str,
+    /// False for a joined multipart upload, whose SHA-256 S3 never checked.
+    sha_verified: bool,
 }
 
 async fn remember_target(s: &AppState, t: NewTarget<'_>) -> ApiResult<()> {
     sqlx::query(
-        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
     )
     .bind(t.object_key)
@@ -206,6 +209,7 @@ async fn remember_target(s: &AppState, t: NewTarget<'_>) -> ApiResult<()> {
     .bind(t.size)
     .bind(t.by)
     .bind(now())
+    .bind(t.sha_verified)
     .execute(&s.db)
     .await?;
     Ok(())
@@ -238,12 +242,13 @@ async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
 }
 
 /// Finds an uploaded object among this person's targets matching what was signed.
-async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64)> {
+/// Returns its key, size, and whether S3 checked its SHA-256.
+async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64, bool)> {
     let mut found_wrong = false;
     for t in targets {
         match b.head_info(&t.object_key).await? {
             Some(info) if info.matches_single(&t.sha256, Some(t.size)) => {
-                return Ok((t.object_key.clone(), info.size))
+                return Ok((t.object_key.clone(), info.size, t.sha_verified))
             }
             Some(_) => found_wrong = true,
             None => {}
@@ -313,18 +318,18 @@ pub async fn upload(
         if present {
             return Ok(Json(json!({ "already_present": true })));
         }
-        library::ensure_space_for_upload(&s, &space, input.size, None).await?;
         // Each multipart upload needs a fresh key because parts have no checksum.
         let key = library::new_object_key(&space.id, &name);
-        let s3_upload_id = b.create_multipart(&key, &input.sha256).await?;
         let id = new_id();
+        // Reserve the bytes before the S3 call, so parallel uploads can't all pass the quota check.
+        let gate = s.media_gate.lock().await;
+        library::ensure_space_for_upload(&s, &space, input.size, None).await?;
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
                 part_size, part_count, created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(&s3_upload_id)
         .bind(&space.id)
         .bind(&input.folder_id)
         .bind(&name)
@@ -338,15 +343,36 @@ pub async fn upload(
         .bind(now())
         .execute(&s.db)
         .await?;
+        drop(gate);
+        let s3_upload_id = match b.create_multipart(&key, &input.sha256).await {
+            Ok(v) => v,
+            Err(e) => {
+                forget_upload(&s, &id).await?;
+                return Err(e);
+            }
+        };
+        let kept = sqlx::query("UPDATE media_uploads SET s3_upload_id = ? WHERE id = ?")
+            .bind(&s3_upload_id)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
+        if kept.rows_affected() == 0 {
+            // The reservation went with its space meanwhile.
+            let _ = b.abort_multipart(&key, &s3_upload_id).await;
+            return Err(ApiError::not_found());
+        }
         return Ok(Json(json!({
             "already_present": false,
             "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
         })));
     }
     let reissued = earlier.map(|t| t.object_key);
+    let key = reissued
+        .clone()
+        .unwrap_or_else(|| library::new_object_key(&space.id, &name));
+    // Check and reserve together, so parallel uploads can't all pass the quota check.
+    let gate = s.media_gate.lock().await;
     library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
-    let key = reissued.unwrap_or_else(|| library::new_object_key(&space.id, &name));
-    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
     remember_target(
         &s,
         NewTarget {
@@ -358,9 +384,12 @@ pub async fn upload(
             sha256: &input.sha256,
             size: input.size,
             by: &p.subject,
+            sha_verified: true,
         },
     )
     .await?;
+    drop(gate);
+    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
     Ok(Json(crate::util::presigned_put(url, headers, present)))
 }
 
@@ -517,7 +546,7 @@ pub async fn complete_upload(
             .because("not_joined")
     })?;
     if info.size != row.size {
-        b.delete(&row.object_key).await?;
+        library::delete_object(&s, &row.object_key).await?;
         forget_upload(&s, &row.id).await?;
         return Err(ApiError::unprocessable(
             "hash_mismatch",
@@ -536,6 +565,7 @@ pub async fn complete_upload(
             sha256: &row.sha256,
             size: row.size,
             by: &row.created_by,
+            sha_verified: false,
         },
     )
     .await?;
@@ -578,7 +608,8 @@ pub async fn sweep_uploads_once(s: &AppState) {
         let Ok(Some(row)) = upload_row(s, &id).await else {
             continue;
         };
-        if let Ok(b) = s.storage() {
+        // An empty upload id is a reservation whose S3 call never finished.
+        if let (Ok(b), false) = (s.storage(), row.s3_upload_id.is_empty()) {
             if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
                 tracing::warn!("aborting stale upload {id}: {}", e.message);
                 continue;
@@ -621,6 +652,7 @@ pub async fn sweep_uploads_once(s: &AppState) {
     }
 
     library::sweep_bucket_blobs_once(s).await;
+    library::sweep_tombstones_once(s).await;
 }
 
 async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()> {
@@ -693,15 +725,16 @@ pub async fn create(
         &input.sha256,
     )
     .await?;
-    let (key, size) = uploaded(&b, &targets).await?;
+    let (key, size, sha_verified) = uploaded(&b, &targets).await?;
     // Hold `media_gate`. An upload registers once and can't be swept. No bucket checks under it.
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
+            sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&space.id)
@@ -726,6 +759,7 @@ pub async fn create(
     // API-key media belongs to its person, so all that person's keys share one cap.
     .bind(p.person())
     .bind(now())
+    .bind(sha_verified)
     .execute(&s.db)
     .await
     .map_err(taken_or)?;
@@ -864,9 +898,10 @@ pub(super) async fn copy_row(
     let id = new_id();
     let done = sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
+            sha_verified)
          SELECT ?, ?, ?, ?, ?, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate,
-            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?
+            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?, sha_verified
          FROM media WHERE id = ? AND missing_at IS NULL",
     )
     .bind(&id)
@@ -993,7 +1028,7 @@ pub async fn replace(
                 // Uploaded content doesn't match what was claimed. Delete it.
                 if e.code == "hash_mismatch" {
                     for t in &targets {
-                        b.delete(&t.object_key).await?;
+                        library::delete_object(&s, &t.object_key).await?;
                         forget_target(&s, &t.object_key).await?;
                     }
                 }
@@ -1014,13 +1049,13 @@ pub async fn replace(
     let name = library::check_name(&input.name)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     let path = format!("{}/{name}", tree.path(&folder));
-    let (key, size) = match incoming {
-        Some((key, size)) => {
+    let (key, size, sha_verified) = match incoming {
+        Some((key, size, verified)) => {
             require_target(&s, &key).await?;
-            (key, size)
+            (key, size, Some(verified))
         }
         // Same bytes. Only description fields change.
-        None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size),
+        None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size, None),
         None => {
             return Err(ApiError::conflict(
                 "media_changed",
@@ -1031,7 +1066,7 @@ pub async fn replace(
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
             duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,
-            source_fingerprint = ?, thumbnail_sha256 = ?, size = ? WHERE id = ?",
+            source_fingerprint = ?, thumbnail_sha256 = ?, size = ?, sha_verified = COALESCE(?, sha_verified) WHERE id = ?",
     )
     .bind(&name)
     .bind(&path)
@@ -1050,6 +1085,7 @@ pub async fn replace(
     .bind(&input.source_fingerprint)
     .bind(&input.thumbnail_sha256)
     .bind(size)
+    .bind(sha_verified)
     .bind(&m.id)
     .execute(&s.db)
     .await

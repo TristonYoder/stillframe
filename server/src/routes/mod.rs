@@ -6,7 +6,7 @@ mod device;
 pub(crate) mod device_auth;
 mod floor_plans;
 mod folders;
-mod guest_links;
+pub(crate) mod guest_links;
 mod media;
 mod media_folders;
 pub mod nodes;

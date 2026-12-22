@@ -62,6 +62,16 @@ pub async fn device_put(
                 "a device can only use screens it is already assigned to; assign new screens in Studio",
             ));
         }
+        let current = assignments::load(&s, &node.id).await?;
+        if let Some(raised) = assignments::raised_job(&current, &input.assignments) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "job_not_allowed",
+                "a device can't give itself more control of a screen; change jobs in Studio",
+            )
+            .because("job_raised")
+            .with("screen", raised));
+        }
     }
     let by = node.id.clone();
     Ok(Json(

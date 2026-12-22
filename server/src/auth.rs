@@ -513,15 +513,28 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
 }
 
 async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
-    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, screen_id, expires_at, revoked_at FROM guest_links WHERE token_hash = ?",
+    let row: Option<(String, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, screen_id, expires_at, revoked_at, created_at FROM guest_links WHERE token_hash = ?",
     )
     .bind(hash)
     .fetch_optional(&state.db)
     .await?;
-    let (id, screen_id, expires_at, revoked_at) = row.ok_or_else(ApiError::unauthorized)?;
+    let (id, screen_id, expires_at, revoked_at, created_at) =
+        row.ok_or_else(ApiError::unauthorized)?;
     if revoked_at.is_some() || expires_at.as_str() <= now().as_str() {
         return Err(ApiError::unauthorized());
+    }
+    // A link older than the maximum lifetime stops, whatever its expiry says.
+    if crate::routes::guest_links::lifetime_end(&created_at)
+        .is_none_or(|end| end <= chrono::Utc::now())
+    {
+        return Err(ApiError::unauthorized());
+    }
+    // Turning guest remote off stops links already handed out.
+    let (enabled, _) =
+        crate::routes::guest_links::effective_enabled_duration(state, &screen_id).await?;
+    if !enabled {
+        return Err(ApiError::unauthorized().because("guest_remote_disabled"));
     }
     let subject = format!("guest:{id}");
     if claim_touch(state, &subject) {
