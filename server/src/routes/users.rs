@@ -55,15 +55,22 @@ pub async fn put_access(
     groups.sort();
     groups.dedup();
     let groups_json = serde_json::to_string(&groups)?;
-    // What the person holds with these groups: their org role and their space memberships.
-    let holder = crate::auth::roles_for_groups(&s, &subject, &groups).await?;
-    let spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM spaces")
-        .fetch_all(&s.db)
-        .await?;
 
     // Serialised with key minting, so a key made while this runs is checked here or capped later.
     let _gate = s.key_gate.lock().await;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    // Compute holder inside the gated transaction so membership changes can't slip between
+    // reading rights and applying them.
+    let holder = crate::auth::roles_for_groups(&s, &subject, &groups).await?;
+    let removed_all = groups.is_empty();
+    let member_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
+            .bind(&subject)
+            .fetch_one(&mut *tx)
+            .await?;
+    let spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM spaces")
+        .fetch_all(&mut *tx)
+        .await?;
     let before: Option<Option<String>> =
         sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
             .bind(&subject)
@@ -84,6 +91,8 @@ pub async fn put_access(
     .await?;
 
     // Keys whose rights exceed what the person holds now go; the rest are capped on each use.
+    // R4-07: when groups become empty and the person holds no space memberships on this server,
+    // no key they created can remain usable (and a re-add must not revive it).
     let keys: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, name, role, space_ids FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)",
     )
@@ -93,7 +102,9 @@ pub async fn put_access(
     .await?;
     let mut revoked = vec![];
     for (id, name, role, space_ids) in keys {
-        if super::api_keys::exceeds_holder(&holder, &role, space_ids.as_deref(), &spaces) {
+        let remove = (removed_all && member_rows == 0)
+            || super::api_keys::exceeds_holder(&holder, &role, space_ids.as_deref(), &spaces);
+        if remove {
             sqlx::query("DELETE FROM api_keys WHERE id = ?")
                 .bind(&id)
                 .execute(&mut *tx)
@@ -141,8 +152,13 @@ pub async fn put_access(
             .rows_affected();
         }
     }
+    // Dropping all rights also drops unfinished uploads so they can't keep holding storage.
+    let drop_uploads = groups.is_empty();
     tx.commit().await?;
     drop(_gate);
+    if drop_uploads {
+        super::media::drop_uploads_for_subject(&s, &subject, None).await?;
+    }
 
     // Sockets reconnect with what the person holds now: their keys' (capped, or refused once
     // revoked) and, when their groups changed, their own.

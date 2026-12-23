@@ -466,6 +466,7 @@ mod tests {
             node_id: None,
             monitor: false,
             token_exp: None,
+            token_iat: None,
             owner: None,
             guest_screen_id: None,
             service: false,

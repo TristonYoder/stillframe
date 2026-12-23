@@ -204,8 +204,14 @@ pub async fn node_put(
     ApiJson(input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
     let node = nodes::visible(&s, &p, &id).await?;
+    let w = World::load(&s).await?;
+    let node_spaces = s.node_spaces(&node.id).await;
+    if !can_manage_node(&p, &node_spaces) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &node.id));
+    }
     if input.base_version == node.assignments_version {
-        let w = World::load(&s).await?;
         let current = assignments::load(&s, &node.id).await?;
         check_changes(&p, &w, &current, &input.assignments)?;
     }
@@ -222,6 +228,13 @@ pub struct MoveInput {
 }
 
 /// Makes `output_key` on `node_id` the screen's only program output. Old outputs go off.
+fn can_manage_node(p: &Principal, node_spaces: &[String]) -> bool {
+    p.is_org_admin()
+        || node_spaces
+            .iter()
+            .any(|s| p.role_in(s).is_some_and(|r| r >= SpaceRole::Editor))
+}
+
 pub async fn move_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -235,6 +248,12 @@ pub async fn move_screen(
     let target = nodes::visible(&s, &p, &input.node_id)
         .await
         .map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
+    let target_spaces = s.node_spaces(&target.id).await;
+    if !can_manage_node(&p, &target_spaces) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &target.id));
+    }
     if Mode::parse(&target.mode) != Mode::Player {
         return Err(ApiError::unprocessable(
             "job_not_allowed_in_mode",

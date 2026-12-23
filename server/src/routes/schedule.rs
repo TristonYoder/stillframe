@@ -338,6 +338,7 @@ struct Replaced {
 /// Only conflicting screens change. Older entries' other screens stay.
 async fn resolve_conflicts(
     s: &AppState,
+    p: &Principal,
     w: &World,
     cand: &mut Entry,
     resolution: Option<Resolution>,
@@ -375,6 +376,11 @@ async fn resolve_conflicts(
                 else {
                     continue;
                 };
+                // Taking screens from another entry requires edit rights on the replaced entry;
+                // otherwise answer 409 (R4-20).
+                if !access::can_edit_entry(p, w, &entry.screen_ids, &entry.group_ids) {
+                    return Err(schedule::conflict_error(&[c]));
+                }
                 for screen in &c.screen_ids {
                     entry.screen_ids.retain(|id| id != screen);
                     if entry.group_ids.iter().any(|g| w.in_group(screen, g))
@@ -500,7 +506,7 @@ pub async fn create(
     let id = new_id();
     let stamp = now();
     let mut cand = candidate(&input, &id, &stamp, Some(p.subject.clone()));
-    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
+    let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
     let mut tx = s.db.begin().await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
@@ -551,7 +557,7 @@ pub async fn update(
     check_targets(&p, &w, &mut input, current.playlist_id.as_deref())?;
     validate(&mut input)?;
     let mut cand = candidate(&input, &id, &current.created_at, current.created_by.clone());
-    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
+    let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
     let mut tx = s.db.begin().await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
@@ -633,7 +639,7 @@ pub async fn patch(
         check_skip_count(&entry.skip_dates)?;
     }
     let replaced = if widens {
-        resolve_conflicts(&s, &w, &mut entry, input.resolution).await?
+        resolve_conflicts(&s, &p, &w, &mut entry, input.resolution).await?
     } else {
         vec![]
     };

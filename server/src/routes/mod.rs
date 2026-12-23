@@ -99,7 +99,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/media-folders/{id}/usage", get(media_folders::usage))
         .route("/v1/media", get(media::list).post(media::create))
-        .route("/v1/media/uploads", post(media::upload))
+        .route("/v1/media/uploads", get(media::list_uploads).post(media::upload))
         .route("/v1/media/uploads/{id}", axum::routing::delete(media::abort_upload))
         .route("/v1/media/uploads/{id}/parts", post(media::upload_parts))
         .route("/v1/media/uploads/{id}/complete", post(media::complete_upload))

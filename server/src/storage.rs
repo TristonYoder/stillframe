@@ -6,7 +6,7 @@ use base64::Engine;
 use rusty_s3::{
     actions::{
         AbortMultipartUpload, CreateMultipartUpload, DeleteObject, GetObject, HeadObject,
-        ListObjectsV2, PutObject, UploadPart,
+        ListObjectsV2, ListParts, PutObject, UploadPart,
     },
     Bucket, Credentials, S3Action, UrlStyle,
 };
@@ -369,6 +369,23 @@ impl S3 {
             .with("detail", &code));
         }
         Ok(())
+    }
+
+    /// How many parts have actually arrived for this multipart upload.
+    pub async fn list_parts_count(&self, path: &str, upload_id: &str) -> ApiResult<usize> {
+        let key = self.key(path);
+        let action = ListParts::new(&self.bucket, Some(&self.creds), &key, upload_id);
+        let url = action.sign(PRESIGN_TTL);
+        let resp = self.http.get(url).send().await.map_err(s3_err)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("list parts for {key}: {}", resp.status())));
+        }
+        let text = resp.text().await.map_err(s3_err)?;
+        // Count <Part> entries; any arrived part means bytes were actually sent.
+        Ok(text.matches("<Part>").count())
     }
 
     pub async fn abort_multipart(&self, path: &str, upload_id: &str) -> ApiResult<()> {

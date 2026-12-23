@@ -433,12 +433,135 @@ async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadR
     Ok((row, s.storage()?))
 }
 
+/// An upload the caller may cancel: their own, or anyone's in a space they administer.
+async fn cancellable_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
+    super::assignments::require_user(p)?;
+    let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
+    if row.created_by == p.subject {
+        access::require_space(p, &row.space_id, SpaceRole::Editor)?;
+    } else {
+        access::require_space(p, &row.space_id, SpaceRole::Admin)?;
+    }
+    Ok((row, s.storage()?))
+}
+
 async fn forget_upload(s: &AppState, id: &str) -> ApiResult<()> {
     sqlx::query("DELETE FROM media_uploads WHERE id = ?")
         .bind(id)
         .execute(&s.db)
         .await?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct UploadInfo {
+    pub id: String,
+    pub space_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub size: i64,
+    pub created_by: String,
+    pub created_at: String,
+    pub part_count: i64,
+    pub parts_signed: i64,
+}
+
+#[derive(Deserialize)]
+pub struct UploadListQuery {
+    space_id: Option<String>,
+}
+
+/// Lists unfinished uploads. Space admins see uploads in spaces they administer; others see their own.
+pub async fn list_uploads(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<UploadListQuery>,
+) -> ApiResult<Json<Vec<UploadInfo>>> {
+    super::assignments::require_user(&p)?;
+    let rows: Vec<(String, String, String, String, i64, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT u.id, u.space_id, u.folder_id, u.name, u.size, u.created_by, u.created_at, u.part_count,
+                (SELECT COUNT(*) FROM media_upload_parts p WHERE p.upload_id = u.id)
+           FROM media_uploads u ORDER BY u.created_at DESC, u.id",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut out = vec![];
+    for (id, space_id, folder_id, name, size, created_by, created_at, part_count, parts_signed) in
+        rows
+    {
+        if let Some(filter) = &q.space_id {
+            if &space_id != filter {
+                continue;
+            }
+        }
+        let own = created_by == p.subject;
+        let admin = p.is_org_admin() || p.role_in(&space_id) == Some(SpaceRole::Admin);
+        if !own && !admin {
+            continue;
+        }
+        out.push(UploadInfo {
+            id,
+            space_id,
+            folder_id,
+            name,
+            size,
+            created_by,
+            created_at,
+            part_count,
+            parts_signed,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Drops unfinished multipart uploads made by `subject`. When `space_id` is given, only that space.
+pub async fn drop_uploads_for_subject(
+    s: &AppState,
+    subject: &str,
+    space_id: Option<&str>,
+) -> ApiResult<u64> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM media_uploads WHERE created_by = ?1 AND (?2 IS NULL OR space_id = ?2)",
+    )
+    .bind(subject)
+    .bind(space_id)
+    .fetch_all(&s.db)
+    .await?;
+    let mut dropped = 0u64;
+    let Ok(b) = s.storage() else {
+        // No storage configured: just drop rows.
+        for (id,) in rows {
+            let _ = forget_upload(s, &id).await;
+            dropped += 1;
+        }
+        return Ok(dropped);
+    };
+    for (id,) in rows {
+        let Ok(Some(row)) = upload_row(s, &id).await else {
+            continue;
+        };
+        if !row.s3_upload_id.is_empty() {
+            let _ = b.abort_multipart(&row.object_key, &row.s3_upload_id).await;
+        }
+        let _ = delete_if_unowned(s, &row.object_key).await;
+        let _ = forget_upload(s, &id).await;
+        dropped += 1;
+    }
+    // Also drop idle signed PUT targets (no object arrived yet) for this subject.
+    let targets: Vec<(String,)> = sqlx::query_as(
+        "SELECT object_key FROM media_upload_targets WHERE created_by = ?1 AND (?2 IS NULL OR space_id = ?2)",
+    )
+    .bind(subject)
+    .bind(space_id)
+    .fetch_all(&s.db)
+    .await?;
+    for (key,) in targets {
+        // Forget the reservation first, so the object counts as unowned and is deleted (with a
+        // tombstone for whatever the still-live signed URL brings later).
+        let _ = forget_target(s, &key).await;
+        let _ = delete_if_unowned(s, &key).await;
+    }
+    Ok(dropped)
 }
 
 #[derive(Deserialize)]
@@ -593,7 +716,7 @@ pub async fn abort_upload(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let (row, b) = own_upload(&s, &p, &id).await?;
+    let (row, b) = cancellable_upload(&s, &p, &id).await?;
     if !row.s3_upload_id.is_empty() {
         b.abort_multipart(&row.object_key, &row.s3_upload_id)
             .await?;
@@ -670,6 +793,44 @@ pub async fn sweep_uploads_once(s: &AppState) {
         }
         if let Err(e) = delete_if_unowned(s, &row.object_key).await {
             tracing::warn!("deleting stale upload {id}: {}", e.message);
+            continue;
+        }
+        let _ = forget_upload(s, &id).await;
+    }
+
+    // A multipart upload whose parts were only signed (no bytes arrived) stops holding
+    // space after the idle window, even though signing parts used to keep it alive.
+    let signed_idle: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_uploads WHERE created_at < ?1 AND created_at >= ?2
+           AND EXISTS (SELECT 1 FROM media_upload_parts p WHERE p.upload_id = media_uploads.id)",
+    )
+    .bind(&idle)
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for id in signed_idle {
+        let Ok(Some(row)) = upload_row(s, &id).await else {
+            continue;
+        };
+        let Ok(b) = s.storage() else { continue };
+        if row.s3_upload_id.is_empty() {
+            continue;
+        }
+        match b.list_parts_count(&row.object_key, &row.s3_upload_id).await {
+            Ok(0) => {}
+            Ok(_) => continue, // bytes actually arrived; keep the 24-hour lifetime
+            Err(e) => {
+                tracing::warn!("listing parts for idle upload {id}: {}", e.message);
+                continue;
+            }
+        }
+        if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
+            tracing::warn!("aborting idle upload {id}: {}", e.message);
+            continue;
+        }
+        if let Err(e) = delete_if_unowned(s, &row.object_key).await {
+            tracing::warn!("deleting idle upload {id}: {}", e.message);
             continue;
         }
         let _ = forget_upload(s, &id).await;

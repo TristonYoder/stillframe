@@ -356,14 +356,50 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
             "the person who approved this has made too many keys recently",
         ));
     }
-    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&s.db).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (at, approved_at): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT u.idp_groups_at, d.approved_at FROM device_authorizations d
+         LEFT JOIN users u ON u.subject = ?1 WHERE d.id = ?2",
+    )
+    .bind(&grant.created_by)
+    .bind(&row.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or((None, None));
+    let stale = at.is_some_and(|at| {
+        approved_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_none_or(|a| a.timestamp() < at)
+    });
+    if stale {
+        // An access push landed after this grant was approved; don't mint a key from a stale grant.
+        sqlx::query("DELETE FROM device_authorizations WHERE id = ? AND api_key_id IS NULL")
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        audit::record_as(
+            &s,
+            Some(&grant.created_by),
+            grant.created_by_name.as_deref(),
+            "api_key.claim_failed",
+            Some(&row.id),
+            json!({ "reason": "approver_access_changed" }),
+        )
+        .await;
+        return Ok(oauth_error(
+            "access_denied",
+            "the person who approved this must approve again after their access changed",
+        ));
+    }
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&grant.created_by).bind(now()).fetch_one(&mut *tx).await?;
     if held >= super::api_keys::MAX_KEYS_PER_PERSON {
         return Ok(oauth_error(
             "access_denied",
             "the person who approved this holds too many API keys",
         ));
     }
-    let mut tx = s.db.begin().await?;
     let marked = sqlx::query(
         "UPDATE device_authorizations SET api_key_id = ? WHERE id = ? AND api_key_id IS NULL",
     )

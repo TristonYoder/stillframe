@@ -256,28 +256,71 @@ pub async fn ensure_person_room_in(
             "unfinished uploads",
         ));
     }
-    let over = |left: i64, held: i64| {
+    let over = |left: i64, held: i64, others_hold: bool| {
         let left = left.max(0);
-        let allowed = if held > 0 {
+        // A person may take all remaining space only when nobody else holds a reservation.
+        let allowed = if held > 0 || others_hold {
             (left / 2 - held).max(0)
         } else {
             left
         };
         (allowed < size).then(|| {
             let mut e = insufficient(allowed).because("unfinished_uploads");
-            e.message = "your unfinished uploads already hold half of the storage left; finish or cancel some first".into();
+            e.message = if others_hold && held == 0 {
+                "another upload already holds space; try again after it finishes or is cancelled".into()
+            } else {
+                "your unfinished uploads already hold half of the storage left; finish or cancel some first".into()
+            };
             e
         })
     };
+    let (others_in_space, others_everywhere): (bool, bool) = if let Some(space) = space {
+        let (os, oe): (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT
+                EXISTS (SELECT 1 FROM media_upload_targets WHERE space_id = ?3 AND NOT COALESCE(({MADE_BY_PERSON}), 0) AND object_key IS NOT ?4
+                    UNION ALL SELECT 1 FROM media_uploads WHERE space_id = ?3 AND NOT COALESCE(({MADE_BY_PERSON}), 0)
+                    UNION ALL SELECT 1 FROM bucket_blobs WHERE pending = 1 AND space_id = ?3 AND NOT COALESCE(({MADE_BY_PERSON}), 0)),
+                EXISTS (SELECT 1 FROM media_upload_targets WHERE NOT COALESCE(({MADE_BY_PERSON}), 0) AND object_key IS NOT ?4
+                    UNION ALL SELECT 1 FROM media_uploads WHERE NOT COALESCE(({MADE_BY_PERSON}), 0)
+                    UNION ALL SELECT 1 FROM bucket_blobs WHERE pending = 1 AND NOT COALESCE(({MADE_BY_PERSON}), 0))"
+        )))
+        .bind(&p.subject)
+        .bind(p.person())
+        .bind(&space.id)
+        .bind(exclude_key)
+        .fetch_one(&s.db)
+        .await?;
+        (os, oe)
+    } else {
+        let oe: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM media_upload_targets WHERE NOT COALESCE(({MADE_BY_PERSON}), 0) AND object_key IS NOT ?3
+                UNION ALL SELECT 1 FROM media_uploads WHERE NOT COALESCE(({MADE_BY_PERSON}), 0)
+                UNION ALL SELECT 1 FROM bucket_blobs WHERE pending = 1 AND NOT COALESCE(({MADE_BY_PERSON}), 0))"
+        )))
+        .bind(&p.subject)
+        .bind(p.person())
+        .bind(exclude_key)
+        .fetch_one(&s.db)
+        .await?;
+        (false, oe)
+    };
     if let Some(space) = space {
         if let Some(q) = space.quota_bytes {
-            if let Some(e) = over(q - used_bytes(s, &space.id).await?, in_space) {
+            if let Some(e) = over(
+                q - used_bytes(s, &space.id).await?,
+                in_space,
+                others_in_space,
+            ) {
                 return Err(e);
             }
         }
     }
     if let Some(max) = s.cfg.max_storage_bytes {
-        if let Some(e) = over(max - server_stored_bytes(s).await?, everywhere) {
+        if let Some(e) = over(
+            max - server_stored_bytes(s).await?,
+            everywhere,
+            others_everywhere,
+        ) {
             return Err(e);
         }
     }

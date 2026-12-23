@@ -309,12 +309,13 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     // Hold `key_gate` across `plan` and insert. `plan` checks the per-person cap.
     reserve(s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let _gate = s.key_gate.lock().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, p).await?;
     let grant = plan(s, p, input, false).await?;
     let id = new_id();
     let token = generate_key();
-    let mut conn = s.db.acquire().await?;
-    insert_key(&mut conn, &id, &token, &grant).await?;
-    drop(conn);
+    insert_key(&mut tx, &id, &token, &grant).await?;
+    tx.commit().await?;
     audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
@@ -617,11 +618,13 @@ pub async fn claim(
     let pending = find_pending(&s, &p, &input.user_code).await?;
     let mut grant = plan(&s, &p, &input.key, true).await?;
     grant.client_name = pending.client_name.clone();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     let res = sqlx::query("UPDATE device_authorizations SET grant_json = ?, approved_at = ? WHERE id = ? AND grant_json IS NULL")
         .bind(serde_json::to_string(&grant)?)
         .bind(now())
         .bind(&pending.id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::new(
@@ -630,6 +633,7 @@ pub async fn claim(
             "unknown or expired code",
         ));
     }
+    tx.commit().await?;
     audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
     Ok((
         StatusCode::CREATED,

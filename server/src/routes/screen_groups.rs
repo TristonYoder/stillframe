@@ -356,7 +356,11 @@ pub async fn patch(
                 Some(Resolution::Replace) => {
                     for c in &conflicts {
                         let Some(other) = &c.group_id else { continue };
-                        let mut skip = w.groups[other].fallback_skip.clone();
+                        let og = &w.groups[other];
+                        if !access::can_manage_group(&p, og.automatic, &og.spaces) {
+                            return Err(schedule::conflict_error(&[c.clone()]));
+                        }
+                        let mut skip = og.fallback_skip.clone();
                         skip.extend(c.screen_ids.iter().cloned());
                         others.push((other.clone(), sorted(&skip).into_iter().cloned().collect()));
                     }

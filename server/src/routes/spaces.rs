@@ -513,9 +513,11 @@ pub async fn put_member(
 ) -> ApiResult<Json<Member>> {
     require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     let known: Option<String> = sqlx::query_scalar("SELECT subject FROM users WHERE subject = ?")
         .bind(&subject)
-        .fetch_optional(&s.db)
+        .fetch_optional(&mut *tx)
         .await?;
     if known.is_none() {
         return Err(ApiError::unprocessable(
@@ -527,7 +529,7 @@ pub async fn put_member(
         sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND subject = ?")
             .bind(&id)
             .bind(&subject)
-            .fetch_optional(&s.db)
+            .fetch_optional(&mut *tx)
             .await?;
     sqlx::query(
         "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -537,8 +539,9 @@ pub async fn put_member(
     .bind(&subject)
     .bind(input.role.as_str())
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     // Close sockets holding the member's old rights.
     s.hub.close_subject(&subject);
     if was
@@ -571,16 +574,63 @@ pub async fn delete_member(
 ) -> ApiResult<StatusCode> {
     require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     let gone = sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = ?")
         .bind(&id)
         .bind(&subject)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    // R4-07: when a removed member has no remaining space memberships and no active group-based
+    // org role, keys they created can no longer be justified by any right.
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
+        .bind(&subject)
+        .fetch_one(&mut *tx)
+        .await?;
+    let groups: Option<String> =
+        sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
+            .bind(&subject)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let has_groups = groups
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+        .is_some_and(|v| !v.is_empty());
+    let mut revoked: Vec<(String, String)> = vec![];
+    if remaining == 0 && !has_groups {
+        let keys: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, name FROM api_keys WHERE created_by = ?")
+                .bind(&subject)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (kid, _name) in &keys {
+            sqlx::query("DELETE FROM api_keys WHERE id = ?")
+                .bind(kid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        revoked = keys;
+    }
+    tx.commit().await?;
+    let _ = super::media::drop_uploads_for_subject(&s, &subject, Some(&id)).await?;
     s.hub.close_subject(&subject);
     rights_lowered(&s, &subject, &id).await?;
+    for (kid, name) in &revoked {
+        audit::record(
+            &s,
+            Some(&p),
+            "api_key.revoked",
+            Some(kid),
+            json!({ "name": name, "created_by": subject, "reason": "rights_lost" }),
+        )
+        .await;
+        s.hub.close_subject(&format!("apikey:{kid}"));
+        s.touched.lock().remove(&format!("apikey:{kid}"));
+    }
     audit::record(
         &s,
         Some(&p),
@@ -675,6 +725,8 @@ pub async fn create_invite(
         "invitations",
     )
     .await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     sqlx::query(
         "INSERT INTO space_invites (id, space_id, email, role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (space_id, email) DO UPDATE SET role = excluded.role, created_by = excluded.created_by",
@@ -685,8 +737,9 @@ pub async fn create_invite(
     .bind(input.role.as_str())
     .bind(&p.subject)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),

@@ -160,6 +160,8 @@ pub struct Principal {
     pub monitor: bool,
     /// Token expiry (unix seconds); OIDC sockets end then.
     pub token_exp: Option<i64>,
+    /// Token issue time (unix seconds), used to refuse stale grants after access changes.
+    pub token_iat: Option<i64>,
     /// API key creator; shares per-person budgets.
     pub owner: Option<String>,
     /// A guest remote link is scoped to this one screen.
@@ -391,6 +393,7 @@ fn bootstrap_principal() -> Principal {
         node_id: None,
         monitor: false,
         token_exp: None,
+        token_iat: None,
         owner: None,
         guest_screen_id: None,
         service: false,
@@ -444,6 +447,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             node_id: Some(d.node_id),
             monitor: false,
             token_exp: None,
+            token_iat: None,
             owner: None,
             guest_screen_id: None,
             service: false,
@@ -547,6 +551,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         node_id: None,
         monitor,
         token_exp: None,
+        token_iat: None,
         owner: Some(owner),
         guest_screen_id: None,
         service: false,
@@ -609,6 +614,7 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         node_id: None,
         monitor: false,
         token_exp: None,
+        token_iat: None,
         owner: None,
         guest_screen_id: Some(screen_id),
         service: false,
@@ -725,6 +731,7 @@ async fn user_principal(
         token_exp: claims["exp"]
             .as_i64()
             .or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
+        token_iat: Some(issued),
         owner: None,
         guest_screen_id: None,
         service,
@@ -866,6 +873,7 @@ pub async fn roles_for_groups(
         node_id: None,
         monitor: false,
         token_exp: None,
+        token_iat: None,
         owner: None,
         guest_screen_id: None,
         service: false,
@@ -933,6 +941,28 @@ pub async fn may_still_grant(
     Ok(last_known_roles(state, subject)
         .await?
         .is_some_and(|p| p.role_in(space).is_some_and(|r| r >= role)))
+}
+
+/// Refuses a stale user token when the gateway has pushed newer access for this person.
+/// This closes the in-flight grant window: a request parsed before removal must not write after.
+pub async fn require_fresh_user_conn(
+    conn: &mut sqlx::SqliteConnection,
+    p: &Principal,
+) -> ApiResult<()> {
+    if p.kind != Kind::User {
+        return Ok(());
+    }
+    let Some(iat) = p.token_iat else {
+        return Ok(());
+    };
+    let at: Option<i64> = sqlx::query_scalar("SELECT idp_groups_at FROM users WHERE subject = ?")
+        .bind(&p.subject)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if at.is_some_and(|at| iat < at) {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
+    Ok(())
 }
 
 pub struct Oidc {
