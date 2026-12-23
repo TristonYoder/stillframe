@@ -20047,11 +20047,19 @@ async fn dropping_all_access_drops_open_uploads() {
     )
     .await
     .ok();
-    // Access was changed by the gateway step above, so the old token is stale.
-    // Restore access with a fresh token and confirm the upload target is cleaned up on removal.
+    // Access was changed above, so the old token is stale: restore access and use a new token.
     gateway_access(&o, "u-lobby", json!(["lobby-ed"]))
         .await
         .ok();
+    // A token from the same second as the change counts as older: sign in once the clock passes it.
+    let changed: i64 =
+        sqlx::query_scalar("SELECT idp_groups_at FROM users WHERE subject = 'u-lobby'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    while chrono::Utc::now().timestamp() < changed {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let le = o.idp.token("u-lobby", &["lobby-ed"]);
     let r = app.call_as(
         &le,
@@ -20060,21 +20068,7 @@ async fn dropping_all_access_drops_open_uploads() {
         Some(json!({ "folder_id": &folder, "name": "again.png", "sha256": sha256_hex(b"again"), "size": 1, "mime": "image/png" })),
     )
     .await;
-    if r.status == StatusCode::FORBIDDEN {
-        // Freshness checks may reject a same-second token; insert a target directly to test cleanup.
-        sqlx::query("INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified) VALUES (?, ?, ?, ?, NULL, ?, 1, 'u-lobby', ?, 1)")
-            .bind("test/object")
-            .bind(&o.lobby)
-            .bind(&folder)
-            .bind("again.png")
-            .bind(sha256_hex(b"again"))
-            .bind(screen_server::util::now())
-            .execute(&app.state.db)
-            .await
-            .unwrap();
-    } else {
-        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    }
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(targets().await, 1);
     app.call(
         "DELETE",
