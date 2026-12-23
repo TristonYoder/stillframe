@@ -369,7 +369,7 @@ pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'
     heavy_with(&s.heavy, &s.heavy_active, p).await
 }
 
-fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
+pub(crate) fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
     ApiError::unprocessable(
         "quota_exceeded",
         format!("{owner} already holds the maximum number of {what}"),

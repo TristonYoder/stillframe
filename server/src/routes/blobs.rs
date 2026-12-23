@@ -89,6 +89,11 @@ pub async fn upload(
                 .await?;
         let extra = input.size - known.unwrap_or(0);
         if extra > 0 {
+            // A thumbnail takes room in its folder's space, like the file it belongs to.
+            if let Some(space_id) = &space_id {
+                let space = library::space(&s, space_id).await?;
+                library::ensure_space_room(&s, &space, extra, None).await?;
+            }
             library::ensure_server_room(&s, extra, None).await?;
         }
         // A repeat request keeps the first `created_at`, so it can't hold off the sweep of an

@@ -357,22 +357,29 @@ fn query_token(parts: &Parts) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Subject of the bootstrap token, recorded as the creator of what it makes.
+const BOOTSTRAP_SUBJECT: &str = "bootstrap";
+
+fn bootstrap_principal() -> Principal {
+    Principal {
+        kind: Kind::Bootstrap,
+        subject: BOOTSTRAP_SUBJECT.into(),
+        display_name: Some("Server Admin".into()),
+        email: None,
+        org_role: Some(OrgRole::Admin),
+        memberships: vec![],
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        owner: None,
+        guest_screen_id: None,
+    }
+}
+
 pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, ApiError> {
     if let Some(boot) = &state.bootstrap {
         if bool::from(boot.as_bytes().ct_eq(token.as_bytes())) {
-            return Ok(Principal {
-                kind: Kind::Bootstrap,
-                subject: "bootstrap".into(),
-                display_name: Some("Server Admin".into()),
-                email: None,
-                org_role: Some(OrgRole::Admin),
-                memberships: vec![],
-                node_id: None,
-                monitor: false,
-                token_exp: None,
-                owner: None,
-                guest_screen_id: None,
-            });
+            return Ok(bootstrap_principal());
         }
     }
 
@@ -464,12 +471,15 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
     }
-    let monitor = role == "monitor";
+    // A key never holds more than its creator does now, as far as this server knows.
+    let creator = last_known_roles(state, &owner).await?;
+    let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+    let monitor = role == "monitor" && creator_admin;
     let role = SpaceRole::parse(&role);
     let subject = format!("apikey:{id}");
-    // An admin key for every space is an org admin.
-    let org_role =
-        (role == Some(SpaceRole::Admin) && space_ids.is_none()).then_some(OrgRole::Admin);
+    // An admin key for every space is an org admin, while its creator is one.
+    let org_role = (role == Some(SpaceRole::Admin) && space_ids.is_none() && creator_admin)
+        .then_some(OrgRole::Admin);
     let mut memberships = vec![];
     if let (Some(role), None) = (role, org_role) {
         // NULL = every space; unreadable value = none, never widen.
@@ -483,10 +493,17 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         memberships = spaces
             .into_iter()
             .filter(|(sid, _)| wanted.as_ref().is_none_or(|w| w.contains(sid)))
-            .map(|(space_id, space_name)| Membership {
-                space_id,
-                space_name,
-                role,
+            .filter_map(|(space_id, space_name)| {
+                // Capped at the creator's role there; a space they left drops out.
+                let role = match &creator {
+                    Some(c) => c.role_in(&space_id)?.min(role),
+                    None => role,
+                };
+                Some(Membership {
+                    space_id,
+                    space_name,
+                    role,
+                })
             })
             .collect();
     }
@@ -513,13 +530,14 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
 }
 
 async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
-    let row: Option<(String, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, screen_id, expires_at, revoked_at, created_at FROM guest_links WHERE token_hash = ?",
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT id, screen_id, expires_at, revoked_at, created_at, created_by FROM guest_links WHERE token_hash = ?",
     )
     .bind(hash)
     .fetch_optional(&state.db)
     .await?;
-    let (id, screen_id, expires_at, revoked_at, created_at) =
+    let (id, screen_id, expires_at, revoked_at, created_at, created_by) =
         row.ok_or_else(ApiError::unauthorized)?;
     if revoked_at.is_some() || expires_at.as_str() <= now().as_str() {
         return Err(ApiError::unauthorized());
@@ -535,6 +553,19 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         crate::routes::guest_links::effective_enabled_duration(state, &screen_id).await?;
     if !enabled {
         return Err(ApiError::unauthorized().because("guest_remote_disabled"));
+    }
+    // A link is worth what the device that made it holds: it stops once that device no longer
+    // plays or controls the screen.
+    let (holds,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
+             OR EXISTS (SELECT 1 FROM assignments WHERE screen_id = ?1 AND node_id = ?2 AND job = 'control')",
+    )
+    .bind(&screen_id)
+    .bind(&created_by)
+    .fetch_one(&state.db)
+    .await?;
+    if !holds {
+        return Err(ApiError::unauthorized().because("screen_not_controlled"));
     }
     let subject = format!("guest:{id}");
     if claim_touch(state, &subject) {
@@ -581,13 +612,7 @@ async fn user_principal(
         Some(Value::String(s)) => vec![s.clone()],
         _ => vec![],
     };
-    let org_role = if idp_groups.iter().any(|g| oidc.admin_groups.contains(g)) {
-        Some(OrgRole::Admin)
-    } else if idp_groups.iter().any(|g| oidc.editor_groups.contains(g)) {
-        Some(OrgRole::Editor)
-    } else {
-        None
-    };
+    let org_role = oidc.org_role_for(&idp_groups);
 
     // An invitation counts only for an address the provider says it has verified.
     if claims["email_verified"].as_bool() == Some(true) {
@@ -597,15 +622,19 @@ async fn user_principal(
     }
     let memberships = memberships_of(state, &subject, &idp_groups).await?;
 
-    if claim_touch(state, &subject) {
+    // The groups are kept, so keys, invites and approvals made by this person can be held to
+    // what they hold now. A change of groups is written at once, not after the minute.
+    let groups_json = serde_json::to_string(&idp_groups)?;
+    if claim_touch(state, &format!("{subject}\u{1f}{groups_json}")) {
         let res = sqlx::query(
-            "INSERT INTO users (subject, display_name, email, last_seen_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(subject) DO UPDATE SET display_name = ?2, email = ?3, last_seen_at = ?4",
+            "INSERT INTO users (subject, display_name, email, last_seen_at, idp_groups) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(subject) DO UPDATE SET display_name = ?2, email = ?3, last_seen_at = ?4, idp_groups = ?5",
         )
         .bind(&subject)
         .bind(&display_name)
         .bind(&email)
         .bind(now())
+        .bind(&groups_json)
         .execute(&state.db)
         .await;
         if let Err(e) = res {
@@ -642,12 +671,20 @@ async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(
         return Ok(());
     }
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let invites: Vec<(String, String)> =
-        sqlx::query_as("DELETE FROM space_invites WHERE email = ? RETURNING space_id, role")
-            .bind(&email)
-            .fetch_all(&mut *tx)
-            .await?;
-    for (space_id, role) in invites {
+    let invites: Vec<(String, String, String)> = sqlx::query_as(
+        "DELETE FROM space_invites WHERE email = ? RETURNING space_id, role, created_by",
+    )
+    .bind(&email)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (space_id, role, inviter) in invites {
+        // An invitation is worth what its sender may still grant: admin of that space. One whose
+        // sender hasn't signed in since roles were kept stands, as before.
+        let sender = last_known_roles(state, &inviter).await?;
+        if sender.is_some_and(|p| p.role_in(&space_id).is_none_or(|r| r < SpaceRole::Admin)) {
+            tracing::info!(target: "audit", space_id, inviter, "invitation dropped: its sender no longer administers the space");
+            continue;
+        }
         let held: Option<(String,)> =
             sqlx::query_as("SELECT role FROM space_members WHERE space_id = ? AND subject = ?")
                 .bind(&space_id)
@@ -719,6 +756,52 @@ async fn memberships_of(
         .collect())
 }
 
+/// What this server last saw of a person's roles: the sign-in groups of their latest request and
+/// their space memberships now. None when it has never seen their groups (they haven't signed in
+/// since groups were kept). The bootstrap token is an org admin.
+pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Option<Principal>> {
+    if subject == BOOTSTRAP_SUBJECT {
+        return Ok(Some(bootstrap_principal()));
+    }
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
+            .bind(subject)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(Some(groups)) = stored else {
+        return Ok(None);
+    };
+    let groups: Vec<String> = serde_json::from_str(&groups).unwrap_or_default();
+    let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(&groups));
+    let memberships = memberships_of(state, subject, &groups).await?;
+    Ok(Some(Principal {
+        kind: Kind::User,
+        subject: subject.to_string(),
+        display_name: None,
+        email: None,
+        org_role,
+        memberships,
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        owner: None,
+        guest_screen_id: None,
+    }))
+}
+
+/// Whether `subject` still holds at least `role` in `space`, as far as this server knows.
+/// Someone whose groups it has never seen does not.
+pub async fn may_still_grant(
+    state: &AppState,
+    subject: &str,
+    space: &str,
+    role: SpaceRole,
+) -> ApiResult<bool> {
+    Ok(last_known_roles(state, subject)
+        .await?
+        .is_some_and(|p| p.role_in(space).is_some_and(|r| r >= role)))
+}
+
 pub struct Oidc {
     pub issuer: String,
     pub client_id: Option<String>,
@@ -771,6 +854,17 @@ impl Oidc {
             cache: Default::default(),
             refresh_gate: Mutex::new(()),
         })
+    }
+
+    /// The org role these sign-in groups give, if any.
+    pub fn org_role_for(&self, groups: &[String]) -> Option<OrgRole> {
+        if groups.iter().any(|g| self.admin_groups.contains(g)) {
+            Some(OrgRole::Admin)
+        } else if groups.iter().any(|g| self.editor_groups.contains(g)) {
+            Some(OrgRole::Editor)
+        } else {
+            None
+        }
     }
 
     /// GET with size cap; discovery/keys are small; don't buffer unbounded.

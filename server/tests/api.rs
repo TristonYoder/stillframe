@@ -7358,18 +7358,38 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                         .find_map(|kv| kv.strip_prefix("prefix="))
                         .map(percent_decode)
                         .unwrap_or_default();
-                    let keys: Vec<String> = store
+                    let mut keys: Vec<String> = store
                         .lock()
                         .unwrap()
                         .keys()
                         .filter(|k| k.starts_with(&prefix))
                         .cloned()
                         .collect();
-                    let items: String = keys
+                    keys.sort();
+                    // Pages by `max-keys`; the token is the last key of the page before.
+                    let after = param("continuation-token").unwrap_or_default();
+                    let max: usize = param("max-keys")
+                        .and_then(|m| m.parse().ok())
+                        .unwrap_or(1000);
+                    let rest: Vec<&String> = keys
                         .iter()
-                        .map(|k| format!("<Contents><Key>{k}</Key><Size>1</Size></Contents>"))
+                        .filter(|k| k.as_str() > after.as_str())
                         .collect();
-                    format!("<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated>{items}</ListBucketResult>").into_response()
+                    let page = &rest[..rest.len().min(max)];
+                    let truncated = rest.len() > page.len();
+                    let modified =
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let items: String = page
+                        .iter()
+                        .map(|k| format!("<Contents><Key>{k}</Key><LastModified>{modified}</LastModified><Size>1</Size></Contents>"))
+                        .collect();
+                    let next = match (truncated, page.last()) {
+                        (true, Some(last)) => {
+                            format!("<NextContinuationToken>{last}</NextContinuationToken>")
+                        }
+                        _ => String::new(),
+                    };
+                    format!("<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>{truncated}</IsTruncated>{next}{items}</ListBucketResult>").into_response()
                 }
                 "PUT" => {
                     let copied_meta = header("x-amz-copy-source").and_then(|src| {
@@ -9794,7 +9814,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 36",
+        "stillframe_db_schema_version 37",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9919,7 +9939,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v36-"));
+        .starts_with("pre-migrate-v10-to-v37-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9928,7 +9948,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 36);
+    assert_eq!(v, 37);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -14627,6 +14647,17 @@ async fn guest_link_lifecycle_and_scope() {
         )
         .await
         .no_content();
+    // Even on a screen with no schedule, a guest's choice is an override that ends with the
+    // link, never the screen's lasting default.
+    let screen = app
+        .call("GET", &format!("/v1/screens/{screen_a}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(screen["fallback_playlist_id"], Value::Null, "{screen}");
+    assert_eq!(screen["override"]["playlist_id"], pl);
+    let until = screen["override"]["until"].as_str().unwrap();
+    assert!(until <= created["expires_at"].as_str().unwrap(), "{screen}");
 
     // Guest extends own link.
     let extended = app
@@ -17861,4 +17892,882 @@ async fn api_keys_cannot_manage_space_members() {
     )
     .await
     .created();
+}
+
+// MARK: Security hardening (round 2)
+
+async fn node_version(app: &App, node: &str) -> i64 {
+    sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
+        .bind(node)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap()
+}
+
+/// Screens the gateway bills: every distinct screen a program, confidence or mirror job shows.
+async fn billed_screens(app: &App) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT screen_id) FROM assignments WHERE job IN ('program', 'confidence', 'mirror')",
+    )
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_released_screen_keeps_its_watchers_and_still_counts() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (spare, spare_token, first) = player(&app, &g, "Spare").await;
+    let (tv1, t1) = pair_mode(&app, &g, "TV 1", "controller").await;
+    outputs(&app, &t1).await;
+    put_n(
+        &app,
+        &tv1,
+        0,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": first }]),
+    )
+    .await
+    .ok();
+    // The spare output moves on to a second screen, and a second TV watches that one.
+    let second = app
+        .call_as(
+            &spare_token,
+            "POST",
+            "/v1/device/screens",
+            Some(json!({ "output_key": "b", "name": "Second" })),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    put_n(
+        &app,
+        &spare,
+        node_version(&app, &spare).await,
+        json!([
+            { "output_key": "a", "job": "off" },
+            { "output_key": "b", "job": "program", "screen_id": second },
+        ]),
+    )
+    .await
+    .ok();
+    let (tv2, t2) = pair_mode(&app, &g, "TV 2", "controller").await;
+    outputs(&app, &t2).await;
+    put_n(
+        &app,
+        &tv2,
+        0,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": second }]),
+    )
+    .await
+    .ok();
+    // The first screen's watcher stays (the TV is still set up for it), and it is still a
+    // screen the gateway counts: two contents shown, two screens billed.
+    let kept: Option<String> = sqlx::query_scalar(
+        "SELECT screen_id FROM assignments WHERE node_id = ? AND job = 'confidence'",
+    )
+    .bind(&tv1)
+    .fetch_optional(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(kept.as_deref(), Some(first.as_str()));
+    assert_eq!(billed_screens(&app).await, 2);
+}
+
+#[tokio::test]
+async fn an_approved_code_mints_nothing_once_its_approver_lost_the_role() {
+    let o = org().await;
+    let app = &o.app;
+    let claim = |token: &str, code: &Value, space: &str| {
+        let body =
+            json!({ "user_code": code, "name": "Deck", "role": "editor", "space_ids": [space] });
+        let token = token.to_string();
+        async move {
+            app.call_as(&token, "POST", "/v1/api-keys/claim", Some(body))
+                .await
+                .created();
+        }
+    };
+    let keys_of = |who: &'static str| {
+        let db = app.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_keys WHERE created_by = ?")
+                .bind(who)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // A Lobby editor approves their own code, then signs in without the Lobby group.
+    let start = device_start(app).await;
+    claim(&o.le, &start["user_code"], &o.lobby).await;
+    me(app, &o.idp.token("u-lobby", &[])).await;
+    let code = start["device_code"].as_str().unwrap();
+    let r = device_poll(app, code, true).await;
+    assert_eq!(r.json()["error"], "access_denied", "{:?}", r.body);
+    assert_eq!(keys_of("u-lobby").await, 0);
+    assert_eq!(
+        device_poll(app, code, true).await.json()["error"],
+        "invalid_grant"
+    );
+
+    // Removal from a space drops what they approved and the device hasn't collected.
+    let mem = o.idp.token("u-mem", &[]);
+    me(app, &mem).await;
+    let member = format!("/v1/spaces/{}/members/u-mem", o.kitchen);
+    app.call("PUT", &member, Some(json!({ "role": "editor" })))
+        .await
+        .ok();
+    let start = device_start(app).await;
+    claim(&mem, &start["user_code"], &o.kitchen).await;
+    app.call("DELETE", &member, None).await.no_content();
+    let code = start["device_code"].as_str().unwrap();
+    assert_eq!(
+        device_poll(app, code, true).await.json()["error"],
+        "invalid_grant"
+    );
+
+    // So does a lower role.
+    app.call("PUT", &member, Some(json!({ "role": "editor" })))
+        .await
+        .ok();
+    let start = device_start(app).await;
+    claim(&mem, &start["user_code"], &o.kitchen).await;
+    app.call("PUT", &member, Some(json!({ "role": "operator" })))
+        .await
+        .ok();
+    let code = start["device_code"].as_str().unwrap();
+    assert_eq!(
+        device_poll(app, code, true).await.json()["error"],
+        "invalid_grant"
+    );
+    assert_eq!(keys_of("u-mem").await, 0);
+
+    // Still holding the role, the key is handed over.
+    app.call("PUT", &member, Some(json!({ "role": "editor" })))
+        .await
+        .ok();
+    let start = device_start(app).await;
+    claim(&mem, &start["user_code"], &o.kitchen).await;
+    let r = device_poll(app, start["device_code"].as_str().unwrap(), true).await;
+    assert!(r.json()["access_token"].is_string(), "{:?}", r.body);
+    assert_eq!(keys_of("u-mem").await, 1);
+}
+
+#[tokio::test]
+async fn a_space_key_holds_no_more_than_its_creator_now() {
+    let o = org().await;
+    let app = &o.app;
+    let mem = o.idp.token("u-mem", &[]);
+    me(app, &mem).await;
+    let member = |space: &str| format!("/v1/spaces/{space}/members/u-mem");
+    app.call("PUT", &member(&o.kitchen), Some(json!({ "role": "admin" })))
+        .await
+        .ok();
+    app.call("PUT", &member(&o.lobby), Some(json!({ "role": "editor" })))
+        .await
+        .ok();
+    let key = app
+        .call_as(
+            &mem,
+            "POST",
+            "/v1/api-keys",
+            Some(json!({ "name": "Deck", "role": "editor", "space_ids": [o.kitchen, o.lobby] })),
+        )
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = roles(&me(app, &key).await);
+    assert_eq!(
+        (r[&o.kitchen].as_str(), r[&o.lobby].as_str()),
+        ("editor", "editor")
+    );
+
+    // Lowered in Kitchen, the key drops to operator there; removed from Lobby, it loses Lobby.
+    app.call(
+        "PUT",
+        &member(&o.kitchen),
+        Some(json!({ "role": "operator" })),
+    )
+    .await
+    .ok();
+    app.call("DELETE", &member(&o.lobby), None)
+        .await
+        .no_content();
+    let r = roles(&me(app, &key).await);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[&o.kitchen], "operator");
+    app.call_as(&key, "GET", &format!("/v1/spaces/{}", o.lobby), None)
+        .await
+        .not_found();
+
+    // An org admin's key for every space is an org admin only while its creator is one.
+    let boss = o.idp.token("u-boss", &["admins"]);
+    let admin_key = app
+        .call_as(
+            &boss,
+            "POST",
+            "/v1/api-keys",
+            Some(json!({ "name": "Everything", "role": "admin", "never": true })),
+        )
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(me(app, &admin_key).await["org_role"], "admin");
+    me(app, &o.idp.token("u-boss", &["lobby-ed"])).await;
+    let m = me(app, &admin_key).await;
+    assert!(m.get("org_role").is_none(), "{m}");
+    assert_eq!(
+        roles(&m)[&o.lobby],
+        "editor",
+        "capped at what the creator holds now"
+    );
+    assert!(!roles(&m).contains_key(&o.kitchen));
+}
+
+#[tokio::test]
+async fn space_invites_are_worth_what_their_sender_still_holds() {
+    let o = org().await;
+    let app = &o.app;
+    let invites = |space: &str| {
+        let url = format!("/v1/spaces/{space}/invites");
+        async move { app.call("GET", &url, None).await.ok().json() }
+    };
+    let invite = |token: &str, space: &str, email: &str| {
+        let token = token.to_string();
+        let url = format!("/v1/spaces/{space}/invites");
+        let body = json!({ "email": email, "role": "admin" });
+        async move {
+            app.call_as(&token, "POST", &url, Some(body))
+                .await
+                .created()
+        }
+    };
+    let sign_in = |sub: &str, email: &str| {
+        o.idp
+            .token_claims(sub, &[], json!({ "email": email, "email_verified": true }))
+    };
+
+    // A Kitchen admin by membership invites their second address, then is removed.
+    let sa = o.idp.token("u-sa", &[]);
+    me(app, &sa).await;
+    let member = format!("/v1/spaces/{}/members/u-sa", o.kitchen);
+    app.call("PUT", &member, Some(json!({ "role": "admin" })))
+        .await
+        .ok();
+    invite(&sa, &o.kitchen, "alt@example.com").await;
+    app.call("DELETE", &member, None).await.no_content();
+    assert_eq!(
+        invites(&o.kitchen).await,
+        json!([]),
+        "their invitations went with them"
+    );
+
+    // A Lobby admin through a sign-in group invites, then loses the group: the invitation
+    // grants nothing when claimed.
+    let la = space_admin(&o).await;
+    me(app, &la).await;
+    invite(&la, &o.lobby, "alt2@example.com").await;
+    me(app, &o.idp.token("u-lobby-admin", &[])).await;
+    let r = roles(&me(app, &sign_in("u-alt2", "alt2@example.com")).await);
+    assert!(!r.contains_key(&o.lobby), "{r:?}");
+
+    // One from someone who still administers the space works.
+    invite(&app.token, &o.lobby, "alt3@example.com").await;
+    let r = roles(&me(app, &sign_in("u-alt3", "alt3@example.com")).await);
+    assert_eq!(r[&o.lobby], "admin");
+}
+
+/// Starts a multipart upload of `data` as `token` and sends every part. Returns the upload id
+/// and the parts' ETags, ready to join.
+async fn multipart_parts(
+    app: &App,
+    token: &str,
+    folder: &str,
+    name: &str,
+    data: &[u8],
+) -> (String, Vec<(u16, String)>) {
+    let sha = sha256_hex(data);
+    let up = app
+        .call_as(
+            token,
+            "POST",
+            "/v1/media/uploads",
+            Some(json!({ "folder_id": folder, "name": name, "sha256": sha, "size": data.len(), "mime": "video/quicktime" })),
+        )
+        .await
+        .ok()
+        .json();
+    let mp = &up["multipart"];
+    let upload = mp["upload_id"].as_str().unwrap().to_string();
+    let part_size = mp["part_size"].as_u64().unwrap() as usize;
+    let chunks: Vec<&[u8]> = data.chunks(part_size).collect();
+    let parts: Vec<Value> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| json!({ "number": i + 1, "sha256": sha256_hex(c) }))
+        .collect();
+    let signed = app
+        .call_as(
+            token,
+            "POST",
+            &format!("/v1/media/uploads/{upload}/parts"),
+            Some(json!({ "parts": parts })),
+        )
+        .await
+        .ok()
+        .json();
+    let mut etags = vec![];
+    for (part, chunk) in signed.as_array().unwrap().iter().zip(&chunks) {
+        let resp = reqwest::Client::new()
+            .put(part["url"].as_str().unwrap())
+            .body(chunk.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        etags.push((
+            part["number"].as_u64().unwrap() as u16,
+            resp.headers()["etag"].to_str().unwrap().to_string(),
+        ));
+    }
+    (upload, etags)
+}
+
+#[tokio::test]
+async fn a_joined_upload_nothing_recorded_is_deleted_on_abort_and_by_the_sweep() {
+    let (endpoint, store) = fake_s3().await;
+    let mut storage = default_storage(&endpoint);
+    storage.s3.part_size_mib = Some(5);
+    let o = org_with(|c| c.default_storage = Some(storage)).await;
+    let app = &o.app;
+    let top = app.folder(&o.lobby).await;
+    let data: Vec<u8> = (0..6 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let stored = |_: &App, key: &str| {
+        store
+            .lock()
+            .unwrap()
+            .get(&format!("signage/{key}"))
+            .cloned()
+    };
+    // S3 joins the parts, but the client drops off before the server records it.
+    let join = |upload: String, parts: Vec<(u16, String)>| async move {
+        let (key, s3_id): (String, String) =
+            sqlx::query_as("SELECT object_key, s3_upload_id FROM media_uploads WHERE id = ?")
+                .bind(&upload)
+                .fetch_one(&app.state.db)
+                .await
+                .unwrap();
+        app.state
+            .storage()
+            .unwrap()
+            .complete_multipart(&key, &s3_id, &parts)
+            .await
+            .unwrap();
+        assert!(stored(app, &key).is_some());
+        key
+    };
+
+    let (upload, parts) = multipart_parts(app, &o.le, &top, "One.mov", &data).await;
+    let key = join(upload.clone(), parts).await;
+    app.call_as(
+        &o.le,
+        "DELETE",
+        &format!("/v1/media/uploads/{upload}"),
+        None,
+    )
+    .await
+    .no_content();
+    assert!(
+        stored(app, &key).is_none(),
+        "aborting deletes the joined object"
+    );
+
+    let (upload, parts) = multipart_parts(app, &o.le, &top, "Two.mov", &data).await;
+    let key = join(upload.clone(), parts).await;
+    sqlx::query("UPDATE media_uploads SET created_at = '2001-01-01T00:00:00.000Z'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    assert!(stored(app, &key).is_none(), "so does the sweep");
+    assert!(store.lock().unwrap().is_empty());
+
+    // A multipart reservation with no part signed for two hours goes; one being sent stays.
+    let sha = sha256_hex(b"idle");
+    let body = |name: &str| json!({ "folder_id": top, "name": name, "sha256": sha, "size": data.len(), "mime": "video/quicktime" });
+    app.call_as(&o.le, "POST", "/v1/media/uploads", Some(body("Idle.mov")))
+        .await
+        .ok();
+    let (busy, _) = multipart_parts(app, &o.le, &top, "Busy.mov", &data).await;
+    sqlx::query("UPDATE media_uploads SET created_at = ?")
+        .bind(
+            (chrono::Utc::now() - chrono::Duration::hours(3))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM media_uploads")
+        .fetch_all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, [busy]);
+}
+
+#[tokio::test]
+async fn an_unchecked_file_never_shadows_a_blob() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let blob = b"a real thumbnail";
+    let sha = app.upload_bucket(blob).await;
+    // A file whose hash is only a claim (multipart) names the blob's hash.
+    let (planted, _) = app.media(&g, "image", "image/png", b"planted bytes").await;
+    sqlx::query("UPDATE media SET sha256 = ?, sha_verified = 0 WHERE id = ?")
+        .bind(&sha)
+        .bind(&planted)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(app.blob(&sha).await.unwrap(), blob, "the blob wins");
+    // With no blob, the unchecked file is still found.
+    sqlx::query("DELETE FROM bucket_blobs")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(app.blob(&sha).await.unwrap(), b"planted bytes");
+}
+
+#[tokio::test]
+async fn migration_37_marks_existing_multipart_sized_files_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 36).await;
+    for sql in [
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('sp', 'S', 0, '[]', 0, 'now')",
+        "INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES ('f', 'sp', NULL, 'F', 'now')",
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('small', 'sp', 'f', 's.png', 'F/s.png', 'o1', 'image', 'a', 'image/png', 5242880, 'now')",
+        "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('big', 'sp', 'f', 'b.mov', 'F/b.mov', 'o2', 'video', 'b', 'video/quicktime', 5242881, 'now')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().await;
+    let mut cfg = Config::defaults(dir.path().to_path_buf());
+    cfg.bonjour = false;
+    let db = build_state(cfg).await.unwrap().db.clone();
+    let rows: Vec<(String, bool)> =
+        sqlx::query_as("SELECT id, sha_verified FROM media ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("big".into(), false), ("small".into(), true)]);
+}
+
+#[tokio::test]
+async fn thumbnails_count_against_their_space() {
+    let app = App::new().await;
+    let space = app
+        .new_space(json!({ "name": "Q", "quota_bytes": 100 }))
+        .await;
+    let folder = app.folder(&space).await;
+    let token = app.token.clone();
+    app.upload_bucket_in(&token, Some(&folder), &[1u8; 60])
+        .await;
+    let v = app
+        .call("GET", &format!("/v1/spaces/{space}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(v["used_bytes"], 60, "{v}");
+    let second = [2u8; 60];
+    let r = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": sha256_hex(&second), "size": 60, "folder_id": folder })),
+        )
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "space");
+    // A blob with no folder (a floor plan, say) belongs to no space.
+    app.upload_bucket(&second).await;
+}
+
+#[tokio::test]
+async fn one_person_cannot_hold_every_upload_reservation() {
+    let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
+    let app = &o.app;
+    let top = app.folder(&o.lobby).await;
+    let target = |token: &str, name: &str, size: i64| {
+        let token = token.to_string();
+        let body = json!({ "folder_id": top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
+        async move {
+            app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
+                .await
+        }
+    };
+    // Half of what's left is the most one person's unfinished uploads may hold.
+    target(&o.le, "a.png", 400).await.ok();
+    let r = target(&o.le, "b.png", 200)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "unfinished_uploads");
+    assert_eq!(r.json()["free_bytes"], 100);
+    // Asking again for the same file reuses its reservation.
+    target(&o.le, "a.png", 400).await.ok();
+    // Someone else still has room, and an org admin isn't held to it.
+    target(&o.idp.token("u-lobby-2", &["lobby-ed"]), "c.png", 200)
+        .await
+        .ok();
+    target(&app.token, "d.png", 350).await.ok();
+
+    // And at most twenty at a time.
+    let o = org().await;
+    let app = &o.app;
+    let top = app.folder(&o.lobby).await;
+    for n in 0..20 {
+        let name = format!("{n}.png");
+        let body = json!({ "folder_id": top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": 1, "mime": "image/png" });
+        app.call_as(&o.le, "POST", "/v1/media/uploads", Some(body))
+            .await
+            .ok();
+    }
+    let body = json!({ "folder_id": top, "name": "21.png", "sha256": sha256_hex(b"21"), "size": 1, "mime": "image/png" });
+    let r = app
+        .call_as(&o.le, "POST", "/v1/media/uploads", Some(body.clone()))
+        .await
+        .unprocessable();
+    assert_eq!(r.error_code(), "quota_exceeded");
+
+    // A signed PUT whose object never came stops holding its place after two hours.
+    sqlx::query("UPDATE media_upload_targets SET created_at = ?")
+        .bind(
+            (chrono::Utc::now() - chrono::Duration::hours(3))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_upload_targets")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    app.call_as(&o.le, "POST", "/v1/media/uploads", Some(body))
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn guest_links_stop_when_their_device_no_longer_plays_or_controls_the_screen() {
+    let app = &App::new().await;
+    let g = app.space().await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    let mint = |device: &str, screen: &str| {
+        let device = device.to_string();
+        let url = format!("/v1/device/screens/{screen}/guest-link");
+        async move {
+            app.call_as(&device, "POST", &url, Some(json!({})))
+                .await
+                .created()
+                .json()["token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let works = |guest: &str| {
+        let guest = guest.to_string();
+        async move {
+            app.call_as(&guest, "GET", "/v1/device/manifest", None)
+                .await
+                .status
+        }
+    };
+    let (player_node, player_token, screen) = player(&app, &g, "Hall").await;
+    let (remote, remote_token) = pair_mode(&app, &g, "iPad", "controller").await;
+    outputs(&app, &remote_token).await;
+    put_n(
+        &app,
+        &remote,
+        0,
+        json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    let from_player = mint(&player_token, &screen).await;
+    let from_remote = mint(&remote_token, &screen).await;
+    assert_eq!(works(&from_player).await, StatusCode::OK);
+    assert_eq!(works(&from_remote).await, StatusCode::OK);
+
+    // The controller is lowered to a confidence monitor: its guest's link stops.
+    put_n(
+        &app,
+        &remote,
+        node_version(&app, &remote).await,
+        json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
+    )
+    .await
+    .ok();
+    assert_eq!(works(&from_remote).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(works(&from_player).await, StatusCode::OK);
+
+    // The player stops playing the screen: its guest's link stops too.
+    put_n(
+        &app,
+        &player_node,
+        node_version(&app, &player_node).await,
+        json!([{ "output_key": "a", "job": "off" }]),
+    )
+    .await
+    .ok();
+    let r = app
+        .call_as(&from_player, "GET", "/v1/device/manifest", None)
+        .await
+        .unauthorized();
+    assert_eq!(r.json()["reason"], "screen_not_controlled");
+}
+
+#[tokio::test]
+async fn a_screen_that_changes_spaces_leaves_the_groups_of_its_old_space() {
+    let o = org().await;
+    let app = &o.app;
+    let (screen, _) = pair_into(app, "Hall", json!([o.lobby])).await;
+    let group = |name: &str, spaces: Value| {
+        let body = json!({ "name": name, "space_ids": spaces, "screen_ids": [screen] });
+        async move { id(&app.call("POST", "/v1/screen-groups", Some(body)).await) }
+    };
+    let lobby_only = group("Lobby only", json!([o.lobby])).await;
+    let both = group("Both", json!([o.lobby, o.kitchen])).await;
+    app.put_screen(&screen, &[&o.kitchen]).await;
+    let members: Vec<String> =
+        sqlx::query_scalar("SELECT group_id FROM screen_group_screens WHERE screen_id = ?")
+            .bind(&screen)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        members,
+        [both.clone()],
+        "left {lobby_only}, kept the group that still has it"
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_deletes_old_objects_nothing_owns() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (media, _) = app.media(&g, "image", "image/png", b"kept file").await;
+    let file_key = object_key(&app, &media).await;
+    let blob_sha = app.upload_bucket(b"kept blob").await;
+    let folder = app.folder(&g).await;
+    let pending = s3_target(&app, &folder, "Pending.png", &sha256_hex(b"pending"), 7)
+        .await
+        .ok()
+        .json();
+    assert!(s3_put(&pending, b"pending").await.status().is_success());
+    {
+        let mut store = app.store.lock().unwrap();
+        for n in 0..1200 {
+            store.insert(format!("signage/spaces/{g}/lost-{n:04}/file.png"), vec![1]);
+        }
+        store.insert("signage/spaces/tombstoned".into(), vec![1]);
+        store.insert("signage/backups/not-ours".into(), vec![1]);
+        store.insert("signage/.stillframe/blobs/lost".into(), vec![1]);
+    }
+    library_remember_deleted(&app, "spaces/tombstoned").await;
+    let lost = |app: &App| {
+        app.store
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("lost"))
+            .count()
+    };
+    let reconcile =
+        |older_than| screen_server::library::reconcile_bucket_once(&app.state, older_than);
+
+    // Objects written within the last day are left alone, whoever owns them.
+    assert_eq!(
+        reconcile(chrono::Utc::now() - chrono::Duration::days(1)).await,
+        0
+    );
+    assert_eq!(lost(&app), 1201);
+
+    // Old ones nothing owns go, at most a thousand a run.
+    let later = chrono::Utc::now() + chrono::Duration::minutes(1);
+    assert_eq!(reconcile(later).await, 1000);
+    assert_eq!(reconcile(later).await, 201);
+    assert_eq!(lost(&app), 0);
+    assert!(stored(&app, &file_key).is_some());
+    assert!(stored(&app, &format!(".stillframe/blobs/{blob_sha}")).is_some());
+    assert!(
+        stored(&app, "spaces/tombstoned").is_some(),
+        "its tombstone handles it"
+    );
+    assert!(
+        stored(&app, "backups/not-ours").is_some(),
+        "only our own prefixes"
+    );
+    let pending_key: String = sqlx::query_scalar("SELECT object_key FROM media_upload_targets")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert!(
+        stored(&app, &pending_key).is_some(),
+        "an upload waiting to be registered"
+    );
+}
+
+#[tokio::test]
+async fn tombstones_outlast_a_signed_url_by_an_hour() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (media, _) = app.media(&g, "image", "image/png", b"gone").await;
+    app.call("DELETE", &format!("/v1/media/{media}"), None)
+        .await
+        .no_content();
+    let expires: String = sqlx::query_scalar("SELECT expires_at FROM object_tombstones")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let expires = chrono::DateTime::parse_from_rfc3339(&expires).unwrap();
+    let left = expires.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(left > chrono::Duration::minutes(119), "{left}");
+}
+
+#[tokio::test]
+async fn a_space_admin_cannot_push_out_the_org_s_audit_history() {
+    let o = org().await;
+    let app = &o.app;
+    // What an org admin does is marked as org-level; what a space admin does isn't.
+    let la = space_admin(&o).await;
+    let invite = |token: &str, email: &str| {
+        let token = token.to_string();
+        let body = json!({ "email": email, "role": "editor" });
+        let url = format!("/v1/spaces/{}/invites", o.lobby);
+        async move {
+            app.call_as(&token, "POST", &url, Some(body))
+                .await
+                .created()
+        }
+    };
+    let level = |email: &'static str| {
+        let db = app.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT org_level FROM audit_log WHERE action = 'space.invited' AND json_extract(detail, '$.email') = ?",
+            )
+            .bind(email)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    invite(&app.token, "org@example.com").await;
+    invite(&la, "space@example.com").await;
+    assert!(level("org@example.com").await);
+    assert!(!level("space@example.com").await);
+
+    // The log is full of a space admin's busy work behind some old org-level history.
+    sqlx::query(
+        "INSERT INTO audit_log (id, at, actor, action, detail, org_level)
+         VALUES ('old-org', '2026-12-01T00:00:00.000Z', 'u-admin', 'settings.changed', '{}', 1)",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {})
+         INSERT INTO audit_log (id, at, actor, action, detail, org_level)
+         SELECT 'busy-' || x, '2026-12-02T00:00:00.000Z', 'u-lobby-admin', 'space.updated', '{{}}', 0 FROM n",
+        screen_server::audit::MAX_ROWS + 10
+    )))
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    screen_server::audit::prune(&app.state).await.unwrap();
+    let (total, org): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), (SELECT COUNT(*) FROM audit_log WHERE id = 'old-org') FROM audit_log",
+    )
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(total, screen_server::audit::MAX_ROWS);
+    assert_eq!(org, 1, "the org's own history stays");
+}
+
+#[tokio::test]
+async fn the_guest_manifest_leaves_out_who_made_things_and_file_origins() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (media, _) = app.media(&g, "image", "image/png", b"slide").await;
+    sqlx::query("UPDATE media SET source_filename = 'holiday-final-v3.key'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let pl = app
+        .playlist(
+            &app.token,
+            &g,
+            "Show",
+            json!([{ "kind": "image", "media_id": media }]),
+        )
+        .await;
+    let (screen, device) = pair(&app, &g, "Hall", Some(&pl)).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    let guest = app
+        .call_as(
+            &device,
+            "POST",
+            &format!("/v1/device/screens/{screen}/guest-link"),
+            Some(json!({})),
+        )
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seen = app
+        .call_as(&device, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(seen["media"][0]["source_filename"], "holiday-final-v3.key");
+    assert!(seen["media"][0]["created_by"].is_string());
+    assert!(seen["playlists"][0]["updated_by"].is_string());
+    let m = app
+        .call_as(&guest, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(m["media"][0]["id"], media, "{m}");
+    assert_eq!(m["media"][0]["source_filename"], Value::Null);
+    assert_eq!(m["media"][0]["created_by"], Value::Null);
+    assert!(m["playlists"][0].get("updated_by").is_none());
+    assert!(m["playlist"].get("updated_by").is_none());
 }

@@ -6,7 +6,7 @@ use base64::Engine;
 use rusty_s3::{
     actions::{
         AbortMultipartUpload, CreateMultipartUpload, DeleteObject, GetObject, HeadObject,
-        PutObject, UploadPart,
+        ListObjectsV2, PutObject, UploadPart,
     },
     Bucket, Credentials, S3Action, UrlStyle,
 };
@@ -415,6 +415,39 @@ impl S3 {
             checksum: header("x-amz-checksum-sha256"),
             meta_sha: header("x-amz-meta-sha256").filter(|s| crate::util::is_sha256(s)),
         }))
+    }
+
+    /// One page of objects under `path_prefix`: each one's path (without the configured prefix)
+    /// and last-modified time as S3 gave it, and the token of the next page.
+    pub async fn list_page(
+        &self,
+        path_prefix: &str,
+        token: Option<&str>,
+        max_keys: usize,
+    ) -> ApiResult<(Vec<(String, Option<String>)>, Option<String>)> {
+        let prefix = self.key(path_prefix);
+        let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
+        action.with_prefix(prefix.as_str());
+        action.with_max_keys(max_keys);
+        if let Some(t) = token {
+            action.with_continuation_token(t);
+        }
+        let url = action.sign(PRESIGN_TTL);
+        let resp = self.http.get(url).send().await.map_err(s3_err)?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("list {prefix}: {}", resp.status())));
+        }
+        let text = resp.text().await.map_err(s3_err)?;
+        let parsed = ListObjectsV2::parse_response(&text).map_err(s3_err)?;
+        let objects = parsed
+            .contents
+            .into_iter()
+            .filter_map(|o| {
+                let path = o.key.strip_prefix(&self.prefix)?.to_string();
+                Some((path, o.last_modified))
+            })
+            .collect();
+        Ok((objects, parsed.next_continuation_token))
     }
 
     pub async fn delete(&self, path: &str) -> ApiResult<()> {

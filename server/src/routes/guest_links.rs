@@ -53,6 +53,24 @@ pub(crate) fn lifetime_end(created_at: &str) -> Option<chrono::DateTime<chrono::
         .map(|t| t.with_timezone(&chrono::Utc) + GUEST_LINK_MAX_LIFETIME)
 }
 
+/// When the guest link behind `p` stops: its expiry or its lifetime's end, whichever is first.
+pub(crate) async fn link_end(
+    s: &AppState,
+    p: &crate::auth::Principal,
+) -> ApiResult<chrono::DateTime<chrono::Utc>> {
+    let id = p.subject.strip_prefix("guest:").unwrap_or(&p.subject);
+    let (expires_at, created_at): (String, String) =
+        sqlx::query_as("SELECT expires_at, created_at FROM guest_links WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+    let expires = chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .map_err(ApiError::internal)?
+        .with_timezone(&chrono::Utc);
+    Ok(lifetime_end(&created_at).map_or(expires, |end| end.min(expires)))
+}
+
 pub(crate) async fn effective_enabled_duration(
     s: &AppState,
     screen_id: &str,

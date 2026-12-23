@@ -57,16 +57,18 @@ pub fn new_object_key(space_id: &str, name: &str) -> String {
     format!("spaces/{space_id}/{}/{name}", new_id())
 }
 
-/// Bytes a space's files take. Rows sharing an object count once.
+/// Bytes a space's files and bucket blobs (thumbnails sent into its folders) take. Rows sharing
+/// an object count once.
 pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
-    let n: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media WHERE space_id = ? AND missing_at IS NULL
-         GROUP BY object_key)",
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
+                WHERE space_id = ?1 AND missing_at IS NULL GROUP BY object_key)), 0)
+              + COALESCE((SELECT SUM(size) FROM bucket_blobs WHERE space_id = ?1), 0)",
     )
     .bind(space_id)
     .fetch_one(&s.db)
     .await?;
-    Ok(n.unwrap_or(0))
+    Ok(n)
 }
 
 /// Bytes stored and signed across every space; a shared object counts once.
@@ -80,6 +82,18 @@ pub async fn server_used_bytes(s: &AppState, exclude_key: Option<&str>) -> ApiRe
               + COALESCE((SELECT SUM(size) FROM bucket_blobs), 0)",
     )
     .bind(exclude_key)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(n)
+}
+
+/// Bytes stored across every space, without uploads still being signed or finished.
+async fn server_stored_bytes(s: &AppState) -> ApiResult<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
+                WHERE missing_at IS NULL GROUP BY object_key)), 0)
+              + COALESCE((SELECT SUM(size) FROM bucket_blobs), 0)",
+    )
     .fetch_one(&s.db)
     .await?;
     Ok(n)
@@ -157,8 +171,9 @@ pub async fn pending_bytes(
     Ok(n)
 }
 
-/// Room for a new upload, after used bytes and outstanding signed uploads.
-pub async fn ensure_space_for_upload(
+/// Room under the space's quota for `size` new bytes, after used bytes and outstanding signed
+/// uploads.
+pub async fn ensure_space_room(
     s: &AppState,
     space: &SpaceRow,
     size: i64,
@@ -172,8 +187,80 @@ pub async fn ensure_space_for_upload(
             return Err(insufficient(free).because("space"));
         }
     }
+    Ok(())
+}
+
+/// Room for a new upload, after used bytes and outstanding signed uploads.
+pub async fn ensure_space_for_upload(
+    s: &AppState,
+    space: &SpaceRow,
+    size: i64,
+    exclude_key: Option<&str>,
+) -> ApiResult<()> {
+    ensure_space_room(s, space, size, exclude_key).await?;
     // Copies and moves reuse stored objects, so only new uploads count against the server cap.
     ensure_server_room(s, size, exclude_key).await
+}
+
+/// Most uploads one person may have signed and not yet registered or finished.
+pub const MAX_OPEN_UPLOADS_PER_PERSON: i64 = 20;
+
+/// Rows made by `p` or by API keys of the same person: `?1` is the subject, `?2` the person.
+const MADE_BY_PERSON: &str = "(created_by = ?1 OR created_by = ?2
+    OR created_by IN (SELECT 'apikey:' || id FROM api_keys WHERE created_by = ?2))";
+
+/// One person's unfinished uploads may hold at most half of what is left, in the space and under
+/// the server cap, and at most `MAX_OPEN_UPLOADS_PER_PERSON` of them, so no one can block everyone
+/// else's uploads with reservations they never finish. Org admins, who see the whole org's
+/// storage, aren't held to it. Call under the media gate.
+pub async fn ensure_person_room(
+    s: &AppState,
+    p: &Principal,
+    space: &SpaceRow,
+    size: i64,
+    exclude_key: Option<&str>,
+) -> ApiResult<()> {
+    if p.is_org_admin() {
+        return Ok(());
+    }
+    let (count, in_space, everywhere): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH open(space_id, size) AS (
+             SELECT space_id, size FROM media_upload_targets WHERE {MADE_BY_PERSON} AND object_key IS NOT ?3
+             UNION ALL SELECT space_id, size FROM media_uploads WHERE {MADE_BY_PERSON})
+         SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_id = ?4 THEN size END), 0), COALESCE(SUM(size), 0) FROM open"
+    )))
+    .bind(&p.subject)
+    .bind(p.person())
+    .bind(exclude_key)
+    .bind(&space.id)
+    .fetch_one(&s.db)
+    .await?;
+    if count >= MAX_OPEN_UPLOADS_PER_PERSON {
+        return Err(crate::limits::quota_exceeded(
+            "you",
+            MAX_OPEN_UPLOADS_PER_PERSON,
+            "unfinished uploads",
+        ));
+    }
+    let over = |left: i64, held: i64| {
+        let allowed = (left.max(0) / 2 - held).max(0);
+        (allowed < size).then(|| {
+            let mut e = insufficient(allowed).because("unfinished_uploads");
+            e.message = "your unfinished uploads already hold half of the storage left; finish or cancel some first".into();
+            e
+        })
+    };
+    if let Some(q) = space.quota_bytes {
+        if let Some(e) = over(q - used_bytes(s, &space.id).await?, in_space) {
+            return Err(e);
+        }
+    }
+    if let Some(max) = s.cfg.max_storage_bytes {
+        if let Some(e) = over(max - server_stored_bytes(s).await?, everywhere) {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// File/folder names: one component, not hidden, no separators.
@@ -340,19 +427,37 @@ async fn blob_in_scope(
     scope: &str,
     who: &str,
 ) -> ApiResult<Option<String>> {
-    // Oldest readable row; stable, never another space's same-hash upload. A hash S3 checked
-    // wins over a multipart upload's unchecked claim, so a planted file can't shadow a real one.
-    let file: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL AND {scope}
-         ORDER BY m.sha_verified DESC, m.created_at, m.rowid LIMIT 1"
-    )))
-    .bind(sha)
-    .bind(who)
-    .fetch_optional(&s.db)
-    .await?;
-    if let Some(key) = file {
+    // Oldest readable row; stable, never another space's same-hash upload. A file whose hash S3
+    // checked comes first, then a bucket blob, and a multipart upload's unchecked claim only
+    // last, so a planted file can't shadow a real file or blob.
+    let file = |verified: bool| {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT m.object_key FROM media m WHERE m.sha256 = ?1 AND m.missing_at IS NULL
+               AND m.sha_verified = ?3 AND {scope}
+             ORDER BY m.created_at, m.rowid LIMIT 1"
+        )))
+        .bind(sha)
+        .bind(who)
+        .bind(verified)
+        .fetch_optional(&s.db)
+    };
+    if let Some(key) = file(true).await? {
         return Ok(Some(key));
     }
+    if let Some(key) = readable_bucket_blob(s, p, sha, scope, who).await? {
+        return Ok(Some(key));
+    }
+    Ok(file(false).await?)
+}
+
+/// The bucket blob `sha`, if `p` may read it through `scope`.
+async fn readable_bucket_blob(
+    s: &AppState,
+    p: &Principal,
+    sha: &str,
+    scope: &str,
+    who: &str,
+) -> ApiResult<Option<String>> {
     if !bucket_blob_known(s, sha).await? {
         return Ok(None);
     }
@@ -499,10 +604,11 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// How long after a delete a presigned PUT for the key may still work, with room for clock skew.
+/// How long after a delete a presigned PUT for the key may still work, with an hour's room for
+/// clock skew and a slow upload that began just before the URL expired.
 fn tombstone_ttl() -> chrono::Duration {
     chrono::Duration::from_std(crate::storage::PRESIGN_TTL).unwrap_or_default()
-        + chrono::Duration::minutes(5)
+        + chrono::Duration::hours(1)
 }
 
 /// Records that `object_key` was deleted while a URL signed for it may still be live.
@@ -569,6 +675,90 @@ pub async fn sweep_tombstones_once(s: &AppState) {
             .execute(&s.db)
             .await;
     }
+}
+
+/// Bucket listing pages one reconciliation reads, at most.
+const RECONCILE_MAX_PAGES: usize = 100;
+const RECONCILE_PAGE: usize = 1000;
+/// Objects one reconciliation deletes, at most.
+const RECONCILE_MAX_DELETES: usize = 1000;
+
+/// Deletes objects under this server's own key prefixes that were last written before
+/// `older_than` and that nothing owns: no file, blob, upload, upload target or tombstone. It
+/// catches what a lost race left behind, such as a slow signed PUT that landed after its
+/// tombstone was swept. An upload still in flight is either newer than `older_than` or owned by
+/// its upload row. Reads at most `RECONCILE_MAX_PAGES` pages and deletes at most
+/// `RECONCILE_MAX_DELETES` objects a run. Returns how many it deleted.
+pub async fn reconcile_bucket_once(
+    s: &AppState,
+    older_than: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    let Ok(b) = s.storage() else { return 0 };
+    let mut pages = 0;
+    let mut deleted = 0;
+    for prefix in ["spaces/", ".stillframe/blobs/"] {
+        let mut token: Option<String> = None;
+        loop {
+            if pages >= RECONCILE_MAX_PAGES || deleted >= RECONCILE_MAX_DELETES {
+                return deleted;
+            }
+            pages += 1;
+            let (objects, next) = match b.list_page(prefix, token.as_deref(), RECONCILE_PAGE).await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("listing the bucket: {}", e.message);
+                    return deleted;
+                }
+            };
+            for (key, modified) in objects {
+                // An object whose age isn't known is left alone.
+                let old = modified
+                    .as_deref()
+                    .and_then(|m| chrono::DateTime::parse_from_rfc3339(m).ok())
+                    .is_some_and(|m| m < older_than);
+                if !old || deleted >= RECONCILE_MAX_DELETES {
+                    continue;
+                }
+                let _gate = s.media_gate.lock().await;
+                let blob = key
+                    .strip_prefix(".stillframe/blobs/")
+                    .unwrap_or_default()
+                    .to_string();
+                let owned: bool = match sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1)
+                         OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
+                         OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
+                         OR EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?1)
+                         OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
+                )
+                .bind(&key)
+                .bind(&blob)
+                .fetch_one(&s.db)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => return deleted,
+                };
+                if owned {
+                    continue;
+                }
+                match b.delete(&key).await {
+                    Ok(()) => {
+                        tracing::info!("deleted unowned object {key}");
+                        deleted += 1;
+                    }
+                    Err(e) => tracing::warn!("deleting unowned object {key}: {}", e.message),
+                }
+            }
+            // A store that hands back the same token again would loop forever.
+            match next {
+                Some(n) if token.as_deref() != Some(n.as_str()) => token = Some(n),
+                _ => break,
+            }
+        }
+    }
+    deleted
 }
 
 /// Removes a bucket blob when no record references it anymore.

@@ -523,6 +523,12 @@ pub async fn put_member(
             "no one with that id has signed in; invite them by email",
         ));
     }
+    let was: Option<String> =
+        sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND subject = ?")
+            .bind(&id)
+            .bind(&subject)
+            .fetch_optional(&s.db)
+            .await?;
     sqlx::query(
         "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (space_id, subject) DO UPDATE SET role = ?3",
@@ -535,6 +541,13 @@ pub async fn put_member(
     .await?;
     // Close sockets holding the member's old rights.
     s.hub.close_subject(&subject);
+    if was
+        .as_deref()
+        .and_then(SpaceRole::parse)
+        .is_some_and(|r| r > input.role)
+    {
+        rights_lowered(&s, &subject, &id).await?;
+    }
     audit::record(
         &s,
         Some(&p),
@@ -567,6 +580,7 @@ pub async fn delete_member(
         return Err(ApiError::not_found());
     }
     s.hub.close_subject(&subject);
+    rights_lowered(&s, &subject, &id).await?;
     audit::record(
         &s,
         Some(&p),
@@ -576,6 +590,29 @@ pub async fn delete_member(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// After `subject` was removed from `space` or lowered there: invitations they sent to it go
+/// unless they still administer it, approved device codes they haven't handed over yet go, and
+/// sockets of their API keys close, so the keys reconnect capped at what the person holds now.
+async fn rights_lowered(s: &AppState, subject: &str, space: &str) -> ApiResult<()> {
+    let admin = crate::auth::may_still_grant(s, subject, space, SpaceRole::Admin).await?;
+    if !admin {
+        sqlx::query("DELETE FROM space_invites WHERE space_id = ? AND created_by = ?")
+            .bind(space)
+            .bind(subject)
+            .execute(&s.db)
+            .await?;
+    }
+    super::device_auth::drop_uncollected_grants(s, subject).await?;
+    let keys: Vec<String> = sqlx::query_scalar("SELECT id FROM api_keys WHERE created_by = ?")
+        .bind(subject)
+        .fetch_all(&s.db)
+        .await?;
+    for key in keys {
+        s.hub.close_subject(&format!("apikey:{key}"));
+    }
+    Ok(())
 }
 
 // MARK: Invites

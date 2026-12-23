@@ -324,6 +324,7 @@ pub async fn upload(
         // Reserve the bytes before the S3 call, so parallel uploads can't all pass the quota check.
         let gate = s.media_gate.lock().await;
         library::ensure_space_for_upload(&s, &space, input.size, None).await?;
+        library::ensure_person_room(&s, &p, &space, input.size, None).await?;
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
                 part_size, part_count, created_by, created_at)
@@ -373,6 +374,7 @@ pub async fn upload(
     // Check and reserve together, so parallel uploads can't all pass the quota check.
     let gate = s.media_gate.lock().await;
     library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
+    library::ensure_person_room(&s, &p, &space, input.size, reissued.as_deref()).await?;
     remember_target(
         &s,
         NewTarget {
@@ -517,6 +519,19 @@ pub async fn complete_upload(
     ApiJson(input): ApiJson<CompleteInput>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = own_upload(&s, &p, &id).await?;
+    // S3 joins the parts before a row records the result. Finish in a task of its own, so a
+    // client that disconnects can't stop it between the two.
+    tokio::spawn(finish_upload(s, row, b, input))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn finish_upload(
+    s: AppState,
+    row: UploadRow,
+    b: S3,
+    input: CompleteInput,
+) -> ApiResult<StatusCode> {
     let signed: Vec<(i64,)> =
         sqlx::query_as("SELECT number FROM media_upload_parts WHERE upload_id = ?")
             .bind(&row.id)
@@ -579,16 +594,48 @@ pub async fn abort_upload(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = own_upload(&s, &p, &id).await?;
-    b.abort_multipart(&row.object_key, &row.s3_upload_id)
-        .await?;
+    if !row.s3_upload_id.is_empty() {
+        b.abort_multipart(&row.object_key, &row.s3_upload_id)
+            .await?;
+    }
+    delete_if_unowned(&s, &row.object_key).await?;
     forget_upload(&s, &row.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Deletes the object of a dropped multipart upload unless a file or a pending target owns it.
+/// S3 may have joined it already (a `complete` that never recorded it), and then nothing else
+/// would count or delete it. Aborting a joined upload only answers 404.
+async fn delete_if_unowned(s: &AppState, key: &str) -> ApiResult<()> {
+    let _gate = s.media_gate.lock().await;
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)",
+    )
+    .bind(key)
+    .fetch_one(&s.db)
+    .await?;
+    if !owned {
+        library::delete_object(s, key).await?;
+    }
+    Ok(())
+}
+
+/// How long a reservation may wait with nothing sent before it is dropped: a multipart upload
+/// with no part signed, or a signed PUT whose object never arrived.
+const IDLE_RESERVATION: chrono::Duration = chrono::Duration::hours(2);
+
 /// Aborts stale multipart uploads and removes abandoned objects, hourly.
 pub async fn sweep_uploads(s: AppState) {
+    let mut runs: u64 = 0;
     loop {
         sweep_uploads_once(&s).await;
+        // Once a day, an hour after start, compare the bucket with what the database owns.
+        if runs % 24 == 1 {
+            let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+            library::reconcile_bucket_once(&s, day_ago).await;
+        }
+        runs += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
 }
@@ -597,25 +644,56 @@ pub async fn sweep_uploads(s: AppState) {
 pub async fn sweep_uploads_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let idle = (chrono::Utc::now() - IDLE_RESERVATION)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let stale: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media_uploads WHERE created_at < ?")
-            .bind(&cutoff)
-            .fetch_all(&s.db)
-            .await
-            .unwrap_or_default();
+    let stale: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_uploads u WHERE created_at < ?1
+            OR (created_at < ?2 AND NOT EXISTS (SELECT 1 FROM media_upload_parts p WHERE p.upload_id = u.id))",
+    )
+    .bind(&cutoff)
+    .bind(&idle)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
     for id in stale {
         let Ok(Some(row)) = upload_row(s, &id).await else {
             continue;
         };
+        let Ok(b) = s.storage() else { continue };
         // An empty upload id is a reservation whose S3 call never finished.
-        if let (Ok(b), false) = (s.storage(), row.s3_upload_id.is_empty()) {
+        if !row.s3_upload_id.is_empty() {
             if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
                 tracing::warn!("aborting stale upload {id}: {}", e.message);
                 continue;
             }
         }
+        if let Err(e) = delete_if_unowned(s, &row.object_key).await {
+            tracing::warn!("deleting stale upload {id}: {}", e.message);
+            continue;
+        }
         let _ = forget_upload(s, &id).await;
+    }
+
+    // A signed PUT whose object never came stops holding its bytes after a while.
+    let idle_targets: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM media_upload_targets WHERE created_at < ? AND created_at >= ?",
+    )
+    .bind(&idle)
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for key in idle_targets {
+        let Ok(b) = s.storage() else { break };
+        if !matches!(b.head(&key).await, Ok(None)) {
+            continue;
+        }
+        let _gate = s.media_gate.lock().await;
+        // The tombstone deletes whatever a URL that is still live brings later.
+        if library::remember_deleted(s, &key).await.is_ok() {
+            let _ = forget_target(s, &key).await;
+        }
     }
 
     let stale: Vec<String> = match sqlx::query_scalar(

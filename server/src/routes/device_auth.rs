@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::{
     audit,
-    auth::generate_key,
+    auth::{generate_key, SpaceRole},
     error::{ApiError, ApiResult},
     state::AppState,
     util::{new_id, now, random_token, sha256_hex},
@@ -319,6 +319,27 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         ));
     };
 
+    // The approver must still hold the role in every space of the grant when the key is made.
+    if !approver_still_holds(&s, &grant).await? {
+        sqlx::query("DELETE FROM device_authorizations WHERE id = ? AND api_key_id IS NULL")
+            .bind(&row.id)
+            .execute(&s.db)
+            .await?;
+        audit::record_as(
+            &s,
+            Some(&grant.created_by),
+            grant.created_by_name.as_deref(),
+            "api_key.claim_failed",
+            Some(&row.id),
+            json!({ "reason": "approver_rights_lost" }),
+        )
+        .await;
+        return Ok(oauth_error(
+            "access_denied",
+            "the person who approved this no longer holds that role",
+        ));
+    }
+
     // Marking and insertion in one transaction hand over the key at most once.
     // The token exists only in this response.
     let key_id = new_id();
@@ -375,4 +396,29 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         )
             .into_response(),
     ))
+}
+
+/// Whether the person who approved `grant` still holds its role in each of its spaces.
+async fn approver_still_holds(s: &AppState, grant: &super::api_keys::Grant) -> ApiResult<bool> {
+    let (Some(role), Some(spaces)) = (SpaceRole::parse(&grant.role), &grant.space_ids) else {
+        // Approvals are always for a space role in listed spaces.
+        return Ok(false);
+    };
+    let Some(approver) = crate::auth::last_known_roles(s, &grant.created_by).await? else {
+        return Ok(false);
+    };
+    Ok(crate::access::spaces_not_held(&approver, role, spaces).is_none())
+}
+
+/// Drops approved device codes whose key hasn't been collected yet, when their approver loses
+/// rights. The device's next poll is told the code is unknown.
+pub async fn drop_uncollected_grants(s: &AppState, subject: &str) -> ApiResult<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM device_authorizations WHERE api_key_id IS NULL AND grant_json IS NOT NULL
+           AND json_extract(grant_json, '$.created_by') = ?",
+    )
+    .bind(subject)
+    .execute(&s.db)
+    .await?
+    .rows_affected())
 }

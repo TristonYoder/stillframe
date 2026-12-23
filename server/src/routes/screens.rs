@@ -231,7 +231,8 @@ async fn check_playlist(
     group: Option<&str>,
 ) -> ApiResult<i64> {
     let Some(pid) = playlist else { return Ok(0) };
-    if !p.is_device() {
+    // Devices and guest links are held to the screen's own playlists below.
+    if !p.is_device() && !p.is_guest() {
         access::require_see_playlist(p, w, pid)?;
     }
     let version = sqlx::query_scalar::<_, i64>("SELECT version FROM playlists WHERE id = ?")
@@ -399,11 +400,18 @@ pub struct SpaceIds {
 }
 
 /// Stores explicit spaces. `everyone` spaces are implicit and already hold every screen.
+/// The screen leaves custom groups it was in through a space it no longer belongs to, so that
+/// space's people can't keep reaching it through the group. Returns how many groups it left.
 pub async fn set_spaces(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     screen_id: &str,
     space_ids: &[String],
-) -> ApiResult<()> {
+) -> ApiResult<u64> {
+    let before: Vec<String> =
+        sqlx::query_scalar("SELECT space_id FROM screen_spaces WHERE screen_id = ?")
+            .bind(screen_id)
+            .fetch_all(&mut **tx)
+            .await?;
     sqlx::query("DELETE FROM screen_spaces WHERE screen_id = ?")
         .bind(screen_id)
         .execute(&mut **tx)
@@ -417,7 +425,20 @@ pub async fn set_spaces(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(())
+    // Groups with one of the spaces the screen left and none it is still in.
+    let left = sqlx::query(
+        "DELETE FROM screen_group_screens WHERE screen_id = ?1 AND group_id IN (
+             SELECT group_id FROM screen_group_spaces GROUP BY group_id
+             HAVING SUM(space_id IN (SELECT value FROM json_each(?2))) > 0
+                AND SUM(space_id IN (SELECT space_id FROM screen_spaces WHERE screen_id = ?1)
+                        OR space_id IN (SELECT id FROM spaces WHERE everyone)) = 0)",
+    )
+    .bind(screen_id)
+    .bind(serde_json::to_string(&before)?)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(left)
 }
 
 pub async fn put_spaces(
@@ -434,7 +455,7 @@ pub async fn put_spaces(
     let spaces = reach::check_spaces(&s, &input.space_ids).await?;
     let before = reach::screen_space_ids(&s, &id).await?;
     let mut tx = s.db.begin().await?;
-    set_spaces(&mut tx, &id, &spaces).await?;
+    let left_groups = set_spaces(&mut tx, &id, &spaces).await?;
     // Single-screen devices follow this screen. Screens made later start in its current spaces.
     if let Some(node) = &row.node_id {
         sqlx::query(
@@ -471,6 +492,11 @@ pub async fn put_spaces(
     );
     notify_screen_changed(&s, &row, 0).await;
     schedule::broadcast_changed(&s);
+    if left_groups > 0 {
+        schedule::notify_screens(&s).await;
+        s.hub
+            .broadcast_all(&json!({ "type": "screen_groups_changed" }));
+    }
     let screen = screens_from_rows(&s, &w, Some(&p), vec![fetch_row(&s, &id).await?])
         .await?
         .remove(0);
