@@ -8718,6 +8718,93 @@ async fn media_source_fingerprint_scoped_to_visible_spaces() {
 }
 
 #[tokio::test]
+async fn list_endpoints_are_scoped_to_visible_spaces() {
+    let o = org().await;
+    let app = &o.app;
+
+    let lf = app.folder(&o.lobby).await;
+    let kf = app.folder(&o.kitchen).await;
+    let (lobby_media, _) = app
+        .media_in(&lf, "video", "video/mp4", b"lobby-media")
+        .await;
+    let (kitchen_media, _) = app
+        .media_in(&kf, "video", "video/mp4", b"kitchen-media")
+        .await;
+
+    let lm = app.call_as(&o.le, "GET", "/v1/media", None).await.json();
+    let lm_ids = ids(&lm);
+    assert!(lm_ids.contains(&lobby_media));
+    assert!(!lm_ids.contains(&kitchen_media));
+
+    let lp = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlists",
+            Some(json!({"space_id": o.lobby, "name": "Lobby", "items": []})),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kp = app
+        .call_as(
+            &o.ke,
+            "POST",
+            "/v1/playlists",
+            Some(json!({"space_id": o.kitchen, "name": "Kitchen", "items": []})),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pls = app
+        .call_as(&o.le, "GET", "/v1/playlists", None)
+        .await
+        .json();
+    let pl_ids = ids(&pls);
+    assert!(pl_ids.contains(&lp));
+    assert!(!pl_ids.contains(&kp));
+
+    let (ls, _) = pair_into(app, "Lobby Screen", json!([o.lobby])).await;
+    let (ks, _) = pair_into(app, "Kitchen Screen", json!([o.kitchen])).await;
+    let le = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/schedule",
+            Some(json!({"screen_ids":[ls], "playlist_id": lp, "kind":"weekly","days":[1],"start_time":"09:00","end_time":"10:00"})),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ke = app
+        .call_as(
+            &o.ke,
+            "POST",
+            "/v1/schedule",
+            Some(json!({"screen_ids":[ks], "playlist_id": kp, "kind":"weekly","days":[1],"start_time":"09:00","end_time":"10:00"})),
+        )
+        .await
+        .created()
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sched = app.call_as(&o.le, "GET", "/v1/schedule", None).await.json();
+    let sched_ids = ids(&sched["entries"]);
+    assert!(sched_ids.contains(&le));
+    assert!(!sched_ids.contains(&ke));
+}
+
+#[tokio::test]
 async fn media_replace_updates_source_fingerprint() {
     let app = App::new().await;
     let g = app.space().await;

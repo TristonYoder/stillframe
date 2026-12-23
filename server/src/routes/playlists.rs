@@ -117,17 +117,31 @@ pub async fn list(
     ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Summary>>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let space_filter_json = space_filter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let mut rows: Vec<Summary> = sqlx::query_as(
         "SELECT p.id, p.space_id, p.folder_id, p.name, p.version, json_array_length(p.items) AS item_count,
                 COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
                           WHERE pm.playlist_id = p.id), 0) AS total_bytes,
                 p.updated_at, p.items
-         FROM playlists p WHERE (?1 IS NULL OR p.space_id = ?1) ORDER BY p.name",
+         FROM playlists p
+         WHERE (?1 IS NULL OR p.space_id = ?1)
+           AND (?2 IS NULL OR p.space_id IN (SELECT value FROM json_each(?2)))
+         ORDER BY p.name",
     )
     .bind(&q.space_id)
+    .bind(&space_filter_json)
     .fetch_all(&s.db)
     .await?;
     rows.retain(|r| access::can_see_space(&p, &r.space_id));

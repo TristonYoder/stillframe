@@ -436,6 +436,67 @@ pub async fn all_entries(s: &AppState) -> ApiResult<Vec<Entry>> {
     Ok(rows.into_iter().map(EntryRow::into_entry).collect())
 }
 
+/// Schedule entries that may apply to this screen (named directly or via one of its groups).
+pub async fn entries_for_screen(
+    s: &AppState,
+    screen_id: &str,
+    group_ids: &[String],
+) -> ApiResult<Vec<Entry>> {
+    let groups = serde_json::to_string(group_ids)?;
+    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ENTRY_COLUMNS} FROM schedule_entries
+         WHERE EXISTS (SELECT 1 FROM json_each(screen_ids) WHERE value = ?1)
+            OR EXISTS (SELECT 1 FROM json_each(group_ids) WHERE value IN (SELECT value FROM json_each(?2)))
+         ORDER BY created_at"
+    )))
+    .bind(screen_id)
+    .bind(groups)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(rows.into_iter().map(EntryRow::into_entry).collect())
+}
+
+/// Schedule entries that reference a screen or group in any of these spaces.
+pub async fn entries_for_spaces(s: &AppState, spaces: &[String]) -> ApiResult<Vec<Entry>> {
+    if spaces.is_empty() {
+        return Ok(vec![]);
+    }
+    let spaces_json = serde_json::to_string(spaces)?;
+    let space_groups: Vec<String> = spaces
+        .iter()
+        .map(|id| format!("{}{}", crate::reach::SPACE_GROUP, id))
+        .collect();
+    let space_groups_json = serde_json::to_string(&space_groups)?;
+    let rows: Vec<EntryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ENTRY_COLUMNS} FROM schedule_entries
+         WHERE EXISTS (
+             SELECT 1 FROM json_each(screen_ids) AS sid
+             JOIN screen_spaces ss ON ss.screen_id = sid.value
+             WHERE ss.space_id IN (SELECT value FROM json_each(?1))
+         )
+         OR EXISTS (
+             SELECT 1 FROM json_each(group_ids) AS gid
+             JOIN screen_group_spaces sgs ON sgs.group_id = gid.value
+             WHERE sgs.space_id IN (SELECT value FROM json_each(?1))
+         )
+         OR EXISTS (
+             SELECT 1 FROM json_each(group_ids) AS gid
+             JOIN screen_group_screens gsc ON gsc.group_id = gid.value
+             JOIN screen_spaces ss ON ss.screen_id = gsc.screen_id
+             WHERE ss.space_id IN (SELECT value FROM json_each(?1))
+         )
+         OR EXISTS (
+             SELECT 1 FROM json_each(group_ids) WHERE value IN (SELECT value FROM json_each(?2))
+         )
+         ORDER BY created_at"
+    )))
+    .bind(&spaces_json)
+    .bind(&space_groups_json)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(rows.into_iter().map(EntryRow::into_entry).collect())
+}
+
 pub async fn all_screens(s: &AppState) -> ApiResult<Vec<ScreenRow>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SCREEN_COLUMNS} FROM screens ORDER BY name, id"
