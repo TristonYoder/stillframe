@@ -26,6 +26,8 @@ pub struct ListQuery {
     kind: Option<String>,
     source_sha256: Option<String>,
     source_fingerprint: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 pub async fn list(
@@ -34,6 +36,7 @@ pub async fn list(
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> ApiResult<Json<Vec<Media>>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(h) = &q.source_sha256 {
         check_sha(h)?;
     }
@@ -48,17 +51,36 @@ pub async fn list(
         tree.get(f)?;
         access::require_folder(&p, &tree, f, Access::View)?;
     }
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let space_filter_json = space_filter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let limit = q.limit.unwrap_or(20_000).clamp(1, 20_000);
+    let offset = q.offset.unwrap_or(0).max(0);
     let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MEDIA_COLUMNS} FROM media WHERE (?1 IS NULL OR folder_id = ?1) AND (?2 IS NULL OR kind = ?2)
-           AND (?3 IS NULL OR source_sha256 = ?3) AND (?4 IS NULL OR space_id = ?4)
+        "SELECT {MEDIA_COLUMNS} FROM media
+         WHERE (?1 IS NULL OR folder_id = ?1)
+           AND (?2 IS NULL OR kind = ?2)
+           AND (?3 IS NULL OR source_sha256 = ?3)
+           AND (?4 IS NULL OR space_id = ?4)
            AND (?5 IS NULL OR source_fingerprint = ?5)
-         ORDER BY path COLLATE NOCASE"
+           AND (?6 IS NULL OR space_id IN (SELECT value FROM json_each(?6)))
+         ORDER BY path COLLATE NOCASE
+         LIMIT ?7 OFFSET ?8"
     )))
     .bind(&q.folder_id)
     .bind(&q.kind)
     .bind(&q.source_sha256)
     .bind(&q.space_id)
     .bind(&q.source_fingerprint)
+    .bind(&space_filter_json)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&s.db)
     .await?;
     Ok(Json(

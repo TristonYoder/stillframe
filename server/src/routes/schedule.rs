@@ -97,10 +97,22 @@ pub async fn list(
     ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<ScheduleList>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
-    let all = schedule::all_entries(&s).await?;
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let all = if let Some(space_id) = &q.space_id {
+        schedule::entries_for_spaces(&s, std::slice::from_ref(space_id)).await?
+    } else if let Some(spaces) = &space_filter {
+        schedule::entries_for_spaces(&s, spaces).await?
+    } else {
+        schedule::all_entries(&s).await?
+    };
     let w = World::load(&s).await?;
     let names = playlist_names(&s).await?;
     let in_space = |e: &Entry, space: &str| {

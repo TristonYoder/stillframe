@@ -210,18 +210,22 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
     if available.is_empty() {
         return Ok(vec![]);
     }
+    let spaces = w.spaces_of(screen_id);
+    let space_json = serde_json::to_string(&spaces)?;
     let playlists: Vec<(String, String, Option<String>, String, i64)> = sqlx::query_as(
-        "SELECT id, space_id, folder_id, name, json_array_length(items) FROM playlists ORDER BY name, id",
+        "SELECT id, space_id, folder_id, name, json_array_length(items) FROM playlists WHERE space_id IN (SELECT value FROM json_each(?1)) ORDER BY name, id",
     )
-            .fetch_all(&s.db)
-            .await?;
+    .bind(&space_json)
+    .fetch_all(&s.db)
+    .await?;
     let playlists: Vec<_> = playlists
         .into_iter()
         .filter(|p| available.contains(&p.0))
         .collect();
     let folders: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, space_id, parent_id, name FROM media_folders ORDER BY position, name, id",
+        "SELECT id, space_id, parent_id, name FROM media_folders WHERE space_id IN (SELECT value FROM json_each(?1)) ORDER BY position, name, id",
     )
+    .bind(&space_json)
     .fetch_all(&s.db)
     .await?;
 
@@ -604,6 +608,7 @@ pub async fn manifest(
     ApiQuery(q): ApiQuery<ScreenQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     // Read-only access also covers screens this node watches through control or confidence assignments.
     let screen = if let Some(gid) = &p.guest_screen_id {
         let id = q.screen_id.as_deref().unwrap_or(gid.as_str());
@@ -621,7 +626,13 @@ pub async fn manifest(
     };
     let now = Utc::now();
     let w = World::load(&s).await?;
-    let entries = schedule::all_entries(&s).await?;
+    let screen_group_ids: Vec<String> = w
+        .groups
+        .iter()
+        .filter(|(_, g)| g.screens.contains(&screen.id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let entries = schedule::entries_for_screen(&s, &screen.id, &screen_group_ids).await?;
     let org = s.org_tz();
     let timeline = schedule::screen_segments(
         &w,
@@ -635,8 +646,31 @@ pub async fn manifest(
     // The screen's own playlists plus any brought in by groups.
     let available = schedule::playable(&w, &screen, &entries, &org, now);
 
+    // Timeline playlists first, then other available playlists (capped). This keeps the
+    // manifest small while still including playlists a screen can switch to.
+    const MAX_MANIFEST_PLAYLISTS: usize = 200;
+    let mut wanted: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
+    for seg in &timeline {
+        if let Some(id) = &seg.playlist_id {
+            if seen.insert(id.clone()) {
+                wanted.push(id.clone());
+            }
+        }
+    }
+    let mut rest_available = available.clone();
+    rest_available.sort();
+    for id in rest_available {
+        if wanted.len() >= MAX_MANIFEST_PLAYLISTS {
+            break;
+        }
+        if seen.insert(id.clone()) {
+            wanted.push(id);
+        }
+    }
+
     let mut playlists: Vec<Playlist> = vec![];
-    for id in &available {
+    for id in &wanted {
         if let Ok(mut pl) = super::playlists::fetch(&s, id).await {
             if p.is_guest() {
                 // Who edited what isn't a guest's business.
@@ -656,26 +690,17 @@ pub async fn manifest(
             prune_missing(pl, &missing);
         }
     }
-    // Download order: active playlist, later timeline playlists by start, then the rest by name.
-    let mut order: Vec<String> = vec![];
-    for seg in &timeline {
-        if let Some(id) = &seg.playlist_id {
-            if !order.contains(id) {
-                order.push(id.clone());
-            }
-        }
-    }
-    let mut rest: Vec<&Playlist> = playlists
-        .iter()
-        .filter(|pl| !order.contains(&pl.id))
-        .collect();
-    rest.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    order.extend(rest.into_iter().map(|pl| pl.id.clone()));
-    playlists.sort_by_key(|pl| {
-        order
+    // Download order: timeline playlists by start, then the rest by name.
+    let on_timeline = |id: &str| {
+        timeline
             .iter()
-            .position(|id| *id == pl.id)
-            .unwrap_or(usize::MAX)
+            .position(|g| g.playlist_id.as_deref() == Some(id))
+    };
+    playlists.sort_by(|a, b| match (on_timeline(&a.id), on_timeline(&b.id)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name).then(a.id.cmp(&b.id)),
     });
     let active = timeline
         .first()
@@ -775,8 +800,9 @@ pub async fn manifest(
     let mut media: Vec<Media> = vec![];
     let mut assets = vec![];
     let mut needed: Vec<String> = Vec::new();
+    let mut needed_seen: HashSet<String> = HashSet::new();
     let mut push_need = |id: String| {
-        if !needed.iter().any(|x| x == &id) {
+        if needed_seen.insert(id.clone()) {
             needed.push(id);
         }
     };
@@ -905,7 +931,25 @@ pub async fn manifest(
     if let Some(pl) = active {
         body["playlist"] = serde_json::to_value(pl)?;
     }
-    Ok(([(header::ETAG, etag_value)], Json(body)).into_response())
+    let bytes = serde_json::to_vec(&body)?;
+    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(
+            ApiError::bad_request("the manifest is too large for this screen")
+                .because("manifest_too_large"),
+        );
+    }
+    Ok((
+        [
+            (header::ETAG, etag_value),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Drops items with missing files.
