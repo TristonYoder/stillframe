@@ -1155,6 +1155,15 @@ pub async fn create_screen(
         )
         .with("max", MAX_OUTPUTS));
     }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
+        .fetch_one(&mut *tx)
+        .await?;
+    if total >= crate::limits::MAX_SCREENS {
+        return Err(ApiError::unprocessable(
+            "too_many_screens",
+            "this organization already has the maximum number of screens",
+        ));
+    }
     let taken: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
     )

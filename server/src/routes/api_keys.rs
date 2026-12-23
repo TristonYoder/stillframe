@@ -313,6 +313,9 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     crate::auth::require_fresh_user_conn(&mut tx, p).await?;
     crate::auth::require_fresh_key_conn(&mut tx, p).await?;
     let grant = plan(s, p, input, false).await?;
+    if input.never {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+    }
     // Recompute caller's effective role from DB before granting.
     match (grant.role.as_str(), &grant.space_ids) {
         (r, Some(ids)) if r == "admin" || r == "editor" || r == "operator" => {
@@ -465,11 +468,19 @@ pub async fn renew(
         return Err(ApiError::forbidden().because("rights_lost"));
     }
     let expires_at = expiry_for(&p, input.expires_at, input.never, false)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if input.never || p.is_org_admin() {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    } else if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?")
         .bind(&expires_at)
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),
@@ -691,6 +702,8 @@ pub async fn audit_log(
     crate::error::ApiQuery(q): crate::error::ApiQuery<AuditQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
     p.require_admin()?;
+    let mut conn = s.db.acquire().await?;
+    crate::auth::require_fresh_org_admin_conn(&mut conn, &s, &p).await?;
     #[derive(FromRow)]
     struct Row {
         id: String,

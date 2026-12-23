@@ -181,40 +181,6 @@ async fn own_targets(
     .await?)
 }
 
-struct NewTarget<'a> {
-    object_key: &'a str,
-    space_id: &'a str,
-    folder_id: &'a str,
-    name: &'a str,
-    replaces: Option<&'a str>,
-    sha256: &'a str,
-    size: i64,
-    by: &'a str,
-    /// False for a joined multipart upload, whose SHA-256 S3 never checked.
-    sha_verified: bool,
-}
-
-async fn remember_target(s: &AppState, t: NewTarget<'_>) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
-    )
-    .bind(t.object_key)
-    .bind(t.space_id)
-    .bind(t.folder_id)
-    .bind(t.name)
-    .bind(t.replaces)
-    .bind(t.sha256)
-    .bind(t.size)
-    .bind(t.by)
-    .bind(now())
-    .bind(t.sha_verified)
-    .execute(&s.db)
-    .await?;
-    Ok(())
-}
-
 async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
     sqlx::query("DELETE FROM media_upload_targets WHERE object_key = ?")
         .bind(object_key)
@@ -325,6 +291,19 @@ pub async fn upload(
         let gate = s.media_gate.lock().await;
         library::ensure_space_for_upload(&s, &space, input.size, None).await?;
         library::ensure_person_room(&s, &p, &space, input.size, None).await?;
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+        crate::auth::require_fresh_space_role_conn(
+            &mut tx,
+            &s,
+            &p,
+            &space.id,
+            crate::auth::SpaceRole::Editor,
+        )
+        .await?;
+        if p.kind == crate::auth::Kind::User {
+            crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+        }
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
                 part_size, part_count, created_by, created_at)
@@ -342,8 +321,9 @@ pub async fn upload(
         .bind(part_count)
         .bind(&p.subject)
         .bind(now())
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         drop(gate);
         let s3_upload_id = match b.create_multipart(&key, &input.sha256).await {
             Ok(v) => v,
@@ -375,21 +355,37 @@ pub async fn upload(
     let gate = s.media_gate.lock().await;
     library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
     library::ensure_person_room(&s, &p, &space, input.size, reissued.as_deref()).await?;
-    remember_target(
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
         &s,
-        NewTarget {
-            object_key: &key,
-            space_id: &space.id,
-            folder_id: &input.folder_id,
-            name: &name,
-            replaces,
-            sha256: &input.sha256,
-            size: input.size,
-            by: &p.subject,
-            sha_verified: true,
-        },
+        &p,
+        &space.id,
+        crate::auth::SpaceRole::Editor,
     )
     .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    sqlx::query(
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(&key)
+    .bind(&space.id)
+    .bind(&input.folder_id)
+    .bind(&name)
+    .bind(replaces)
+    .bind(&input.sha256)
+    .bind(input.size)
+    .bind(&p.subject)
+    .bind(now())
+    .bind(true)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     drop(gate);
     let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
     Ok(Json(crate::util::presigned_put(url, headers, present)))
@@ -644,13 +640,14 @@ pub async fn complete_upload(
     let (row, b) = own_upload(&s, &p, &id).await?;
     // S3 joins the parts before a row records the result. Finish in a task of its own, so a
     // client that disconnects can't stop it between the two.
-    tokio::spawn(finish_upload(s, row, b, input))
+    tokio::spawn(finish_upload(s, p, row, b, input))
         .await
         .map_err(ApiError::internal)?
 }
 
 async fn finish_upload(
     s: AppState,
+    p: Principal,
     row: UploadRow,
     b: S3,
     input: CompleteInput,
@@ -692,22 +689,41 @@ async fn finish_upload(
         )
         .because("joined"));
     }
-    remember_target(
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
         &s,
-        NewTarget {
-            object_key: &row.object_key,
-            space_id: &row.space_id,
-            folder_id: &row.folder_id,
-            name: &row.name,
-            replaces: row.replaces.as_deref(),
-            sha256: &row.sha256,
-            size: row.size,
-            by: &row.created_by,
-            sha_verified: false,
-        },
+        &p,
+        &row.space_id,
+        crate::auth::SpaceRole::Editor,
     )
     .await?;
-    forget_upload(&s, &row.id).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    sqlx::query(
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(&row.object_key)
+    .bind(&row.space_id)
+    .bind(&row.folder_id)
+    .bind(&row.name)
+    .bind(row.replaces.as_deref())
+    .bind(&row.sha256)
+    .bind(row.size)
+    .bind(&row.created_by)
+    .bind(now())
+    .bind(false)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1000,6 +1016,19 @@ pub async fn create(
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &space.id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
             codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
@@ -1030,9 +1059,10 @@ pub async fn create(
     .bind(p.person())
     .bind(now())
     .bind(sha_verified)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
+    tx.commit().await?;
     forget_target(&s, &key).await?;
     drop(gate);
     library::notify_media_changed(&s, &space.id, Some(&input.folder_id));
@@ -1115,15 +1145,39 @@ pub async fn patch(
         }
     }
     let path = format!("{}/{name}", tree.path(&folder));
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &m.space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if dest.space_id != m.space_id {
+        crate::auth::require_fresh_space_role_conn(
+            &mut tx,
+            &s,
+            &p,
+            &dest.space_id,
+            crate::auth::SpaceRole::Editor,
+        )
+        .await?;
+    }
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("UPDATE media SET space_id = ?, folder_id = ?, name = ?, path = ? WHERE id = ?")
         .bind(&dest.space_id)
         .bind(&folder)
         .bind(&name)
         .bind(&path)
         .bind(&m.id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await
         .map_err(taken_or)?;
+    tx.commit().await?;
     library::notify_media_changed(&s, &m.space_id, Some(&old_folder));
     if folder != old_folder {
         library::notify_media_changed(&s, &dest.space_id, Some(&folder));

@@ -443,7 +443,9 @@ pub async fn delete(
     .bind(&id)
     .fetch_all(&s.db)
     .await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let mut emptied = vec![];
     for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
@@ -775,14 +777,21 @@ pub async fn delete_invite(
 ) -> ApiResult<StatusCode> {
     require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     let gone = sqlx::query("DELETE FROM space_invites WHERE id = ? AND space_id = ?")
         .bind(&invite)
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),

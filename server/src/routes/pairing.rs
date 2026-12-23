@@ -496,7 +496,6 @@ async fn claim_replace(
     screen_id: String,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let screen = replace_target(s, p, &screen_id).await?;
-    let spaces = reach::screen_space_ids(s, &screen_id).await?;
     super::api_keys::reserve(s, "repair", &p.subject, 5)?;
     let code = normalize_code(&input.code);
     let pairing: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
@@ -549,7 +548,13 @@ async fn claim_replace(
     }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_key_conn(&mut tx, p).await?;
-    // Recompute caller's effective role from DB: must still be device admin on target spaces.
+    // Read the screen's current spaces inside the tx; the screen may have moved.
+    let spaces: Vec<String> = sqlx::query_scalar(
+        "SELECT space_id FROM screen_spaces WHERE screen_id = ? ORDER BY space_id",
+    )
+    .bind(&screen_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let target_spaces = reach::without_everyone(s, &spaces).await?;
     if target_spaces.is_empty() {
         crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;

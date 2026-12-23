@@ -176,15 +176,23 @@ pub async fn create(
         check_folder_limits(None, &name, 0)?;
     }
     let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &input.space_id, SpaceRole::Editor)
+        .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&input.space_id)
         .bind(&input.parent_id)
         .bind(&name)
         .bind(now())
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await
         .map_err(name_taken)?;
+    tx.commit().await?;
     library::notify_media_changed(&s, &input.space_id, input.parent_id.as_deref());
     let tree = Tree::load(&s).await?;
     Ok((
@@ -276,7 +284,19 @@ pub async fn patch(
                 .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64),
         );
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &folder.space_id,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("UPDATE media_folders SET name = ?, parent_id = ? WHERE id = ?")
         .bind(&name)
         .bind(&parent)
