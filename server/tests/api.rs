@@ -19475,8 +19475,10 @@ async fn stale_user_token_cannot_grant_space_membership_after_access_push() {
     let stale = o
         .idp
         .token_claims("u-boss", &["admins"], json!({ "iat": now - 120 }));
-    // push access (bumps idp_groups_at)
-    gateway_access(&o, "u-boss", json!(["admins"])).await.ok();
+    // An access push that changes their groups (bumps idp_groups_at).
+    gateway_access(&o, "u-boss", json!(["admins", "staff"]))
+        .await
+        .ok();
     // stale admin token must not be able to grant rights
     let r = app
         .call_as(
@@ -19509,6 +19511,31 @@ async fn stale_user_token_cannot_grant_space_membership_after_access_push() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
     assert_eq!(r.json()["reason"], "access_changed");
+}
+
+#[tokio::test]
+async fn an_unchanged_access_push_leaves_issued_tokens_working() {
+    let o = org().await;
+    let app = &o.app;
+    let op = o.idp.token("u-op", &[]);
+    app.call_as(&op, "GET", "/v1/me", None).await.ok();
+    // Their groups are first written (a change), then a token is issued after that.
+    gateway_access(&o, "u-boss", json!(["admins"])).await.ok();
+    let issued = chrono::Utc::now().timestamp() + 1;
+    let earlier = o
+        .idp
+        .token_claims("u-boss", &["admins"], json!({ "iat": issued }));
+    // A later second: the gateway pushes everyone's groups at startup, unchanged for them.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    gateway_access(&o, "u-boss", json!(["admins"])).await.ok();
+    app.call_as(
+        &earlier,
+        "PUT",
+        &format!("/v1/spaces/{}/members/u-op", o.lobby),
+        Some(json!({ "role": "editor" })),
+    )
+    .await
+    .ok();
 }
 
 #[tokio::test]

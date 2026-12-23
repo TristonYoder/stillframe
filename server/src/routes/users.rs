@@ -77,11 +77,15 @@ pub async fn put_access(
             .fetch_optional(&mut *tx)
             .await?;
     let changed = before.flatten().as_deref() != Some(groups_json.as_str());
-    // A token issued before the next second no longer overwrites these groups, nor acts with its
-    // own: `iat` has whole seconds, so one signed earlier in this second is older too.
+    // When they change, a token issued before the next second no longer overwrites these groups,
+    // nor acts with its own, nor grants rights: `iat` has whole seconds, so one signed earlier in
+    // this second is older too. An unchanged push (the gateway sends one for everyone at startup)
+    // leaves the time alone, so tokens already issued keep working.
     sqlx::query(
         "INSERT INTO users (subject, last_seen_at, idp_groups, idp_groups_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(subject) DO UPDATE SET idp_groups = ?3, idp_groups_at = MAX(COALESCE(idp_groups_at, 0), ?4)",
+         ON CONFLICT(subject) DO UPDATE SET idp_groups = ?3,
+           idp_groups_at = CASE WHEN idp_groups IS ?3 THEN idp_groups_at
+                                ELSE MAX(COALESCE(idp_groups_at, 0), ?4) END",
     )
     .bind(&subject)
     .bind(now())
