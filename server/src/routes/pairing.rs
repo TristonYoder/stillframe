@@ -286,7 +286,8 @@ pub async fn claim(
     let node_id = new_id();
     let screen_id = single.then(new_id);
     let created = now();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_pair_conn(&mut tx, &s, &p, Some(&spaces)).await?;
     let outputs = match &screen_id {
         Some(sid) => serde_json::to_string(&[Output {
             key: "main".into(),
@@ -547,6 +548,49 @@ async fn claim_replace(
         access::require_device_admin(p, &reach::without_everyone(s, &audience).await?)?;
     }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
+    // Recompute caller's effective role from DB: must still be device admin on target spaces.
+    let target_spaces = reach::without_everyone(s, &spaces).await?;
+    if target_spaces.is_empty() {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+    } else {
+        for sid_space in &target_spaces {
+            crate::auth::require_fresh_space_role_conn(
+                &mut tx,
+                s,
+                p,
+                sid_space,
+                crate::auth::SpaceRole::Admin,
+            )
+            .await?;
+        }
+        if p.kind == crate::auth::Kind::User {
+            crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+        }
+    }
+    if old_node.is_some() {
+        let old_spaces = reach::without_everyone(s, &audience).await?;
+        if old_spaces.is_empty() {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+        } else {
+            for sid_space in &old_spaces {
+                crate::auth::require_fresh_space_role_conn(
+                    &mut tx,
+                    s,
+                    p,
+                    sid_space,
+                    crate::auth::SpaceRole::Admin,
+                )
+                .await?;
+            }
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+            }
+        }
+    }
+    if target_spaces.is_empty() && old_node.is_none() && p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    }
     if let Some(old) = &old_node {
         super::nodes::tombstone(&mut tx, old, "replaced").await?;
         sqlx::query("DELETE FROM assignments WHERE node_id = ?")

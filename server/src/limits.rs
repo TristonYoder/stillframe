@@ -407,6 +407,7 @@ pub const MAX_MEDIA: i64 = 200_000;
 // Finer caps; busy space/person can't fill global cap.
 pub const MAX_PLAYLISTS_PER_SPACE: i64 = 500;
 pub const MAX_PLAYLIST_FOLDERS_PER_SPACE: i64 = 200;
+pub const MAX_MEDIA_FOLDERS_PER_SPACE: i64 = 500;
 pub const MAX_SCHEDULE_ENTRIES_PER_SPACE: i64 = 500;
 pub const MAX_MEDIA_PER_PERSON: i64 = 20_000;
 pub const MAX_NODES_PER_PERSON: i64 = 200;

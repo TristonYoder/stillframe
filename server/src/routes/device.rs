@@ -1135,6 +1135,19 @@ pub async fn create_screen(
             .bind(&node_id)
             .fetch_one(&mut *tx)
             .await?;
+    let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
+        .bind(&node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if made >= max_screens {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "screen_limit",
+            "this device already has the maximum number of screens",
+        )
+        .because("screen_limit")
+        .with("max", max_screens));
+    }
     if made >= MAX_OUTPUTS as i64 {
         return Err(ApiError::unprocessable(
             "too_many_screens",
@@ -1206,6 +1219,14 @@ pub async fn create_screen(
         "created",
         &actor,
         json!({ "name": name, "node_id": node_id }),
+    )
+    .await;
+    crate::audit::record(
+        &s,
+        Some(&p),
+        "screen.created_by_device",
+        Some(&id),
+        json!({ "name": name, "node_id": node_id, "output_key": input.output_key }),
     )
     .await;
     crate::notices::sync_spaceless(&s, &id).await?;

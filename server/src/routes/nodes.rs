@@ -130,6 +130,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         assignments_version: row.assignments_version,
         applied_assignments_version: row.applied_assignments_version,
         capabilities,
+        max_screens: row.max_screens,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
         paired_by,
@@ -166,21 +167,50 @@ pub async fn get(
 pub struct NodePatch {
     name: Option<String>,
     mode: Option<Mode>,
+    max_screens: Option<i64>,
 }
 
-/// Node edits that touch no screen are admin only.
+/// Node edits that touch no screen are admin only, except max_screens may be set by a space admin.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
     ApiJson(input): ApiJson<NodePatch>,
 ) -> ApiResult<Json<Node>> {
-    p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
+    let wants_other = input.name.is_some() || input.mode.is_some();
+    if wants_other || input.max_screens.is_none() {
+        p.require_admin()?;
+    } else {
+        // max_screens only: org admin or space admin on a paired space.
+        if !p.is_org_admin() {
+            let spaces = paired_spaces(&s, &id).await?;
+            let ok = spaces.iter().any(|sid| {
+                p.role_in(sid)
+                    .is_some_and(|r| r >= crate::auth::SpaceRole::Admin)
+            });
+            if !ok {
+                return Err(ApiError::forbidden().because("admin_required"));
+            }
+        }
+    }
     if let Some(raw) = &input.name {
         let name = crate::util::clean_name(raw)?;
         sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
             .bind(name)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
+    }
+    if let Some(max) = input.max_screens {
+        if !(0..=64).contains(&max) {
+            return Err(
+                ApiError::bad_request("max_screens must be between 0 and 64")
+                    .because("max_screens_invalid"),
+            );
+        }
+        sqlx::query("UPDATE nodes SET max_screens = ? WHERE id = ?")
+            .bind(max)
             .bind(&id)
             .execute(&s.db)
             .await?;

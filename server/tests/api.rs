@@ -9931,7 +9931,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 38",
+        "stillframe_db_schema_version 39",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -10056,7 +10056,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v38-"));
+        .starts_with("pre-migrate-v10-to-v39-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -10065,7 +10065,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 38);
+    assert_eq!(v, 39);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -11053,6 +11053,13 @@ async fn a_device_cannot_bloat_the_database_over_http() {
         StatusCode::OK
     );
     // Device can own only so many screens.
+    app.call(
+        "PATCH",
+        &format!("/v1/nodes/{_node}"),
+        Some(json!({ "max_screens": 64 })),
+    )
+    .await
+    .ok();
     for i in 0..64 {
         app.state.budgets.clear(); // Write budget has own test.
         let r = app
@@ -11073,7 +11080,7 @@ async fn a_device_cannot_bloat_the_database_over_http() {
             Some(json!({ "output_key": "o0", "name": "one more" })),
         )
         .await;
-    assert_eq!(r.json()["code"], "too_many_screens", "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "screen_limit", "{:?}", r.body);
 }
 
 #[tokio::test]
@@ -11298,6 +11305,13 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
     );
 
     // 64 screens for life. Release doesn't free.
+    app.call(
+        "PATCH",
+        &format!("/v1/nodes/{_node}"),
+        Some(json!({ "max_screens": 64 })),
+    )
+    .await
+    .ok();
     let mut made = 0;
     for i in 0..70 {
         app.state.budgets.clear(); // Write budget has own test.
@@ -11327,7 +11341,7 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
                 .await;
             assert_eq!(r.status, StatusCode::OK, "{i}: {:?}", r.body);
         } else {
-            assert_eq!(r.json()["code"], "too_many_screens", "{i}: {:?}", r.body);
+            assert_eq!(r.json()["reason"], "screen_limit", "{i}: {:?}", r.body);
             break;
         }
     }
@@ -19514,6 +19528,112 @@ async fn stale_user_token_cannot_grant_space_membership_after_access_push() {
 }
 
 #[tokio::test]
+async fn r5_03_attack_a_space_demotion_cannot_self_grant_via_stale_principal() {
+    let o = org().await;
+    let app = &o.app;
+    let now = chrono::Utc::now().timestamp();
+    // u-sa signs in and is made a space admin via membership.
+    let sa_signin = o.idp.token_claims("u-sa", &[], json!({ "iat": now + 50 }));
+    app.call_as(&sa_signin, "GET", "/v1/me", None).await.ok();
+    app.call_as(
+        &o.idp.token("u-admin", &["admins"]),
+        "PUT",
+        &format!("/v1/spaces/{}/members/u-sa", o.lobby),
+        Some(json!({ "role": "admin" })),
+    )
+    .await
+    .ok();
+
+    // In-flight hold-body: principal was resolved while u-sa was still a space admin.
+    let stale = screen_server::auth::Principal {
+        kind: screen_server::auth::Kind::User,
+        subject: "u-sa".into(),
+        display_name: None,
+        email: None,
+        org_role: None,
+        memberships: vec![screen_server::auth::Membership {
+            space_id: o.lobby.clone(),
+            space_name: "Lobby".into(),
+            role: screen_server::auth::SpaceRole::Admin,
+        }],
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        token_iat: Some(now + 50),
+        owner: None,
+        guest_screen_id: None,
+        service: false,
+    };
+
+    // Demotion happens after auth but before the granting write tx (no idp_groups_at bump).
+    sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = ?")
+        .bind(&o.lobby)
+        .bind("u-sa")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    let mut tx = app.state.db.begin().await.unwrap();
+    let err = screen_server::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &app.state,
+        &stale,
+        &o.lobby,
+        screen_server::auth::SpaceRole::Admin,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.reason.as_deref(), Some("access_changed"));
+}
+
+#[tokio::test]
+async fn r5_03_attack_b_org_removal_cannot_claim_pairing() {
+    let o = org().await;
+    let app = &o.app;
+    let now = chrono::Utc::now().timestamp();
+    // u-bad signs in as org admin.
+    let bad = o
+        .idp
+        .token_claims("u-bad", &["admins"], json!({ "iat": now + 100 }));
+    app.call_as(&bad, "GET", "/v1/me", None).await.ok();
+
+    // In-flight hold-body: principal was resolved while u-bad was still an org admin.
+    let stale = screen_server::auth::Principal {
+        kind: screen_server::auth::Kind::User,
+        subject: "u-bad".into(),
+        display_name: None,
+        email: None,
+        org_role: Some(screen_server::auth::OrgRole::Admin),
+        memberships: vec![],
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        token_iat: Some(now + 100),
+        owner: None,
+        guest_screen_id: None,
+        service: false,
+    };
+
+    // Org removal in DB without bumping idp_groups_at (stale in-flight window).
+    sqlx::query("UPDATE users SET idp_groups = '[]' WHERE subject = ?")
+        .bind("u-bad")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    let mut tx = app.state.db.begin().await.unwrap();
+    let err = screen_server::auth::require_fresh_pair_conn(
+        &mut tx,
+        &app.state,
+        &stale,
+        Some(&[o.lobby.clone()]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.reason.as_deref(), Some("access_changed"));
+}
+
+#[tokio::test]
 async fn an_unchanged_access_push_leaves_issued_tokens_working() {
     let o = org().await;
     let app = &o.app;
@@ -20119,5 +20239,107 @@ async fn migration_38_marks_known_org_level_history() {
             "space-deleted",
             "system"
         ]
+    );
+}
+
+#[tokio::test]
+async fn r5_04_device_create_screen_enforces_max_screens() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node_id, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(
+        &token,
+        "PUT",
+        "/v1/device/outputs",
+        Some(json!([
+            { "key": "a", "kind": "display", "name": "A", "role": "program" },
+            { "key": "b", "kind": "display", "name": "B", "role": "program" },
+        ])),
+    )
+    .await
+    .ok();
+    // Limit to 1 screen.
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/nodes/{node_id}"),
+            Some(json!({ "max_screens": 1 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let _a = app
+        .call_as(
+            &token,
+            "POST",
+            "/v1/device/screens",
+            Some(json!({ "output_key": "a", "name": "A" })),
+        )
+        .await
+        .created();
+    let r = app
+        .call_as(
+            &token,
+            "POST",
+            "/v1/device/screens",
+            Some(json!({ "output_key": "b", "name": "B" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "screen_limit");
+}
+
+#[tokio::test]
+async fn r5_05_media_folder_depth_quota_and_path_length() {
+    let app = App::new().await;
+    let g = app.space().await;
+    // Depth cap: create 32 nested folders (depth 1..32) then fail on 33rd.
+    let mut parent: Option<String> = None;
+    let mut last = String::new();
+    for i in 0..32 {
+        let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
+        let r = app.call("POST", "/v1/media-folders", Some(body)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "depth {}: {:?}",
+            i + 1,
+            r.body
+        );
+        last = r.json()["id"].as_str().unwrap().to_string();
+        parent = Some(last.clone());
+    }
+    let r = app
+        .call(
+            "POST",
+            "/v1/media-folders",
+            Some(json!({ "space_id": g, "parent_id": parent, "name": "too-deep" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "folder_too_deep");
+
+    // Path length cap.
+    let long = "a".repeat(250);
+    let mut p2: Option<String> = None;
+    let mut created = 0;
+    for _ in 0..30 {
+        let r = app
+            .call(
+                "POST",
+                "/v1/media-folders",
+                Some(json!({ "space_id": g, "parent_id": p2.clone(), "name": long.clone() })),
+            )
+            .await;
+        if r.status == StatusCode::UNPROCESSABLE_ENTITY {
+            assert_eq!(r.json()["reason"], "folder_path_too_long");
+            break;
+        }
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+        p2 = Some(r.json()["id"].as_str().unwrap().to_string());
+        created += 1;
+    }
+    assert!(
+        created > 0 && created < 20,
+        "should hit path length cap, created={created}"
     );
 }

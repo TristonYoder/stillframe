@@ -311,7 +311,25 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     let _gate = s.key_gate.lock().await;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
     let grant = plan(s, p, input, false).await?;
+    // Recompute caller's effective role from DB before granting.
+    match (grant.role.as_str(), &grant.space_ids) {
+        (r, Some(ids)) if r == "admin" || r == "editor" || r == "operator" => {
+            let min = crate::auth::SpaceRole::parse(r).unwrap_or(crate::auth::SpaceRole::Admin);
+            for sid in ids {
+                crate::auth::require_fresh_space_role_conn(&mut tx, s, p, sid, min).await?;
+            }
+        }
+        (r, None) if r == "admin" || r == "monitor" => {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+        }
+        _ => {
+            if p.is_org_admin() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+            }
+        }
+    }
     let id = new_id();
     let token = generate_key();
     insert_key(&mut tx, &id, &token, &grant).await?;
@@ -620,6 +638,23 @@ pub async fn claim(
     grant.client_name = pending.client_name.clone();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    match (grant.role.as_str(), &grant.space_ids) {
+        (r, Some(ids)) if r == "admin" || r == "editor" || r == "operator" => {
+            let min = crate::auth::SpaceRole::parse(r).unwrap_or(crate::auth::SpaceRole::Admin);
+            for sid in ids {
+                crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, sid, min).await?;
+            }
+        }
+        (r, None) if r == "admin" || r == "monitor" => {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+        }
+        _ => {
+            if p.is_org_admin() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+            }
+        }
+    }
     let res = sqlx::query("UPDATE device_authorizations SET grant_json = ?, approved_at = ? WHERE id = ? AND grant_json IS NULL")
         .bind(serde_json::to_string(&grant)?)
         .bind(now())

@@ -179,11 +179,13 @@ pub async fn create(
         "spaces",
     )
     .await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let position = match input.position {
         Some(n) => n,
         None => {
             let max: Option<i64> = sqlx::query_scalar("SELECT MAX(position) FROM spaces")
-                .fetch_one(&s.db)
+                .fetch_one(&mut *tx)
                 .await?;
             max.map_or(0, |m| m + 1)
         }
@@ -199,8 +201,9 @@ pub async fn create(
     .bind(input.quota_bytes)
     .bind(position)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if input.everyone {
         reach_changed(&s, &p).await?;
     }
@@ -328,6 +331,12 @@ pub async fn patch(
     if let Some(v) = input.guest_remote_duration_minutes.and_then(|v| v) {
         check_guest_remote_duration(v)?;
     }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if other_touched || (!logo_touched && !guest_touched) {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    } else {
+        crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
+    }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
             logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ?,
@@ -345,8 +354,9 @@ pub async fn patch(
     .bind(&theme)
     .bind(&quality_profile_id)
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     for old in [&current.logo_light_sha256, &current.logo_dark_sha256]
         .into_iter()
         .flatten()
@@ -514,7 +524,7 @@ pub async fn put_member(
     require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     let known: Option<String> = sqlx::query_scalar("SELECT subject FROM users WHERE subject = ?")
         .bind(&subject)
         .fetch_optional(&mut *tx)
@@ -575,7 +585,7 @@ pub async fn delete_member(
     require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     let gone = sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = ?")
         .bind(&id)
         .bind(&subject)
@@ -726,7 +736,7 @@ pub async fn create_invite(
     )
     .await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     sqlx::query(
         "INSERT INTO space_invites (id, space_id, email, role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (space_id, email) DO UPDATE SET role = excluded.role, created_by = excluded.created_by",

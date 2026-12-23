@@ -17,6 +17,44 @@ use crate::{
     util::{new_id, now},
 };
 
+const MAX_FOLDER_DEPTH: usize = 32;
+const MAX_FOLDER_PATH_BYTES: usize = 4096;
+
+fn path_depth(path: &str) -> usize {
+    if path.is_empty() {
+        0
+    } else {
+        path.split('/').count()
+    }
+}
+
+fn check_folder_limits(
+    parent_path: Option<&str>,
+    name: &str,
+    subtree_max_extra_depth: usize,
+) -> ApiResult<()> {
+    let (depth, full_len) = match parent_path {
+        Some(p) => (path_depth(p) + 1, p.len() + 1 + name.len()),
+        None => (1, name.len()),
+    };
+    if depth + subtree_max_extra_depth > MAX_FOLDER_DEPTH {
+        return Err(
+            ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
+                .because("folder_too_deep")
+                .with("max_depth", MAX_FOLDER_DEPTH as i64),
+        );
+    }
+    // conservative total path bound (name/parent bytes; descendants checked separately on move)
+    if full_len > MAX_FOLDER_PATH_BYTES {
+        return Err(
+            ApiError::unprocessable("folder_path_too_long", "folder path is too long")
+                .because("folder_path_too_long")
+                .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64),
+        );
+    }
+    Ok(())
+}
+
 fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
     let f = &tree.folders[id];
     let mut v = json!({
@@ -111,6 +149,15 @@ pub async fn create(
         "media folders",
     )
     .await?;
+    crate::limits::quota_for_space(
+        &s,
+        &p,
+        "SELECT COUNT(*) FROM media_folders WHERE space_id = ?",
+        &input.space_id,
+        crate::limits::MAX_MEDIA_FOLDERS_PER_SPACE,
+        "media folders",
+    )
+    .await?;
     let name = library::check_name(&input.name)?;
     if let Some(pid) = &input.parent_id {
         let tree = Tree::load(&s).await?;
@@ -123,6 +170,10 @@ pub async fn create(
             )
             .because("parent_other_space"));
         }
+        let parent_path = tree.path(pid);
+        check_folder_limits(Some(&parent_path), &name, 0)?;
+    } else {
+        check_folder_limits(None, &name, 0)?;
     }
     let id = new_id();
     sqlx::query("INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -197,6 +248,34 @@ pub async fn patch(
         None => name.clone(),
     };
     let sub = tree.subtree(&id);
+    // Depth and total path length caps (R5-05).
+    let base_depth = path_depth(&new_path);
+    let old_depth = path_depth(&old_path);
+    let extra_depth = sub
+        .iter()
+        .map(|fid| path_depth(&tree.path(fid)).saturating_sub(old_depth))
+        .max()
+        .unwrap_or(0);
+    if base_depth + extra_depth > MAX_FOLDER_DEPTH {
+        return Err(
+            ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
+                .because("folder_too_deep")
+                .with("max_depth", MAX_FOLDER_DEPTH as i64),
+        );
+    }
+    let max_old_len = sub
+        .iter()
+        .map(|fid| tree.path(fid).len())
+        .max()
+        .unwrap_or(old_path.len());
+    let max_new_len = new_path.len() + max_old_len.saturating_sub(old_path.len());
+    if max_new_len > MAX_FOLDER_PATH_BYTES {
+        return Err(
+            ApiError::unprocessable("folder_path_too_long", "folder path is too long")
+                .because("folder_path_too_long")
+                .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64),
+        );
+    }
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE media_folders SET name = ?, parent_id = ? WHERE id = ?")
         .bind(&name)

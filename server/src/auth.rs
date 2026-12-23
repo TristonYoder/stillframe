@@ -965,6 +965,342 @@ pub async fn require_fresh_user_conn(
     Ok(())
 }
 
+/// For API-key principals, the key row must still exist (and not be expired) inside the granting tx.
+pub async fn require_fresh_key_conn(
+    conn: &mut sqlx::SqliteConnection,
+    p: &Principal,
+) -> ApiResult<()> {
+    let Some(id) = p.subject.strip_prefix("apikey:") else {
+        return Ok(());
+    };
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match row {
+        Some((exp,)) if exp.as_deref().is_none_or(|e| e > now().as_str()) => Ok(()),
+        _ => Err(ApiError::forbidden().because("access_changed")),
+    }
+}
+
+async fn memberships_of_conn(
+    conn: &mut sqlx::SqliteConnection,
+    subject: &str,
+    idp_groups: &[String],
+) -> Result<Vec<Membership>, ApiError> {
+    let spaces: Vec<(String, String, bool, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, s.name, s.everyone, s.oidc_bindings, m.role FROM spaces s
+         LEFT JOIN space_members m ON m.space_id = s.id AND m.subject = ?
+         ORDER BY s.position, s.name",
+    )
+    .bind(subject)
+    .fetch_all(&mut *conn)
+    .await?;
+    let granted: Vec<(String, String, bool, Option<SpaceRole>)> = spaces
+        .into_iter()
+        .map(|(id, name, everyone, bindings, member)| {
+            let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
+            let bound = bindings
+                .iter()
+                .filter(|b| idp_groups.contains(&b.claim_value))
+                .map(|b| b.role)
+                .max();
+            let role = bound.max(member.as_deref().and_then(SpaceRole::parse));
+            (id, name, everyone, role)
+        })
+        .collect();
+    let shared = granted
+        .iter()
+        .filter_map(|(.., role)| *role)
+        .max()
+        .map(|r| r.min(SpaceRole::Editor));
+    Ok(granted
+        .into_iter()
+        .filter_map(|(space_id, space_name, everyone, role)| {
+            let role = if everyone { role.max(shared) } else { role };
+            role.map(|role| Membership {
+                space_id,
+                space_name,
+                role,
+            })
+        })
+        .collect())
+}
+
+async fn roles_for_groups_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    subject: &str,
+    groups: &[String],
+) -> ApiResult<Principal> {
+    let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(groups));
+    let memberships = memberships_of_conn(conn, subject, groups).await?;
+    Ok(Principal {
+        kind: Kind::User,
+        subject: subject.to_string(),
+        display_name: None,
+        email: None,
+        org_role,
+        memberships,
+        node_id: None,
+        monitor: false,
+        token_exp: None,
+        token_iat: None,
+        owner: None,
+        guest_screen_id: None,
+        service: false,
+    })
+}
+
+pub async fn last_known_roles_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    subject: &str,
+) -> ApiResult<Option<Principal>> {
+    if subject == BOOTSTRAP_SUBJECT {
+        return Ok(Some(bootstrap_principal()));
+    }
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
+            .bind(subject)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let groups: Vec<String> = match stored {
+        Some(Some(groups)) => serde_json::from_str(&groups).unwrap_or_default(),
+        _ if state.cfg.unknown_groups == crate::config::UnknownGroups::Empty => vec![],
+        _ => return Ok(None),
+    };
+    Ok(Some(
+        roles_for_groups_conn(conn, state, subject, &groups).await?,
+    ))
+}
+
+/// Recompute the caller's effective role in `space` from the DB inside a granting tx.
+/// API keys must still exist. Users are checked against stored idp groups + space_members rows.
+pub async fn require_fresh_space_role_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+    space_id: &str,
+    min: SpaceRole,
+) -> ApiResult<()> {
+    require_fresh_key_conn(conn, p).await?;
+    match p.kind {
+        Kind::Bootstrap => Ok(()),
+        Kind::ApiKey => {
+            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            let row: Option<(String, Option<String>, String)> =
+                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
+                    .bind(key_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let Some((role, space_ids, created_by)) = row else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            if role == "monitor" {
+                return Err(ApiError::forbidden().because("access_changed"));
+            }
+            let role = SpaceRole::parse(&role)
+                .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
+            let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
+            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+            let wanted: Option<Vec<String>> = space_ids
+                .as_deref()
+                .map(|j| serde_json::from_str(j).unwrap_or_default());
+            let effective = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
+                Some(SpaceRole::Admin)
+            } else if wanted
+                .as_ref()
+                .is_some_and(|w| !w.iter().any(|s| s == space_id))
+            {
+                None
+            } else {
+                let creator_role = match &creator {
+                    Some(c) => c.role_in(space_id),
+                    None => Some(role),
+                };
+                creator_role.map(|r| r.min(role))
+            };
+            if effective.is_some_and(|r| r >= min) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden().because("access_changed"))
+            }
+        }
+        Kind::User => {
+            require_fresh_user_conn(conn, p).await?;
+            let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            if current.role_in(space_id).is_some_and(|r| r >= min) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden().because("access_changed"))
+            }
+        }
+        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+    }
+}
+
+pub async fn require_fresh_org_admin_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+) -> ApiResult<()> {
+    require_fresh_key_conn(conn, p).await?;
+    match p.kind {
+        Kind::Bootstrap => Ok(()),
+        Kind::ApiKey => {
+            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            let row: Option<(String, Option<String>, String)> =
+                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
+                    .bind(key_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let Some((role, space_ids, created_by)) = row else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
+            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+            let ok = role == "admin" && space_ids.is_none() && creator_admin;
+            if ok {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden().because("access_changed"))
+            }
+        }
+        Kind::User => {
+            require_fresh_user_conn(conn, p).await?;
+            let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            if current.is_org_admin() {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden().because("access_changed"))
+            }
+        }
+        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+    }
+}
+
+pub async fn require_fresh_pair_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+    space_ids: Option<&[String]>,
+) -> ApiResult<()> {
+    require_fresh_key_conn(conn, p).await?;
+    match p.kind {
+        Kind::Bootstrap => Ok(()),
+        Kind::ApiKey => {
+            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            let row: Option<(String, Option<String>, String)> =
+                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
+                    .bind(key_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let Some((role, key_space_ids, created_by)) = row else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            if role == "monitor" {
+                return Err(ApiError::forbidden().because("access_changed"));
+            }
+            let role = SpaceRole::parse(&role)
+                .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
+            let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
+            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+            let wanted: Option<Vec<String>> = key_space_ids
+                .as_deref()
+                .map(|j| serde_json::from_str(j).unwrap_or_default());
+            let can_pair_some = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
+                true
+            } else {
+                let spaces: Vec<(String,)> = sqlx::query_as("SELECT id FROM spaces")
+                    .fetch_all(&mut *conn)
+                    .await?;
+                let mut any = false;
+                for (sid,) in spaces {
+                    if wanted
+                        .as_ref()
+                        .is_some_and(|w| !w.iter().any(|s| s == &sid))
+                    {
+                        continue;
+                    }
+                    let creator_role = match &creator {
+                        Some(c) => c.role_in(&sid),
+                        None => Some(role),
+                    };
+                    if creator_role
+                        .map(|r| r.min(role))
+                        .is_some_and(|r| r >= SpaceRole::Admin)
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            };
+            if !can_pair_some {
+                return Err(ApiError::forbidden().because("access_changed"));
+            }
+            if let Some(targets) = space_ids {
+                for sid in targets {
+                    let ok = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
+                        true
+                    } else if wanted.as_ref().is_some_and(|w| !w.iter().any(|s| s == sid)) {
+                        false
+                    } else {
+                        let creator_role = match &creator {
+                            Some(c) => c.role_in(sid),
+                            None => Some(role),
+                        };
+                        creator_role
+                            .map(|r| r.min(role))
+                            .is_some_and(|r| r >= SpaceRole::Admin)
+                    };
+                    if !ok {
+                        return Err(ApiError::forbidden().because("access_changed"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Kind::User => {
+            require_fresh_user_conn(conn, p).await?;
+            let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            let can_pair = current.is_org_admin()
+                || current
+                    .memberships
+                    .iter()
+                    .any(|m| m.role >= SpaceRole::Admin);
+            if !can_pair {
+                return Err(ApiError::forbidden().because("access_changed"));
+            }
+            if let Some(targets) = space_ids {
+                if !current.is_org_admin() {
+                    for sid in targets {
+                        if !current.role_in(sid).is_some_and(|r| r >= SpaceRole::Admin) {
+                            return Err(ApiError::forbidden().because("access_changed"));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+    }
+}
+
 pub struct Oidc {
     pub issuer: String,
     pub client_id: Option<String>,
