@@ -1,7 +1,7 @@
-ALTER TABLE nodes ADD COLUMN max_screens INTEGER NOT NULL DEFAULT 4;
+ALTER TABLE nodes ADD COLUMN max_screens INTEGER NOT NULL DEFAULT 16;
 UPDATE nodes
 SET max_screens = MAX(
-    4,
+    16,
     (
         SELECT COUNT(*)
         FROM screens
