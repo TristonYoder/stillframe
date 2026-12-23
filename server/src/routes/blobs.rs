@@ -90,24 +90,35 @@ pub async fn upload(
         let extra = input.size - known.unwrap_or(0);
         if extra > 0 {
             // A thumbnail takes room in its folder's space, like the file it belongs to.
-            if let Some(space_id) = &space_id {
-                let space = library::space(&s, space_id).await?;
-                library::ensure_space_room(&s, &space, extra, None).await?;
+            let space = match &space_id {
+                Some(space_id) => Some(library::space(&s, space_id).await?),
+                None => None,
+            };
+            if let Some(space) = &space {
+                library::ensure_space_room(&s, space, extra, None).await?;
             }
             library::ensure_server_room(&s, extra, None).await?;
+            // A reservation whose object hasn't come yet counts as the person's unfinished upload.
+            if !present {
+                library::ensure_person_room_in(&s, &p, space.as_ref(), extra, None).await?;
+            }
         }
-        // A repeat request keeps the first `created_at`, so it can't hold off the sweep of an
-        // unused blob, and the larger size, so a smaller claim can't hide bytes already signed.
-        // An object already stored under its hash gives the true size.
+        // A repeat request keeps the first `created_at` and maker, so it can't hold off the sweep
+        // of an unused blob, and the larger size, so a smaller claim can't hide bytes already
+        // signed. An object already stored under its hash gives the true size. A blob whose object
+        // isn't there yet is pending: it stops holding room after two hours if none arrives.
         sqlx::query(
-            "INSERT INTO bucket_blobs (sha256, space_id, size, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (sha256) DO UPDATE SET size = COALESCE(?5, MAX(size, excluded.size))",
+            "INSERT INTO bucket_blobs (sha256, space_id, size, created_at, created_by, pending) VALUES (?1, ?2, ?3, ?4, ?6, ?7)
+             ON CONFLICT (sha256) DO UPDATE SET size = COALESCE(?5, MAX(size, excluded.size)),
+               pending = CASE WHEN ?7 THEN pending ELSE 0 END",
         )
         .bind(&input.sha256)
         .bind(&space_id)
         .bind(actual.unwrap_or(input.size))
         .bind(now())
         .bind(actual)
+        .bind(&p.subject)
+        .bind(!present)
         .execute(&s.db)
         .await?;
     }

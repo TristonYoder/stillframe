@@ -20,7 +20,24 @@ pub async fn record(
     let (sub, name) = actor
         .map(|p| (Some(p.subject.as_str()), p.display_name.as_deref()))
         .unwrap_or((None, None));
-    let org_level = actor.is_none_or(|p| p.is_org_admin());
+    let org_level = match actor {
+        None => true,
+        // An admin key for every space writes org-level rows only while its maker is known to be
+        // an org admin: one a space admin made, or one whose maker's groups are unknown, doesn't.
+        Some(p) if p.is_key() => {
+            p.is_org_admin()
+                && match p.owner.as_deref() {
+                    Some(owner) => crate::auth::last_known_roles(s, owner)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.is_org_admin()),
+                    None => false,
+                }
+        }
+        // The hosting gateway acts for the organization.
+        Some(p) => p.is_org_admin() || p.service,
+    };
     write(s, sub, name, action, target, detail, org_level).await
 }
 
@@ -81,7 +98,8 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
     .await?;
     // When over the cap, remove the oldest rows: first those not written by an org admin, so a
     // space admin's busy work can't push out the org's history, and org-level rows only when
-    // they alone fill the cap. Admin and monitor key creation records are always kept.
+    // they alone fill the cap. An org admin's records of making admin and monitor keys are always
+    // kept; anyone else's go with the rest of their rows.
     for org_level in [false, true] {
         loop {
             let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log")
@@ -93,9 +111,9 @@ pub async fn prune(s: &AppState) -> Result<(), sqlx::Error> {
             }
             let gone = sqlx::query(
                 "DELETE FROM audit_log WHERE rowid IN (SELECT rowid FROM audit_log \
-                 WHERE org_level = ? \
-                 AND NOT (action = 'api_key.created' AND json_extract(detail, '$.role') IN ('admin', 'monitor')) \
-                 ORDER BY rowid LIMIT ?)",
+                 WHERE org_level = ?1 \
+                 AND NOT (?1 AND action = 'api_key.created' AND json_extract(detail, '$.role') IN ('admin', 'monitor')) \
+                 ORDER BY rowid LIMIT ?2)",
             )
             .bind(org_level)
             .bind(excess.min(PRUNE_BATCH))

@@ -1071,6 +1071,11 @@ async fn tick(
             .await;
     }
 
+    // A guest's choice never outlasts their link, however the link stopped working.
+    if let Err(e) = crate::routes::guest_links::end_dead_guest_overrides(s).await {
+        tracing::warn!("ending guest overrides: {}", e.message);
+    }
+
     let w = World::load(s).await?;
     let rows = all_screens(s).await?;
     let entries = all_entries(s).await?;

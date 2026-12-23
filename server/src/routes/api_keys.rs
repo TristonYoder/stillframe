@@ -26,6 +26,11 @@ const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
 /// Active keys one person may hold.
 pub const MAX_KEYS_PER_PERSON: i64 = 25;
+/// Rows one person's keys may take, expired ones included. Minting past it drops their oldest
+/// expired keys, so the list stays bounded however fast someone mints short-lived keys.
+pub const MAX_KEY_ROWS_PER_PERSON: i64 = 100;
+/// `GET /v1/api-keys` leaves out keys that expired longer ago than this, unless asked.
+const LISTED_EXPIRED_HOURS: i64 = 24;
 
 /// Per-person window for wrong-code attempts. `CLAIM_MAX_PER_PERSON` caps attempts.
 /// Per-person limits avoid letting one account deny everyone else.
@@ -228,13 +233,26 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     Ok(grant(role.as_str(), space_ids))
 }
 
-/// Inserts a key row for a grant. Only the token's SHA-256 hash is stored.
-pub async fn insert_key<'e>(
-    ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+/// Inserts a key row for a grant, first dropping the creator's oldest expired keys past
+/// `MAX_KEY_ROWS_PER_PERSON`. Only the token's SHA-256 hash is stored.
+pub async fn insert_key(
+    ex: &mut sqlx::SqliteConnection,
     id: &str,
     token: &str,
     g: &Grant,
 ) -> Result<(), sqlx::Error> {
+    // Live keys are capped well below the row cap, so expired ones alone make the room.
+    sqlx::query(
+        "DELETE FROM api_keys WHERE id IN (SELECT id FROM api_keys
+           WHERE created_by = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2
+           ORDER BY expires_at DESC, id LIMIT -1 OFFSET MAX(0, ?3 - 1 - (SELECT COUNT(*) FROM api_keys
+             WHERE created_by = ?1 AND (expires_at IS NULL OR expires_at > ?2))))",
+    )
+    .bind(&g.created_by)
+    .bind(now())
+    .bind(MAX_KEY_ROWS_PER_PERSON)
+    .execute(&mut *ex)
+    .await?;
     sqlx::query(
         "INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -247,9 +265,43 @@ pub async fn insert_key<'e>(
     .bind(&g.created_by_name)
     .bind(now())
     .bind(&g.expires_at)
-    .execute(ex)
+    .execute(&mut *ex)
     .await?;
     Ok(())
+}
+
+/// Whether a key's rights exceed what `holder` holds: a monitor key or an admin key for every
+/// space whose creator is no longer an org admin, a key for every space whose creator has no org
+/// role covering it, or a key for listed spaces where the creator lacks its role in one that
+/// still exists. A key that grants nothing (an unknown role or unreadable list) never exceeds.
+pub(crate) fn exceeds_holder(
+    holder: &Principal,
+    role: &str,
+    space_ids: Option<&str>,
+    spaces: &[String],
+) -> bool {
+    if role == "monitor" {
+        return !holder.is_org_admin();
+    }
+    let Some(role) = SpaceRole::parse(role) else {
+        return false;
+    };
+    match space_ids {
+        // Every space, including later ones: only an org role reaches those.
+        None => match role {
+            SpaceRole::Admin => !holder.is_org_admin(),
+            _ => holder.org_role.is_none(),
+        },
+        Some(json) => {
+            let Ok(listed) = serde_json::from_str::<Vec<String>>(json) else {
+                return false;
+            };
+            listed
+                .iter()
+                .filter(|s| spaces.contains(s))
+                .any(|s| holder.role_in(s).is_none_or(|r| r < role))
+        }
+    }
 }
 
 /// Validates, mints, and returns the key with its token. The token is shown once.
@@ -260,7 +312,9 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     let grant = plan(s, p, input, false).await?;
     let id = new_id();
     let token = generate_key();
-    insert_key(&s.db, &id, &token, &grant).await?;
+    let mut conn = s.db.acquire().await?;
+    insert_key(&mut conn, &id, &token, &grant).await?;
+    drop(conn);
     audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
@@ -287,23 +341,34 @@ pub async fn create(
     ))
 }
 
-/// Org admins see every key. Everyone else sees their own.
-pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    /// Also list keys that expired more than a day ago (kept for 30 days).
+    #[serde(default)]
+    include_expired: bool,
+}
+
+/// Org admins see every key. Everyone else sees their own. Keys that expired more than a day ago
+/// are left out unless `include_expired=true`.
+pub async fn list(
+    State(s): State<AppState>,
+    p: Principal,
+    crate::error::ApiQuery(q): crate::error::ApiQuery<ListQuery>,
+) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
-    let rows: Vec<ApiKey> = if p.is_org_admin() {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"
-        )))
-        .fetch_all(&s.db)
-        .await?
-    } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id"
-        )))
-        .bind(&p.subject)
-        .fetch_all(&s.db)
-        .await?
-    };
+    let since = (Utc::now() - Days::hours(LISTED_EXPIRED_HOURS))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let rows: Vec<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM api_keys WHERE (?1 OR created_by = ?2)
+           AND (?3 OR expires_at IS NULL OR expires_at > ?4)
+         ORDER BY created_at DESC, id"
+    )))
+    .bind(p.is_org_admin())
+    .bind(&p.subject)
+    .bind(q.include_expired)
+    .bind(since)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
 

@@ -209,10 +209,12 @@ pub const MAX_OPEN_UPLOADS_PER_PERSON: i64 = 20;
 const MADE_BY_PERSON: &str = "(created_by = ?1 OR created_by = ?2
     OR created_by IN (SELECT 'apikey:' || id FROM api_keys WHERE created_by = ?2))";
 
-/// One person's unfinished uploads may hold at most half of what is left, in the space and under
-/// the server cap, and at most `MAX_OPEN_UPLOADS_PER_PERSON` of them, so no one can block everyone
-/// else's uploads with reservations they never finish. Org admins, who see the whole org's
-/// storage, aren't held to it. Call under the media gate.
+/// No one can block everyone else's uploads with reservations they never finish: one person's
+/// unfinished uploads and blob reservations (from them or their keys) may hold at most half of
+/// what is left, in the space and under the server cap, and there may be at most
+/// `MAX_OPEN_UPLOADS_PER_PERSON` unfinished uploads. Someone holding nothing yet may always start
+/// one upload that fits in what is left. Org admins, who see the whole org's storage, aren't held
+/// to it. Call under the media gate.
 pub async fn ensure_person_room(
     s: &AppState,
     p: &Principal,
@@ -220,22 +222,34 @@ pub async fn ensure_person_room(
     size: i64,
     exclude_key: Option<&str>,
 ) -> ApiResult<()> {
+    ensure_person_room_in(s, p, Some(space), size, exclude_key).await
+}
+
+/// `ensure_person_room` for a reservation that may belong to no space (a floor plan or logo).
+pub async fn ensure_person_room_in(
+    s: &AppState,
+    p: &Principal,
+    space: Option<&SpaceRow>,
+    size: i64,
+    exclude_key: Option<&str>,
+) -> ApiResult<()> {
     if p.is_org_admin() {
         return Ok(());
     }
-    let (count, in_space, everywhere): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH open(space_id, size) AS (
-             SELECT space_id, size FROM media_upload_targets WHERE {MADE_BY_PERSON} AND object_key IS NOT ?3
-             UNION ALL SELECT space_id, size FROM media_uploads WHERE {MADE_BY_PERSON})
-         SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_id = ?4 THEN size END), 0), COALESCE(SUM(size), 0) FROM open"
+    let (uploads, in_space, everywhere): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH open(space_id, size, upload) AS (
+             SELECT space_id, size, 1 FROM media_upload_targets WHERE {MADE_BY_PERSON} AND object_key IS NOT ?3
+             UNION ALL SELECT space_id, size, 1 FROM media_uploads WHERE {MADE_BY_PERSON}
+             UNION ALL SELECT space_id, size, 0 FROM bucket_blobs WHERE pending = 1 AND {MADE_BY_PERSON})
+         SELECT COALESCE(SUM(upload), 0), COALESCE(SUM(CASE WHEN space_id = ?4 THEN size END), 0), COALESCE(SUM(size), 0) FROM open"
     )))
     .bind(&p.subject)
     .bind(p.person())
     .bind(exclude_key)
-    .bind(&space.id)
+    .bind(space.map(|s| s.id.as_str()))
     .fetch_one(&s.db)
     .await?;
-    if count >= MAX_OPEN_UPLOADS_PER_PERSON {
+    if uploads >= MAX_OPEN_UPLOADS_PER_PERSON {
         return Err(crate::limits::quota_exceeded(
             "you",
             MAX_OPEN_UPLOADS_PER_PERSON,
@@ -243,16 +257,23 @@ pub async fn ensure_person_room(
         ));
     }
     let over = |left: i64, held: i64| {
-        let allowed = (left.max(0) / 2 - held).max(0);
+        let left = left.max(0);
+        let allowed = if held > 0 {
+            (left / 2 - held).max(0)
+        } else {
+            left
+        };
         (allowed < size).then(|| {
             let mut e = insufficient(allowed).because("unfinished_uploads");
             e.message = "your unfinished uploads already hold half of the storage left; finish or cancel some first".into();
             e
         })
     };
-    if let Some(q) = space.quota_bytes {
-        if let Some(e) = over(q - used_bytes(s, &space.id).await?, in_space) {
-            return Err(e);
+    if let Some(space) = space {
+        if let Some(q) = space.quota_bytes {
+            if let Some(e) = over(q - used_bytes(s, &space.id).await?, in_space) {
+                return Err(e);
+            }
         }
     }
     if let Some(max) = s.cfg.max_storage_bytes {
@@ -572,16 +593,20 @@ pub async fn bucket_blob_valid(s: &AppState, sha: &str) -> ApiResult<bool> {
     match s.storage()?.head(&bucket_blob_key(sha)).await? {
         // The object's own hash proves its bytes; correct a size someone claimed wrongly.
         Some((actual, Some(found))) if found == sha => {
-            if actual != size {
-                sqlx::query("UPDATE bucket_blobs SET size = ? WHERE sha256 = ?")
-                    .bind(actual)
-                    .bind(sha)
-                    .execute(&s.db)
-                    .await?;
-            }
+            sqlx::query("UPDATE bucket_blobs SET size = ?, pending = 0 WHERE sha256 = ?")
+                .bind(actual)
+                .bind(sha)
+                .execute(&s.db)
+                .await?;
             Ok(true)
         }
-        Some((actual, None)) => Ok(actual == size),
+        Some((actual, None)) if actual == size => {
+            sqlx::query("UPDATE bucket_blobs SET pending = 0 WHERE sha256 = ?")
+                .bind(sha)
+                .execute(&s.db)
+                .await?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -677,88 +702,304 @@ pub async fn sweep_tombstones_once(s: &AppState) {
     }
 }
 
-/// Bucket listing pages one reconciliation reads, at most.
+/// Bucket listing pages one reconciliation reads under each prefix, at most.
 const RECONCILE_MAX_PAGES: usize = 100;
 const RECONCILE_PAGE: usize = 1000;
-/// Objects one reconciliation deletes, at most.
-const RECONCILE_MAX_DELETES: usize = 1000;
+/// A run stops, moving nothing, when it finds more candidates than this...
+const RECONCILE_MAX_CANDIDATES: usize = 50;
+/// ...or more than this percentage of the objects it listed.
+const RECONCILE_MAX_PERCENT: usize = 5;
+/// A file kept as missing (deleted while a playlist or soundtrack still names it) had its object
+/// deleted then. For this long its key still counts as owned, in case that delete raced an upload.
+const MISSING_OWNS_DAYS: i64 = 30;
+/// Quarantined objects are deleted after this long.
+pub const TRASH_DAYS: i64 = 14;
+/// CopyObject's limit: larger unowned objects are left for a person to remove.
+const COPY_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Deletes objects under this server's own key prefixes that were last written before
-/// `older_than` and that nothing owns: no file, blob, upload, upload target or tombstone. It
-/// catches what a lost race left behind, such as a slow signed PUT that landed after its
-/// tombstone was swept. An upload still in flight is either newer than `older_than` or owned by
-/// its upload row. Reads at most `RECONCILE_MAX_PAGES` pages and deletes at most
-/// `RECONCILE_MAX_DELETES` objects a run. Returns how many it deleted.
-pub async fn reconcile_bucket_once(
-    s: &AppState,
-    older_than: chrono::DateTime<chrono::Utc>,
-) -> usize {
-    let Ok(b) = s.storage() else { return 0 };
-    let mut pages = 0;
-    let mut deleted = 0;
-    for prefix in ["spaces/", ".stillframe/blobs/"] {
-        let mut token: Option<String> = None;
-        loop {
-            if pages >= RECONCILE_MAX_PAGES || deleted >= RECONCILE_MAX_DELETES {
-                return deleted;
+/// Under the storage prefix: which server and which state of its database last reconciled it.
+pub const OWNER_MARKER: &str = ".stillframe/owner.json";
+/// Under the storage prefix: where reconciliation moves objects nothing owns.
+pub const TRASH_PREFIX: &str = ".stillframe/trash/";
+/// The prefixes reconciliation compares with the database.
+const RECONCILED_PREFIXES: [&str; 2] = ["spaces/", ".stillframe/blobs/"];
+
+/// What one reconciliation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reconciled {
+    /// No storage is configured, or listing or the marker failed: nothing changed.
+    Failed,
+    /// The prefix had no ownership marker. One was written; nothing else happened.
+    MarkerWritten,
+    /// The marker names another server, or another state of this database (a restored copy):
+    /// nothing changed, and nothing will until a person removes the marker.
+    MarkerMismatch,
+    /// Too many objects looked unowned: nothing changed.
+    TooMany { candidates: usize, listed: usize },
+    /// `quarantined` objects moved to the trash; `purged` trash objects deleted.
+    Done { quarantined: usize, purged: usize },
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
+struct OwnerMarker {
+    server_id: String,
+    epoch: i64,
+}
+
+/// An object key as compared with the database: percent-decoded (when that gives UTF-8) and in
+/// Unicode NFC, so a store that encodes or normalises listed keys doesn't make files look unowned.
+pub fn normalize_key(key: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
             }
-            pages += 1;
-            let (objects, next) = match b.list_page(prefix, token.as_deref(), RECONCILE_PAGE).await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("listing the bucket: {}", e.message);
-                    return deleted;
-                }
-            };
-            for (key, modified) in objects {
-                // An object whose age isn't known is left alone.
-                let old = modified
-                    .as_deref()
-                    .and_then(|m| chrono::DateTime::parse_from_rfc3339(m).ok())
-                    .is_some_and(|m| m < older_than);
-                if !old || deleted >= RECONCILE_MAX_DELETES {
-                    continue;
-                }
-                let _gate = s.media_gate.lock().await;
-                let blob = key
-                    .strip_prefix(".stillframe/blobs/")
-                    .unwrap_or_default()
-                    .to_string();
-                let owned: bool = match sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1)
-                         OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
-                         OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
-                         OR EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?1)
-                         OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
-                )
-                .bind(&key)
-                .bind(&blob)
-                .fetch_one(&s.db)
-                .await
-                {
-                    Ok(v) => v,
-                    Err(_) => return deleted,
-                };
-                if owned {
-                    continue;
-                }
-                match b.delete(&key).await {
-                    Ok(()) => {
-                        tracing::info!("deleted unowned object {key}");
-                        deleted += 1;
-                    }
-                    Err(e) => tracing::warn!("deleting unowned object {key}: {}", e.message),
-                }
-            }
-            // A store that hands back the same token again would loop forever.
-            match next {
-                Some(n) if token.as_deref() != Some(n.as_str()) => token = Some(n),
-                _ => break,
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).unwrap_or_else(|_| key.to_string());
+    decoded.nfc().collect()
+}
+
+async fn reconcile_epoch(s: &AppState) -> ApiResult<i64> {
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('reconcile_epoch', '1') ON CONFLICT (key) DO NOTHING")
+        .execute(&s.db)
+        .await?;
+    let v: String = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'reconcile_epoch'")
+        .fetch_one(&s.db)
+        .await?;
+    Ok(v.parse().unwrap_or(1))
+}
+
+fn marker_bytes(s: &AppState, epoch: i64) -> Vec<u8> {
+    serde_json::to_vec(&OwnerMarker {
+        server_id: s.server_id.clone(),
+        epoch,
+    })
+    .unwrap_or_default()
+}
+
+/// Keys the database owns, normalised. A missing file owns its key for `MISSING_OWNS_DAYS`.
+async fn owned_keys(s: &AppState) -> ApiResult<HashSet<String>> {
+    let missing_since = crate::limits::days_ago(MISSING_OWNS_DAYS);
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM media WHERE missing_at IS NULL OR missing_at > ?1
+         UNION SELECT object_key FROM media_upload_targets WHERE object_key IS NOT NULL
+         UNION SELECT object_key FROM media_uploads
+         UNION SELECT object_key FROM object_tombstones
+         UNION SELECT '.stillframe/blobs/' || sha256 FROM bucket_blobs",
+    )
+    .bind(&missing_since)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(keys.iter().map(|k| normalize_key(k)).collect())
+}
+
+/// Whether the database owns exactly this key now. Call under the media gate.
+async fn owns_exactly(s: &AppState, key: &str) -> ApiResult<bool> {
+    let blob = key
+        .strip_prefix(".stillframe/blobs/")
+        .unwrap_or_default()
+        .to_string();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND (missing_at IS NULL OR missing_at > ?3))
+             OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
+    )
+    .bind(key)
+    .bind(&blob)
+    .bind(crate::limits::days_ago(MISSING_OWNS_DAYS))
+    .fetch_one(&s.db)
+    .await?)
+}
+
+/// The time of the newest row that names an object, or of the newest audit entry. A restored
+/// database is older than what was uploaded after its restore point, so nothing newer is touched.
+async fn newest_row(s: &AppState) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+    let newest: Option<String> = sqlx::query_scalar(
+        "SELECT MAX(t) FROM (
+             SELECT MAX(created_at) AS t FROM media
+             UNION ALL SELECT MAX(created_at) FROM media_upload_targets
+             UNION ALL SELECT MAX(created_at) FROM media_uploads
+             UNION ALL SELECT MAX(created_at) FROM bucket_blobs
+             UNION ALL SELECT MAX(at) FROM audit_log)",
+    )
+    .fetch_one(&s.db)
+    .await?;
+    Ok(newest
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc)))
+}
+
+fn modified_before(modified: Option<&str>, cutoff: chrono::DateTime<chrono::Utc>) -> bool {
+    // An object whose age isn't known is left alone.
+    modified
+        .and_then(|m| chrono::DateTime::parse_from_rfc3339(m).ok())
+        .is_some_and(|m| m < cutoff)
+}
+
+/// Every object under `prefix`, at most `RECONCILE_MAX_PAGES` pages.
+async fn list_all(b: &crate::storage::S3, prefix: &str) -> ApiResult<Vec<crate::storage::Listed>> {
+    let mut all = vec![];
+    let mut token: Option<String> = None;
+    for _ in 0..RECONCILE_MAX_PAGES {
+        let (objects, next) = b
+            .list_page(prefix, token.as_deref(), RECONCILE_PAGE)
+            .await?;
+        all.extend(objects);
+        // A store that hands back the same token again would loop forever.
+        match next {
+            Some(n) if token.as_deref() != Some(n.as_str()) => token = Some(n),
+            _ => break,
+        }
+    }
+    Ok(all)
+}
+
+/// Compares this server's own key prefixes with the database and quarantines what nothing owns
+/// (no file, blob, upload, upload target or tombstone): it catches what a lost race left behind,
+/// such as a slow signed PUT that landed after its tombstone was swept. Off unless
+/// `<SLUG>_RECONCILE_BUCKET` is set. Guards, in order:
+///
+/// - An ownership marker (`OWNER_MARKER`) holds this server's id and its database epoch. With no
+///   marker, the run writes one and stops. A marker for another server, or another epoch (the
+///   database was restored from a copy older than the last run), stops every run until a person
+///   removes it. Each completed run moves the epoch on.
+/// - Only objects last written a day before `now`, and before the newest database row, count.
+/// - More than `RECONCILE_MAX_CANDIDATES` candidates, or more than `RECONCILE_MAX_PERCENT` of the
+///   objects listed, stops the run.
+/// - Keys are compared after percent-decoding and NFC, and checked again exactly before moving.
+/// - Nothing is deleted outright: a candidate is copied under `TRASH_PREFIX` and then removed,
+///   and trash older than `TRASH_DAYS` is deleted by a later run.
+pub async fn reconcile_bucket_once(s: &AppState, now: chrono::DateTime<chrono::Utc>) -> Reconciled {
+    match reconcile(s, now).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("bucket reconciliation: {}", e.message);
+            Reconciled::Failed
+        }
+    }
+}
+
+async fn reconcile(s: &AppState, now: chrono::DateTime<chrono::Utc>) -> ApiResult<Reconciled> {
+    let b = s.storage()?;
+    let epoch = reconcile_epoch(s).await?;
+    let Some(found) = b.get_small(OWNER_MARKER, 64 * 1024).await? else {
+        b.put_small(OWNER_MARKER, marker_bytes(s, epoch), "application/json")
+            .await?;
+        tracing::info!("bucket reconciliation: wrote the ownership marker; the next run compares");
+        return Ok(Reconciled::MarkerWritten);
+    };
+    let ours = OwnerMarker {
+        server_id: s.server_id.clone(),
+        epoch,
+    };
+    if serde_json::from_slice::<OwnerMarker>(&found).ok().as_ref() != Some(&ours) {
+        tracing::error!(
+            "bucket reconciliation refused: {OWNER_MARKER} names another server or another state of this database (a restore, or a second server on the same prefix). Nothing was removed. If this database is the current one and alone on this prefix, delete {OWNER_MARKER}"
+        );
+        return Ok(Reconciled::MarkerMismatch);
+    }
+
+    // Trash past its time goes first; it is ours whatever the database says now.
+    let trash_cutoff = now - chrono::Duration::days(TRASH_DAYS);
+    let mut purged = 0;
+    for o in list_all(&b, TRASH_PREFIX).await? {
+        if modified_before(o.modified.as_deref(), trash_cutoff) {
+            match b.delete(&o.path).await {
+                Ok(()) => purged += 1,
+                Err(e) => tracing::warn!("deleting trashed object {}: {}", o.path, e.message),
             }
         }
     }
-    deleted
+
+    let Some(newest) = newest_row(s).await? else {
+        // An empty database owns nothing it could compare: never treat the bucket as garbage.
+        return Ok(Reconciled::Done {
+            quarantined: 0,
+            purged,
+        });
+    };
+    let cutoff = (now - chrono::Duration::days(1)).min(newest);
+    let owned = owned_keys(s).await?;
+    let is_owned = |key: &str| {
+        owned.contains(&normalize_key(key))
+            || owned.contains(&normalize_key(&key.replace('+', " ")))
+    };
+    let mut listed = 0;
+    let mut candidates = vec![];
+    for prefix in RECONCILED_PREFIXES {
+        let objects = list_all(&b, prefix).await?;
+        listed += objects.len();
+        candidates.extend(
+            objects
+                .into_iter()
+                .filter(|o| modified_before(o.modified.as_deref(), cutoff) && !is_owned(&o.path)),
+        );
+    }
+    if candidates.len() > RECONCILE_MAX_CANDIDATES
+        || candidates.len() * 100 > listed * RECONCILE_MAX_PERCENT
+    {
+        tracing::warn!(
+            "bucket reconciliation stopped: {} of {listed} objects look unowned, more than {RECONCILE_MAX_CANDIDATES} or {RECONCILE_MAX_PERCENT}%. Nothing was moved; check that this database is current and that no other server uses this prefix",
+            candidates.len()
+        );
+        return Ok(Reconciled::TooMany {
+            candidates: candidates.len(),
+            listed,
+        });
+    }
+
+    let mut quarantined = 0;
+    for o in candidates {
+        if o.size.is_none_or(|n| n > COPY_MAX_BYTES) {
+            tracing::warn!(
+                "unowned object {} is too large to quarantine; left in place",
+                o.path
+            );
+            continue;
+        }
+        let _gate = s.media_gate.lock().await;
+        if owns_exactly(s, &o.path).await? {
+            continue;
+        }
+        let trash = format!("{TRASH_PREFIX}{}", o.path);
+        // A key the store doesn't hold under this exact name fails to copy, and stays.
+        if let Err(e) = b.copy(&o.path, &trash).await {
+            tracing::warn!("quarantining unowned object {}: {}", o.path, e.message);
+            continue;
+        }
+        match b.delete(&o.path).await {
+            Ok(()) => {
+                tracing::info!("quarantined unowned object {} to {trash}", o.path);
+                quarantined += 1;
+            }
+            Err(e) => tracing::warn!("removing quarantined object {}: {}", o.path, e.message),
+        }
+    }
+
+    // The marker moves first: if the database write then fails, runs stop rather than trust it.
+    b.put_small(OWNER_MARKER, marker_bytes(s, epoch + 1), "application/json")
+        .await?;
+    sqlx::query("UPDATE settings SET value = ? WHERE key = 'reconcile_epoch'")
+        .bind((epoch + 1).to_string())
+        .execute(&s.db)
+        .await?;
+    Ok(Reconciled::Done {
+        quarantined,
+        purged,
+    })
 }
 
 /// Removes a bucket blob when no record references it anymore.

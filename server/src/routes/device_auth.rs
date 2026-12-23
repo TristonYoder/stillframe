@@ -378,7 +378,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
             "the key was already collected",
         ));
     }
-    super::api_keys::insert_key(&mut *tx, &key_id, &token, &grant).await?;
+    super::api_keys::insert_key(&mut tx, &key_id, &token, &grant).await?;
     tx.commit().await?;
     audit::record_as(
         &s,
@@ -400,14 +400,22 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
 
 /// Whether the person who approved `grant` still holds its role in each of its spaces.
 async fn approver_still_holds(s: &AppState, grant: &super::api_keys::Grant) -> ApiResult<bool> {
-    let (Some(role), Some(spaces)) = (SpaceRole::parse(&grant.role), &grant.space_ids) else {
-        // Approvals are always for a space role in listed spaces.
-        return Ok(false);
-    };
     let Some(approver) = crate::auth::last_known_roles(s, &grant.created_by).await? else {
         return Ok(false);
     };
-    Ok(crate::access::spaces_not_held(&approver, role, spaces).is_none())
+    Ok(grant_held_by(&approver, grant))
+}
+
+/// Whether `holder` holds the grant's role in each of its spaces.
+pub(crate) fn grant_held_by(
+    holder: &crate::auth::Principal,
+    grant: &super::api_keys::Grant,
+) -> bool {
+    let (Some(role), Some(spaces)) = (SpaceRole::parse(&grant.role), &grant.space_ids) else {
+        // Approvals are always for a space role in listed spaces.
+        return false;
+    };
+    crate::access::spaces_not_held(holder, role, spaces).is_none()
 }
 
 /// Drops approved device codes whose key hasn't been collected yet, when their approver loses

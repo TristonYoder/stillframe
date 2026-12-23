@@ -630,10 +630,10 @@ pub async fn sweep_uploads(s: AppState) {
     let mut runs: u64 = 0;
     loop {
         sweep_uploads_once(&s).await;
-        // Once a day, an hour after start, compare the bucket with what the database owns.
-        if runs % 24 == 1 {
-            let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
-            library::reconcile_bucket_once(&s, day_ago).await;
+        // Once a day, an hour after start, compare the bucket with what the database owns, when
+        // `<SLUG>_RECONCILE_BUCKET` turns that on.
+        if s.cfg.reconcile_bucket && runs % 24 == 1 {
+            library::reconcile_bucket_once(&s, chrono::Utc::now()).await;
         }
         runs += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -727,6 +727,37 @@ pub async fn sweep_uploads_once(s: &AppState) {
             }
         }
         let _ = forget_target(s, &key).await;
+    }
+
+    // A bucket blob whose object never came stops holding room, like a signed PUT.
+    let idle_blobs: Vec<String> =
+        sqlx::query_scalar("SELECT sha256 FROM bucket_blobs WHERE pending = 1 AND created_at < ?")
+            .bind(&idle)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+    for sha in idle_blobs {
+        let Ok(b) = s.storage() else { break };
+        let key = library::bucket_blob_key(&sha);
+        match b.head(&key).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                let _ = sqlx::query("UPDATE bucket_blobs SET pending = 0 WHERE sha256 = ?")
+                    .bind(&sha)
+                    .execute(&s.db)
+                    .await;
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let _gate = s.media_gate.lock().await;
+        // The tombstone deletes whatever a URL that is still live brings later.
+        if library::remember_deleted(s, &key).await.is_ok() {
+            let _ = sqlx::query("DELETE FROM bucket_blobs WHERE sha256 = ? AND pending = 1")
+                .bind(&sha)
+                .execute(&s.db)
+                .await;
+        }
     }
 
     library::sweep_bucket_blobs_once(s).await;

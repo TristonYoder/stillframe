@@ -704,7 +704,10 @@ paths:
         `.stillframe/blobs/<sha256>` under the configured prefix. 422 `storage_not_configured`. A blob is at most
         5 MiB, or 25 MiB for an org admin's blob without `folder_id` (413 `file_too_large`, `params.max_bytes`).
         Blobs count against the organization's storage like files, signed or not (507 `insufficient_storage`,
-        reason `organization`). A blob with `folder_id` also counts against that space's quota (reason `space`). The URL signs the declared `size` and SHA-256, so
+        reason `organization`). A blob with `folder_id` also counts against that space's quota (reason `space`).
+        Until its object arrives, a blob counts among the caller's unfinished uploads (507 reason
+        `unfinished_uploads`, see `createMediaUpload`), and one whose object hasn't arrived after 2 hours is
+        dropped. The URL signs the declared `size` and SHA-256, so
         it accepts only exactly those bytes; `Content-Length` is not in the returned headers because the client's
         HTTP stack sends it. Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
         `x-amz-meta-sha256`. `already_present` means the bytes are already in the bucket.
@@ -961,9 +964,10 @@ paths:
         `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are limited to 5 TiB); 422
         `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota (reason
         `space`) or the server's storage cap (reason `organization`), counting uploads that were signed but not
-        registered yet. Except for org admins, one person's unfinished uploads (theirs and their API keys') may hold
-        at most half of what is left in the space and under the cap (507 reason `unfinished_uploads`, `free_bytes`
-        is what they may still reserve) and at most 20 at a time (422 `quota_exceeded`). A signed `PUT` whose object
+        registered yet. Except for org admins, one person's unfinished uploads and blob reservations (theirs and
+        their API keys') may hold at most half of what is left in the space and under the cap (507 reason
+        `unfinished_uploads`, `free_bytes` is what they may still reserve), though someone holding none may always
+        start one upload that fits in what is left, and at most 20 uploads at a time (422 `quota_exceeded`). A signed `PUT` whose object
         hasn't arrived after 2 hours, and a multipart upload with no part signed after 2 hours, are dropped.
       requestBody:
         required: true
@@ -2526,7 +2530,10 @@ paths:
       tags: [api-keys]
       description: |
         Org admins see every key, everyone else their own. Never includes the token. Not available to
-        devices or API keys (403).
+        devices or API keys (403). Keys that expired more than a day ago are left out unless
+        `include_expired=true` (expired keys are kept for 30 days, and at most 100 rows per person).
+      parameters:
+        - { name: include_expired, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
         '200':
           description: Keys
@@ -2546,12 +2553,15 @@ paths:
         (default: every space the caller holds that role in; an org admin's default is every space, including later
         ones) and never exceeds what the caller holds: 422 `space_not_held`, `invalid_space`, `no_spaces`. `admin`
         with no `space_ids` from an org admin is an org admin key; otherwise it is admin of the listed spaces.
-        `monitor` is for org admins (403). A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`).
+        `monitor` is for org admins (403). A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`);
+        past 100 rows, expired ones included, minting drops their oldest expired keys.
         A key never holds more than its creator does now, as far as the server knows (their space memberships and
-        the sign-in groups of their latest request): each request caps it at the creator's current role in each of
-        its spaces, drops spaces they no longer hold, and an org admin or monitor key stops being one once its
-        creator is no longer an org admin. Keys whose creator hasn't signed in since this was added keep their
-        stored rights until they do. The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
+        the sign-in groups of their latest request, or the latest the hosting gateway set through
+        `setUserAccess`): each request caps it at the creator's current role in each of its spaces, drops spaces
+        they no longer hold, and an org admin or monitor key stops being one once its creator is no longer an org
+        admin. Keys whose creator hasn't signed in since this was added keep their stored rights until they do,
+        unless the server runs with `STILLFRAME_UNKNOWN_GROUPS=empty`: then the creator has no org role, no monitor
+        role, and only the space roles of their own membership rows. The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
         only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
         in the audit log.
       requestBody:
@@ -2715,7 +2725,8 @@ paths:
       description: |
         Org admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
         `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`,
-        and `node.deleted` (with `screens` and the deleted `screen_ids`). Tokens are never recorded.
+        `user.access_set` (the hosting gateway set a person's groups), and `node.deleted` (with `screens` and the
+        deleted `screen_ids`). Tokens are never recorded.
         Rows are kept for 400 days.
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
@@ -2738,6 +2749,54 @@ paths:
                     action: { type: string }
                     target: { type: [string, 'null'] }
                     detail: { type: object }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/users/{subject}/access:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: subject, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 255 } }
+    put:
+      operationId: setUserAccess
+      tags: [organizations]
+      description: |
+        For the hosting gateway only: the caller's subject must be exactly `stillframe-gateway` and its token's
+        groups must include `org-admin`. Anyone else, API keys and the bootstrap token included, gets 403
+        `service_only`. Sets the sign-in groups this server keeps for `subject` (creating the person's row if
+        missing), the same group strings the gateway puts in tokens; `[]` means no org role. In one transaction it
+        then revokes every unexpired API key that person made whose rights exceed what those groups and their own
+        space membership rows give (with `[]` and no rows, all of them), deletes the space invitations they sent
+        to spaces they no longer administer, and deletes their approved device codes not yet collected whose
+        grant they no longer hold. Once committed it closes their keys' sockets and, when the groups changed,
+        their own. A token for that person issued before this call no longer overwrites the groups or acts with
+        its own. Idempotent; not held to any per-person write or key budget. Recorded in the audit log
+        (`user.access_set`, and `api_key.revoked` for each key) when anything changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [groups]
+              properties:
+                groups:
+                  type: array
+                  maxItems: 100
+                  items: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: What was revoked and dropped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked_api_keys, dropped_invites, dropped_grants]
+                properties:
+                  revoked_api_keys: { type: integer, minimum: 0 }
+                  dropped_invites: { type: integer, minimum: 0 }
+                  dropped_grants: { type: integer, minimum: 0 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/auth/device_authorization:

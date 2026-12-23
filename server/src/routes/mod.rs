@@ -21,8 +21,10 @@ mod screens;
 mod soundtracks;
 mod spaces;
 mod system;
+mod users;
 mod ws;
 
+pub use guest_links::end_dead_guest_overrides;
 pub use media::{sweep_uploads, sweep_uploads_once};
 pub use org::{DEFAULT_THEME, THEMES};
 
@@ -160,6 +162,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/api-keys/claim/preview", get(api_keys::claim_preview))
         .route("/v1/api-keys/{id}/renew", post(api_keys::renew))
         .route("/v1/audit-log", get(api_keys::audit_log))
+        .route("/v1/users/{subject}/access", put(users::put_access))
         .route("/v1/auth/device_authorization", post(device_auth::authorize))
         .route("/v1/auth/token", post(device_auth::token))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))

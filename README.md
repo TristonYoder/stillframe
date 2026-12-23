@@ -43,8 +43,17 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_S3_PATH_STYLE` | true | |
 | `STILLFRAME_TRUST_FORWARDED_FOR` | false | believe the last `X-Forwarded-For` hop as the client address: shown to whoever approves a sign-in code, and used for per-address limits on unauthenticated codes. Turn on only behind a proxy you control that sets it |
 | `STILLFRAME_LISTEN_MODE` | 666 | octal permission bits of the unix socket; use 660 with a shared group to restrict who can connect |
+| `STILLFRAME_UNKNOWN_GROUPS` | trust | what a person's roles are when the server has never seen their sign-in groups (they made a key or an invitation before groups were kept and haven't signed in since). `trust`: their keys and invitations keep the rights they were made with, and the server logs at startup the keys older than 30 days that rely on this. `empty`: no org role, no monitor role, and space roles only from their own space membership rows. Hosted runs `empty` |
+| `STILLFRAME_RECONCILE_BUCKET` | false | turn on the daily job that moves objects nothing in the database owns to `.stillframe/trash/` (see below) |
 
 The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
+
+**Bucket reconciliation** (`STILLFRAME_RECONCILE_BUCKET=true`) compares `spaces/` and `.stillframe/blobs/` under the storage prefix with the database once a day and cleans up what a lost race left behind. It is careful by design:
+
+- It writes `.stillframe/owner.json` (this server's id and a database epoch) on its first run and does nothing else that run. A marker naming another server, or an older or newer epoch (the database was restored, or two servers share the prefix), stops every later run. If this database really is the current one and alone on the prefix, delete the marker; the next run writes a new one.
+- Only objects last written more than a day ago, and before the newest row in the database, are considered. Keys are compared after percent-decoding and Unicode NFC.
+- If more than 50 objects, or more than 5% of those listed, look unowned, the run stops without touching anything.
+- Nothing is deleted outright: each object is copied to `.stillframe/trash/<its key>` and then removed, and trash older than 14 days is deleted by a later run. Objects over 5 GiB are left in place and logged.
 
 ### Pairing and the TV menus
 

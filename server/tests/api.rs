@@ -7205,8 +7205,27 @@ async fn fake_s3_with(r2: bool, bad_checksum: bool) -> (String, S3Store) {
     fake_s3_serve(r2, bad_checksum, S3Log::default()).await
 }
 
+/// Last-modified times the fake S3 lists, by endpoint and key. Objects put through it get the
+/// time of the PUT; objects a test inserts straight into the store were written long ago.
+#[allow(clippy::type_complexity)]
+static S3_MODIFIED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+> = std::sync::LazyLock::new(Default::default);
+const S3_LONG_AGO: &str = "2000-01-01T00:00:00.000Z";
+
+/// Sets when the fake S3 behind `endpoint` says `key` (with its prefix) was last written.
+fn set_s3_modified(endpoint: &str, key: &str, at: chrono::DateTime<chrono::Utc>) {
+    S3_MODIFIED.lock().unwrap().insert(
+        (endpoint.to_string(), key.to_string()),
+        at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    );
+}
+
 async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3Store) {
     use axum::{extract::Request as AxReq, response::IntoResponse};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let ep = endpoint.clone();
     use base64::Engine;
     type Store = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
     type Meta = std::sync::Arc<
@@ -7230,7 +7249,9 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
         let meta = meta.clone();
         let uploads = uploads.clone();
         let log = log.clone();
+        let ep = ep.clone();
         async move {
+            let touch = |key: &str| set_s3_modified(&ep, key, chrono::Utc::now());
             let method = req.method().clone();
             let uri = req.uri().clone();
             let headers = req.headers().clone();
@@ -7338,6 +7359,7 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                         let checksum = up
                             .checksums
                             .then(|| format!("{}-{}", b64(&digests), up.parts.len()));
+                        touch(&up.key);
                         store.lock().unwrap().insert(up.key.clone(), data);
                         meta.lock()
                             .unwrap()
@@ -7377,12 +7399,21 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                         .collect();
                     let page = &rest[..rest.len().min(max)];
                     let truncated = rest.len() > page.len();
-                    let modified =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    let items: String = page
-                        .iter()
-                        .map(|k| format!("<Contents><Key>{k}</Key><LastModified>{modified}</LastModified><Size>1</Size></Contents>"))
-                        .collect();
+                    let items: String = {
+                        let times = S3_MODIFIED.lock().unwrap();
+                        let data = store.lock().unwrap();
+                        page.iter()
+                            .map(|k| {
+                                let modified = times
+                                    .get(&(ep.clone(), k.to_string()))
+                                    .map(String::as_str)
+                                    .unwrap_or(S3_LONG_AGO);
+                                let size = data.get(*k).map_or(0, Vec::len);
+                                let k = k.replace('&', "&amp;").replace('<', "&lt;");
+                                format!("<Contents><Key>{k}</Key><LastModified>{modified}</LastModified><Size>{size}</Size></Contents>")
+                            })
+                            .collect()
+                    };
                     let next = match (truncated, page.last()) {
                         (true, Some(last)) => {
                             format!("<NextContinuationToken>{last}</NextContinuationToken>")
@@ -7423,6 +7454,7 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                             }
                         }
                     }
+                    touch(&key);
                     store.lock().unwrap().insert(key, data);
                     StatusCode::OK.into_response()
                 }
@@ -7451,6 +7483,10 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
                 "DELETE" => {
+                    S3_MODIFIED
+                        .lock()
+                        .unwrap()
+                        .remove(&(ep.clone(), key.clone()));
                     store.lock().unwrap().remove(&key);
                     meta.lock().unwrap().remove(&key);
                     StatusCode::NO_CONTENT.into_response()
@@ -7459,14 +7495,12 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
             }
         }
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(handler))
             .await
             .unwrap()
     });
-    (format!("http://{addr}"), store)
+    (endpoint, store)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -9814,7 +9848,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 37",
+        "stillframe_db_schema_version 38",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -9939,7 +9973,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v37-"));
+        .starts_with("pre-migrate-v10-to-v38-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -9948,7 +9982,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 37);
+    assert_eq!(v, 38);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -11428,6 +11462,7 @@ async fn heavy_requests_are_capped_per_principal() {
         token_exp: None,
         owner: owner.map(str::to_string),
         guest_screen_id: None,
+        service: false,
     };
     let alice = principal("alice", None);
     let held = screen_server::limits::heavy(&app.state, &alice)
@@ -18570,8 +18605,119 @@ async fn a_screen_that_changes_spaces_leaves_the_groups_of_its_old_space() {
     );
 }
 
+use screen_server::library::{reconcile_bucket_once, Reconciled};
+
+/// Puts `n` objects under `spaces/` that were written just now (so never candidates), to give a
+/// listing enough objects for the 5% guard.
+fn recent_objects(app: &App, space: &str, n: usize) {
+    for i in 0..n {
+        let key = format!("signage/spaces/{space}/recent-{i:03}/file.png");
+        app.store.lock().unwrap().insert(key.clone(), vec![1]);
+        set_s3_modified(&app.endpoint, &key, chrono::Utc::now());
+    }
+}
+
+/// Puts an object written long ago straight into the bucket (`key` without the prefix).
+fn old_object(app: &App, key: &str) {
+    app.store
+        .lock()
+        .unwrap()
+        .insert(format!("signage/{key}"), vec![7]);
+}
+
+#[test]
+fn reconciliation_and_unknown_groups_default_to_safe_values() {
+    let cfg = Config::defaults(std::path::PathBuf::from("/nonexistent"));
+    assert!(!cfg.reconcile_bucket, "reconciliation is off unless asked");
+    assert_eq!(
+        cfg.unknown_groups,
+        screen_server::config::UnknownGroups::Trust
+    );
+}
+
+#[test]
+fn reconciliation_compares_keys_decoded_and_normalised() {
+    use screen_server::library::normalize_key;
+    assert_eq!(normalize_key("a/My%20File.png"), "a/My File.png");
+    assert_eq!(normalize_key("a/Cafe\u{301}.png"), "a/Caf\u{e9}.png");
+    assert_eq!(normalize_key("a/100%.png"), "a/100%.png", "a lone % stays");
+    assert_eq!(
+        normalize_key("a/%ff.png"),
+        "a/%ff.png",
+        "not UTF-8 once decoded: kept"
+    );
+}
+
 #[tokio::test]
-async fn reconciliation_deletes_old_objects_nothing_owns() {
+async fn reconciliation_writes_its_marker_first_and_refuses_a_foreign_or_restored_one() {
+    let app = App::new().await;
+    let g = app.space().await;
+    app.media(&g, "image", "image/png", b"kept file").await;
+    recent_objects(&app, &g, 40);
+    old_object(&app, &format!("spaces/{g}/lost/file.png"));
+    let later = chrono::Utc::now() + chrono::Duration::days(2);
+
+    // No marker yet: one is written, and nothing else happens.
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerWritten
+    );
+    let marker: Value =
+        serde_json::from_slice(&stored(&app, ".stillframe/owner.json").unwrap()).unwrap();
+    assert_eq!(marker["server_id"], app.state.server_id.as_str());
+    assert_eq!(marker["epoch"], 1);
+    assert!(stored(&app, &format!("spaces/{g}/lost/file.png")).is_some());
+
+    // The next run compares, and moves the epoch on.
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::Done {
+            quarantined: 1,
+            purged: 0
+        }
+    );
+    let marker: Value =
+        serde_json::from_slice(&stored(&app, ".stillframe/owner.json").unwrap()).unwrap();
+    assert_eq!(marker["epoch"], 2);
+
+    // A database restored from before that run still says epoch 1: nothing happens.
+    old_object(&app, &format!("spaces/{g}/lost-2/file.png"));
+    sqlx::query("UPDATE settings SET value = '1' WHERE key = 'reconcile_epoch'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerMismatch
+    );
+    // Nor for a marker another server wrote on the same prefix.
+    sqlx::query("UPDATE settings SET value = '2' WHERE key = 'reconcile_epoch'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    app.store.lock().unwrap().insert(
+        "signage/.stillframe/owner.json".into(),
+        br#"{"server_id":"someone-else","epoch":2}"#.to_vec(),
+    );
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerMismatch
+    );
+    assert!(stored(&app, &format!("spaces/{g}/lost-2/file.png")).is_some());
+
+    // A person who removes the marker accepts this database: the next run writes it again.
+    app.store
+        .lock()
+        .unwrap()
+        .remove("signage/.stillframe/owner.json");
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerWritten
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_quarantines_what_nothing_owns_and_empties_the_trash_later() {
     let app = App::new().await;
     let g = app.space().await;
     let (media, _) = app.media(&g, "image", "image/png", b"kept file").await;
@@ -18583,39 +18729,38 @@ async fn reconciliation_deletes_old_objects_nothing_owns() {
         .ok()
         .json();
     assert!(s3_put(&pending, b"pending").await.status().is_success());
-    {
-        let mut store = app.store.lock().unwrap();
-        for n in 0..1200 {
-            store.insert(format!("signage/spaces/{g}/lost-{n:04}/file.png"), vec![1]);
-        }
-        store.insert("signage/spaces/tombstoned".into(), vec![1]);
-        store.insert("signage/backups/not-ours".into(), vec![1]);
-        store.insert("signage/.stillframe/blobs/lost".into(), vec![1]);
-    }
+    let pending_key: String = sqlx::query_scalar("SELECT object_key FROM media_upload_targets")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    recent_objects(&app, &g, 60);
+    let lost = format!("spaces/{g}/lost/file.png");
+    old_object(&app, &lost);
+    old_object(&app, ".stillframe/blobs/lost");
+    old_object(&app, "spaces/tombstoned");
+    old_object(&app, "backups/not-ours");
     library_remember_deleted(&app, "spaces/tombstoned").await;
-    let lost = |app: &App| {
-        app.store
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.contains("lost"))
-            .count()
-    };
-    let reconcile =
-        |older_than| screen_server::library::reconcile_bucket_once(&app.state, older_than);
-
-    // Objects written within the last day are left alone, whoever owns them.
+    let now = chrono::Utc::now();
     assert_eq!(
-        reconcile(chrono::Utc::now() - chrono::Duration::days(1)).await,
-        0
+        reconcile_bucket_once(&app.state, now).await,
+        Reconciled::MarkerWritten
     );
-    assert_eq!(lost(&app), 1201);
 
-    // Old ones nothing owns go, at most a thousand a run.
-    let later = chrono::Utc::now() + chrono::Duration::minutes(1);
-    assert_eq!(reconcile(later).await, 1000);
-    assert_eq!(reconcile(later).await, 201);
-    assert_eq!(lost(&app), 0);
+    // Objects written within the last day, or after the newest database row, are left alone.
+    let later = now + chrono::Duration::days(2);
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::Done {
+            quarantined: 2,
+            purged: 0
+        }
+    );
+    assert!(stored(&app, &lost).is_none());
+    assert_eq!(
+        stored(&app, &format!(".stillframe/trash/{lost}")),
+        Some(vec![7])
+    );
+    assert!(stored(&app, ".stillframe/trash/.stillframe/blobs/lost").is_some());
     assert!(stored(&app, &file_key).is_some());
     assert!(stored(&app, &format!(".stillframe/blobs/{blob_sha}")).is_some());
     assert!(
@@ -18626,14 +18771,148 @@ async fn reconciliation_deletes_old_objects_nothing_owns() {
         stored(&app, "backups/not-ours").is_some(),
         "only our own prefixes"
     );
-    let pending_key: String = sqlx::query_scalar("SELECT object_key FROM media_upload_targets")
-        .fetch_one(&app.state.db)
-        .await
-        .unwrap();
     assert!(
         stored(&app, &pending_key).is_some(),
         "an upload waiting to be registered"
     );
+    assert_eq!(
+        app.store
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/recent-") && !k.contains("trash"))
+            .count(),
+        60,
+        "newer than any database row"
+    );
+
+    // Two weeks on, the trash is emptied.
+    let much_later = now + chrono::Duration::days(15);
+    assert_eq!(
+        reconcile_bucket_once(&app.state, much_later).await,
+        Reconciled::Done {
+            quarantined: 0,
+            purged: 2
+        }
+    );
+    assert!(stored(&app, &format!(".stillframe/trash/{lost}")).is_none());
+}
+
+#[tokio::test]
+async fn reconciliation_stops_when_too_much_looks_unowned() {
+    let app = App::new().await;
+    let g = app.space().await;
+    app.media(&g, "image", "image/png", b"kept file").await;
+    let later = chrono::Utc::now() + chrono::Duration::days(2);
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerWritten
+    );
+
+    // More than 5% of what was listed.
+    old_object(&app, &format!("spaces/{g}/lost-a/file.png"));
+    old_object(&app, &format!("spaces/{g}/lost-b/file.png"));
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::TooMany {
+            candidates: 2,
+            listed: 3
+        }
+    );
+    // More than fifty, however much else there is.
+    recent_objects(&app, &g, 2000);
+    for n in 0..49 {
+        old_object(&app, &format!("spaces/{g}/lost-{n:02}/file.png"));
+    }
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::TooMany {
+            candidates: 51,
+            listed: 2052
+        }
+    );
+    let lost = app
+        .store
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.contains("/lost"))
+        .count();
+    assert_eq!(lost, 51, "nothing moved");
+}
+
+#[tokio::test]
+async fn reconciliation_matches_encoded_and_unnormalised_keys_and_forgets_long_missing_files() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (a, _) = app.media(&g, "image", "image/png", b"a").await;
+    let (b, _) = app.media(&g, "image", "image/png", b"b").await;
+    let (c, _) = app.media(&g, "image", "image/png", b"c").await;
+    let (d, _) = app.media(&g, "image", "image/png", b"d").await;
+    // The database names keys the way the app wrote them; the store lists them otherwise.
+    let set_key = |id: String, key: String| {
+        let db = app.state.db.clone();
+        let store = app.store.clone();
+        async move {
+            let was: String = sqlx::query_scalar("SELECT object_key FROM media WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            store.lock().unwrap().remove(&format!("signage/{was}"));
+            sqlx::query("UPDATE media SET object_key = ? WHERE id = ?")
+                .bind(key)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    set_key(a, format!("spaces/{g}/a/My File.png")).await;
+    set_key(b, format!("spaces/{g}/b/Caf\u{e9}.png")).await;
+    old_object(&app, &format!("spaces/{g}/a/My%20File.png"));
+    old_object(&app, &format!("spaces/{g}/a/My+File.png"));
+    old_object(&app, &format!("spaces/{g}/b/Cafe\u{301}.png"));
+    set_key(c.clone(), format!("spaces/{g}/c/gone.png")).await;
+    set_key(d.clone(), format!("spaces/{g}/d/recently-gone.png")).await;
+    old_object(&app, &format!("spaces/{g}/c/gone.png"));
+    old_object(&app, &format!("spaces/{g}/d/recently-gone.png"));
+    // Files kept as missing: their object was deleted when they went missing. A late upload to
+    // one such key stays owned for 30 days, then counts as garbage.
+    let ago = |days: i64| {
+        (chrono::Utc::now() - chrono::Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    for (id, when) in [(&c, ago(31)), (&d, ago(1))] {
+        sqlx::query("UPDATE media SET missing_at = ? WHERE id = ?")
+            .bind(when)
+            .bind(id)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+    }
+    recent_objects(&app, &g, 40);
+    let later = chrono::Utc::now() + chrono::Duration::days(2);
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::MarkerWritten
+    );
+    assert_eq!(
+        reconcile_bucket_once(&app.state, later).await,
+        Reconciled::Done {
+            quarantined: 1,
+            purged: 0
+        }
+    );
+    assert!(stored(&app, &format!("spaces/{g}/c/gone.png")).is_none());
+    for kept in [
+        format!("spaces/{g}/a/My%20File.png"),
+        format!("spaces/{g}/a/My+File.png"),
+        format!("spaces/{g}/b/Cafe\u{301}.png"),
+        format!("spaces/{g}/d/recently-gone.png"),
+    ] {
+        assert!(stored(&app, &kept).is_some(), "{kept}");
+    }
 }
 
 #[tokio::test]
@@ -18770,4 +19049,642 @@ async fn the_guest_manifest_leaves_out_who_made_things_and_file_origins() {
     assert_eq!(m["media"][0]["created_by"], Value::Null);
     assert!(m["playlists"][0].get("updated_by").is_none());
     assert!(m["playlist"].get("updated_by").is_none());
+}
+
+// MARK: Round 3: groups pushed by the gateway, key bounds, reservations, guest overrides, audit
+
+/// `PUT /v1/users/{subject}/access` as the hosting gateway.
+async fn gateway_access(o: &Org, subject: &str, groups: Value) -> Resp {
+    let gateway = o.idp.token("stillframe-gateway", &["org-admin"]);
+    o.app
+        .call_as(
+            &gateway,
+            "PUT",
+            &format!("/v1/users/{subject}/access"),
+            Some(json!({ "groups": groups })),
+        )
+        .await
+}
+
+async fn stored_groups(app: &App, subject: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
+        .bind(subject)
+        .fetch_optional(&app.state.db)
+        .await
+        .unwrap()
+        .flatten()
+}
+
+async fn make_key(app: &App, token: &str, body: Value) -> String {
+    app.call_as(token, "POST", "/v1/api-keys", Some(body))
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn only_the_gateway_may_set_a_person_s_groups() {
+    let o = org().await;
+    let app = &o.app;
+    let url = "/v1/users/u-lobby/access";
+    let body = json!({ "groups": [] });
+    let admin_key = make_key(app, &app.token, json!({ "name": "all", "role": "admin" })).await;
+    for (who, token) in [
+        ("an org admin", app.token.clone()),
+        ("an org admin's key", admin_key),
+        (
+            "the gateway's subject without org-admin",
+            o.idp.token("stillframe-gateway", &["admins"]),
+        ),
+        (
+            "another subject with org-admin",
+            o.idp.token("u-gateway", &["org-admin"]),
+        ),
+        ("a space editor", o.le.clone()),
+    ] {
+        let r = app
+            .call_as(&token, "PUT", url, Some(body.clone()))
+            .await
+            .forbidden();
+        assert_eq!(r.json()["reason"], "service_only", "{who}");
+    }
+    app.public("PUT", url).await.unauthorized();
+    // Nor the bootstrap token of a server without sign-in.
+    let plain = App::new().await;
+    plain.call("PUT", url, Some(body.clone())).await.forbidden();
+    assert_eq!(
+        stored_groups(app, "u-lobby").await.as_deref(),
+        Some(r#"["lobby-ed"]"#),
+        "only their own sign-in wrote their groups"
+    );
+
+    let r = gateway_access(&o, "u-lobby", json!([])).await.ok().json();
+    assert_eq!(
+        r,
+        json!({ "revoked_api_keys": 0, "dropped_invites": 0, "dropped_grants": 0 })
+    );
+    // Garbage is refused.
+    let gateway = o.idp.token("stillframe-gateway", &["org-admin"]);
+    app.call_as(&gateway, "PUT", url, Some(json!({ "groups": "org-admin" })))
+        .await
+        .bad_request();
+    let many: Vec<String> = (0..101).map(|n| format!("g{n}")).collect();
+    app.call_as(&gateway, "PUT", url, Some(json!({ "groups": many })))
+        .await
+        .bad_request();
+    // Pushing every member at start isn't held to a person's write budget.
+    for _ in 0..220 {
+        gateway_access(&o, "u-kitchen", json!(["kitchen-ed"]))
+            .await
+            .ok();
+    }
+}
+
+#[tokio::test]
+async fn the_gateway_revokes_keys_and_drops_invites_and_grants_beyond_new_groups() {
+    let o = org().await;
+    let app = &o.app;
+    let boss = o.idp.token("u-boss", &["admins"]);
+    let admin_key = make_key(app, &boss, json!({ "name": "all", "role": "admin" })).await;
+    let monitor_key = make_key(app, &boss, json!({ "name": "metrics", "role": "monitor" })).await;
+    let lobby_key = make_key(
+        app,
+        &boss,
+        json!({ "name": "deck", "role": "editor", "space_ids": [o.lobby] }),
+    )
+    .await;
+    app.call_as(
+        &boss,
+        "POST",
+        &format!("/v1/spaces/{}/invites", o.lobby),
+        Some(json!({ "email": "new@example.com", "role": "editor" })),
+    )
+    .await
+    .created();
+    let start = device_start(app).await;
+    app.call_as(
+        &boss,
+        "POST",
+        "/v1/api-keys/claim",
+        Some(json!({ "user_code": start["user_code"], "name": "Companion", "role": "editor", "space_ids": [o.lobby] })),
+    )
+    .await
+    .created();
+
+    // Demoted to org editor: the admin and monitor keys go, and the invitation (an editor
+    // administers no space); the lobby key and the editor approval stand.
+    let r = gateway_access(&o, "u-boss", json!(["editors"]))
+        .await
+        .ok()
+        .json();
+    assert_eq!(
+        r,
+        json!({ "revoked_api_keys": 2, "dropped_invites": 1, "dropped_grants": 0 })
+    );
+    app.call_as(&admin_key, "GET", "/v1/me", None)
+        .await
+        .unauthorized();
+    app.call_as(&monitor_key, "GET", "/v1/me", None)
+        .await
+        .unauthorized();
+    app.call_as(&lobby_key, "GET", "/v1/me", None).await.ok();
+
+    // Removed: no org role and no space rows, so nothing is left.
+    let r = gateway_access(&o, "u-boss", json!([])).await.ok().json();
+    assert_eq!(
+        r,
+        json!({ "revoked_api_keys": 1, "dropped_invites": 0, "dropped_grants": 1 })
+    );
+    app.call_as(&lobby_key, "GET", "/v1/me", None)
+        .await
+        .unauthorized();
+    let poll = device_poll(app, start["device_code"].as_str().unwrap(), true).await;
+    assert!(poll.json()["access_token"].is_null(), "{:?}", poll.body);
+    assert_eq!(stored_groups(app, "u-boss").await.as_deref(), Some("[]"));
+    // Asking again changes nothing.
+    let r = gateway_access(&o, "u-boss", json!([])).await.ok().json();
+    assert_eq!(
+        r,
+        json!({ "revoked_api_keys": 0, "dropped_invites": 0, "dropped_grants": 0 })
+    );
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'api_key.revoked' AND actor = 'stillframe-gateway'",
+    )
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(revoked, 3);
+
+    // A token issued before the push no longer acts as an org admin.
+    let older = o.idp.token_claims(
+        "u-boss",
+        &["admins"],
+        json!({ "iat": chrono::Utc::now().timestamp() - 60 }),
+    );
+    app.call_as(&older, "GET", "/v1/audit-log", None)
+        .await
+        .forbidden();
+    assert_eq!(stored_groups(app, "u-boss").await.as_deref(), Some("[]"));
+
+    // Someone this server has never seen gets a row.
+    gateway_access(&o, "u-new", json!(["editors", "editors"]))
+        .await
+        .ok();
+    assert_eq!(
+        stored_groups(app, "u-new").await.as_deref(),
+        Some(r#"["editors"]"#)
+    );
+}
+
+#[tokio::test]
+async fn space_rows_keep_their_keys_when_the_org_role_goes() {
+    let o = org().await;
+    let app = &o.app;
+    let la = space_admin(&o).await;
+    me(app, &la).await;
+    // A space admin through an explicit membership row, not only a group.
+    app.call(
+        "PUT",
+        &format!("/v1/spaces/{}/members/u-lobby-admin", o.lobby),
+        Some(json!({ "role": "admin" })),
+    )
+    .await
+    .ok();
+    let lobby_key = make_key(
+        app,
+        &la,
+        json!({ "name": "lobby", "role": "admin", "space_ids": [o.lobby] }),
+    )
+    .await;
+    app.call_as(
+        &la,
+        "POST",
+        &format!("/v1/spaces/{}/invites", o.lobby),
+        Some(json!({ "email": "guest@example.com", "role": "operator" })),
+    )
+    .await
+    .created();
+    let r = gateway_access(&o, "u-lobby-admin", json!([]))
+        .await
+        .ok()
+        .json();
+    assert_eq!(
+        r,
+        json!({ "revoked_api_keys": 0, "dropped_invites": 0, "dropped_grants": 0 })
+    );
+    app.call_as(&lobby_key, "GET", "/v1/me", None).await.ok();
+}
+
+#[tokio::test]
+async fn newer_groups_win_and_older_tokens_cannot_overwrite_them() {
+    let o = org().await;
+    let app = &o.app;
+    let now = chrono::Utc::now().timestamp();
+    let token = |groups: &[&str], age: i64| {
+        o.idp
+            .token_claims("u-flip", groups, json!({ "iat": now - age }))
+    };
+    // Lower, raise, lower within a minute: every change is written.
+    for (groups, age, want) in [
+        (&["admins"][..], 40, r#"["admins"]"#),
+        (&[][..], 30, "[]"),
+        (&["admins"][..], 20, r#"["admins"]"#),
+        (&[][..], 10, "[]"),
+    ] {
+        app.call_as(&token(groups, age), "GET", "/v1/me", None)
+            .await
+            .ok();
+        assert_eq!(stored_groups(app, "u-flip").await.as_deref(), Some(want));
+    }
+    // A token issued before the last write neither overwrites it nor acts with its own groups.
+    app.call_as(&token(&["admins"], 15), "GET", "/v1/audit-log", None)
+        .await
+        .forbidden();
+    assert_eq!(stored_groups(app, "u-flip").await.as_deref(), Some("[]"));
+    // A newer one does both.
+    app.call_as(&token(&["admins"], 5), "GET", "/v1/audit-log", None)
+        .await
+        .ok();
+    assert_eq!(
+        stored_groups(app, "u-flip").await.as_deref(),
+        Some(r#"["admins"]"#)
+    );
+}
+
+#[tokio::test]
+async fn unknown_groups_are_trusted_or_empty_as_configured() {
+    use screen_server::config::UnknownGroups;
+    for mode in [UnknownGroups::Trust, UnknownGroups::Empty] {
+        let o = org_with(|c| c.unknown_groups = mode).await;
+        let app = &o.app;
+        let boss = o.idp.token("u-boss", &["admins"]);
+        let admin_key = make_key(app, &boss, json!({ "name": "all", "role": "admin" })).await;
+        let monitor_key =
+            make_key(app, &boss, json!({ "name": "metrics", "role": "monitor" })).await;
+        app.call_as(
+            &boss,
+            "POST",
+            &format!("/v1/spaces/{}/invites", o.lobby),
+            Some(json!({ "email": "new@example.com", "role": "editor" })),
+        )
+        .await
+        .created();
+        // As if the keys and the invitation were made before groups were kept, long ago.
+        sqlx::query(
+            "UPDATE users SET idp_groups = NULL, idp_groups_at = NULL WHERE subject = 'u-boss'",
+        )
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE api_keys SET created_at = '2026-01-01T00:00:00.000Z'")
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+        let audit = app.call_as(&admin_key, "GET", "/v1/audit-log", None).await;
+        let metrics = app.call_as(&monitor_key, "GET", "/v1/metrics", None).await;
+        let newcomer = o.idp.token_claims(
+            "u-newcomer",
+            &[],
+            json!({ "email": "new@example.com", "email_verified": true }),
+        );
+        app.call_as(&newcomer, "GET", "/v1/me", None).await.ok();
+        let joined: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM space_members WHERE subject = 'u-newcomer')",
+        )
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+        let unknown = screen_server::auth::keys_with_unknown_creators(&app.state)
+            .await
+            .unwrap();
+        match mode {
+            UnknownGroups::Trust => {
+                audit.ok();
+                metrics.ok();
+                assert!(joined, "the invitation stands");
+                assert_eq!(unknown.len(), 2, "both keys are named at startup");
+            }
+            UnknownGroups::Empty => {
+                audit.forbidden();
+                metrics.forbidden();
+                assert!(!joined, "the invitation's sender holds nothing");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_person_s_key_rows_stay_bounded_and_long_expired_keys_are_not_listed() {
+    let o = org().await;
+    let app = &o.app;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 150)
+         INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_at, expires_at)
+         SELECT 'old-' || x, 'old', 'hash-' || x, 'editor', NULL, 'u-lobby',
+                '2026-01-01T00:00:00.000Z', printf('2026-02-%02dT00:00:00.000Z', 1 + x % 28) FROM n",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let recent = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = 'old-1'")
+        .bind(&recent)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    make_key(app, &o.le, json!({ "name": "deck", "role": "editor" })).await;
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = 'u-lobby'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 100, "the oldest expired keys made room");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM api_keys WHERE id = 'old-1')")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert!(kept, "the most recently expired stay");
+
+    // The list leaves out keys that expired more than a day ago, unless asked.
+    let listed = app
+        .call_as(&o.le, "GET", "/v1/api-keys", None)
+        .await
+        .ok()
+        .json();
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let all = app
+        .call_as(&o.le, "GET", "/v1/api-keys?include_expired=true", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(all.as_array().unwrap().len(), 100);
+    // An org admin sees everyone's, bounded the same way.
+    let admin = app.call("GET", "/v1/api-keys", None).await.ok().json();
+    assert_eq!(admin.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn blob_reservations_count_as_the_person_s_and_lapse_when_nothing_arrives() {
+    let o = org().await;
+    let app = &o.app;
+    let space = app
+        .new_space(json!({ "name": "Q", "quota_bytes": 1000, "oidc_bindings": [{ "claim_value": "q-ed", "role": "editor" }] }))
+        .await;
+    let folder = app.folder(&space).await;
+    let ed = o.idp.token("u-q", &["q-ed"]);
+    let reserve = |n: u8, size: i64| {
+        let ed = ed.clone();
+        let body = json!({ "sha256": sha256_hex(&[n]), "size": size, "folder_id": folder });
+        async move {
+            app.call_as(&ed, "POST", "/v1/blobs/uploads", Some(body))
+                .await
+        }
+    };
+    reserve(1, 400).await.ok();
+    let (by, pending): (String, bool) =
+        sqlx::query_as("SELECT created_by, pending FROM bucket_blobs WHERE sha256 = ?")
+            .bind(sha256_hex(&[1]))
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!((by.as_str(), pending), ("u-q", true));
+    // Held reservations count: half of what's left, less what they hold, is nothing.
+    let r = reserve(2, 200)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "unfinished_uploads");
+    // One that arrived stays when the sweep comes; one that didn't lapses after two hours.
+    let arrived = app
+        .upload_bucket_in(&app.token, Some(&folder), b"real thumbnail")
+        .await;
+    sqlx::query("UPDATE bucket_blobs SET created_at = ?")
+        .bind(
+            (chrono::Utc::now() - chrono::Duration::hours(3))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    screen_server::routes::sweep_uploads_once(&app.state).await;
+    let rows: Vec<(String, bool)> = sqlx::query_as("SELECT sha256, pending FROM bucket_blobs")
+        .fetch_all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, [(arrived, false)]);
+    let tomb: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?)")
+            .bind(format!(".stillframe/blobs/{}", sha256_hex(&[1])))
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert!(tomb, "a URL still live can't leave bytes behind");
+    reserve(2, 200).await.ok();
+}
+
+#[tokio::test]
+async fn one_upload_may_use_all_that_is_left() {
+    let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
+    let app = &o.app;
+    let top = app.folder(&o.lobby).await;
+    let target = |name: &str, size: i64| {
+        let body = json!({ "folder_id": top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
+        let token = o.le.clone();
+        async move {
+            app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
+                .await
+        }
+    };
+    target("big.png", 900).await.ok();
+    // With one open, the half rule applies to the next.
+    let r = target("small.png", 10)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "unfinished_uploads");
+}
+
+#[tokio::test]
+async fn a_guest_s_choice_ends_with_their_link() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (media, _) = app.media(&g, "image", "image/png", b"slide").await;
+    let pl = app
+        .playlist(
+            &app.token,
+            &g,
+            "Show",
+            json!([{ "kind": "image", "media_id": media }]),
+        )
+        .await;
+    let (screen, device) = pair(&app, &g, "Hall", Some(&pl)).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    let link = || async {
+        let v = app
+            .call_as(
+                &device,
+                "POST",
+                &format!("/v1/device/screens/{screen}/guest-link"),
+                Some(json!({})),
+            )
+            .await
+            .created()
+            .json();
+        (
+            v["id"].as_str().unwrap().to_string(),
+            v["token"].as_str().unwrap().to_string(),
+        )
+    };
+    let blank = |token: String| {
+        let screen = screen.clone();
+        let app = &app;
+        async move {
+            app.call_as(
+                &token,
+                "PUT",
+                "/v1/device/playlist",
+                Some(json!({ "screen_id": screen, "playlist_id": null })),
+            )
+            .await
+            .no_content();
+        }
+    };
+    let override_by = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT override_set_by FROM screens WHERE id = ?")
+            .bind(&screen)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap()
+    };
+
+    // Revoked by staff.
+    let (id, token) = link().await;
+    blank(token).await;
+    assert_eq!(override_by().await, Some(format!("guest:{id}")));
+    app.call(
+        "DELETE",
+        &format!("/v1/screens/{screen}/guest-links/{id}"),
+        None,
+    )
+    .await
+    .no_content();
+    assert_eq!(override_by().await, None);
+
+    // Ended by the guest's host.
+    let (_, token) = link().await;
+    blank(token.clone()).await;
+    app.call_as(&token, "DELETE", "/v1/guest-link", None)
+        .await
+        .no_content();
+    assert_eq!(override_by().await, None);
+
+    // Guest remote turned off: the next schedule pass clears it.
+    let (_, token) = link().await;
+    blank(token).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": false })),
+    )
+    .await
+    .ok();
+    let cleared = screen_server::routes::end_dead_guest_overrides(&app.state)
+        .await
+        .unwrap();
+    assert_eq!(cleared, std::slice::from_ref(&screen));
+    assert_eq!(override_by().await, None);
+
+    // A staff override is left alone.
+    app.call(
+        "PUT",
+        &format!("/v1/screens/{screen}/override"),
+        Some(json!({ "playlist_id": null })),
+    )
+    .await
+    .ok();
+    assert!(screen_server::routes::end_dead_guest_overrides(&app.state)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(override_by().await.is_some());
+}
+
+#[tokio::test]
+async fn a_space_admin_s_admin_keys_are_pruned_like_the_rest_of_their_rows() {
+    let app = App::new().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO audit_log (id, at, actor, action, detail, org_level) VALUES
+           ('space-admin-key', '2026-11-01T00:00:00.000Z', 'u-lobby-admin', 'api_key.created', '{{\"role\":\"admin\",\"space_ids\":[\"s\"]}}', 0),
+           ('org-admin-key', '2026-11-01T00:00:00.000Z', 'u-admin', 'api_key.created', '{{\"role\":\"admin\",\"space_ids\":null}}', 1);
+         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {})
+         INSERT INTO audit_log (id, at, actor, action, detail, org_level)
+         SELECT 'busy-' || x, '2026-12-02T00:00:00.000Z', 'u-lobby-admin', 'space.updated', '{{}}', 0 FROM n",
+        screen_server::audit::MAX_ROWS
+    )))
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    screen_server::audit::prune(&app.state).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM audit_log WHERE id IN ('space-admin-key', 'org-admin-key') ORDER BY id",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(left, ["org-admin-key"]);
+}
+
+#[tokio::test]
+async fn migration_38_marks_known_org_level_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 37).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO audit_log (id, at, actor, action, detail, org_level) VALUES
+           ('system', '2026-01-01T00:00:00.000Z', NULL, 'node.deleted', '{}', 0),
+           ('bootstrap', '2026-01-01T00:00:00.000Z', 'bootstrap', 'space.invited', '{}', 0),
+           ('space-deleted', '2026-01-01T00:00:00.000Z', 'u-a', 'space.deleted', '{}', 0),
+           ('monitor-key', '2026-01-01T00:00:00.000Z', 'u-a', 'api_key.created', '{"role":"monitor","space_ids":null}', 0),
+           ('org-admin-key', '2026-01-01T00:00:00.000Z', 'u-a', 'api_key.created', '{"role":"admin","space_ids":null}', 0),
+           ('space-admin-key', '2026-01-01T00:00:00.000Z', 'u-b', 'api_key.created', '{"role":"admin","space_ids":["s"]}', 0),
+           ('editor-key', '2026-01-01T00:00:00.000Z', 'u-b', 'api_key.created', '{"role":"editor","space_ids":null}', 0),
+           ('invite', '2026-01-01T00:00:00.000Z', 'u-b', 'space.invited', '{}', 0),
+           ('not-json', '2026-01-01T00:00:00.000Z', 'u-b', 'api_key.created', 'oops', 0)"#,
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let mut cfg = Config::defaults(dir.path().to_path_buf());
+    cfg.bonjour = false;
+    let db = build_state(cfg).await.unwrap().db.clone();
+    let org: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM audit_log WHERE org_level = 1 ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        org,
+        [
+            "bootstrap",
+            "monitor-key",
+            "org-admin-key",
+            "space-deleted",
+            "system"
+        ]
+    );
 }

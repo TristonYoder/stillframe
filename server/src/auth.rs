@@ -164,6 +164,9 @@ pub struct Principal {
     pub owner: Option<String>,
     /// A guest remote link is scoped to this one screen.
     pub guest_screen_id: Option<String>,
+    /// The hosting gateway's own identity: subject `SERVICE_SUBJECT` with `SERVICE_GROUP` in the
+    /// groups of the token it signed. Only it may set a person's groups.
+    pub service: bool,
 }
 
 impl Principal {
@@ -302,11 +305,13 @@ async fn principal_from_parts(state: &AppState, parts: &Parts) -> Result<Princip
     if p.monitor && !matches!(parts.uri.path(), "/v1/metrics" | "/v1/me") {
         return Err(ApiError::forbidden());
     }
-    // Every write draws on caller budget; no unbounded writes.
+    // Every write draws on caller budget; no unbounded writes. The gateway pushing every
+    // member's groups at its start is budgeted by the gateway, not here.
     if !matches!(
         parts.method,
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-    ) {
+    ) && !(p.service && is_access_route(parts))
+    {
         crate::limits::admit_write(state, &p)?;
     }
     Ok(p)
@@ -360,6 +365,21 @@ fn query_token(parts: &Parts) -> Option<String> {
 /// Subject of the bootstrap token, recorded as the creator of what it makes.
 const BOOTSTRAP_SUBJECT: &str = "bootstrap";
 
+/// The hosting gateway signs its own calls with this subject and `SERVICE_GROUP`.
+pub const SERVICE_SUBJECT: &str = "stillframe-gateway";
+pub const SERVICE_GROUP: &str = "org-admin";
+
+/// The route only the hosting gateway calls: `PUT /v1/users/{subject}/access`.
+fn is_access_route(parts: &Parts) -> bool {
+    parts.method == axum::http::Method::PUT
+        && parts
+            .uri
+            .path()
+            .strip_prefix("/v1/users/")
+            .and_then(|rest| rest.strip_suffix("/access"))
+            .is_some_and(|subject| !subject.is_empty() && !subject.contains('/'))
+}
+
 fn bootstrap_principal() -> Principal {
     Principal {
         kind: Kind::Bootstrap,
@@ -373,6 +393,7 @@ fn bootstrap_principal() -> Principal {
         token_exp: None,
         owner: None,
         guest_screen_id: None,
+        service: false,
     }
 }
 
@@ -425,6 +446,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             token_exp: None,
             owner: None,
             guest_screen_id: None,
+            service: false,
         });
     }
 
@@ -471,7 +493,8 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
     }
-    // A key never holds more than its creator does now, as far as this server knows.
+    // A key never holds more than its creator does now, as far as this server knows. With
+    // `UNKNOWN_GROUPS=trust`, a creator whose groups it has never seen is trusted.
     let creator = last_known_roles(state, &owner).await?;
     let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
     let monitor = role == "monitor" && creator_admin;
@@ -526,6 +549,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         token_exp: None,
         owner: Some(owner),
         guest_screen_id: None,
+        service: false,
     })
 }
 
@@ -587,6 +611,7 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         token_exp: None,
         owner: None,
         guest_screen_id: Some(screen_id),
+        service: false,
     })
 }
 
@@ -604,13 +629,43 @@ async fn user_principal(
         .or_else(|| claims["preferred_username"].as_str())
         .map(String::from);
     let email = claims["email"].as_str().map(String::from);
-    let idp_groups: Vec<String> = match claims.get(&oidc.groups_claim) {
+    let mut token_groups: Vec<String> = match claims.get(&oidc.groups_claim) {
         Some(Value::Array(a)) => a
             .iter()
             .filter_map(|v| v.as_str().map(String::from))
             .collect(),
         Some(Value::String(s)) => vec![s.clone()],
         _ => vec![],
+    };
+    token_groups.sort();
+    token_groups.dedup();
+    let service = subject == SERVICE_SUBJECT && token_groups.iter().any(|g| g == SERVICE_GROUP);
+
+    // The groups are kept, so keys, invites and approvals made by this person can be held to
+    // what they hold now. Newer information wins: a token issued before the stored groups were
+    // written (by a later token, or by the gateway through `PUT /v1/users/{subject}/access`)
+    // neither overwrites them nor acts with its own groups. A token without `iat` counts as issued
+    // now; a future `iat` counts as now.
+    let now_secs = chrono::Utc::now().timestamp();
+    let issued = claims["iat"]
+        .as_i64()
+        .or_else(|| claims["iat"].as_f64().map(|f| f.floor() as i64))
+        .map_or(now_secs, |iat| iat.min(now_secs));
+    let stored: Option<(Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT idp_groups, idp_groups_at FROM users WHERE subject = ?")
+            .bind(&subject)
+            .fetch_optional(&state.db)
+            .await?;
+    let token_json = serde_json::to_string(&token_groups)?;
+    let (idp_groups, write_groups) = match &stored {
+        Some((Some(json), Some(at))) if issued < *at => {
+            (serde_json::from_str(json).unwrap_or_default(), false)
+        }
+        Some((Some(json), _)) => {
+            let same = serde_json::from_str::<Vec<String>>(json).is_ok_and(|g| g == token_groups);
+            (token_groups, !same)
+        }
+        _ => (token_groups, true),
     };
     let org_role = oidc.org_role_for(&idp_groups);
 
@@ -622,24 +677,39 @@ async fn user_principal(
     }
     let memberships = memberships_of(state, &subject, &idp_groups).await?;
 
-    // The groups are kept, so keys, invites and approvals made by this person can be held to
-    // what they hold now. A change of groups is written at once, not after the minute.
-    let groups_json = serde_json::to_string(&idp_groups)?;
-    if claim_touch(state, &format!("{subject}\u{1f}{groups_json}")) {
-        let res = sqlx::query(
-            "INSERT INTO users (subject, display_name, email, last_seen_at, idp_groups) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(subject) DO UPDATE SET display_name = ?2, email = ?3, last_seen_at = ?4, idp_groups = ?5",
+    // A change of groups is written at once; the rest of the row at most once a minute.
+    let res = if write_groups {
+        claim_touch(state, &subject);
+        sqlx::query(
+            "INSERT INTO users (subject, display_name, email, last_seen_at, idp_groups, idp_groups_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(subject) DO UPDATE SET display_name = ?2, email = ?3, last_seen_at = ?4, idp_groups = ?5, idp_groups_at = ?6
+             WHERE users.idp_groups_at IS NULL OR users.idp_groups_at <= ?6",
         )
         .bind(&subject)
         .bind(&display_name)
         .bind(&email)
         .bind(now())
-        .bind(&groups_json)
+        .bind(&token_json)
+        .bind(issued)
         .execute(&state.db)
-        .await;
-        if let Err(e) = res {
-            tracing::warn!("user upsert failed: {e}");
-        }
+        .await
+        .map(|_| ())
+    } else if claim_touch(state, &subject) {
+        sqlx::query(
+            "UPDATE users SET display_name = ?2, email = ?3, last_seen_at = ?4 WHERE subject = ?1",
+        )
+        .bind(&subject)
+        .bind(&display_name)
+        .bind(&email)
+        .bind(now())
+        .execute(&state.db)
+        .await
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+    if let Err(e) = res {
+        tracing::warn!("user upsert failed: {e}");
     }
 
     Ok(Principal {
@@ -657,6 +727,7 @@ async fn user_principal(
             .or_else(|| claims["exp"].as_f64().map(|f| f.floor() as i64)),
         owner: None,
         guest_screen_id: None,
+        service,
     })
 }
 
@@ -679,7 +750,7 @@ async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(
     .await?;
     for (space_id, role, inviter) in invites {
         // An invitation is worth what its sender may still grant: admin of that space. One whose
-        // sender hasn't signed in since roles were kept stands, as before.
+        // sender's groups this server has never seen stands, unless `UNKNOWN_GROUPS=empty`.
         let sender = last_known_roles(state, &inviter).await?;
         if sender.is_some_and(|p| p.role_in(&space_id).is_none_or(|r| r < SpaceRole::Admin)) {
             tracing::info!(target: "audit", space_id, inviter, "invitation dropped: its sender no longer administers the space");
@@ -756,9 +827,10 @@ async fn memberships_of(
         .collect())
 }
 
-/// What this server last saw of a person's roles: the sign-in groups of their latest request and
-/// their space memberships now. None when it has never seen their groups (they haven't signed in
-/// since groups were kept). The bootstrap token is an org admin.
+/// What this server last saw of a person's roles: the sign-in groups of their latest request (or
+/// the latest the hosting gateway pushed) and their space memberships now. None when it has never
+/// seen their groups (they haven't signed in since groups were kept), unless `UNKNOWN_GROUPS` is
+/// `empty`: then they hold what no groups give. The bootstrap token is an org admin.
 pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Option<Principal>> {
     if subject == BOOTSTRAP_SUBJECT {
         return Ok(Some(bootstrap_principal()));
@@ -768,13 +840,23 @@ pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Opti
             .bind(subject)
             .fetch_optional(&state.db)
             .await?;
-    let Some(Some(groups)) = stored else {
-        return Ok(None);
+    let groups: Vec<String> = match stored {
+        Some(Some(groups)) => serde_json::from_str(&groups).unwrap_or_default(),
+        _ if state.cfg.unknown_groups == crate::config::UnknownGroups::Empty => vec![],
+        _ => return Ok(None),
     };
-    let groups: Vec<String> = serde_json::from_str(&groups).unwrap_or_default();
-    let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(&groups));
-    let memberships = memberships_of(state, subject, &groups).await?;
-    Ok(Some(Principal {
+    Ok(Some(roles_for_groups(state, subject, &groups).await?))
+}
+
+/// The roles `groups` and `subject`'s space memberships give, as a principal.
+pub async fn roles_for_groups(
+    state: &AppState,
+    subject: &str,
+    groups: &[String],
+) -> ApiResult<Principal> {
+    let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(groups));
+    let memberships = memberships_of(state, subject, groups).await?;
+    Ok(Principal {
         kind: Kind::User,
         subject: subject.to_string(),
         display_name: None,
@@ -786,7 +868,58 @@ pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Opti
         token_exp: None,
         owner: None,
         guest_screen_id: None,
-    }))
+        service: false,
+    })
+}
+
+/// Days a key may be trusted on its creator's unknown groups before the startup warning names it.
+const UNKNOWN_CREATOR_WARN_DAYS: i64 = 30;
+
+/// Live keys older than 30 days whose creator's sign-in groups this server has never seen:
+/// `(id, name, created_by)`. With `UNKNOWN_GROUPS=trust` they keep the rights they were made with.
+pub async fn keys_with_unknown_creators(
+    state: &AppState,
+) -> ApiResult<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT k.id, k.name, k.created_by FROM api_keys k
+         WHERE k.created_at < ?1 AND (k.expires_at IS NULL OR k.expires_at > ?2) AND k.created_by != ?3
+           AND NOT EXISTS (SELECT 1 FROM users u WHERE u.subject = k.created_by AND u.idp_groups IS NOT NULL)
+         ORDER BY k.created_at, k.id",
+    )
+    .bind(crate::limits::days_ago(UNKNOWN_CREATOR_WARN_DAYS))
+    .bind(now())
+    .bind(BOOTSTRAP_SUBJECT)
+    .fetch_all(&state.db)
+    .await?)
+}
+
+/// At startup with `UNKNOWN_GROUPS=trust`, names the keys `keys_with_unknown_creators` finds.
+pub async fn warn_unknown_creators(state: &AppState) {
+    if state.cfg.unknown_groups != crate::config::UnknownGroups::Trust || state.oidc.is_none() {
+        return;
+    }
+    let keys = match keys_with_unknown_creators(state).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("listing keys with unknown creators: {}", e.message);
+            return;
+        }
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let shown: Vec<String> = keys
+        .iter()
+        .take(50)
+        .map(|(id, name, by)| format!("{id} ({name:?}, made by {by})"))
+        .collect();
+    tracing::warn!(
+        "{} API key(s) older than {UNKNOWN_CREATOR_WARN_DAYS} days act with the rights they were made with, because their creator hasn't signed in since sign-in groups were kept: {}{}. Revoke the ones you don't recognise, or set {}_UNKNOWN_GROUPS=empty to hold them to their creator's space memberships only",
+        keys.len(),
+        shown.join(", "),
+        if keys.len() > shown.len() { ", ..." } else { "" },
+        crate::BRAND_SLUG.to_uppercase(),
+    );
 }
 
 /// Whether `subject` still holds at least `role` in `space`, as far as this server knows.

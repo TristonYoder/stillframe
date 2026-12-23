@@ -383,6 +383,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0035_beds_to_soundtracks.sql"),
     include_str!("../migrations/0036_upload_hardening.sql"),
     include_str!("../migrations/0037_rights_follow_people.sql"),
+    include_str!("../migrations/0038_round3_hardening.sql"),
 ];
 
 /// Apply pending migrations; refuse newer schemas; snapshot existing DBs.

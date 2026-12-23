@@ -56,6 +56,8 @@ let
   // lib.optionalAttrs (s3.prefix != "") { "${prefix}_S3_PREFIX" = s3.prefix; })
   // lib.optionalAttrs (cfg.listenMode != null) { "${prefix}_LISTEN_MODE" = cfg.listenMode; }
   // lib.optionalAttrs cfg.trustForwardedFor { "${prefix}_TRUST_FORWARDED_FOR" = "true"; }
+  // lib.optionalAttrs (cfg.unknownGroups != "trust") { "${prefix}_UNKNOWN_GROUPS" = cfg.unknownGroups; }
+  // lib.optionalAttrs cfg.reconcileBucket { "${prefix}_RECONCILE_BUCKET" = "true"; }
   // lib.optionalAttrs (cfg.bootstrapTokenFile != null) {
     "${prefix}_BOOTSTRAP_TOKEN_FILE" = "%d/bootstrap-token";
   }
@@ -114,6 +116,16 @@ in
       default = null;
       example = "660";
       description = "Octal permission bits of the unix socket when `listen` is set (the server's default is 666: every request still needs a token). Use 660 and give the proxy's group access to restrict who can connect.";
+    };
+    unknownGroups = lib.mkOption {
+      type = lib.types.enum [ "trust" "empty" ];
+      default = "trust";
+      description = "Roles of a person whose sign-in groups the server has never seen. trust: their keys and invitations keep the rights they were made with. empty: no org role, no monitor role, space roles only from their own membership rows.";
+    };
+    reconcileBucket = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Run the daily job that moves storage objects nothing in the database owns to .stillframe/trash/ (guarded by an ownership marker and size limits; see the README).";
     };
     trustForwardedFor = lib.mkOption {
       type = lib.types.bool;

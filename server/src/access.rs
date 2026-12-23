@@ -468,6 +468,7 @@ mod tests {
             token_exp: None,
             owner: None,
             guest_screen_id: None,
+            service: false,
         }
     }
 

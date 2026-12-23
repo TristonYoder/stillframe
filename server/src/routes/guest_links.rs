@@ -71,6 +71,85 @@ pub(crate) async fn link_end(
     Ok(lifetime_end(&created_at).map_or(expires, |end| end.min(expires)))
 }
 
+/// Whether guest link `id` still works: not revoked, unexpired, within its lifetime, guest remote
+/// on for its screen, and the device that made it still plays or controls that screen.
+pub(crate) async fn link_live(s: &AppState, id: &str) -> ApiResult<bool> {
+    let row: Option<(String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT screen_id, expires_at, revoked_at, created_at, created_by FROM guest_links WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?;
+    let Some((screen_id, expires_at, revoked_at, created_at, created_by)) = row else {
+        return Ok(false);
+    };
+    if revoked_at.is_some()
+        || expires_at.as_str() <= now().as_str()
+        || lifetime_end(&created_at).is_none_or(|end| end <= chrono::Utc::now())
+        || !effective_enabled_duration(s, &screen_id).await?.0
+    {
+        return Ok(false);
+    }
+    let (holds,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
+             OR EXISTS (SELECT 1 FROM assignments WHERE screen_id = ?1 AND node_id = ?2 AND job = 'control')",
+    )
+    .bind(&screen_id)
+    .bind(&created_by)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(holds)
+}
+
+/// Clears overrides set through guest links that no longer work, so a guest's choice (a blank
+/// screen included) never outlasts their link: revoked, expired, guest remote turned off, or
+/// its device gone. Returns the screens it cleared.
+pub async fn end_dead_guest_overrides(s: &AppState) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, override_set_by FROM screens WHERE override_set = 1 AND override_set_by LIKE 'guest:%'",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut cleared = vec![];
+    for (screen_id, set_by) in rows {
+        let link = set_by.strip_prefix("guest:").unwrap_or_default();
+        if link_live(s, link).await? {
+            continue;
+        }
+        let gone = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE screens SET {} WHERE id = ? AND override_set_by = ?",
+            crate::schedule::CLEAR_OVERRIDE
+        )))
+        .bind(&screen_id)
+        .bind(&set_by)
+        .execute(&s.db)
+        .await?
+        .rows_affected();
+        if gone == 0 {
+            continue;
+        }
+        let actor = crate::notices::Actor {
+            sub: set_by.clone(),
+            name: Some("Guest remote".into()),
+            space_id: None,
+        };
+        crate::notices::log(
+            s,
+            &screen_id,
+            "override_cleared",
+            &actor,
+            json!({ "reason": "guest_link_ended", "guest_link_id": link }),
+        )
+        .await;
+        if let Ok(row) = super::screens::fetch_row(s, &screen_id).await {
+            s.notify_manifest(row.node_id.as_deref(), &row.id, 0);
+            super::screens::broadcast_screen_updated(s, &row.id).await;
+        }
+        cleared.push(screen_id);
+    }
+    Ok(cleared)
+}
+
 pub(crate) async fn effective_enabled_duration(
     s: &AppState,
     screen_id: &str,
@@ -263,6 +342,8 @@ pub async fn revoke_for_screen(
         )
         .await;
     }
+    // What the guest chose ends with their link.
+    end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -360,5 +441,6 @@ pub async fn revoke_self(State(s): State<AppState>, p: Principal) -> ApiResult<S
         )
         .await;
     }
+    end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
