@@ -690,6 +690,18 @@ pub async fn manifest(
             prune_missing(pl, &missing);
         }
     }
+    // Download order: timeline playlists by start, then the rest by name.
+    let on_timeline = |id: &str| {
+        timeline
+            .iter()
+            .position(|g| g.playlist_id.as_deref() == Some(id))
+    };
+    playlists.sort_by(|a, b| match (on_timeline(&a.id), on_timeline(&b.id)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name).then(a.id.cmp(&b.id)),
+    });
     let active = timeline
         .first()
         .and_then(|g| g.playlist_id.as_ref())
