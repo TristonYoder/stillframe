@@ -757,7 +757,7 @@ struct PairingRow {
     node_id: Option<String>,
     screen_id: Option<String>,
     replaced: bool,
-    /// Legacy token stored before hand-over. Delivered once and cleared.
+    /// Plaintext token on an old pending pairing. Delivered once and cleared.
     device_token: Option<String>,
 }
 
@@ -841,7 +841,7 @@ async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Respon
                 .await?;
             v["device_token"] = serde_json::json!(token);
         } else if let Some(old) = &row.device_token {
-            // Legacy pairings hold a token. Deliver it once and clear it.
+            // Old pending pairings hold a token. Deliver it once and clear it.
             let cleared = sqlx::query("UPDATE pairings SET device_token = NULL, token_delivered = 1 WHERE id = ? AND device_token IS NOT NULL")
                 .bind(id)
                 .execute(&s.db)

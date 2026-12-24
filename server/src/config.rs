@@ -23,8 +23,7 @@ impl std::fmt::Debug for DefaultStorage {
     }
 }
 
-/// What a person's roles are when this server has never seen their sign-in groups: someone who
-/// made a key or an invitation before groups were kept and hasn't signed in since.
+/// The roles of a person who made a key or invitation but whose sign-in groups were never stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownGroups {
     /// Their keys and invitations keep the rights they were made with (the self-hosted default).

@@ -3767,7 +3767,7 @@ async fn placing_a_screen_needs_editor_on_the_target_device_s_space() {
     .await
     .ok();
 
-    // Seeing the device as an operator is not enough to place a screen on it (R4-21).
+    // Seeing the device as an operator is not enough to place a screen on it.
     let op = o.idp.token("u-mix", &["lobby-ed", "kitchen-op"]);
     let r = app
         .call_as(
@@ -6788,8 +6788,7 @@ async fn the_unified_folders_migration_merges_playlist_folders_into_media_folder
         // Playlist-only nested chain: parent no match, child no match
         "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly', 'main', NULL, 'PlayOnly', 2, 'now')",
         "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('ponly_child', 'main', 'ponly', 'Inner', 1, 'now')",
-        // Nested chain where only child path matches a media folder? Not possible by path.
-        // Case: parent matches media, child is playlist-only (nested chain, child no match).
+        // Parent matches a media folder; child is playlist-only.
         "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pchild2', 'main', 'proot', 'NewKid', 5, 'now')",
         // Same path in space b must not merge with main
         "INSERT INTO playlist_folders (id, space_id, parent_id, name, position, created_at) VALUES ('pbroot', 'b', NULL, 'Root', 1, 'now')",
@@ -11252,7 +11251,7 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
         )
         .await;
     let node = r.json()["node_id"].as_str().unwrap().to_string();
-    // Legacy. Real node token hash. Plaintext pairing token.
+    // Old pairing: real node token hash, plaintext pairing token.
     sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ?")
         .bind(sha256_hex(b"legacy-token"))
         .bind(&node)
@@ -12639,7 +12638,7 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     app.call("DELETE", &format!("/v1/schedule/{skipped}"), None)
         .await;
 
-    // Replace is refused for an entry the caller can't edit (R4-20): the older one is kitchen's.
+    // Replace is refused for an entry the caller can't edit : the older one is kitchen's.
     let mut replacing = mine.clone();
     replacing["resolution"] = json!("replace");
     let _r = app
@@ -12767,7 +12766,7 @@ async fn replacing_another_groups_background_needs_manage_rights() {
     )
     .await
     .ok();
-    // A space editor can't rewrite another group's background (R4-20)...
+    // A space editor can't rewrite another group's background...
     let r = app
         .call_as(
             &o.le,
@@ -17332,7 +17331,7 @@ async fn space_quota_refusals_say_space() {
     assert_eq!(r.json()["free_bytes"], 50);
 }
 
-// MARK: Security hardening (round 1)
+// MARK: Screen caps, bucket reservations, tombstones and guest links
 
 /// A node paired by the org admin into `spaces`, with outputs a, b, dl, v.
 async fn node_in(app: &App, name: &str, spaces: Value) -> (String, String) {
@@ -18200,7 +18199,7 @@ async fn api_keys_cannot_manage_space_members() {
     .created();
 }
 
-// MARK: Security hardening (round 2)
+// MARK: Billed screens, rights after removal, multipart and bucket reconciliation
 
 async fn node_version(app: &App, node: &str) -> i64 {
     sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
@@ -19322,7 +19321,7 @@ async fn the_guest_manifest_leaves_out_who_made_things_and_file_origins() {
     assert!(m["playlist"].get("updated_by").is_none());
 }
 
-// MARK: Round 3: groups pushed by the gateway, key bounds, reservations, guest overrides, audit
+// MARK: Groups pushed by the gateway, key bounds, reservations, guest overrides, audit
 
 /// `PUT /v1/users/{subject}/access` as the hosting gateway.
 async fn gateway_access(o: &Org, subject: &str, groups: Value) -> Resp {
@@ -19548,7 +19547,7 @@ async fn space_rows_keep_their_keys_when_the_org_role_goes() {
     );
     app.call_as(&lobby_key, "GET", "/v1/me", None).await.ok();
     // Once the membership row is gone (as the gateway's leave_spaces leaves it), the next push
-    // deletes the key, so re-adding the person can't revive it (R4-07).
+    // deletes the key, so re-adding the person can't revive it.
     sqlx::query("DELETE FROM space_members WHERE subject = 'u-lobby-admin'")
         .execute(&app.state.db)
         .await
@@ -20587,9 +20586,7 @@ async fn r6_06_never_expiring_key_requires_org_admin_on_renew() {
         .await
         .created();
     let admin_key = r.json()["token"].as_str().unwrap().to_string();
-    // This key is a space admin key (not org admin). It can't mint keys at all (keys can't mint),
-    // but also confirm a direct call as a non-org-admin user is rejected. We simulate via API:
-    // create a normal expiring key as org admin, then have a non-org-admin attempt renew with never.
+    // Create a normal expiring key to renew.
     let r = app
         .call(
             "POST",
@@ -20600,7 +20597,7 @@ async fn r6_06_never_expiring_key_requires_org_admin_on_renew() {
         .created();
     let temp_id = r.json()["key"]["id"].as_str().unwrap().to_string();
     let _ = admin_key;
-    // The creator is bootstrap (org admin) so org admin can renew; this just confirms the route works.
+    // An org admin can renew it.
     let r = app
         .call(
             "POST",

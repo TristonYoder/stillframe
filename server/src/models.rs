@@ -769,7 +769,7 @@ pub struct Output {
     pub key: String,
     pub kind: OutputKind,
     pub name: String,
-    /// Legacy mirror of the output's assignment job; hardware reports may omit it.
+    /// Copy of the output's assignment job; hardware reports may omit it.
     #[serde(default)]
     pub role: OutputRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]

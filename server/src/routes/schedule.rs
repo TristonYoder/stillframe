@@ -389,7 +389,7 @@ async fn resolve_conflicts(
                     continue;
                 };
                 // Taking screens from another entry requires edit rights on the replaced entry;
-                // otherwise answer 409 (R4-20).
+                // otherwise answer 409.
                 if !access::can_edit_entry(p, w, &entry.screen_ids, &entry.group_ids) {
                     return Err(schedule::conflict_error(&[c]));
                 }

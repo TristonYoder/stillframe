@@ -854,8 +854,8 @@ pub async fn sweep_uploads_once(s: &AppState) {
         let _ = forget_upload(s, &id).await;
     }
 
-    // A multipart upload whose parts were only signed (no bytes arrived) stops holding
-    // space after the idle window, even though signing parts used to keep it alive.
+    // A multipart upload with parts signed but no bytes sent stops holding space after the idle
+    // window.
     let signed_idle: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM media_uploads WHERE created_at < ?1 AND created_at >= ?2
            AND EXISTS (SELECT 1 FROM media_upload_parts p WHERE p.upload_id = media_uploads.id)",

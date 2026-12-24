@@ -95,8 +95,7 @@ pub async fn put_access(
     .await?;
 
     // Keys whose rights exceed what the person holds now go; the rest are capped on each use.
-    // R4-07: when groups become empty and the person holds no space memberships on this server,
-    // no key they created can remain usable (and a re-add must not revive it).
+    // With no groups and no space memberships, none of their keys stay usable, even if re-added.
     let keys: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, name, role, space_ids FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)",
     )

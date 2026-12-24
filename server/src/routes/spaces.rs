@@ -596,8 +596,7 @@ pub async fn delete_member(
     if gone.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
-    // R4-07: when a removed member has no remaining space memberships and no active group-based
-    // org role, keys they created can no longer be justified by any right.
+    // With no memberships and no org role left, nothing justifies the keys they made.
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
         .bind(&subject)
         .fetch_one(&mut *tx)

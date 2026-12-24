@@ -836,7 +836,7 @@ async fn memberships_of(
 
 /// What this server last saw of a person's roles: the sign-in groups of their latest request (or
 /// the latest the hosting gateway pushed) and their space memberships now. None when it has never
-/// seen their groups (they haven't signed in since groups were kept), unless `UNKNOWN_GROUPS` is
+/// stored their groups, unless `UNKNOWN_GROUPS` is
 /// `empty`: then they hold what no groups give. The bootstrap token is an org admin.
 pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Option<Principal>> {
     if subject == BOOTSTRAP_SUBJECT {
