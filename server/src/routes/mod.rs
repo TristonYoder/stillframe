@@ -58,6 +58,7 @@ pub struct CopyInput {
 }
 
 /// A playlist's or soundtrack's folder is one of its space's folders.
+#[allow(clippy::result_large_err)]
 async fn check_item_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
     let Some(f) = folder else { return Ok(()) };
     let found: Option<String> =

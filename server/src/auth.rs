@@ -1036,6 +1036,7 @@ pub async fn last_known_roles_conn(
 }
 
 /// `(role, space_ids, created_by)` of the calling key; `access_changed` when it is gone.
+#[allow(clippy::result_large_err)]
 async fn key_grant_row(
     conn: &mut sqlx::SqliteConnection,
     p: &Principal,
@@ -1047,7 +1048,7 @@ async fn key_grant_row(
         .bind(key_id)
         .fetch_optional(conn)
         .await?
-        .ok_or_else(|| ApiError::access_changed())
+        .ok_or_else(ApiError::access_changed)
 }
 
 /// What a calling key may do now: its own role, capped by what its creator holds.
@@ -1058,6 +1059,7 @@ struct KeyGrant {
 }
 
 impl KeyGrant {
+    #[allow(clippy::result_large_err)]
     async fn load(
         conn: &mut sqlx::SqliteConnection,
         state: &AppState,
@@ -1117,7 +1119,7 @@ pub async fn require_fresh_space_role_conn(
             if role == "monitor" {
                 return Err(ApiError::access_changed());
             }
-            let role = SpaceRole::parse(&role).ok_or_else(|| ApiError::access_changed())?;
+            let role = SpaceRole::parse(&role).ok_or_else(ApiError::access_changed)?;
             let grant = KeyGrant::load(conn, state, role, space_ids, &created_by).await?;
             let effective = grant.role_in(space_id);
             if effective.is_some_and(|r| r >= min) {
@@ -1203,6 +1205,7 @@ pub async fn require_fresh_org_editor_conn(
 type WriteTx = sqlx::Transaction<'static, sqlx::Sqlite>;
 
 /// A write transaction for a caller who still edits `space_id`.
+#[allow(clippy::result_large_err)]
 pub async fn begin_space_edit(
     state: &AppState,
     p: &Principal,
@@ -1214,6 +1217,7 @@ pub async fn begin_space_edit(
 }
 
 /// A write transaction for a caller who is still an org admin.
+#[allow(clippy::result_large_err)]
 pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<WriteTx> {
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     require_fresh_org_admin_conn(&mut tx, state, p).await?;
@@ -1221,6 +1225,7 @@ pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<Write
 }
 
 /// Admin of every one of `spaces`; an empty list needs an org admin.
+#[allow(clippy::result_large_err)]
 pub async fn require_fresh_admin_of_conn(
     conn: &mut sqlx::SqliteConnection,
     state: &AppState,
@@ -1276,7 +1281,7 @@ pub async fn require_fresh_pair_conn(
             if role == "monitor" {
                 return Err(ApiError::access_changed());
             }
-            let role = SpaceRole::parse(&role).ok_or_else(|| ApiError::access_changed())?;
+            let role = SpaceRole::parse(&role).ok_or_else(ApiError::access_changed)?;
             let grant = KeyGrant::load(conn, state, role, key_space_ids, &created_by).await?;
             let can_pair = |sid: &str| grant.role_in(sid).is_some_and(|r| r >= SpaceRole::Admin);
             let can_pair_some = if grant.everywhere() {

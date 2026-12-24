@@ -1214,6 +1214,7 @@ fn folder_name(name: &str) -> String {
 
 /// Gives `dest_space` the present files in `used`, reusing held objects. Returns old id to new id.
 /// Everything that can fail is checked before writing.
+#[allow(clippy::result_large_err)]
 pub(super) async fn copy_into_space(
     s: &AppState,
     p: &Principal,

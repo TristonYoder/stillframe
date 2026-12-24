@@ -883,6 +883,7 @@ pub struct DeletedScreens {
     pub removed_node: Option<String>,
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn require_player(node: &crate::models::NodeRow) -> ApiResult<()> {
     if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
         return Err(ApiError::unprocessable(
@@ -896,6 +897,7 @@ pub(super) fn require_player(node: &crate::models::NodeRow) -> ApiResult<()> {
 
 /// Room for one more screen on this node and in the organization. Run it in the inserting tx.
 /// Counting screens ever created means releasing or recreating can't get around the node's cap.
+#[allow(clippy::result_large_err)]
 pub(super) async fn check_screen_room(
     conn: &mut sqlx::SqliteConnection,
     node_id: &str,
