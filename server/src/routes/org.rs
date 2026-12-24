@@ -82,7 +82,8 @@ pub async fn create(Unscoped(_): Unscoped) -> ApiError {
         .because("single_organization")
 }
 
-/// Org members, admin invites, own storage and account deletion belong to a hosting gateway.
+/// Org members, invites, storage, billing, the gateway's audit log, and leaving or deleting an
+/// organization or account belong to a hosting gateway.
 pub async fn hosted_only(Unscoped(_): Unscoped) -> ApiError {
     ApiError::not_supported(
         "this is managed by the server's own configuration and sign-in provider",

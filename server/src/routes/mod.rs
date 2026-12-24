@@ -105,7 +105,15 @@ pub fn router(state: AppState) -> Router {
             "/v1/organization/members/{id}",
             axum::routing::put(org::hosted_only).delete(org::hosted_only),
         )
-        .route("/v1/organization/invites", post(org::hosted_only))
+        .route("/v1/organization/invites", get(org::hosted_only).post(org::hosted_only))
+        .route("/v1/organization/invites/{id}", axum::routing::delete(org::hosted_only))
+        .route("/v1/organization/membership", axum::routing::delete(org::hosted_only))
+        .route("/v1/organization", axum::routing::delete(org::hosted_only))
+        .route("/v1/organization/billing", get(org::hosted_only))
+        .route("/v1/organization/billing/checkout", post(org::hosted_only))
+        .route("/v1/organization/billing/portal", post(org::hosted_only))
+        .route("/v1/organization/billing/invoices", get(org::hosted_only))
+        .route("/v1/organization/audit-log", get(org::hosted_only))
         .route(
             "/v1/organization/storage",
             get(org::hosted_only)

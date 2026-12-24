@@ -730,7 +730,7 @@ async fn organizations() {
 async fn hosted_only_operations_are_not_supported() {
     let app = App::new().await;
     let id = "00000000-0000-4000-8000-000000000000";
-    let calls: [(&str, String, Option<Value>); 8] = [
+    let calls: [(&str, String, Option<Value>); 17] = [
         ("GET", "/v1/organization/members".into(), None),
         (
             "PUT",
@@ -747,6 +747,19 @@ async fn hosted_only_operations_are_not_supported() {
         ("PUT", "/v1/organization/storage".into(), Some(json!({}))),
         ("DELETE", "/v1/organization/storage".into(), None),
         ("DELETE", "/v1/me".into(), None),
+        ("GET", "/v1/organization/invites".into(), None),
+        ("DELETE", format!("/v1/organization/invites/{id}"), None),
+        ("DELETE", "/v1/organization/membership".into(), None),
+        (
+            "DELETE",
+            "/v1/organization".into(),
+            Some(json!({ "confirm": "x" })),
+        ),
+        ("GET", "/v1/organization/billing".into(), None),
+        ("POST", "/v1/organization/billing/checkout".into(), None),
+        ("POST", "/v1/organization/billing/portal".into(), None),
+        ("GET", "/v1/organization/billing/invoices".into(), None),
+        ("GET", "/v1/organization/audit-log".into(), None),
     ];
     for (method, uri, body) in calls {
         let r = app.call(method, &uri, body).await.forbidden();
