@@ -1419,19 +1419,22 @@ impl Oidc {
 
     /// GET with size cap; discovery/keys are small; don't buffer unbounded.
     async fn get_limited(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-        let bytes = self
-            .http
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        const MAX: usize = 1 << 20;
+        let mut resp = self.http.get(url).send().await?.error_for_status()?;
         anyhow::ensure!(
-            bytes.len() <= 1 << 20,
+            resp.content_length().is_none_or(|n| n <= MAX as u64),
             "response from {url} is larger than 1 MiB"
         );
-        Ok(bytes.to_vec())
+        // Read in chunks and stop at the cap, rather than buffering whatever arrives first.
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            anyhow::ensure!(
+                out.len() + chunk.len() <= MAX,
+                "response from {url} is larger than 1 MiB"
+            );
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     async fn fetch_keys(
