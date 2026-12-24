@@ -104,7 +104,7 @@ pub enum ShowAs {
     Window,
 }
 
-/// A value this server does not know means full screen. It must not refuse the set, or lose the
+/// A value this server does not know counts as absent (a window). It must not refuse the set, or lose the
 /// output's other settings.
 fn known_show_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ShowAs>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
@@ -113,13 +113,14 @@ fn known_show_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ShowAs
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AssignmentSettings {
-    /// Mac display outputs only; absent = full screen.
+    /// Mac display outputs only; absent = window.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "known_show_as"
     )]
     pub show_as: Option<ShowAs>,
+    /// Absent on a program job = on, see `fill_default_audio`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +185,38 @@ impl Assignment {
             Job::Off => None,
             _ => self.screen_id.as_deref(),
         }
+    }
+}
+
+/// A program output that says nothing about audio plays it, unless another output already plays
+/// that screen's. A mirror or confidence output never gets it by default, and an "off" on one is
+/// dropped: kept, it would outlast a change to the program job.
+pub fn normalize_audio(set: &mut [Assignment]) {
+    for a in set.iter_mut().filter(|a| a.job != Job::Program) {
+        let off = |x: &AudioSettings| !x.enabled && x.device.is_none();
+        if a.settings.audio.as_ref().is_some_and(off) {
+            a.settings.audio = None;
+        }
+    }
+    let mut taken: HashSet<String> = set
+        .iter()
+        .filter(|a| a.settings.audio_on())
+        .filter_map(|a| a.target_screen().map(String::from))
+        .collect();
+    // By output key, not by the order sent, so saving the same jobs again never moves the audio.
+    let mut by_key: Vec<&mut Assignment> = set.iter_mut().collect();
+    by_key.sort_by(|a, b| a.output_key.cmp(&b.output_key));
+    for a in by_key {
+        if a.job != Job::Program || a.settings.audio.is_some() {
+            continue;
+        }
+        let Some(screen) = a.screen_id.clone() else {
+            continue;
+        };
+        a.settings.audio = Some(AudioSettings {
+            enabled: taken.insert(screen),
+            device: None,
+        });
     }
 }
 
@@ -335,7 +368,9 @@ pub async fn load(s: &AppState, node_id: &str) -> ApiResult<Vec<Assignment>> {
     .bind(node_id)
     .fetch_all(&s.db)
     .await?;
-    Ok(rows.into_iter().map(to_assignment).collect())
+    let mut set: Vec<Assignment> = rows.into_iter().map(to_assignment).collect();
+    normalize_audio(&mut set);
+    Ok(set)
 }
 
 pub async fn snapshot(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Value> {
@@ -949,6 +984,7 @@ pub async fn replace(
             a.screen_id = a.mirror_of.clone();
         }
     }
+    normalize_audio(&mut input.assignments);
     validate(s, &node, &input.assignments).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
@@ -1065,7 +1101,7 @@ mod show_as_tests {
     use super::{AssignmentSettings, ShowAs};
 
     #[test]
-    fn unknown_show_as_is_full_screen_and_keeps_the_other_settings() {
+    fn unknown_show_as_counts_as_absent_and_keeps_the_other_settings() {
         for value in ["\"picture_in_picture\"", "7", "null"] {
             let json = format!(r#"{{"show_as":{value},"clock":24}}"#);
             let settings: AssignmentSettings = serde_json::from_str(&json).expect("settings parse");
@@ -1075,5 +1111,69 @@ mod show_as_tests {
         let settings: AssignmentSettings =
             serde_json::from_str(r#"{"show_as":"window"}"#).expect("settings parse");
         assert_eq!(settings.show_as, Some(ShowAs::Window));
+    }
+}
+
+#[cfg(test)]
+mod default_audio_tests {
+    use super::*;
+
+    fn assignment(key: &str, job: Job, screen: &str, audio: Option<bool>) -> Assignment {
+        let mut a = Assignment::off(key);
+        a.job = job;
+        a.screen_id = Some(screen.into());
+        a.settings.audio = audio.map(|enabled| AudioSettings {
+            enabled,
+            device: None,
+        });
+        a
+    }
+
+    fn audio(set: &mut [Assignment]) -> Vec<Option<bool>> {
+        normalize_audio(set);
+        set.iter()
+            .map(|a| a.settings.audio.as_ref().map(|x| x.enabled))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_program_output_gets_audio_by_default() {
+        let mut set = [
+            assignment("a", Job::Mirror, "s", None),
+            assignment("b", Job::Program, "s", None),
+            assignment("c", Job::Confidence, "s", Some(false)),
+            assignment("d", Job::Program, "t", None),
+        ];
+        assert_eq!(audio(&mut set), [None, Some(true), None, Some(true)]);
+    }
+
+    #[test]
+    fn the_request_order_does_not_move_the_audio() {
+        let mut set = [
+            assignment("b", Job::Program, "s", None),
+            assignment("a", Job::Program, "s", None),
+        ];
+        assert_eq!(audio(&mut set), [Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_screen_plays_on_one_output_and_a_saved_off_stays_off() {
+        let mut set = [
+            assignment("a", Job::Program, "s", None),
+            assignment("b", Job::Program, "s", Some(true)),
+            assignment("c", Job::Program, "t", Some(false)),
+            assignment("d", Job::Program, "u", None),
+            assignment("e", Job::Program, "u", None),
+        ];
+        assert_eq!(
+            audio(&mut set),
+            [
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false)
+            ]
+        );
     }
 }

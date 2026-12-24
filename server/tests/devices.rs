@@ -1156,6 +1156,77 @@ async fn assignments_validation_and_versions() {
 }
 
 #[tokio::test]
+async fn a_screen_output_plays_audio_until_it_is_turned_off() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node, token, screen) = player(&app, &g, "Mini").await;
+    let current = || async {
+        app.call_as(&token, "GET", "/v1/device/assignments", None)
+            .await
+            .ok()
+            .json()
+    };
+    let audio = |set: &Value, key: &str| {
+        set["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["output_key"] == key)
+            .unwrap()["settings"]["audio"]["enabled"]
+            .clone()
+    };
+    // Creating a screen stores no settings.
+    let set = current().await;
+    assert_eq!(audio(&set, "a"), true, "{set}");
+
+    // Leaving the setting out means on; a mirror gets none.
+    let base = set["version"].as_i64().unwrap();
+    let keep = json!({ "output_key": "a", "job": "program", "screen_id": screen });
+    let set = put_a(
+        &app,
+        &token,
+        base,
+        json!([keep, { "output_key": "b", "job": "mirror", "mirror_of": screen }]),
+    )
+    .await
+    .ok()
+    .json();
+    assert_eq!(audio(&set, "a"), true, "{set}");
+    assert_eq!(audio(&set, "b"), Value::Null, "{set}");
+
+    // An explicit off is kept, through a later save by someone else.
+    let off = json!({ "output_key": "a", "job": "program", "screen_id": screen, "settings": { "audio": { "enabled": false } } });
+    let set = put_n(&app, &node, set["version"].as_i64().unwrap(), json!([off]))
+        .await
+        .ok()
+        .json();
+    assert_eq!(audio(&set, "a"), false, "{set}");
+    assert_eq!(audio(&current().await, "a"), false);
+
+    // Another output's "off" doesn't follow it into a new screen.
+    let watching = json!({ "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "audio": { "enabled": false } } });
+    let set = put_n(
+        &app,
+        &node,
+        set["version"].as_i64().unwrap(),
+        json!([off, watching]),
+    )
+    .await
+    .ok()
+    .json();
+    assert_eq!(audio(&set, "b"), Value::Null, "{set}");
+    app.call_as(
+        &token,
+        "POST",
+        "/v1/device/screens",
+        Some(json!({ "output_key": "b", "name": "Second" })),
+    )
+    .await
+    .created();
+    assert_eq!(audio(&current().await, "b"), true);
+}
+
+#[tokio::test]
 async fn controller_mode_limits_jobs() {
     let app = App::new().await;
     let g = app.space().await;
@@ -1187,7 +1258,7 @@ async fn controller_mode_limits_jobs() {
         { "output_key": "dl", "job": "off", "settings": { "format": "1920x1080@50", "enabled": true, "pixel_format": "2vuy", "idle": "hold" } },
     ])).await.ok();
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
-    // Window mode is stored and returned; absent stays absent (full screen).
+    // Window mode is stored and returned; absent stays absent (a window).
     let shown = |key: &str| {
         r.json()["assignments"]
             .as_array()
@@ -1829,7 +1900,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
     let second_id = second.id();
     let v = version(&app, &token).await;
     let _r = put_a(&app, &token, v, json!([
-        { "output_key": "a", "job": "program", "screen_id": screen },
+        { "output_key": "a", "job": "program", "screen_id": screen, "settings": { "audio": { "enabled": false } } },
         { "output_key": "b", "job": "program", "screen_id": second_id, "settings": { "audio": { "enabled": true } } },
         { "output_key": "v", "job": "program", "screen_id": second_id },
     ])).await.ok();
@@ -1870,7 +1941,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
         .find(|a| a["output_key"] == "b")
         .unwrap();
     assert_eq!(moved["screen_id"], screen);
-    assert!(moved["settings"].get("audio").is_none(), "{moved}");
+    assert_eq!(moved["settings"]["audio"]["enabled"], false, "{moved}");
     assert_eq!(
         app.call("GET", &format!("/v1/screens/{second_id}"), None)
             .await
@@ -1908,7 +1979,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
         .find(|a| a["output_key"] == "b")
         .unwrap();
     assert_eq!(landed["screen_id"], second_id);
-    assert!(landed["settings"].get("audio").is_none(), "{landed}");
+    assert_eq!(landed["settings"]["audio"]["enabled"], true, "{landed}");
 }
 
 #[tokio::test]

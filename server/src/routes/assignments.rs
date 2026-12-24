@@ -200,7 +200,7 @@ pub async fn node_put(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<AssignmentsInput>,
+    ApiJson(mut input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
@@ -214,6 +214,8 @@ pub async fn node_put(
     }
     if input.base_version == node.assignments_version {
         let current = assignments::load(&s, &node.id).await?;
+        // `current` has its defaults filled in; leaving them out is not a change.
+        assignments::normalize_audio(&mut input.assignments);
         check_changes(&p, &w, &current, &input.assignments)?;
     }
     let by = p.subject.clone();

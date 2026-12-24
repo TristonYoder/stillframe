@@ -579,6 +579,9 @@ pub async fn assign_output(
                 }
                 _ => unreachable!(),
             };
+            // Only a program job plays audio; don't carry the old job's over.
+            let mut new_a = new_a;
+            new_a.settings.audio = None;
             if let Some(slot) = set.iter_mut().find(|x| x.output_key == output_key) {
                 *slot = new_a;
             } else {
@@ -743,7 +746,8 @@ pub async fn assign_output(
                 .unwrap_or_else(|| "{}".into());
             sqlx::query(
                 "INSERT INTO assignments (node_id, output_key, job, screen_id, settings, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?4, ?5, ?6) \
-                 ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?5, updated_at = ?6",
+                 ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?5, updated_at = ?6, \
+                 settings = CASE WHEN job = 'program' THEN settings ELSE json_remove(settings, '$.audio') END",
             )
             .bind(&id).bind(&output_key).bind(&screen_id).bind(&settings).bind(&p.subject).bind(&stamp).execute(&mut *tx).await?;
             let mut out = outputs_of(&node);

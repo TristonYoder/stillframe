@@ -812,10 +812,11 @@ pub async fn create_screen(
     .bind(&node_id)
     .execute(&mut *tx)
     .await?;
-    // Set this output's program job. Keep any settings already stored.
+    // Set this output's program job. Keep any settings already stored, but not another job's audio.
     sqlx::query(
         "INSERT INTO assignments (node_id, output_key, job, screen_id, updated_by, updated_at) VALUES (?1, ?2, 'program', ?3, ?1, ?4) \
-         ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?1, updated_at = ?4",
+         ON CONFLICT (node_id, output_key) DO UPDATE SET job = 'program', screen_id = ?3, updated_by = ?1, updated_at = ?4, \
+         settings = CASE WHEN job = 'program' THEN settings ELSE json_remove(settings, '$.audio') END",
     )
     .bind(&node_id)
     .bind(&input.output_key)
