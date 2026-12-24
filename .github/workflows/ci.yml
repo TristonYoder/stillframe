@@ -37,6 +37,10 @@ jobs:
         working-directory: server
         run: nix develop -c cargo test --locked
 
+      - name: cargo clippy
+        working-directory: server
+        run: nix develop -c cargo clippy --locked --all-targets -- -D warnings
+
   supply-chain:
     runs-on: ubuntu-latest
     permissions:
