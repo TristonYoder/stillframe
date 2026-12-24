@@ -29,7 +29,8 @@ pub use media::{sweep_uploads, sweep_uploads_once};
 pub use org::{DEFAULT_THEME, THEMES};
 
 use axum::{
-    http::Request,
+    http::{header, Request},
+    response::Response,
     routing::{get, patch, post, put},
     Router,
 };
@@ -71,6 +72,15 @@ async fn check_item_folder(s: &AppState, space_id: &str, folder: Option<&str>) -
                 .because("folder_unknown"),
         ),
     }
+}
+
+/// Marks a response carrying a secret as uncacheable.
+fn no_store(mut r: Response) -> Response {
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    r.headers_mut()
+        .insert(header::PRAGMA, "no-cache".parse().unwrap());
+    r
 }
 
 pub fn router(state: AppState) -> Router {

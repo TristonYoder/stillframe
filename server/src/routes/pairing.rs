@@ -78,16 +78,6 @@ fn short(s: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Secrets and device tokens must not be cached by a proxy or a browser.
-fn no_store(r: Response) -> Response {
-    let mut r = r;
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    r.headers_mut()
-        .insert(header::PRAGMA, "no-cache".parse().unwrap());
-    r
-}
-
 /// Optional body. Absent, or `kind: "single"`, pairs a single-screen device.
 pub async fn start(
     State(s): State<AppState>,
@@ -185,7 +175,7 @@ pub async fn start(
         .public_url
         .as_ref()
         .map(|base| format!("{base}/claim?code={code}"));
-    Ok(no_store(
+    Ok(super::no_store(
         (
             StatusCode::CREATED,
             Json(Session {
@@ -819,14 +809,14 @@ async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Respon
                 v["device_token"] = serde_json::json!(old);
             }
         }
-        return Ok(no_store(Json(v).into_response()));
+        return Ok(super::no_store(Json(v).into_response()));
     }
     if row.expires_at.as_str() < now().as_str() {
-        return Ok(no_store(
+        return Ok(super::no_store(
             Json(serde_json::json!({ "status": "expired" })).into_response(),
         ));
     }
-    Ok(no_store(
+    Ok(super::no_store(
         Json(serde_json::json!({ "status": "pending" })).into_response(),
     ))
 }

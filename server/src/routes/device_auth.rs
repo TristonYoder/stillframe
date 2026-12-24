@@ -150,7 +150,9 @@ pub async fn authorize(
         "expires_in": LIFETIME_SECS,
         "interval": INTERVAL_SECS,
     });
-    Ok(no_store((StatusCode::OK, Json(body)).into_response()))
+    Ok(super::no_store(
+        (StatusCode::OK, Json(body)).into_response(),
+    ))
 }
 
 /// Peer address, or last `X-Forwarded-For` hop when trusted. Returns `None` on unix sockets.
@@ -229,21 +231,13 @@ pub struct TokenForm {
 
 /// An RFC 6749 §5.2 error.
 fn oauth_error(error: &'static str, description: &'static str) -> Response {
-    no_store(
+    super::no_store(
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": error, "error_description": description })),
         )
             .into_response(),
     )
-}
-
-fn no_store(mut r: Response) -> Response {
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    r.headers_mut()
-        .insert(header::PRAGMA, "no-cache".parse().unwrap());
-    r
 }
 
 #[derive(sqlx::FromRow)]
@@ -425,7 +419,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
         json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "claim", "client_name": grant.client_name }),
     )
     .await;
-    Ok(no_store(
+    Ok(super::no_store(
         (
             StatusCode::OK,
             Json(json!({ "access_token": token, "token_type": "Bearer", "key_id": key_id })),
