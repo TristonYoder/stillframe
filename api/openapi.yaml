@@ -3004,8 +3004,10 @@ paths:
         `previewApiKeyClaim` then `claimApiKey`), while the surface polls `pollDeviceToken` with `device_code`.
         The form field `client_id` is only a label (max 64 characters) shown, with the User-Agent, to the
         approver as unverified text; `scope` is ignored. Codes last 10 minutes; `user_code` is 8 letters without vowels,
-        shown as XXXX-XXXX. At most 200 are pending at once, and one address (when the server knows it) may hold 10
-        (429). The response is not cacheable.
+        shown as XXXX-XXXX. At most 5,000 are pending at once, and one source (an IPv4 address or IPv6 /64, when the
+        server knows it) may hold 100, plus one for each device already paired from it. Starts, shared with
+        `startPairing`, are budgeted per source: a burst of that same number, then 10 per second. Over any limit: 429
+        `too_many_requests` with `Retry-After` and `params.retry_after_secs`. The response is not cacheable.
       responses:
         '200':
           description: The codes
@@ -3078,7 +3080,10 @@ paths:
         `kind: single` pairs a single-screen device (claiming creates the node and one screen);
         `kind: node` pairs a multi-output node (claiming creates only the node). With `kind: node`,
         `mode` (player, controller or stage; default player) is the device's mode; `mode` with
-        `kind: single` other than player is 400. At most 200 codes are pending at once and one address may hold 10 (429).
+        `kind: single` other than player is 400. At most 5,000 codes are pending at once, and one source (an IPv4
+        address or IPv6 /64) may hold 100, plus one for each device already paired from it. Starts, shared with
+        `authorizeDevice`, are budgeted per source: a burst of that same number, then 10 per second. Over any limit:
+        429 `too_many_requests` with `Retry-After` and `params.retry_after_secs`.
         The code is 6 characters from an alphabet without look-alikes (no 0, O, 1, I, L or Q); clients show it as
         `H7K 4PW` but it is stored and returned without the space. When the server has a public URL
         (`<SLUG>_PUBLIC_URL`) the response also carries `claim_url` for the TV's QR code; a server without one omits it.
@@ -3863,6 +3868,7 @@ components:
             - `storage_not_configured`: the server configuration provides no storage
             - `storage_unreachable`: `s3`
             - `target_not_assigned`
+            - `too_many_requests`: too many pairing or sign-in starts, or codes waiting; wait `params.retry_after_secs` (429)
             - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
             - `unauthorized`: reason `screen_not_controlled` when a guest link's device no longer plays or controls its screen; reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why
             - `unknown_node`

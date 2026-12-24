@@ -23,9 +23,13 @@ const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 const LIFETIME_SECS: i64 = 600;
 const INTERVAL_SECS: i64 = 5;
 /// A flood of unauthenticated requests must not fill the table.
-const MAX_PENDING: i64 = 200;
-/// One address may hold only a few slots so a single source can't take them all.
-const MAX_PENDING_PER_IP: i64 = 10;
+const MAX_PENDING: i64 = 5_000;
+/// Codes any address may have waiting, before counting the devices already paired there.
+const BASE_ALLOWANCE: i64 = 100;
+/// Starts a source regains each second once it has spent its allowance.
+const STARTS_PER_SEC: f64 = 10.0;
+/// Retry hint when too many codes are waiting; one frees up when claimed or expired.
+const WAITING_RETRY_SECS: u64 = 5;
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Printable, trimmed and short: text a requester supplies for the approver to read.
@@ -67,6 +71,7 @@ pub async fn authorize(
 ) -> ApiResult<Response> {
     let headers = &parts.headers;
     let ip = requester_ip(&s, &parts);
+    let allowance = admit_start(&s, ip.as_deref()).await?;
     // Count-then-insert under one lock, so a burst cannot all pass the caps.
     let _gate = s.code_gate.lock().await;
     let form: std::collections::HashMap<String, String> =
@@ -88,9 +93,7 @@ pub async fn authorize(
     .fetch_one(&s.db)
     .await?;
     if pending >= MAX_PENDING {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_requests",
+        return Err(too_many_waiting(
             "too many sign-in codes are waiting, try again shortly",
         ));
     }
@@ -100,10 +103,8 @@ pub async fn authorize(
             .fetch_all(&s.db)
             .await?;
         let mine = others.iter().filter(|o| same_source(o, ip)).count() as i64;
-        if mine >= MAX_PENDING_PER_IP {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
+        if mine >= allowance {
+            return Err(too_many_waiting(
                 "this address has too many sign-in codes waiting",
             ));
         }
@@ -182,6 +183,43 @@ pub fn requester_ip(s: &AppState, parts: &Parts) -> Option<String> {
         .extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip().to_canonical().to_string())
+}
+
+fn too_many(message: &str, retry_after_secs: u64) -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", message)
+        .with("retry_after_secs", retry_after_secs)
+}
+
+/// The 429 for a start refused because codes are still waiting.
+pub(super) fn too_many_waiting(message: &str) -> ApiError {
+    too_many(message, WAITING_RETRY_SECS)
+}
+
+/// Codes one source may have waiting: 100, plus one for each device already paired there.
+async fn source_allowance(db: &sqlx::SqlitePool, ip: &str) -> sqlx::Result<i64> {
+    let seen: Vec<String> =
+        sqlx::query_scalar("SELECT last_ip FROM nodes WHERE last_ip IS NOT NULL")
+            .fetch_all(db)
+            .await?;
+    let here = seen.iter().filter(|o| same_source(o, ip)).count() as i64;
+    Ok(BASE_ALLOWANCE + here)
+}
+
+/// Charges a pairing or sign-in start to its source's budget and returns the source's allowance.
+/// The allowance is also the burst. Requests with no known address share one budget.
+pub(super) async fn admit_start(s: &AppState, ip: Option<&str>) -> ApiResult<i64> {
+    let allowance = match ip {
+        Some(ip) => source_allowance(&s.db, ip).await?,
+        None => BASE_ALLOWANCE,
+    };
+    s.budgets
+        .admit(
+            &super::claim::source_key("start", ip),
+            STARTS_PER_SEC,
+            allowance as f64,
+        )
+        .map_err(|wait| too_many("too many requests from this address, slow down", wait))?;
+    Ok(allowance)
 }
 
 /// Same source? IPv4 by address, IPv6 by /64.

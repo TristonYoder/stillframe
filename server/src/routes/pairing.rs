@@ -38,8 +38,7 @@ pub fn normalize_code(raw: &str) -> String {
 pub fn is_code_shaped(code: &str) -> bool {
     code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))
 }
-const MAX_PENDING_PAIRINGS: i64 = 200;
-const MAX_PENDING_PER_IP: i64 = 10;
+const MAX_PENDING_PAIRINGS: i64 = 5_000;
 /// `nodes.token_hash` of a node whose device hasn't collected its token.
 const PENDING_TOKEN: &str = "pending:";
 
@@ -85,6 +84,7 @@ pub async fn start(
     body: Bytes,
 ) -> ApiResult<Response> {
     let ip = super::device_auth::requester_ip(&s, &parts);
+    let allowance = super::device_auth::admit_start(&s, ip.as_deref()).await?;
     let _gate = s.code_gate.lock().await;
     let input: StartInput = if body.iter().all(u8::is_ascii_whitespace) {
         StartInput::default()
@@ -116,9 +116,7 @@ pub async fn start(
     .fetch_one(&s.db)
     .await?;
     if pending >= MAX_PENDING_PAIRINGS {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_requests",
+        return Err(super::device_auth::too_many_waiting(
             "too many pairing codes are waiting, try again shortly",
         ));
     }
@@ -128,10 +126,8 @@ pub async fn start(
             .iter()
             .filter(|o| super::device_auth::same_source(o, ip))
             .count() as i64;
-        if mine >= MAX_PENDING_PER_IP {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
+        if mine >= allowance {
+            return Err(super::device_auth::too_many_waiting(
                 "this address has too many pairing codes waiting",
             ));
         }

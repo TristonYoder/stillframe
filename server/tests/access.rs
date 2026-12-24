@@ -1862,9 +1862,10 @@ async fn device_codes_expire_and_pending_requests_are_capped() {
         StatusCode::NOT_FOUND,
         "an expired code can't be claimed"
     );
-    for _ in 0..200 {
-        device_start(&app).await;
-    }
+    sqlx::query("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 5000) INSERT INTO device_authorizations (id, device_code_hash, user_code, expires_at, interval_secs, created_at) SELECT 'w' || i, 'w' || i, 'w' || i, '2999-01-01T00:00:00.000Z', 5, '' FROM s")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
     let r = app.public("POST", "/v1/auth/device_authorization").await;
     assert_eq!(
         r.status,

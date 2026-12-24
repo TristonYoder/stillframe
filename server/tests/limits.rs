@@ -59,14 +59,76 @@ async fn pairing_and_claims_are_bounded() {
         )
         .await
         .not_found();
-    // Unauthenticated start capped.
-    for _ in 0..200 {
-        let _r = app.public("POST", "/v1/pairing").await.created();
-    }
-    let _r = app
+    // Unauthenticated starts can't fill the table.
+    waiting_pairings(app, 5_000, None).await;
+    let r = app
         .public("POST", "/v1/pairing")
         .await
         .expect(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.headers["retry-after"], "5");
+    assert_eq!(r.json()["params"]["retry_after_secs"], 5);
+}
+
+/// Inserts `n` unclaimed pairing codes asked for from `ip`.
+async fn waiting_pairings(app: &App, n: i64, ip: Option<&str>) {
+    sqlx::query("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?) INSERT INTO pairings (id, code, secret_hash, expires_at, created_at, requester_ip) SELECT 'w' || i, 'w' || i, '', '2999-01-01T00:00:00.000Z', '', ? FROM s")
+        .bind(n)
+        .bind(ip)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+}
+
+async fn pairing_from(app: &App, ip: &str, body: &'static str) -> Resp {
+    let headers = [("x-forwarded-for", ip)];
+    app.send(
+        "POST",
+        "/v1/pairing",
+        None,
+        &headers,
+        Body::from(body),
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_source_may_hold_one_more_code_per_device_paired_there() {
+    let app = App::with(|c| c.trust_forwarded_for = true).await;
+    sqlx::query("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20) INSERT INTO nodes (id, name, token_hash, created_at, last_ip) SELECT 'n' || i, 'n', 'h' || i, '', '192.0.2.1' FROM s")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    waiting_pairings(&app, 119, Some("192.0.2.1")).await;
+    let _r = pairing_from(&app, "192.0.2.1", "").await.created();
+    let r = pairing_from(&app, "192.0.2.1", "")
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r.json()["message"],
+        "this address has too many pairing codes waiting"
+    );
+    let _r = pairing_from(&app, "192.0.2.2", "").await.created();
+}
+
+#[tokio::test]
+async fn starts_are_budgeted_per_source_and_refill_by_the_second() {
+    let app = App::with(|c| c.trust_forwarded_for = true).await;
+    // A refused body still spends a start and leaves no code waiting.
+    let mut admitted = 0;
+    let refused = loop {
+        let r = pairing_from(&app, "192.0.2.1", "x").await;
+        if r.status != StatusCode::BAD_REQUEST || admitted > 500 {
+            break r;
+        }
+        admitted += 1;
+    };
+    assert!((100..=150).contains(&admitted), "{admitted}");
+    let r = refused.expect(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.json()["code"], "too_many_requests");
+    assert_eq!(r.headers["retry-after"], "1");
+    assert_eq!(r.json()["params"]["retry_after_secs"], 1);
+    let _r = pairing_from(&app, "192.0.2.2", "").await.created();
 }
 
 #[tokio::test]
@@ -204,7 +266,7 @@ async fn one_address_cannot_take_every_pending_code() {
             .await
         }
     };
-    for _ in 0..10 {
+    for _ in 0..100 {
         assert_eq!(from("203.0.113.9").await.status, StatusCode::OK);
     }
     assert_eq!(
@@ -222,31 +284,6 @@ async fn one_address_cannot_take_every_pending_code() {
         from("1.2.3.4, 203.0.113.9").await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
-    // Same for pairing.
-    for _ in 0..10 {
-        let _r = app
-            .send(
-                "POST",
-                "/v1/pairing",
-                None,
-                &[("x-forwarded-for", "192.0.2.1")],
-                Body::empty(),
-                false,
-            )
-            .await
-            .created();
-    }
-    let _r = app
-        .send(
-            "POST",
-            "/v1/pairing",
-            None,
-            &[("x-forwarded-for", "192.0.2.1")],
-            Body::empty(),
-            false,
-        )
-        .await
-        .expect(StatusCode::TOO_MANY_REQUESTS);
     // Approver shown address.
     let start = app
         .send(
@@ -411,17 +448,17 @@ async fn source_caps_hold_in_a_burst_and_count_ipv6_by_64() {
             .await
         }
     };
-    let results = futures_util::future::join_all(many(60, |_| start("203.0.113.9"))).await;
+    let results = futures_util::future::join_all(many(150, |_| start("203.0.113.9"))).await;
     assert_eq!(
         results
             .iter()
             .filter(|r| r.status == StatusCode::OK)
             .count(),
-        10,
-        "one address, ten codes, even in a burst"
+        100,
+        "one address, a hundred codes, even in a burst"
     );
     // IPv6 by /64. Same prefix no help.
-    for i in 0..10 {
+    for i in 0..100 {
         assert_eq!(
             app.send(
                 "POST",
@@ -504,13 +541,13 @@ async fn source_caps_hold_in_a_burst_and_count_ipv6_by_64() {
             .await
         }
     };
-    let results = futures_util::future::join_all(many(40, |_| pairing("192.0.2.200"))).await;
+    let results = futures_util::future::join_all(many(150, |_| pairing("192.0.2.200"))).await;
     assert_eq!(
         results
             .iter()
             .filter(|r| r.status == StatusCode::CREATED)
             .count(),
-        10
+        100
     );
 }
 
@@ -1031,7 +1068,7 @@ async fn ipv4_clients_on_a_dual_stack_bind_are_not_one_source() {
         );
     }
     // Two spellings. One address.
-    for _ in 0..10 {
+    for _ in 0..100 {
         assert_eq!(from("198.51.100.1".into()).await, StatusCode::OK);
     }
     assert_eq!(

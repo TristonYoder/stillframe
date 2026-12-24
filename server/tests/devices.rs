@@ -2394,7 +2394,7 @@ async fn pairing_codes_avoid_lookalikes_and_the_secret_stays_out_of_urls() {
     let app = App::new().await;
     let space = app.space().await;
     let mut all = String::new();
-    for _ in 0..120 {
+    for _ in 0..90 {
         let s = start_pairing(&app, None).await;
         let code = s["code"].as_str().unwrap();
         assert_eq!(code.len(), 6);

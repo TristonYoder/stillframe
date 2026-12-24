@@ -36,16 +36,16 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// One bucket per source: an IPv4 address, or an IPv6 /64.
-fn source_key(ip: Option<String>) -> String {
+/// Budget key with one bucket per source: an IPv4 address, or an IPv6 /64.
+pub(super) fn source_key(kind: &str, ip: Option<&str>) -> String {
     use std::net::IpAddr;
-    match ip.as_deref().and_then(|ip| ip.parse::<IpAddr>().ok()) {
+    match ip.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         Some(IpAddr::V6(v6)) => {
             let s = v6.segments();
-            format!("claim\u{1f}{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3])
+            format!("{kind}\u{1f}{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3])
         }
-        Some(ip) => format!("claim\u{1f}{ip}"),
-        None => "claim\u{1f}unknown".into(),
+        Some(ip) => format!("{kind}\u{1f}{ip}"),
+        None => format!("{kind}\u{1f}unknown"),
     }
 }
 
@@ -105,7 +105,8 @@ pub async fn page_for(
     parts: Parts,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let key = source_key(super::device_auth::requester_ip(&s, &parts));
+    let ip = super::device_auth::requester_ip(&s, &parts);
+    let key = source_key("claim", ip.as_deref());
     if let Err(wait) = s.budgets.admit(&key, RATE, BURST) {
         let mut r = page(StatusCode::TOO_MANY_REQUESTS, |_| {
             "<p>Too many tries. Please wait a moment and scan the code again.</p>".into()

@@ -1,6 +1,6 @@
 use axum::{
     extract::{FromRequest, Request},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -103,6 +103,7 @@ impl IntoResponse for ApiError {
             extra,
             params,
         } = *self.details;
+        let retry_after = params.get("retry_after_secs").and_then(Value::as_u64);
         let mut body = json!({ "code": self.code, "message": self.message });
         if let Some(reason) = self.reason {
             body["reason"] = json!(reason);
@@ -121,7 +122,13 @@ impl IntoResponse for ApiError {
                 body[k] = v;
             }
         }
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, secs.into());
+        }
+        response
     }
 }
 
@@ -151,7 +158,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
         // Check raw-byte limits before parsing JSON.
         let json = req
             .headers()
-            .get(axum::http::header::CONTENT_TYPE)
+            .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|m| {
                 let essence = m
