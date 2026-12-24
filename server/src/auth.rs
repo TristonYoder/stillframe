@@ -788,71 +788,13 @@ async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(
     Ok(())
 }
 
-/// Space roles: sign-in + membership (highest wins), then Everyone.
-async fn memberships_of(
-    state: &AppState,
-    subject: &str,
-    idp_groups: &[String],
-) -> Result<Vec<Membership>, ApiError> {
-    let spaces: Vec<(String, String, bool, String, Option<String>)> = sqlx::query_as(
-        "SELECT s.id, s.name, s.everyone, s.oidc_bindings, m.role FROM spaces s
-         LEFT JOIN space_members m ON m.space_id = s.id AND m.subject = ?
-         ORDER BY s.position, s.name",
-    )
-    .bind(subject)
-    .fetch_all(&state.db)
-    .await?;
-    let granted: Vec<(String, String, bool, Option<SpaceRole>)> = spaces
-        .into_iter()
-        .map(|(id, name, everyone, bindings, member)| {
-            let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
-            let bound = bindings
-                .iter()
-                .filter(|b| idp_groups.contains(&b.claim_value))
-                .map(|b| b.role)
-                .max();
-            let role = bound.max(member.as_deref().and_then(SpaceRole::parse));
-            (id, name, everyone, role)
-        })
-        .collect();
-    // Anyone with a role somewhere has their highest one in an Everyone space, up to editor.
-    let shared = granted
-        .iter()
-        .filter_map(|(.., role)| *role)
-        .max()
-        .map(|r| r.min(SpaceRole::Editor));
-    Ok(granted
-        .into_iter()
-        .filter_map(|(space_id, space_name, everyone, role)| {
-            let role = if everyone { role.max(shared) } else { role };
-            role.map(|role| Membership {
-                space_id,
-                space_name,
-                role,
-            })
-        })
-        .collect())
-}
-
 /// What this server last saw of a person's roles: the sign-in groups of their latest request (or
 /// the latest the hosting gateway pushed) and their space memberships now. None when it has never
 /// stored their groups, unless `UNKNOWN_GROUPS` is
 /// `empty`: then they hold what no groups give. The bootstrap token is an org admin.
 pub async fn last_known_roles(state: &AppState, subject: &str) -> ApiResult<Option<Principal>> {
-    if subject == BOOTSTRAP_SUBJECT {
-        return Ok(Some(bootstrap_principal()));
-    }
-    let stored: Option<Option<String>> =
-        sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
-            .bind(subject)
-            .fetch_optional(&state.db)
-            .await?;
-    let groups: Vec<String> = match stored {
-        Some(Some(groups)) => serde_json::from_str(&groups).unwrap_or_default(),
-        _ if state.cfg.unknown_groups == crate::config::UnknownGroups::Empty => vec![],
-        _ => return Ok(None),
-    };
-    Ok(Some(roles_for_groups(state, subject, &groups).await?))
+    let mut conn = state.db.acquire().await?;
+    last_known_roles_conn(&mut conn, state, subject).await
 }
 
 /// The roles `groups` and `subject`'s space memberships give, as a principal.
@@ -861,23 +803,8 @@ pub async fn roles_for_groups(
     subject: &str,
     groups: &[String],
 ) -> ApiResult<Principal> {
-    let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(groups));
-    let memberships = memberships_of(state, subject, groups).await?;
-    Ok(Principal {
-        kind: Kind::User,
-        subject: subject.to_string(),
-        display_name: None,
-        email: None,
-        org_role,
-        memberships,
-        node_id: None,
-        monitor: false,
-        token_exp: None,
-        token_iat: None,
-        owner: None,
-        guest_screen_id: None,
-        service: false,
-    })
+    let mut conn = state.db.acquire().await?;
+    roles_for_groups_conn(&mut conn, state, subject, groups).await
 }
 
 /// Days a key may be trusted on its creator's unknown groups before the startup warning names it.
@@ -1005,6 +932,16 @@ pub async fn require_fresh_key_conn(
     }
 }
 
+async fn memberships_of(
+    state: &AppState,
+    subject: &str,
+    idp_groups: &[String],
+) -> Result<Vec<Membership>, ApiError> {
+    let mut conn = state.db.acquire().await?;
+    memberships_of_conn(&mut conn, subject, idp_groups).await
+}
+
+/// Space roles: sign-in + membership (highest wins), then Everyone.
 async fn memberships_of_conn(
     conn: &mut sqlx::SqliteConnection,
     subject: &str,
@@ -1031,6 +968,7 @@ async fn memberships_of_conn(
             (id, name, everyone, role)
         })
         .collect();
+    // Anyone with a role somewhere has their highest one in an Everyone space, up to editor.
     let shared = granted
         .iter()
         .filter_map(|(.., role)| *role)
