@@ -169,7 +169,7 @@ impl World {
     }
 
     pub fn spaceless(&self, screen: &str) -> bool {
-        self.screen_spaces.get(screen).is_none_or(|s| s.is_empty())
+        self.screen_spaces.get(screen).is_none_or(HashSet::is_empty)
     }
 
     pub fn spaces_of(&self, screen: &str) -> Vec<String> {

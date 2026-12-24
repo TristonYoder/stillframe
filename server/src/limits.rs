@@ -350,12 +350,10 @@ async fn heavy_with<'a>(
             *map.entry(key.clone()).or_insert(0) += 1;
         }
     }
-    let permit = match tokio::time::timeout(Duration::from_secs(3), semaphore.acquire()).await {
-        Ok(Ok(permit)) => permit,
-        _ => {
-            release_slots(slots, &keys);
-            return Err(busy());
-        }
+    let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(3), semaphore.acquire()).await
+    else {
+        release_slots(slots, &keys);
+        return Err(busy());
     };
     Ok(HeavyGuard {
         _permit: permit,

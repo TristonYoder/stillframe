@@ -396,8 +396,8 @@ async fn validate(
 fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
     let mut set = HashSet::new();
     for item in items {
-        set.extend(item.media_id.iter().map(|m| m.to_string()));
-        set.extend(item.pages.iter().flatten().map(|m| m.to_string()));
+        set.extend(item.media_id.iter().map(ToString::to_string));
+        set.extend(item.pages.iter().flatten().map(ToString::to_string));
     }
     set
 }

@@ -109,9 +109,9 @@ pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgra
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |sock| async move {
             if p.is_device() {
-                device_socket(s, p, sock).await
+                device_socket(s, p, sock).await;
             } else {
-                user_socket(s, p, sock).await
+                user_socket(s, p, sock).await;
             }
         })
 }
@@ -200,9 +200,8 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                             let Some(mut status) = m.status else { continue };
                             status.clip();
                             // Ownership comes from screens table, not connect list. A query failure keeps current list.
-                            let current = match node_screens(&s, &node_id).await {
-                                Ok(ids) => ids,
-                                Err(_) => continue,
+                            let Ok(current) = node_screens(&s, &node_id).await else {
+                                continue;
                             };
                             for id in screens.iter().filter(|id| !current.contains(id)) {
                                 s.statuses.lock().remove(id);
@@ -232,7 +231,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                         "node_status" => {
                             let Some(mut outputs) = m.outputs else { continue };
                             outputs.truncate(MAX_OUTPUTS);
-                            outputs.iter_mut().for_each(|o| o.clip());
+                            outputs.iter_mut().for_each(crate::models::OutputStatus::clip);
                             let status = NodeStatus { outputs, updated_at: now() };
                             s.node_statuses.lock().insert(node_id.clone(), status.clone());
                             let msg = json!({

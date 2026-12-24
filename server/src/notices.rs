@@ -131,7 +131,7 @@ pub async fn sync_spaceless(s: &AppState, screen_id: &str) -> ApiResult<()> {
                 None,
                 json!({ "screen_name": name }),
             )
-            .await?
+            .await?;
         }
         (None, _, Some(_)) | (Some(_), 1.., Some(_)) => {
             sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'spaceless_screen' AND screen_id = ? AND resolved_at IS NULL")

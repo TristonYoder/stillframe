@@ -94,7 +94,7 @@ pub(super) async fn check_folder_write(
     }
     let parent_depth = parts.len();
     let parent_len: usize =
-        parts.iter().map(|n| n.len()).sum::<usize>() + parent_depth.saturating_sub(1);
+        parts.iter().map(String::len).sum::<usize>() + parent_depth.saturating_sub(1);
     let new_depth = parent_depth + 1;
     let new_len = if parts.is_empty() {
         name.len()

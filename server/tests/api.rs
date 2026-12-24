@@ -1498,14 +1498,7 @@ async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (St
     let r = app.public("GET", &poll).await;
     assert_eq!(r.json()["status"], "pending");
     let _r = app
-        .send(
-            "GET",
-            &format!("{}x", poll),
-            None,
-            &[],
-            Body::empty(),
-            false,
-        )
+        .send("GET", &format!("{poll}x"), None, &[], Body::empty(), false)
         .await
         .not_found();
 
@@ -7433,7 +7426,7 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
                         page.iter()
                             .map(|k| {
                                 let modified = times
-                                    .get(&(ep.clone(), k.to_string()))
+                                    .get(&(ep.clone(), (*k).clone()))
                                     .map(String::as_str)
                                     .unwrap_or(S3_LONG_AGO);
                                 let size = data.get(*k).map_or(0, Vec::len);
@@ -7526,7 +7519,7 @@ async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String, S3S
     tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(handler))
             .await
-            .unwrap()
+            .unwrap();
     });
     (endpoint, store)
 }
@@ -8845,7 +8838,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     assert_eq!(r.json()["name"], "Cut.mov");
     assert_eq!(r.json()["size"], 10);
     assert_eq!(r.json()["duration_ms"], 5000);
-    assert!(r.json().get("width").is_none_or(|w| w.is_null()));
+    assert!(r.json().get("width").is_none_or(serde_json::Value::is_null));
 
     assert_eq!(app.blob(&old_sha).await, None);
     assert_eq!(app.blob(&new_sha).await.unwrap(), b"second-cut");

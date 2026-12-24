@@ -38,7 +38,7 @@ pub async fn record(
         // The hosting gateway acts for the organization.
         Some(p) => p.is_org_admin() || p.service,
     };
-    write(s, sub, name, action, target, detail, org_level).await
+    write(s, sub, name, action, target, detail, org_level).await;
 }
 
 /// Like `record`, but the actor is known only by subject (never an org-level row).
@@ -50,7 +50,7 @@ pub async fn record_as(
     target: Option<&str>,
     detail: Value,
 ) {
-    write(s, sub, name, action, target, detail, sub.is_none()).await
+    write(s, sub, name, action, target, detail, sub.is_none()).await;
 }
 
 async fn write(

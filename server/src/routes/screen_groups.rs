@@ -91,7 +91,7 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
             rank,
             space.map_or(0, |s| s.position),
             w.groups[*id].name.to_lowercase(),
-            id.to_string(),
+            (*id).clone(),
         )
     });
     Ok(Json(

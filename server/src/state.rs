@@ -261,7 +261,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
             "org_name" => org.name = Some(v),
             "org_image" => org.image = Some(v),
             "org_theme" => {
-                org.theme = Some(v).filter(|t| crate::routes::THEMES.contains(&t.as_str()))
+                org.theme = Some(v).filter(|t| crate::routes::THEMES.contains(&t.as_str()));
             }
             "org_logo_light" => org.logo_light = Some(v),
             "org_logo_dark" => org.logo_dark = Some(v),
@@ -435,7 +435,7 @@ async fn snapshot(
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!("saved a pre-migration snapshot to {}", path.display());
     let mut old: Vec<_> = std::fs::read_dir(&dir)?
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
         .collect();
     // Sort by modification time; version numbers don't sort as text.

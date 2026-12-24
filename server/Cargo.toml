@@ -13,6 +13,14 @@ path = "src/main.rs"
 name = "screen_server"
 path = "src/lib.rs"
 
+[lints.clippy]
+cloned_instead_of_copied = "warn"
+implicit_clone = "warn"
+manual_let_else = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

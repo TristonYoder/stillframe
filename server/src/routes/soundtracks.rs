@@ -170,7 +170,7 @@ async fn validate_tracks(
 }
 
 fn referenced_media(tracks: &[Uuid]) -> HashSet<String> {
-    tracks.iter().map(|m| m.to_string()).collect()
+    tracks.iter().map(ToString::to_string).collect()
 }
 
 struct NewSoundtrack<'a> {

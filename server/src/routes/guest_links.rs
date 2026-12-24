@@ -319,7 +319,7 @@ pub async fn create_for_device_screen(
     .bind(&screen_id)
     .bind(&token_hash)
     .bind(&created_by)
-    .bind(Some(format!("{} (device)", created_by_name)))
+    .bind(Some(format!("{created_by_name} (device)")))
     .bind(&created_at)
     .bind(&expires_at)
     .execute(&mut *tx)

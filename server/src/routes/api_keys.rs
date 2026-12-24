@@ -224,7 +224,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
         None if via_claim => Some(all_spaces),
         other => other,
     };
-    if space_ids.as_ref().is_some_and(|s| s.is_empty()) {
+    if space_ids.as_ref().is_some_and(Vec::is_empty) {
         return Err(ApiError::unprocessable(
             "no_spaces",
             format!("you hold no space with the {} role", role.as_str()),
@@ -468,7 +468,7 @@ pub async fn renew(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult<Json<ApiKey>> {
-    let input: RenewInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
+    let input: RenewInput = if body.iter().all(u8::is_ascii_whitespace) {
         RenewInput::default()
     } else {
         serde_json::from_slice(&body)
@@ -515,7 +515,7 @@ pub struct ClaimInput {
 
 pub fn normalize_code(code: &str) -> String {
     code.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_uppercase())
         .collect()
 }

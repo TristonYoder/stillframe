@@ -229,7 +229,7 @@ impl Hub {
     pub fn send_user(&self, subject: Option<&str>, msg: &Value) {
         match subject {
             Some(sub) => self.broadcast_where(msg, |p| p.subject == sub),
-            None => self.broadcast_where(msg, |p| p.is_org_admin()),
+            None => self.broadcast_where(msg, Principal::is_org_admin),
         }
     }
 }

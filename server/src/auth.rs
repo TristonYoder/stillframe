@@ -361,7 +361,7 @@ fn query_token(parts: &Parts) -> Option<String> {
         .query()?
         .split('&')
         .find_map(|kv| kv.strip_prefix("token="))
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
 }
 
 /// Subject of the bootstrap token, recorded as the creator of what it makes.
@@ -509,7 +509,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     // A key never holds more than its creator does now, as far as this server knows. With
     // `UNKNOWN_GROUPS=trust`, a creator whose groups it has never seen is trusted.
     let creator = last_known_roles(state, &owner).await?;
-    let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+    let creator_admin = creator.as_ref().is_none_or(Principal::is_org_admin);
     let monitor = role == "monitor" && creator_admin;
     let role = SpaceRole::parse(&role);
     let subject = format!("apikey:{id}");
@@ -1089,7 +1089,7 @@ impl KeyGrant {
     fn everywhere(&self) -> bool {
         self.role == SpaceRole::Admin
             && self.wanted.is_none()
-            && self.creator.as_ref().is_none_or(|c| c.is_org_admin())
+            && self.creator.as_ref().is_none_or(Principal::is_org_admin)
     }
 
     fn role_in(&self, space_id: &str) -> Option<SpaceRole> {
@@ -1163,7 +1163,7 @@ pub async fn require_fresh_org_admin_conn(
         Kind::ApiKey => {
             let (role, space_ids, created_by) = key_grant_row(conn, p).await?;
             let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
-            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
+            let creator_admin = creator.as_ref().is_none_or(Principal::is_org_admin);
             let ok = role == "admin" && space_ids.is_none() && creator_admin;
             if ok {
                 Ok(())

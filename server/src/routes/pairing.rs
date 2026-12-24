@@ -86,7 +86,7 @@ pub async fn start(
 ) -> ApiResult<Response> {
     let ip = super::device_auth::requester_ip(&s, &parts);
     let _gate = s.code_gate.lock().await;
-    let input: StartInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
+    let input: StartInput = if body.iter().all(u8::is_ascii_whitespace) {
         StartInput::default()
     } else {
         serde_json::from_slice(&body)

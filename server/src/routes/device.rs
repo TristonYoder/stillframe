@@ -519,7 +519,7 @@ pub async fn playlist_preview(
             }
             ItemKind::Sequence => {
                 let pages = item.pages.clone().unwrap_or_default();
-                let first = pages.first().map(|m| m.to_string());
+                let first = pages.first().map(ToString::to_string);
                 let info = first.as_ref().and_then(|id| by_id.get(id));
                 let missing = info.is_none_or(|m| m.missing);
                 let name = info
