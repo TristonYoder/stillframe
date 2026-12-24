@@ -253,17 +253,42 @@ impl S3 {
         format!("{}{}", self.prefix, path)
     }
 
+    /// Where a client downloads `path`. A CDN address is unsigned, so it keeps the stored type.
     pub fn get_url(&self, path: &str) -> String {
-        let key = self.key(path);
         match &self.cdn {
             Some(base) => format!(
                 "{base}/{}",
-                key.split('/').map(urlencode).collect::<Vec<_>>().join("/")
+                self.key(path)
+                    .split('/')
+                    .map(urlencode)
+                    .collect::<Vec<_>>()
+                    .join("/")
             ),
-            None => GetObject::new(&self.bucket, Some(&self.creds), &key)
-                .sign(PRESIGN_TTL)
-                .to_string(),
+            None => self.signed_get(path, media_type(path)),
         }
+    }
+
+    /// A logo's download address. It is public, so it is always signed, never the CDN's.
+    pub fn logo_url(&self, path: &str) -> String {
+        self.signed_get(path, Some("image/png"))
+    }
+
+    /// The uploader chose the object's stored type, so the signature overrides it. Anything that
+    /// isn't known media is only ever a download.
+    fn signed_get(&self, path: &str, content_type: Option<&str>) -> String {
+        let key = self.key(path);
+        let mut action = GetObject::new(&self.bucket, Some(&self.creds), &key);
+        let query = action.query_mut();
+        query.insert(
+            "response-content-type",
+            content_type
+                .unwrap_or("application/octet-stream")
+                .to_string(),
+        );
+        if content_type.is_none() {
+            query.insert("response-content-disposition", "attachment");
+        }
+        action.sign(PRESIGN_TTL).to_string()
     }
 
     /// Presigned PUT requiring exactly this size + SHA-256; client sends Content-Length.
@@ -567,6 +592,35 @@ impl S3 {
     }
 }
 
+/// The type of an image, video or audio file, by extension. SVG is left out: it can run script.
+fn media_type(path: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next()?;
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "aif" | "aiff" => "audio/aiff",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        _ => return None,
+    })
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -591,6 +645,42 @@ pub fn sha_b64(sha: &str) -> ApiResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The uploader chose the object's stored type, so every signed GET overrides it.
+    #[test]
+    fn get_urls_decide_the_content_type() {
+        let cfg = S3Settings {
+            region: "auto".into(),
+            bucket: "media".into(),
+            ..Default::default()
+        };
+        let s3 = S3::new(&cfg, "secret").unwrap();
+        let signed = |url: String| {
+            let url = url::Url::parse(&url).unwrap();
+            let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            (
+                q.get("response-content-type").cloned(),
+                q.get("response-content-disposition").cloned(),
+            )
+        };
+        let inline = |t: &str| (Some(t.to_string()), None);
+        let download = (
+            Some("application/octet-stream".to_string()),
+            Some("attachment".to_string()),
+        );
+        for (path, want) in [
+            ("spaces/a/b/photo.PNG", inline("image/png")),
+            ("spaces/a/b/clip.mp4", inline("video/mp4")),
+            ("spaces/a/b/song.m4a", inline("audio/mp4")),
+            ("spaces/a/b/page.html", download.clone()),
+            ("spaces/a/b/drawing.svg", download.clone()),
+            ("spaces/a/b/png", download.clone()),
+            (".stillframe/blobs/0123", download.clone()),
+        ] {
+            assert_eq!(signed(s3.get_url(path)), want, "{path}");
+        }
+        assert_eq!(signed(s3.logo_url("x")), inline("image/png"));
+    }
 
     #[test]
     fn urls_are_removed_from_s3_errors() {

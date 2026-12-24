@@ -50,7 +50,7 @@ pub async fn logo(State(s): State<AppState>, Path(variant): Path<String>) -> Api
         [
             (
                 header::LOCATION,
-                bucket.get_url(&crate::library::bucket_blob_key(&sha)),
+                bucket.logo_url(&crate::library::bucket_blob_key(&sha)),
             ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
