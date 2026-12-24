@@ -94,7 +94,7 @@ pub async fn authorize(
     .await?;
     if pending >= MAX_PENDING {
         return Err(too_many_waiting(
-            "Too many sign-in codes are waiting. Wait a few minutes and try again.",
+            "Too many sign-in codes are waiting. Try again in a few seconds.",
         ));
     }
     if let Some(ip) = &ip {
@@ -105,7 +105,7 @@ pub async fn authorize(
         let mine = others.iter().filter(|o| same_source(o, ip)).count() as i64;
         if mine >= allowance {
             return Err(too_many_waiting(
-                "This address has too many sign-in codes waiting. Finish one, or wait a few minutes.",
+                "This address has too many sign-in codes waiting. Finish one, or try again in a few seconds.",
             ));
         }
     }

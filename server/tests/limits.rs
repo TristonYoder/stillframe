@@ -106,7 +106,7 @@ async fn a_source_may_hold_one_more_code_per_device_paired_there() {
         .expect(StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         r.json()["message"],
-        "This address has too many pairing codes waiting. Pair one, or wait a few minutes."
+        "This address has too many pairing codes waiting. Finish pairing one, or try again in a few seconds."
     );
     let _r = pairing_from(&app, "192.0.2.2", "").await.created();
 }

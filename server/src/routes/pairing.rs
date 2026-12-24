@@ -121,7 +121,7 @@ pub async fn start(
     .await?;
     if pending >= MAX_PENDING_PAIRINGS {
         return Err(super::device_auth::too_many_waiting(
-            "Too many pairing codes are waiting. Wait a few minutes and try again.",
+            "Too many pairing codes are waiting. Try again in a few seconds.",
         ));
     }
     if let Some(ip) = &ip {
@@ -132,7 +132,7 @@ pub async fn start(
             .count() as i64;
         if mine >= allowance {
             return Err(super::device_auth::too_many_waiting(
-                "This address has too many pairing codes waiting. Pair one, or wait a few minutes.",
+                "This address has too many pairing codes waiting. Finish pairing one, or try again in a few seconds.",
             ));
         }
     }
