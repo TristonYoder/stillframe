@@ -358,6 +358,13 @@ async fn validate(
                 }
             }
             ItemKind::Sequence => {
+                if item.media_id.is_some() {
+                    return Err(invalid(format!(
+                        "Item {i} can't have a file of its own. Remove it and save."
+                    ))
+                    .because("item_has_media")
+                    .with("item", i));
+                }
                 let pages = item.pages.as_ref().filter(|p| !p.is_empty());
                 let pages = pages.ok_or_else(|| {
                     invalid(format!("Item {i} needs pages. Add at least one."))
@@ -406,9 +413,16 @@ async fn validate(
 
 fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
     let mut set = HashSet::new();
+    // By kind: an id the item doesn't play was never checked, so it is never recorded.
     for item in items {
-        set.extend(item.media_id.iter().map(ToString::to_string));
-        set.extend(item.pages.iter().flatten().map(ToString::to_string));
+        match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                set.extend(item.media_id.iter().map(ToString::to_string));
+            }
+            ItemKind::Sequence => {
+                set.extend(item.pages.iter().flatten().map(ToString::to_string));
+            }
+        }
     }
     set
 }

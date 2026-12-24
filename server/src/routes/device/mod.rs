@@ -476,9 +476,10 @@ pub async fn playlist_preview(
     if !ids.is_empty() {
         let rows: Vec<MediaInfo> = sqlx::query_as(
             "SELECT id, name, kind, duration_ms, thumbnail_sha256, missing_at IS NOT NULL as missing
-             FROM media WHERE id IN (SELECT value FROM json_each(?))",
+             FROM media WHERE id IN (SELECT value FROM json_each(?1)) AND space_id = ?2",
         )
         .bind(serde_json::to_string(&ids)?)
+        .bind(&pl.space_id)
         .fetch_all(&s.db)
         .await?;
         for row in rows {

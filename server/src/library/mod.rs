@@ -458,6 +458,7 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
             "m.id IN (
                 SELECT pm.media_id FROM playlist_media pm
                 JOIN playlists pl ON pl.id = pm.playlist_id
+                JOIN media own ON own.id = pm.media_id AND own.space_id = pl.space_id
                 JOIN spaces sp ON sp.id = pl.space_id
                 JOIN screens sc ON sp.everyone
                     OR EXISTS (SELECT 1 FROM screen_spaces ss WHERE ss.screen_id = sc.id AND ss.space_id = sp.id)
@@ -485,7 +486,10 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
     if let Some(node) = p.node_id.as_deref().filter(|_| p.is_device()) {
         let brought = crate::schedule::group_brought(s, node).await?;
         if !brought.is_empty() {
-            let scope = "m.id IN (SELECT media_id FROM playlist_media WHERE playlist_id IN (SELECT value FROM json_each(?2)))";
+            let scope = "m.id IN (SELECT pm.media_id FROM playlist_media pm
+                JOIN playlists pl ON pl.id = pm.playlist_id
+                JOIN media own ON own.id = pm.media_id AND own.space_id = pl.space_id
+                WHERE pl.id IN (SELECT value FROM json_each(?2)))";
             return blob_in_scope(s, p, sha, scope, &serde_json::to_string(&brought)?).await;
         }
     }

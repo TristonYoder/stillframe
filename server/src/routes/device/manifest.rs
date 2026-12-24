@@ -135,10 +135,11 @@ pub async fn manifest(
             .await?
             .into_iter()
             .collect();
-    if !missing.is_empty() {
-        for pl in playlists.iter_mut() {
-            prune_missing(pl, &missing);
-        }
+    // A screen is only ever served files from the playing playlist's own space.
+    for pl in playlists.iter_mut() {
+        let mut gone = foreign_media(&s, &pl.space_id, &media_refs(pl)).await?;
+        gone.extend(missing.iter().cloned());
+        prune_missing(pl, &gone);
     }
     // Download order: timeline playlists by start, then the rest by name.
     let on_timeline = |id: &str| {
@@ -207,7 +208,10 @@ pub async fn manifest(
             .or_insert((pl_id.clone(), *first));
         match crate::routes::soundtracks::fetch(&s, sid).await {
             Ok(mut st) => {
-                prune_soundtrack(&mut st, &missing);
+                let tracks: Vec<String> = st.tracks.iter().map(ToString::to_string).collect();
+                let mut gone = foreign_media(&s, &st.space_id, &tracks).await?;
+                gone.extend(missing.iter().cloned());
+                prune_soundtrack(&mut st, &gone);
                 if p.is_guest() {
                     st.updated_by = None;
                 }
@@ -400,6 +404,19 @@ pub async fn manifest(
         bytes,
     )
         .into_response())
+}
+
+/// Those of `ids` that belong to a space other than `space_id`.
+async fn foreign_media(s: &AppState, space_id: &str, ids: &[String]) -> ApiResult<HashSet<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM media WHERE space_id != ?1 AND id IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(space_id)
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(&s.db)
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// Drops items with missing files.

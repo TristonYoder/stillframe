@@ -3813,3 +3813,111 @@ async fn a_released_screen_keeps_its_watchers_and_still_counts() {
     assert_eq!(kept.as_deref(), Some(first.as_str()));
     assert_eq!(billed_screens(&app).await, 2);
 }
+
+#[tokio::test]
+async fn a_sequence_item_cannot_name_a_file() {
+    let o = org().await;
+    let app = &o.app;
+    let (kitchen, _) = app.media(&o.kitchen, "image", "image/png", b"k").await;
+    let (lobby, _) = app.media(&o.lobby, "image", "image/png", b"l").await;
+    let r = app
+        .call_as(
+            &o.le,
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": o.lobby, "name": "Trick", "items": [
+                { "kind": "sequence", "media_id": kitchen, "pages": [lobby] }
+            ] })),
+        )
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "item_has_media");
+}
+
+/// Rows written before the check above existed must not reach a screen either.
+#[tokio::test]
+async fn a_screen_is_never_served_media_from_outside_the_playlist_s_space() {
+    let o = org().await;
+    let app = &o.app;
+    let (secret, secret_sha) = app
+        .media(&o.kitchen, "image", "image/png", b"kitchen secret")
+        .await;
+    let (tune, tune_sha) = app
+        .media(&o.kitchen, "audio", "audio/mp4", b"kitchen tune")
+        .await;
+    let (poster, poster_sha) = app
+        .media(&o.lobby, "image", "image/png", b"lobby poster")
+        .await;
+    let (bed, _) = app
+        .media(&o.lobby, "audio", "audio/mp4", b"lobby bed")
+        .await;
+    let bed_track = app
+        .call(
+            "POST",
+            "/v1/soundtracks",
+            Some(json!({ "space_id": o.lobby, "name": "Bed", "tracks": [bed] })),
+        )
+        .await
+        .created()
+        .id();
+    let item = |m: &str| json!({ "kind": "image", "media_id": m });
+    let pl = app
+        .call(
+            "POST",
+            "/v1/playlists",
+            Some(json!({ "space_id": o.lobby, "name": "Loop",
+                "soundtrack": { "mode": "set", "soundtrack_id": bed_track },
+                "items": [item(&poster), item(&poster)] })),
+        )
+        .await
+        .created()
+        .json();
+    let pl_id = pl["id"].as_str().unwrap();
+    let mut items = pl["items"].clone();
+    items[0]["media_id"] = json!(secret);
+    sqlx::query("UPDATE playlists SET items = ? WHERE id = ?")
+        .bind(items.to_string())
+        .bind(pl_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
+        .bind(pl_id)
+        .bind(&secret)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE soundtracks SET tracks = ? WHERE id = ?")
+        .bind(json!([tune]).to_string())
+        .bind(&bed_track)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (_, device) = pair_into(app, "Front TV", json!([o.lobby])).await;
+
+    let manifest = app
+        .call_as(&device, "GET", "/v1/device/manifest", None)
+        .await
+        .ok()
+        .json();
+    let text = manifest.to_string();
+    assert!(text.contains(&poster_sha), "its own media is still served");
+    for hidden in [&secret_sha, &tune_sha] {
+        assert!(!text.contains(hidden.as_str()), "{text}");
+    }
+    assert_eq!(
+        blob_status(app, &device, &secret_sha).await,
+        StatusCode::NOT_FOUND
+    );
+    let preview = app
+        .call_as(
+            &device,
+            "GET",
+            &format!("/v1/device/playlists/{pl_id}/preview"),
+            None,
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(preview["items"][0]["name"], "Unknown", "{preview}");
+}
