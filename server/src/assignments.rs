@@ -97,8 +97,18 @@ pub enum View {
     Operator,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowAs {
+    FullScreen,
+    Window,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AssignmentSettings {
+    /// Mac display outputs only; absent = full screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_as: Option<ShowAs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
