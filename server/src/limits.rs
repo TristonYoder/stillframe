@@ -246,9 +246,10 @@ fn limited(wait: u64) -> ApiError {
 }
 
 /// Applies write rate limits per principal.
-/// Paired players are limited most strictly. People and keys are limited to stop runaway loops.
+/// Paired players and anonymous guest links are limited most strictly. People and keys are limited
+/// to stop runaway loops.
 pub fn admit_write(s: &AppState, p: &Principal) -> ApiResult<()> {
-    let (rate, burst) = if p.kind == Kind::Device {
+    let (rate, burst) = if matches!(p.kind, Kind::Device | Kind::Guest) {
         (5.0, 20.0)
     } else {
         (40.0, 200.0)

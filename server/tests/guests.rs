@@ -1383,3 +1383,49 @@ async fn a_guest_s_choice_ends_with_their_link() {
         .is_empty());
     assert!(override_by().await.is_some());
 }
+
+#[tokio::test]
+async fn a_guest_link_has_no_bigger_write_budget_than_a_screen() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen, device) = pair(&app, &g, "Hall", None).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "guest_remote_enabled": true })),
+    )
+    .await
+    .ok();
+    let guest = app
+        .call_as(
+            &device,
+            "POST",
+            &format!("/v1/device/screens/{screen}/guest-link"),
+            None,
+        )
+        .await
+        .created()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut limited = None;
+    for i in 0..60 {
+        let r = app
+            .call_as(
+                &guest,
+                "POST",
+                &format!("/v1/device/screens/{screen}/command"),
+                Some(json!({ "name": "reload" })),
+            )
+            .await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(i);
+            break;
+        }
+    }
+    assert!(
+        matches!(limited, Some(n) if (15..=30).contains(&n)),
+        "got {limited:?}"
+    );
+}
