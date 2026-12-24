@@ -882,7 +882,7 @@ pub async fn refreshed(state: &AppState, p: &Principal) -> ApiResult<Principal> 
     }
     require_fresh_user_conn(&mut conn, p).await?;
     let Some(current) = last_known_roles_conn(&mut conn, state, &p.subject).await? else {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     };
     Ok(Principal {
         org_role: current.org_role,
@@ -908,7 +908,7 @@ pub async fn require_fresh_user_conn(
         .fetch_optional(&mut *conn)
         .await?;
     if at.is_some_and(|at| iat < at) {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     }
     Ok(())
 }
@@ -928,7 +928,7 @@ pub async fn require_fresh_key_conn(
             .await?;
     match row {
         Some((exp,)) if exp.as_deref().is_none_or(|e| e > now().as_str()) => Ok(()),
-        _ => Err(ApiError::forbidden().because("access_changed")),
+        _ => Err(ApiError::access_changed()),
     }
 }
 
@@ -1041,13 +1041,13 @@ async fn key_grant_row(
     p: &Principal,
 ) -> ApiResult<(String, Option<String>, String)> {
     let Some(key_id) = p.subject.strip_prefix("apikey:") else {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     };
     sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
         .bind(key_id)
         .fetch_optional(conn)
         .await?
-        .ok_or_else(|| ApiError::forbidden().because("access_changed"))
+        .ok_or_else(|| ApiError::access_changed())
 }
 
 /// What a calling key may do now: its own role, capped by what its creator holds.
@@ -1115,30 +1115,29 @@ pub async fn require_fresh_space_role_conn(
         Kind::ApiKey => {
             let (role, space_ids, created_by) = key_grant_row(conn, p).await?;
             if role == "monitor" {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             }
-            let role = SpaceRole::parse(&role)
-                .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
+            let role = SpaceRole::parse(&role).ok_or_else(|| ApiError::access_changed())?;
             let grant = KeyGrant::load(conn, state, role, space_ids, &created_by).await?;
             let effective = grant.role_in(space_id);
             if effective.is_some_and(|r| r >= min) {
                 Ok(())
             } else {
-                Err(ApiError::forbidden().because("access_changed"))
+                Err(ApiError::access_changed())
             }
         }
         Kind::User => {
             require_fresh_user_conn(conn, p).await?;
             let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             };
             if current.role_in(space_id).is_some_and(|r| r >= min) {
                 Ok(())
             } else {
-                Err(ApiError::forbidden().because("access_changed"))
+                Err(ApiError::access_changed())
             }
         }
-        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+        Kind::Device | Kind::Guest => Err(ApiError::access_changed()),
     }
 }
 
@@ -1158,21 +1157,21 @@ pub async fn require_fresh_org_admin_conn(
             if ok {
                 Ok(())
             } else {
-                Err(ApiError::forbidden().because("access_changed"))
+                Err(ApiError::access_changed())
             }
         }
         Kind::User => {
             require_fresh_user_conn(conn, p).await?;
             let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             };
             if current.is_org_admin() {
                 Ok(())
             } else {
-                Err(ApiError::forbidden().because("access_changed"))
+                Err(ApiError::access_changed())
             }
         }
-        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+        Kind::Device | Kind::Guest => Err(ApiError::access_changed()),
     }
 }
 
@@ -1189,15 +1188,15 @@ pub async fn require_fresh_org_editor_conn(
         Kind::User => {
             require_fresh_user_conn(conn, p).await?;
             let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             };
             if current.org_role.is_some() {
                 Ok(())
             } else {
-                Err(ApiError::forbidden().because("access_changed"))
+                Err(ApiError::access_changed())
             }
         }
-        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+        Kind::Device | Kind::Guest => Err(ApiError::access_changed()),
     }
 }
 
@@ -1224,7 +1223,7 @@ pub async fn require_fresh_any_space_role_conn(
             Err(e) => return Err(e),
         }
     }
-    Err(ApiError::forbidden().because("access_changed"))
+    Err(ApiError::access_changed())
 }
 
 pub async fn require_fresh_pair_conn(
@@ -1239,10 +1238,9 @@ pub async fn require_fresh_pair_conn(
         Kind::ApiKey => {
             let (role, key_space_ids, created_by) = key_grant_row(conn, p).await?;
             if role == "monitor" {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             }
-            let role = SpaceRole::parse(&role)
-                .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
+            let role = SpaceRole::parse(&role).ok_or_else(|| ApiError::access_changed())?;
             let grant = KeyGrant::load(conn, state, role, key_space_ids, &created_by).await?;
             let can_pair = |sid: &str| grant.role_in(sid).is_some_and(|r| r >= SpaceRole::Admin);
             let can_pair_some = if grant.everywhere() {
@@ -1254,11 +1252,11 @@ pub async fn require_fresh_pair_conn(
                 spaces.iter().any(|(sid,)| can_pair(sid))
             };
             if !can_pair_some {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             }
             if let Some(targets) = space_ids {
                 if !targets.iter().all(|sid| can_pair(sid)) {
-                    return Err(ApiError::forbidden().because("access_changed"));
+                    return Err(ApiError::access_changed());
                 }
             }
             Ok(())
@@ -1266,7 +1264,7 @@ pub async fn require_fresh_pair_conn(
         Kind::User => {
             require_fresh_user_conn(conn, p).await?;
             let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             };
             let can_pair = current.is_org_admin()
                 || current
@@ -1274,20 +1272,20 @@ pub async fn require_fresh_pair_conn(
                     .iter()
                     .any(|m| m.role >= SpaceRole::Admin);
             if !can_pair {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             }
             if let Some(targets) = space_ids {
                 if !current.is_org_admin() {
                     for sid in targets {
                         if !current.role_in(sid).is_some_and(|r| r >= SpaceRole::Admin) {
-                            return Err(ApiError::forbidden().because("access_changed"));
+                            return Err(ApiError::access_changed());
                         }
                     }
                 }
             }
             Ok(())
         }
-        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+        Kind::Device | Kind::Guest => Err(ApiError::access_changed()),
     }
 }
 

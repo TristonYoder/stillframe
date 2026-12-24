@@ -45,6 +45,10 @@ impl ApiError {
     pub fn forbidden() -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "insufficient role")
     }
+    /// The caller lost the access this request began with.
+    pub fn access_changed() -> Self {
+        Self::forbidden().because("access_changed")
+    }
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
     }

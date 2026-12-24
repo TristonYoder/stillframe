@@ -296,7 +296,7 @@ pub async fn create_for_device_screen(
         .fetch_one(&mut *tx)
         .await?;
     if !node_alive {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     }
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
@@ -307,7 +307,7 @@ pub async fn create_for_device_screen(
     .fetch_one(&mut *tx)
     .await?;
     if !allowed {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     }
     sqlx::query(
         "INSERT INTO guest_links (id, screen_id, token_hash, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

@@ -500,7 +500,7 @@ pub async fn delete(
     }
     if !fresh_manage {
         if g.spaces.is_empty() {
-            return Err(ApiError::forbidden().because("access_changed"));
+            return Err(ApiError::access_changed());
         }
         for sid in &g.spaces {
             crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, sid, SpaceRole::Admin)

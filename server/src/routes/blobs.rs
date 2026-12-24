@@ -44,7 +44,7 @@ async fn require_fresh_blob_access(
                     .fetch_optional(&mut *tx)
                     .await?;
             let Some(space) = space else {
-                return Err(ApiError::forbidden().because("access_changed"));
+                return Err(ApiError::access_changed());
             };
             crate::auth::require_fresh_space_role_conn(&mut *tx, s, p, &space, SpaceRole::Editor)
                 .await?;

@@ -520,11 +520,11 @@ async fn require_fresh_targets(
         }
     }
     if screen_ids.is_empty() && group_ids.is_empty() {
-        return Err(ApiError::forbidden().because("access_changed"));
+        return Err(ApiError::access_changed());
     }
     for screen in screen_ids {
         let Some(spaces) = w.screen_spaces.get(screen) else {
-            return Err(ApiError::forbidden().because("access_changed"));
+            return Err(ApiError::access_changed());
         };
         let mut spaces: Vec<String> = spaces.iter().cloned().collect();
         spaces.sort();
@@ -533,7 +533,7 @@ async fn require_fresh_targets(
     }
     for group in group_ids {
         let Some(g) = w.groups.get(group) else {
-            return Err(ApiError::forbidden().because("access_changed"));
+            return Err(ApiError::access_changed());
         };
         if group == crate::reach::ALL_GROUP {
             crate::auth::require_fresh_org_editor_conn(tx, s, p).await?;
