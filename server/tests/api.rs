@@ -441,7 +441,7 @@ impl App {
 }
 
 #[tokio::test]
-async fn info_and_auth() {
+async fn info_is_public_and_the_bootstrap_token_is_org_admin() {
     let app = App::new().await;
     let v = app.public("GET", "/v1/info").await.ok().json();
     assert_eq!(v["slug"], "stillframe");
@@ -604,7 +604,7 @@ async fn a_space_with_sign_in_groups() {
 }
 
 #[tokio::test]
-async fn organizations() {
+async fn a_standalone_server_is_one_organization() {
     let app = App::new().await;
     let org_id = app.public("GET", "/v1/info").await.json()["server_id"]
         .as_str()
@@ -768,25 +768,6 @@ async fn hosted_only_operations_are_not_supported() {
     }
     // Deleting the account changed nothing.
     let _r = app.call("GET", "/v1/me", None).await.ok();
-}
-
-#[tokio::test]
-async fn the_claim_page_function_matches_the_route() {
-    let app = App::new().await;
-    let page = screen_server::claim_page(Some("code=h7k-4pw"));
-    assert_eq!(page.status(), StatusCode::OK);
-    let html = page.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8_lossy(&html);
-    assert!(html.contains("H7K"));
-    assert!(html.contains("4PW"));
-    let routed = app.public("GET", "/claim?code=h7k-4pw").await.ok();
-    // Only the per-response nonce differs.
-    let strip = |h: &str| {
-        let start = h.find("nonce=\"").unwrap() + 7;
-        let nonce = &h[start..start + h[start..].find('"').unwrap()];
-        h.replace(nonce, "N")
-    };
-    assert_eq!(strip(&html), strip(&String::from_utf8_lossy(&routed.body)));
 }
 
 #[tokio::test]
@@ -981,7 +962,7 @@ async fn contract_operations_are_routed() {
 }
 
 #[tokio::test]
-async fn blobs() {
+async fn blobs_are_served_by_signed_redirect_and_never_accepted() {
     let app = App::new().await;
     let g = app.space().await;
     let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
@@ -1092,7 +1073,7 @@ async fn media_lifecycle_and_delete_conflict() {
 }
 
 #[tokio::test]
-async fn playlists() {
+async fn playlists_are_validated_versioned_and_deleted() {
     let app = App::new().await;
     let g = app.space().await;
     let (v1, _) = app.media(&g, "video", "video/mp4", b"v1").await;
@@ -1218,264 +1199,88 @@ async fn playlists() {
 }
 
 #[tokio::test]
-async fn playlist_preview_media_ids() {
+async fn playlist_previews_list_the_first_four_distinct_images_and_videos() {
     let app = App::new().await;
     let g = app.space().await;
-    let (m1, _) = app.media(&g, "video", "video/mp4", b"p1").await;
-    let (m2, _) = app.media(&g, "image", "image/png", b"p2").await;
-    let (m3, _) = app.media(&g, "video", "video/mp4", b"p3").await;
-    let (m4, _) = app.media(&g, "image", "image/png", b"p4").await;
-    let (m5, _) = app.media(&g, "video", "video/mp4", b"p5").await;
-    let (m6, _) = app.media(&g, "image", "image/png", b"p6").await;
+    let (mut i, mut v) = (vec![], vec![]);
+    for n in 0..6 {
+        let data = format!("i{n}");
+        i.push(app.media(&g, "image", "image/png", data.as_bytes()).await.0);
+    }
+    for n in 0..3 {
+        let data = format!("v{n}");
+        v.push(app.media(&g, "video", "video/mp4", data.as_bytes()).await.0);
+    }
     let (gone, _) = app.media(&g, "image", "image/png", b"pg").await;
+    let video = |n: usize| json!({ "kind": "video", "media_id": v[n] });
+    let image = |n: usize| json!({ "kind": "image", "media_id": i[n] });
+    let lost = json!({ "kind": "image", "media_id": gone });
+    let pages = |p: &[&String]| json!({ "kind": "sequence", "pages": p });
 
-    // 0 items
-    let p0 = app.playlist(&app.token, &g, "p0", json!([])).await;
-    // 1 item
-    let p1 = app
-        .playlist(
-            &app.token,
-            &g,
-            "p1",
-            json!([{ "kind": "video", "media_id": m1 }]),
-        )
-        .await;
-    // 3 items
-    let p3 = app
-        .playlist(
-            &app.token,
-            &g,
-            "p3",
+    let cases = [
+        ("no items", json!([]), vec![]),
+        ("one item", json!([video(0)]), vec![&v[0]]),
+        (
+            "three items",
+            json!([video(0), image(1), video(2)]),
+            vec![&v[0], &i[1], &v[2]],
+        ),
+        (
+            "capped at four, in order",
+            json!([video(0), image(0), video(1), image(1), video(2), image(2)]),
+            vec![&v[0], &i[0], &v[1], &i[1]],
+        ),
+        (
+            "repeats appear once",
+            json!([video(0), image(0), video(0), pages(&[&i[0]]), image(1)]),
+            vec![&v[0], &i[0], &i[1]],
+        ),
+        (
+            "missing media is skipped",
+            json!([image(0), lost, image(1)]),
+            vec![&i[0], &i[1]],
+        ),
+        (
+            "a sequence gives its first pages",
+            json!([pages(&[&i[0], &i[1], &i[2], &i[3], &i[4], &i[5]])]),
+            vec![&i[0], &i[1], &i[2], &i[3]],
+        ),
+        (
+            "a video then a sequence",
+            json!([video(0), pages(&[&i[0], &i[1], &i[2], &i[3]])]),
+            vec![&v[0], &i[0], &i[1], &i[2]],
+        ),
+        (
+            "a missing page is skipped",
+            json!([pages(&[&i[0], &gone, &i[1], &i[2], &i[3]])]),
+            vec![&i[0], &i[1], &i[2], &i[3]],
+        ),
+        (
+            "repeats across sequences appear once",
             json!([
-                { "kind": "video", "media_id": m1 },
-                { "kind": "image", "media_id": m2 },
-                { "kind": "video", "media_id": m3 },
+                image(0),
+                pages(&[&i[0], &i[1], &i[2]]),
+                video(0),
+                pages(&[&i[1], &i[3]])
             ]),
-        )
-        .await;
-    // 6 items (capped at 4), order preserved
-    let p6 = app
-        .playlist(
-            &app.token,
-            &g,
-            "p6",
-            json!([
-                { "kind": "video", "media_id": m1 },
-                { "kind": "image", "media_id": m2 },
-                { "kind": "video", "media_id": m3 },
-                { "kind": "image", "media_id": m4 },
-                { "kind": "video", "media_id": m5 },
-                { "kind": "image", "media_id": m6 },
-            ]),
-        )
-        .await;
-    // duplicate media in items; sequence skipped
-    let pdup = app
-        .playlist(
-            &app.token,
-            &g,
-            "pdup",
-            json!([
-                { "kind": "video", "media_id": m1 },
-                { "kind": "image", "media_id": m2 },
-                { "kind": "video", "media_id": m1 },
-                { "kind": "sequence", "pages": [m2] },
-                { "kind": "image", "media_id": m4 },
-            ]),
-        )
-        .await;
-    // missing media skipped
-    let pmiss = app
-        .playlist(
-            &app.token,
-            &g,
-            "pmiss",
-            json!([
-                { "kind": "image", "media_id": m2 },
-                { "kind": "image", "media_id": gone },
-                { "kind": "image", "media_id": m4 },
-            ]),
-        )
-        .await;
+            vec![&i[0], &i[1], &i[2], &v[0]],
+        ),
+    ];
+    let mut made = vec![];
+    for (name, items, want) in cases {
+        let id = app.playlist(&app.token, &g, name, items).await;
+        made.push((id, name, json!(want)));
+    }
     app.call("DELETE", &format!("/v1/media/{gone}"), None)
         .await
         .no_content();
 
     let list = app.get(&format!("/v1/playlists?space_id={g}")).await;
     let list = list.as_array().unwrap();
-    let find = |id: &str| {
-        list.iter()
-            .find(|p| p["id"] == id)
-            .unwrap_or_else(|| panic!("missing {id}"))
-            .clone()
-    };
-
-    assert_eq!(find(&p0)["preview_media_ids"], json!([]));
-    assert_eq!(find(&p1)["preview_media_ids"], json!([m1]));
-    assert_eq!(find(&p3)["preview_media_ids"], json!([m1, m2, m3]));
-    assert_eq!(find(&p6)["preview_media_ids"], json!([m1, m2, m3, m4]));
-    assert_eq!(find(&pdup)["preview_media_ids"], json!([m1, m2, m4]));
-    assert_eq!(find(&pmiss)["preview_media_ids"], json!([m2, m4]));
-
-    // list and get agree
-    let get = app.get(&format!("/v1/playlists/{p6}")).await;
-    let mut expect = Vec::new();
-    for item in get["items"].as_array().unwrap() {
-        let kind = item["kind"].as_str().unwrap_or("");
-        if kind != "video" && kind != "image" {
-            continue;
-        }
-        let Some(id) = item["media_id"].as_str() else {
-            continue;
-        };
-        if !expect.iter().any(|x: &String| x == id) {
-            expect.push(id.to_string());
-        }
-        if expect.len() == 4 {
-            break;
-        }
+    for (id, name, want) in &made {
+        let p = list.iter().find(|p| p["id"] == *id).expect(name);
+        assert_eq!(&p["preview_media_ids"], want, "{name}");
     }
-    assert_eq!(
-        find(&p6)["preview_media_ids"],
-        serde_json::to_value(&expect).unwrap()
-    );
-}
-
-#[tokio::test]
-async fn playlist_preview_media_ids_sequences() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let (p1, _) = app.media(&g, "image", "image/png", b"sp1").await;
-    let (p2, _) = app.media(&g, "image", "image/png", b"sp2").await;
-    let (p3, _) = app.media(&g, "image", "image/png", b"sp3").await;
-    let (p4, _) = app.media(&g, "image", "image/png", b"sp4").await;
-    let (p5, _) = app.media(&g, "image", "image/png", b"sp5").await;
-    let (p6, _) = app.media(&g, "image", "image/png", b"sp6").await;
-    let (v1, _) = app.media(&g, "video", "video/mp4", b"sv1").await;
-    let (gone, _) = app.media(&g, "image", "image/png", b"sgone").await;
-
-    // One sequence of 6 pages gives the first 4 in order.
-    let seq6 = app
-        .playlist(
-            &app.token,
-            &g,
-            "seq6",
-            json!([{ "kind": "sequence", "pages": [p1, p2, p3, p4, p5, p6] }]),
-        )
-        .await;
-
-    // A video followed by a sequence gives the video then the first pages.
-    let vseq = app
-        .playlist(
-            &app.token,
-            &g,
-            "vseq",
-            json!([
-                { "kind": "video", "media_id": v1 },
-                { "kind": "sequence", "pages": [p1, p2, p3, p4] }
-            ]),
-        )
-        .await;
-
-    // A sequence with a missing page skips it.
-    let seq_miss = app
-        .playlist(
-            &app.token,
-            &g,
-            "seq-miss",
-            json!([{ "kind": "sequence", "pages": [p1, gone, p2, p3, p4] }]),
-        )
-        .await;
-    // Duplicates across items appear once.
-    let dup = app
-        .playlist(
-            &app.token,
-            &g,
-            "seq-dup",
-            json!([
-                { "kind": "image", "media_id": p1 },
-                { "kind": "sequence", "pages": [p1, p2, p3] },
-                { "kind": "video", "media_id": v1 },
-                { "kind": "sequence", "pages": [p2, p4] }
-            ]),
-        )
-        .await;
-    app.call("DELETE", &format!("/v1/media/{gone}"), None)
-        .await
-        .no_content();
-
-    let list = app.get(&format!("/v1/playlists?space_id={g}")).await;
-    let list = list.as_array().unwrap();
-    let find = |id: &str| {
-        list.iter()
-            .find(|p| p["id"] == id)
-            .unwrap_or_else(|| panic!("missing {id}"))
-            .clone()
-    };
-
-    assert_eq!(find(&seq6)["preview_media_ids"], json!([p1, p2, p3, p4]));
-    assert_eq!(find(&vseq)["preview_media_ids"], json!([v1, p1, p2, p3]));
-    assert_eq!(
-        find(&seq_miss)["preview_media_ids"],
-        json!([p1, p2, p3, p4])
-    );
-    assert_eq!(find(&dup)["preview_media_ids"], json!([p1, p2, p3, v1]));
-
-    // List and single-playlist responses agree.
-    for id in [&seq6, &vseq, &seq_miss, &dup] {
-        let get = app.get(&format!("/v1/playlists/{id}")).await;
-        let mut expect = Vec::new();
-        for item in get["items"].as_array().unwrap() {
-            let kind = item["kind"].as_str().unwrap_or("");
-            match kind {
-                "video" | "image" => {
-                    if let Some(mid) = item["media_id"].as_str() {
-                        if mid != gone && !expect.iter().any(|x: &String| x == mid) {
-                            expect.push(mid.to_string());
-                        }
-                    }
-                }
-                "sequence" => {
-                    if let Some(pages) = item["pages"].as_array() {
-                        for page in pages {
-                            let Some(mid) = page.as_str() else { continue };
-                            if mid == gone || expect.iter().any(|x: &String| x == mid) {
-                                continue;
-                            }
-                            expect.push(mid.to_string());
-                            if expect.len() == 4 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if expect.len() == 4 {
-                break;
-            }
-        }
-        expect.truncate(4);
-        assert_eq!(
-            find(id)["preview_media_ids"],
-            serde_json::to_value(&expect).unwrap(),
-            "list/get disagree for {id}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_pairing_secret_in_the_url_is_refused() {
-    let app = App::new().await;
-    let s = start_pairing(&app, None).await;
-    // In the URL: as if unknown, so the secret can't be checked from logs either.
-    assert_eq!(
-        app.public_raw("GET", &pairing_poll(&s)).await.status,
-        StatusCode::NOT_FOUND
-    );
-    // In the header: answered, and never cached.
-    let r = app.public("GET", &pairing_poll(&s)).await;
-    assert_eq!(r.status, StatusCode::OK);
 }
 
 fn pairing_poll(s: &Value) -> String {
@@ -8485,7 +8290,7 @@ async fn bucket_blob_cleanup_removes_only_old_unreferenced_objects() {
 }
 
 #[tokio::test]
-async fn media_source_sha256_lookup() {
+async fn media_is_looked_up_by_source_hash_and_fingerprint() {
     let app = App::new().await;
     let g = app.space().await;
     let folder = app.folder(&g).await;
@@ -8526,13 +8331,7 @@ async fn media_source_sha256_lookup() {
         .call("GET", "/v1/media?source_sha256=nope", None)
         .await
         .bad_request();
-}
 
-#[tokio::test]
-async fn media_source_fingerprint_lookup_and_validation() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let folder = app.folder(&g).await;
     let fp = "a".repeat(64);
     let other_fp = "b".repeat(64);
 
@@ -8731,62 +8530,6 @@ async fn list_endpoints_are_scoped_to_visible_spaces() {
 }
 
 #[tokio::test]
-async fn media_replace_updates_source_fingerprint() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let folder = app.folder(&g).await;
-    let (media_id, old_sha) = app.media(&g, "video", "video/mp4", b"fp-replace").await;
-    let _ = old_sha;
-
-    let new_sha = sha256_hex(b"fp-replace-2");
-    let r = app
-        .call(
-            "POST",
-            "/v1/media/uploads",
-            Some(json!({
-                "folder_id": folder, "name": "R.mov", "sha256": new_sha,
-                "size": 12, "mime": "video/quicktime", "replaces": media_id
-            })),
-        )
-        .await
-        .ok();
-    assert!(s3_put(&r.json(), b"fp-replace-2")
-        .await
-        .status()
-        .is_success());
-
-    let fp = "d".repeat(64);
-    let r = app
-        .call(
-            "POST",
-            &format!("/v1/media/{media_id}/replace"),
-            Some(json!({
-                "name": "R.mov", "kind": "video", "sha256": new_sha,
-                "mime": "video/quicktime", "source_fingerprint": fp
-            })),
-        )
-        .await
-        .ok();
-    assert_eq!(r.json()["source_fingerprint"], fp.as_str());
-    assert_eq!(r.json()["id"], media_id.as_str());
-
-    // clear on replace when omitted
-    let same = new_sha.clone();
-    let r = app
-        .call(
-            "POST",
-            &format!("/v1/media/{media_id}/replace"),
-            Some(json!({
-                "name": "R.mov", "kind": "video", "sha256": same,
-                "mime": "video/quicktime"
-            })),
-        )
-        .await
-        .ok();
-    assert!(r.json()["source_fingerprint"].is_null());
-}
-
-#[tokio::test]
 async fn media_replace_keeps_id_and_bumps_playlists() {
     let app = App::new().await;
     let g = app.space().await;
@@ -8848,6 +8591,23 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     let _r = app
         .call("POST", "/v1/media/uploads", Some(json!({ "folder_id": app.folder(&app.space().await).await, "name": "x.mov", "sha256": new_sha, "size": 10, "mime": "video/quicktime", "replaces": media_id })))
         .await.bad_request();
+
+    // A replace stores the new source fingerprint, and clears it when omitted.
+    let fp = "d".repeat(64);
+    let mut with = body("Cut.mov");
+    with["source_fingerprint"] = json!(fp);
+    for (input, want) in [(with, json!(fp)), (body("Cut.mov"), Value::Null)] {
+        let r = app
+            .call(
+                "POST",
+                &format!("/v1/media/{media_id}/replace"),
+                Some(input),
+            )
+            .await
+            .ok();
+        assert_eq!(r.json()["source_fingerprint"], want);
+        assert_eq!(r.json()["id"], media_id.as_str());
+    }
 }
 
 #[tokio::test]
@@ -9704,51 +9464,6 @@ async fn api_keys_and_device_code_claim() {
 }
 
 #[tokio::test]
-async fn claim_guessing_is_limited() {
-    let o = org().await;
-    let app = &o.app;
-    let start = device_start(app).await;
-    // Eight wrong codes lock person. Even right code blocked.
-    for _ in 0..8 {
-        let _r = app
-            .call_as(
-                &o.le,
-                "POST",
-                "/v1/api-keys/claim",
-                Some(json!({ "user_code": "ZZZZ-ZZZZ", "name": "X" })),
-            )
-            .await
-            .not_found();
-    }
-    let r = app
-        .call_as(
-            &o.le,
-            "POST",
-            "/v1/api-keys/claim",
-            Some(json!({ "user_code": start["user_code"], "name": "X" })),
-        )
-        .await
-        .expect(StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(r.json()["code"], "too_many_attempts");
-    assert!(r.json()["params"]["retry_after_secs"].as_u64().unwrap() > 0);
-    // Other person unaffected. Success clears own count.
-    let _r = app
-        .call_as(
-            &o.ke,
-            "POST",
-            "/v1/api-keys/claim",
-            Some(json!({ "user_code": start["user_code"], "name": "Kitchen deck" })),
-        )
-        .await
-        .created();
-    let log = app
-        .call("GET", "/v1/audit-log?action=api_key.claim_failed", None)
-        .await
-        .json();
-    assert_eq!(log.as_array().unwrap().len(), 8);
-}
-
-#[tokio::test]
 async fn device_codes_expire_and_pending_requests_are_capped() {
     let app = App::new().await;
     let start = device_start(&app).await;
@@ -10006,38 +9721,6 @@ async fn pairing_and_claims_are_bounded() {
 }
 
 #[tokio::test]
-async fn a_socket_that_stops_reading_is_dropped() {
-    let app = App::new().await;
-    let principal = screen_server::auth::authenticate(&app.state, &app.token)
-        .await
-        .unwrap();
-    let (_conn, mut rx) = app.state.hub.register_user(principal.clone());
-    let (_conn2, mut healthy) = app.state.hub.register_user(principal);
-    for i in 0..1100 {
-        app.state
-            .hub
-            .broadcast_all(&json!({ "type": "node_updated", "node_id": i }));
-        // Healthy socket keeps up.
-        while let Ok(Out::Msg(_)) = healthy.try_recv() {}
-    }
-    let mut got = 0;
-    while let Some(Out::Msg(_)) = rx.recv().await {
-        got += 1;
-    }
-    assert_eq!(
-        got, 1024,
-        "the stuck socket got its queue's worth, then its sender was dropped"
-    );
-    app.state
-        .hub
-        .broadcast_all(&json!({ "type": "node_updated" }));
-    assert!(
-        matches!(healthy.try_recv(), Ok(Out::Msg(_))),
-        "everyone else is unaffected"
-    );
-}
-
-#[tokio::test]
 async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -10179,7 +9862,17 @@ async fn guess_limit_holds_under_bursts_and_cannot_be_reset() {
         .len(),
         8
     );
-    let _ = start;
+    // Even the right code is now refused, and only for that person.
+    let right = json!({ "user_code": start["user_code"], "name": "X" });
+    let r = app
+        .call_as(&o.le, "POST", "/v1/api-keys/claim", Some(right.clone()))
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.json()["code"], "too_many_attempts");
+    assert!(r.json()["params"]["retry_after_secs"].as_u64().unwrap() > 0);
+    app.call_as(&o.ke, "POST", "/v1/api-keys/claim", Some(right))
+        .await
+        .created();
 
     // Right answer doesn't refund. 7 wrong. 1 right. 8th wrong.
     let o2 = org().await;
@@ -10314,26 +10007,6 @@ async fn strongest_keys_are_not_made_through_a_code() {
         )
         .await
         .created();
-    // Audit. Previews recorded.
-    let start = device_start(app).await;
-    app.call(
-        "GET",
-        &format!(
-            "/v1/api-keys/claim/preview?user_code={}",
-            start["user_code"].as_str().unwrap()
-        ),
-        None,
-    )
-    .await;
-    assert_eq!(
-        app.call("GET", "/v1/audit-log?action=api_key.previewed", None)
-            .await
-            .json()
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 #[tokio::test]
@@ -10450,47 +10123,22 @@ async fn renewing_needs_the_rights_the_key_carries() {
             .status,
         StatusCode::OK
     );
-}
-
-#[tokio::test]
-async fn a_person_holds_a_limited_number_of_keys() {
-    let o = org().await;
-    let app = &o.app;
-    for i in 0..25 {
-        let r = app
-            .call_as(
-                &o.le,
-                "POST",
-                "/v1/api-keys",
-                Some(json!({ "name": format!("k{i}") })),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{i}: {:?}", r.body);
-    }
+    // An org admin mints and renews a key that never expires.
+    let never =
+        json!({ "name": "forever", "role": "editor", "space_ids": [o.lobby], "never": true });
     let r = app
-        .call_as(
-            &o.le,
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "one too many" })),
-        )
-        .await;
-    assert_eq!(
-        (r.status, r.json()["code"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_keys"))
-    );
-    // Others unaffected.
-    assert_eq!(
-        app.call_as(
-            &o.ke,
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "mine" }))
-        )
+        .call("POST", "/v1/api-keys", Some(never))
         .await
-        .status,
-        StatusCode::CREATED
+        .created();
+    let uri = format!(
+        "/v1/api-keys/{}/renew",
+        r.json()["key"]["id"].as_str().unwrap()
     );
+    let r = app
+        .call("POST", &uri, Some(json!({ "never": true })))
+        .await
+        .ok();
+    assert!(r.json()["expires_at"].is_null());
 }
 
 #[tokio::test]
@@ -10687,7 +10335,7 @@ async fn pairing_makes_the_device_token_at_hand_over() {
 }
 
 #[tokio::test]
-async fn hub_drops_stuck_sockets_cleanly() {
+async fn stuck_sockets_are_dropped_cleanly_and_the_user_cap_is_atomic() {
     let app = App::new().await;
     let hub = &app.state.hub;
     // Node stops reading. Dropped. Reconnect not offline.
@@ -10723,6 +10371,48 @@ async fn hub_drops_stuck_sockets_cleanly() {
     hub.close_subject(&principal.subject);
     assert_eq!(hub.user_sockets(&principal.subject), 0);
     assert!(matches!(rx.recv().await, Some(Out::Close)));
+    // The stuck socket gets exactly its queue; everyone else is unaffected.
+    {
+        let principal = screen_server::auth::authenticate(&app.state, &app.token)
+            .await
+            .unwrap();
+        let (_conn, mut rx) = app.state.hub.register_user(principal.clone());
+        let (_conn2, mut healthy) = app.state.hub.register_user(principal);
+        for i in 0..1100 {
+            app.state
+                .hub
+                .broadcast_all(&json!({ "type": "node_updated", "node_id": i }));
+            // Healthy socket keeps up.
+            while let Ok(Out::Msg(_)) = healthy.try_recv() {}
+        }
+        let mut got = 0;
+        while let Some(Out::Msg(_)) = rx.recv().await {
+            got += 1;
+        }
+        assert_eq!(
+            got, 1024,
+            "the stuck socket got its queue's worth, then its sender was dropped"
+        );
+        app.state
+            .hub
+            .broadcast_all(&json!({ "type": "node_updated" }));
+        assert!(
+            matches!(healthy.try_recv(), Ok(Out::Msg(_))),
+            "everyone else is unaffected"
+        );
+    }
+    // The cap holds in a burst.
+    {
+        let app = App::new().await;
+        let principal = screen_server::auth::authenticate(&app.state, &app.token)
+            .await
+            .unwrap();
+        let handles: Vec<_> = (0..40)
+            .map(|_| app.state.hub.try_register_user(principal.clone(), 20))
+            .collect();
+        assert_eq!(handles.iter().filter(|h| h.is_some()).count(), 20);
+        assert_eq!(app.state.hub.user_sockets(&principal.subject), 20);
+    }
 }
 
 #[tokio::test]
@@ -10871,7 +10561,7 @@ async fn round_two_limits_hold_under_concurrency() {
 }
 
 #[tokio::test]
-async fn keys_stay_within_the_cap_under_concurrency_and_parallel_approvals() {
+async fn a_person_s_key_cap_holds_under_concurrency_and_parallel_approvals() {
     let o = org().await;
     let app = &o.app;
     // 60 creates. One person. Cap.
@@ -10900,6 +10590,21 @@ async fn keys_stay_within_the_cap_under_concurrency_and_parallel_approvals() {
             .len(),
         25
     );
+    // Each refusal says why, and others are unaffected.
+    for r in results.iter().filter(|r| r.status != StatusCode::CREATED) {
+        assert_eq!(
+            (r.status, r.json()["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_keys"))
+        );
+    }
+    app.call_as(
+        &o.ke,
+        "POST",
+        "/v1/api-keys",
+        Some(json!({ "name": "mine" })),
+    )
+    .await
+    .created();
     // Collection. Parallel approvals can't exceed cap.
     let o = org().await;
     let app = &o.app;
@@ -10982,7 +10687,13 @@ async fn previews_have_their_own_budget_and_are_audited_once() {
         "/v1/api-keys/claim/preview?user_code={}",
         start["user_code"].as_str().unwrap()
     );
-    for _ in 0..30 {
+    // A burst audits once; all 30 previews of the budget still answer.
+    for r in
+        futures_util::future::join_all(many(8, |_| app.call_as(&o.le, "GET", &uri, None))).await
+    {
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    for _ in 8..30 {
         assert_eq!(
             app.call_as(&o.le, "GET", &uri, None).await.status,
             StatusCode::OK
@@ -11166,19 +10877,6 @@ async fn a_pairing_made_before_the_change_still_delivers_its_token_once() {
 }
 
 #[tokio::test]
-async fn user_socket_cap_is_atomic() {
-    let app = App::new().await;
-    let principal = screen_server::auth::authenticate(&app.state, &app.token)
-        .await
-        .unwrap();
-    let handles: Vec<_> = (0..40)
-        .map(|_| app.state.hub.try_register_user(principal.clone(), 20))
-        .collect();
-    assert_eq!(handles.iter().filter(|h| h.is_some()).count(), 20);
-    assert_eq!(app.state.hub.user_sockets(&principal.subject), 20);
-}
-
-#[tokio::test]
 async fn a_persons_keys_and_sessions_share_one_socket_cap() {
     let o = org_with(|c| c.max_user_sockets = 4).await;
     let app = &o.app;
@@ -11348,6 +11046,7 @@ async fn device_assignments_are_bounded_and_screens_are_counted_for_life() {
                 .await;
             assert_eq!(r.status, StatusCode::OK, "{i}: {:?}", r.body);
         } else {
+            assert_eq!(r.status, StatusCode::CONFLICT, "{i}: {:?}", r.body);
             assert_eq!(r.json()["reason"], "screen_limit", "{i}: {:?}", r.body);
             break;
         }
@@ -11465,27 +11164,6 @@ async fn ipv4_clients_on_a_dual_stack_bind_are_not_one_source() {
     assert_eq!(
         from("::ffff:198.51.100.1".into()).await,
         StatusCode::TOO_MANY_REQUESTS
-    );
-}
-
-#[tokio::test]
-async fn previews_audit_once_even_in_a_burst() {
-    let o = org().await;
-    let app = &o.app;
-    let start = device_start(app).await;
-    let uri = format!(
-        "/v1/api-keys/claim/preview?user_code={}",
-        start["user_code"].as_str().unwrap()
-    );
-    futures_util::future::join_all(many(8, |_| app.call_as(&o.le, "GET", &uri, None))).await;
-    assert_eq!(
-        app.call("GET", "/v1/audit-log?action=api_key.previewed", None)
-            .await
-            .json()
-            .as_array()
-            .unwrap()
-            .len(),
-        1
     );
 }
 
@@ -13045,7 +12723,7 @@ async fn get_page(app: &App, uri: &str) -> Resp {
 }
 
 #[tokio::test]
-async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
+async fn pairing_codes_avoid_lookalikes_and_the_secret_stays_out_of_urls() {
     let app = App::new().await;
     let space = app.space().await;
     let mut all = String::new();
@@ -13081,6 +12759,17 @@ async fn pairing_codes_avoid_lookalikes_and_claims_ignore_spacing() {
         .created();
     // Look-alike. Unknown. Wrong guess.
     let _r = claim("H7K4P0".into(), "Nope").await.not_found();
+    {
+        let s = start_pairing(&app, None).await;
+        // In the URL: as if unknown, so the secret can't be checked from logs either.
+        assert_eq!(
+            app.public_raw("GET", &pairing_poll(&s)).await.status,
+            StatusCode::NOT_FOUND
+        );
+        // In the header: answered.
+        let r = app.public("GET", &pairing_poll(&s)).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
 }
 
 #[tokio::test]
@@ -13183,6 +12872,24 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
         assert_eq!(r.status, StatusCode::OK, "{q}");
         assert_eq!(page_text(&r), generic, "{q}");
         assert!(r.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    }
+
+    // The exported function serves the same page; only the per-response nonce differs.
+    {
+        let page = screen_server::claim_page(Some("code=h7k-4pw"));
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = page.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains("H7K"));
+        assert!(html.contains("4PW"));
+        let routed = app.public("GET", "/claim?code=h7k-4pw").await.ok();
+        // Only the per-response nonce differs.
+        let strip = |h: &str| {
+            let start = h.find("nonce=\"").unwrap() + 7;
+            let nonce = &h[start..start + h[start..].find('"').unwrap()];
+            h.replace(nonce, "N")
+        };
+        assert_eq!(strip(&html), strip(&String::from_utf8_lossy(&routed.body)));
     }
 
     // No existence check. Pending/invented match.
@@ -15649,13 +15356,15 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     assert_eq!(theme(token).await, "gaff");
 }
 
+/// id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
+type ProfileRow = (String, String, Option<i64>, i64, String, i64, i64);
+
 #[tokio::test]
-async fn source_fingerprint_migration_keeps_existing_rows() {
+async fn migrating_keeps_rows_and_seeds_quality_profiles() {
     let dir = tempfile::tempdir().unwrap();
-    let db = database_at(dir.path(), 31).await;
+    let db = database_at(dir.path(), 30).await;
     sqlx::query(
-        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at)
-         VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
+        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
     )
     .execute(&db)
     .await
@@ -15670,47 +15379,6 @@ async fn source_fingerprint_migration_keeps_existing_rows() {
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at)
          VALUES ('m1', 's1', 'f1', 'a.mov', 'F/a.mov', 'k1', 'video', 'aa', 'video/mp4', 1, 'now')",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
-    db.close().await;
-
-    let mut c = Config::defaults(dir.path().to_path_buf());
-    c.bonjour = false;
-    let db = build_state(c).await.unwrap().db.clone();
-
-    let (fp,): (Option<String>,) =
-        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(fp, None);
-
-    // column is writable
-    let fpv = "f".repeat(64);
-    sqlx::query("UPDATE media SET source_fingerprint = ? WHERE id = 'm1'")
-        .bind(&fpv)
-        .execute(&db)
-        .await
-        .unwrap();
-    let (got,): (Option<String>,) =
-        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(got.as_deref(), Some(fpv.as_str()));
-}
-
-/// id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
-type ProfileRow = (String, String, Option<i64>, i64, String, i64, i64);
-
-#[tokio::test]
-async fn quality_profiles_migration_seeds_defaults() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = database_at(dir.path(), 30).await;
-    sqlx::query(
-        "INSERT INTO spaces (id, name, everyone, oidc_bindings, position, created_at) VALUES ('s1', 'S1', 0, '[]', 1, 'now')",
     )
     .execute(&db)
     .await
@@ -15758,6 +15426,28 @@ async fn quality_profiles_migration_seeds_defaults() {
             .await
             .unwrap();
     assert_eq!(qp, Some(None));
+
+    // Existing media gains a writable source fingerprint.
+    let (fp,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(fp, None);
+
+    // column is writable
+    let fpv = "f".repeat(64);
+    sqlx::query("UPDATE media SET source_fingerprint = ? WHERE id = 'm1'")
+        .bind(&fpv)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (got,): (Option<String>,) =
+        sqlx::query_as("SELECT source_fingerprint FROM media WHERE id = 'm1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(got.as_deref(), Some(fpv.as_str()));
 }
 
 #[tokio::test]
@@ -17009,7 +16699,7 @@ async fn beds_migration_converts_to_soundtracks_and_cues() {
 }
 
 #[tokio::test]
-async fn server_storage_cap_refuses_uploads_past_it() {
+async fn uploads_past_the_organization_or_space_cap_say_which() {
     let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
     let space = app.space().await;
     let folder = app.folder(&space).await;
@@ -17029,10 +16719,38 @@ async fn server_storage_cap_refuses_uploads_past_it() {
     s3_target(&app, &folder, "C.png", &sha256_hex(b"c"), 40)
         .await
         .ok();
+
+    // A space quota inside a roomy organization.
+    let app = App::with(|c| c.max_storage_bytes = Some(10_000)).await;
+    let space = app
+        .new_space(json!({ "name": "Q", "quota_bytes": 50 }))
+        .await;
+    let folder = app.folder(&space).await;
+    let r = s3_target(&app, &folder, "Big.png", &sha256_hex(b"big"), 60)
+        .await
+        .expect(StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json()["reason"], "space");
+    assert_eq!(r.json()["free_bytes"], 50);
 }
 
 #[tokio::test]
-async fn server_storage_cap_counts_a_shared_file_once() {
+async fn settings_report_the_storage_cap_and_count_a_shared_file_once() {
+    let app = App::new().await;
+    let v = app.get("/v1/settings").await;
+    assert!(v["storage"]["limit_bytes"].is_null(), "{v}");
+    assert_eq!(v["storage"]["used_bytes"], 0);
+
+    let app = App::with(|c| c.max_storage_bytes = Some(500)).await;
+    let space = app.space().await;
+    app.media(&space, "image", "image/png", &[1u8; 30]).await;
+    let folder = app.folder(&space).await;
+    s3_target(&app, &folder, "Pending.png", &sha256_hex(b"p"), 20)
+        .await
+        .ok();
+    let v = app.get("/v1/settings").await;
+    assert_eq!(v["storage"]["limit_bytes"], 500);
+    assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
+
     let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
     let first = app.space().await;
     let (media, _) = app.media(&first, "image", "image/png", &[7u8; 50]).await;
@@ -17051,39 +16769,6 @@ async fn server_storage_cap_counts_a_shared_file_once() {
     s3_target(&app, &folder, "Rest.png", &sha256_hex(b"rest"), 50)
         .await
         .ok();
-}
-
-#[tokio::test]
-async fn settings_report_the_storage_cap() {
-    let app = App::new().await;
-    let v = app.get("/v1/settings").await;
-    assert!(v["storage"]["limit_bytes"].is_null(), "{v}");
-    assert_eq!(v["storage"]["used_bytes"], 0);
-
-    let app = App::with(|c| c.max_storage_bytes = Some(500)).await;
-    let space = app.space().await;
-    app.media(&space, "image", "image/png", &[1u8; 30]).await;
-    let folder = app.folder(&space).await;
-    s3_target(&app, &folder, "Pending.png", &sha256_hex(b"p"), 20)
-        .await
-        .ok();
-    let v = app.get("/v1/settings").await;
-    assert_eq!(v["storage"]["limit_bytes"], 500);
-    assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
-}
-
-#[tokio::test]
-async fn space_quota_refusals_say_space() {
-    let app = App::with(|c| c.max_storage_bytes = Some(10_000)).await;
-    let space = app
-        .new_space(json!({ "name": "Q", "quota_bytes": 50 }))
-        .await;
-    let folder = app.folder(&space).await;
-    let r = s3_target(&app, &folder, "Big.png", &sha256_hex(b"big"), 60)
-        .await
-        .expect(StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(r.json()["reason"], "space");
-    assert_eq!(r.json()["free_bytes"], 50);
 }
 
 // MARK: Screen caps, bucket reservations, tombstones and guest links
@@ -17350,7 +17035,7 @@ async fn a_multipart_reservation_goes_when_s3_refuses() {
 }
 
 #[tokio::test]
-async fn a_checked_hash_wins_over_an_unchecked_one() {
+async fn an_unverified_hash_never_wins_over_a_checked_file_or_blob() {
     let app = App::new().await;
     let (a, b) = (app.space().await, app.space().await);
     let data = b"same bytes in two spaces";
@@ -17374,6 +17059,25 @@ async fn a_checked_hash_wins_over_an_unchecked_one() {
         .await
         .unwrap();
     assert!(location().await.contains(&enc(&second_key)));
+
+    let g = app.space().await;
+    let blob = b"a real thumbnail";
+    let sha = app.upload_bucket(blob).await;
+    // A file whose hash is only a claim (multipart) names the blob's hash.
+    let (planted, _) = app.media(&g, "image", "image/png", b"planted bytes").await;
+    sqlx::query("UPDATE media SET sha256 = ?, sha_verified = 0 WHERE id = ?")
+        .bind(&sha)
+        .bind(&planted)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(app.blob(&sha).await.unwrap(), blob, "the blob wins");
+    // With no blob, the unchecked file is still found.
+    sqlx::query("DELETE FROM bucket_blobs")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(app.blob(&sha).await.unwrap(), b"planted bytes");
 }
 
 #[tokio::test]
@@ -18380,29 +18084,6 @@ async fn a_joined_upload_nothing_recorded_is_deleted_on_abort_and_by_the_sweep()
 }
 
 #[tokio::test]
-async fn an_unchecked_file_never_shadows_a_blob() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let blob = b"a real thumbnail";
-    let sha = app.upload_bucket(blob).await;
-    // A file whose hash is only a claim (multipart) names the blob's hash.
-    let (planted, _) = app.media(&g, "image", "image/png", b"planted bytes").await;
-    sqlx::query("UPDATE media SET sha256 = ?, sha_verified = 0 WHERE id = ?")
-        .bind(&sha)
-        .bind(&planted)
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    assert_eq!(app.blob(&sha).await.unwrap(), blob, "the blob wins");
-    // With no blob, the unchecked file is still found.
-    sqlx::query("DELETE FROM bucket_blobs")
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    assert_eq!(app.blob(&sha).await.unwrap(), b"planted bytes");
-}
-
-#[tokio::test]
 async fn migration_37_marks_existing_multipart_sized_files_unverified() {
     let dir = tempfile::tempdir().unwrap();
     let db = database_at(dir.path(), 36).await;
@@ -19388,7 +19069,7 @@ async fn stale_user_token_cannot_grant_space_membership_after_access_push() {
 }
 
 #[tokio::test]
-async fn r5_03_attack_a_space_demotion_cannot_self_grant_via_stale_principal() {
+async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
     let o = org().await;
     let app = &o.app;
     let now = chrono::Utc::now().timestamp();
@@ -19444,13 +19125,9 @@ async fn r5_03_attack_a_space_demotion_cannot_self_grant_via_stale_principal() {
     .await
     .unwrap_err();
     assert_eq!(err.reason, Some("access_changed"));
-}
+    drop(tx);
 
-#[tokio::test]
-async fn r5_03_attack_b_org_removal_cannot_claim_pairing() {
-    let o = org().await;
-    let app = &o.app;
-    let now = chrono::Utc::now().timestamp();
+    // The same for an org admin removed while claiming a pairing.
     // u-bad signs in as org admin.
     let bad = o
         .idp
@@ -19689,49 +19366,50 @@ async fn blob_reservations_count_as_the_person_s_and_lapse_when_nothing_arrives(
 }
 
 #[tokio::test]
-async fn one_upload_may_use_all_that_is_left() {
-    let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
-    let app = &o.app;
-    let top = app.folder(&o.lobby).await;
-    let target = |name: &str, size: i64| {
-        let body = json!({ "folder_id": top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
-        let token = o.le.clone();
-        async move {
-            app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
-                .await
-        }
-    };
-    target("big.png", 900).await.ok();
-    // With one open, the half rule applies to the next.
-    let r = target("small.png", 10)
-        .await
-        .expect(StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(r.json()["reason"], "unfinished_uploads");
-}
-
-#[tokio::test]
-async fn all_that_is_left_only_when_nobody_else_holds_a_reservation() {
-    let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
-    let app = &o.app;
-    let top = app.folder(&o.lobby).await;
-    let target = |token: &str, name: &str, size: i64| {
-        let token = token.to_string();
-        let body = json!({ "folder_id": &top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
-        async move {
-            app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
-                .await
-        }
-    };
-    // One person holds a reservation.
-    target(&o.le, "held.png", 100).await.ok();
-    // Another may not take everything that is left while it is held.
-    let second = o.idp.token("u-lobby-2", &["lobby-ed"]);
-    let r = target(&second, "all.png", 900)
-        .await
-        .expect(StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(r.json()["reason"], "unfinished_uploads");
-    // Half of what is left is fine.
-    target(&second, "half.png", 450).await.ok();
+async fn one_upload_may_take_all_that_is_left_only_if_nobody_else_is_uploading() {
+    {
+        let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
+        let app = &o.app;
+        let top = app.folder(&o.lobby).await;
+        let target = |name: &str, size: i64| {
+            let body = json!({ "folder_id": top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
+            let token = o.le.clone();
+            async move {
+                app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
+                    .await
+            }
+        };
+        target("big.png", 900).await.ok();
+        // With one open, the half rule applies to the next.
+        let r = target("small.png", 10)
+            .await
+            .expect(StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(r.json()["reason"], "unfinished_uploads");
+    }
+    // With someone else holding a reservation.
+    {
+        let o = org_with(|c| c.max_storage_bytes = Some(1000)).await;
+        let app = &o.app;
+        let top = app.folder(&o.lobby).await;
+        let target = |token: &str, name: &str, size: i64| {
+            let token = token.to_string();
+            let body = json!({ "folder_id": &top, "name": name, "sha256": sha256_hex(name.as_bytes()), "size": size, "mime": "image/png" });
+            async move {
+                app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
+                    .await
+            }
+        };
+        // One person holds a reservation.
+        target(&o.le, "held.png", 100).await.ok();
+        // Another may not take everything that is left while it is held.
+        let second = o.idp.token("u-lobby-2", &["lobby-ed"]);
+        let r = target(&second, "all.png", 900)
+            .await
+            .expect(StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(r.json()["reason"], "unfinished_uploads");
+        // Half of what is left is fine.
+        target(&second, "half.png", 450).await.ok();
+    }
 }
 
 #[tokio::test]
@@ -20098,53 +19776,7 @@ async fn migration_38_marks_known_org_level_history() {
 }
 
 #[tokio::test]
-async fn r5_04_device_create_screen_enforces_max_screens() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let (node_id, token) = pair_node(&app, &g, "Mac mini").await;
-    app.call_as(
-        &token,
-        "PUT",
-        "/v1/device/outputs",
-        Some(json!([
-            { "key": "a", "kind": "display", "name": "A", "role": "program" },
-            { "key": "b", "kind": "display", "name": "B", "role": "program" },
-        ])),
-    )
-    .await
-    .ok();
-    // Limit to 1 screen.
-    let r = app
-        .call(
-            "PATCH",
-            &format!("/v1/nodes/{node_id}"),
-            Some(json!({ "max_screens": 1 })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let _a = app
-        .call_as(
-            &token,
-            "POST",
-            "/v1/device/screens",
-            Some(json!({ "output_key": "a", "name": "A" })),
-        )
-        .await
-        .created();
-    let r = app
-        .call_as(
-            &token,
-            "POST",
-            "/v1/device/screens",
-            Some(json!({ "output_key": "b", "name": "B" })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
-    assert_eq!(r.json()["reason"], "screen_limit");
-}
-
-#[tokio::test]
-async fn r6_03_max_screens_patch_requires_admin_of_every_paired_space() {
+async fn changing_max_screens_needs_admin_of_every_paired_space() {
     let app = App::new().await;
     let a = app.space().await;
     let b = app.space().await;
@@ -20189,7 +19821,7 @@ async fn r6_03_max_screens_patch_requires_admin_of_every_paired_space() {
 }
 
 #[tokio::test]
-async fn r6_04_media_folder_create_rejects_revoked_space_access() {
+async fn a_space_key_cannot_create_folders_in_another_space() {
     let app = App::new().await;
     let a = app.space().await;
     let b = app.space().await;
@@ -20226,7 +19858,7 @@ async fn r6_04_media_folder_create_rejects_revoked_space_access() {
 }
 
 #[tokio::test]
-async fn r6_05_claim_replace_uses_current_screen_spaces() {
+async fn replacing_a_screen_by_claim_checks_the_screens_current_spaces() {
     let app = App::new().await;
     let a = app.space().await;
     let b = app.space().await;
@@ -20270,88 +19902,49 @@ async fn r6_05_claim_replace_uses_current_screen_spaces() {
 }
 
 #[tokio::test]
-async fn r6_06_never_expiring_key_requires_org_admin_on_renew() {
+async fn folder_depth_and_path_length_are_capped_on_both_folder_routes() {
     let app = App::new().await;
-    let g = app.space().await;
-    // Org admin (bootstrap) can mint and renew a never-expiring key.
-    let r = app
-        .call(
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "forever", "role": "editor", "space_ids": [g], "never": true })),
-        )
-        .await
-        .created();
-    let kid = r.json()["key"]["id"].as_str().unwrap().to_string();
-    let r = app
-        .call(
-            "POST",
-            &format!("/v1/api-keys/{kid}/renew"),
-            Some(json!({ "never": true })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    assert!(r.json()["expires_at"].is_null());
-
-    // A non-org-admin space admin cannot create a never-expiring key.
-    let r = app
-        .call(
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "a-admin", "role": "admin", "space_ids": [g] })),
-        )
-        .await
-        .created();
-    let admin_key = r.json()["token"].as_str().unwrap().to_string();
-    // Create a normal expiring key to renew.
-    let r = app
-        .call(
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "temp", "role": "editor", "space_ids": [g] })),
-        )
-        .await
-        .created();
-    let temp_id = r.json()["key"]["id"].as_str().unwrap().to_string();
-    let _ = admin_key;
-    // An org admin can renew it.
-    let r = app
-        .call(
-            "POST",
-            &format!("/v1/api-keys/{temp_id}/renew"),
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-}
-
-#[tokio::test]
-async fn r5_05_media_folder_depth_quota_and_path_length() {
-    let app = App::new().await;
-    let g = app.space().await;
-    // Depth cap: create 32 nested folders (depth 1..32) then fail on 33rd.
-    let mut parent: Option<String> = None;
-    for i in 0..32 {
-        let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
-        let r = app.call("POST", "/v1/media-folders", Some(body)).await;
+    for route in ["/v1/media-folders", "/v1/folders"] {
+        let g = app.space().await;
+        let mut parent: Option<String> = None;
+        for i in 0..32 {
+            let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
+            let r = app.call("POST", route, Some(body)).await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "{route} depth {}: {:?}",
+                i + 1,
+                r.body
+            );
+            parent = Some(r.id());
+        }
+        let body = json!({ "space_id": g, "parent_id": parent, "name": "too-deep" });
+        let r = app.call("POST", route, Some(body)).await;
         assert_eq!(
             r.status,
-            StatusCode::CREATED,
-            "depth {}: {:?}",
-            i + 1,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{route}: {:?}",
             r.body
         );
-        parent = Some(r.id());
+        assert_eq!(r.json()["reason"], "folder_too_deep", "{route}");
+
+        // Moving a top-level folder under the deepest one is refused the same way.
+        let body = json!({ "space_id": g, "name": "top" });
+        let top = app.call("POST", route, Some(body)).await.json();
+        let uri = format!("{route}/{}", top["id"].as_str().unwrap());
+        let r = app
+            .call("PATCH", &uri, Some(json!({ "parent_id": parent })))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{route}: {:?}",
+            r.body
+        );
+        assert_eq!(r.json()["reason"], "folder_too_deep", "{route}");
     }
-    let r = app
-        .call(
-            "POST",
-            "/v1/media-folders",
-            Some(json!({ "space_id": g, "parent_id": parent, "name": "too-deep" })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
-    assert_eq!(r.json()["reason"], "folder_too_deep");
+    let g = app.space().await;
 
     // Path length cap.
     let long = "a".repeat(250);
@@ -20377,51 +19970,4 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
         created > 0 && created < 20,
         "should hit path length cap, created={created}"
     );
-}
-
-#[tokio::test]
-async fn r7_01_the_folders_route_keeps_the_depth_cap() {
-    let app = App::new().await;
-    let g = app.space().await;
-    let mut parent: Option<String> = None;
-    for i in 0..32 {
-        let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
-        let r = app.call("POST", "/v1/folders", Some(body)).await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "depth {}: {:?}",
-            i + 1,
-            r.body
-        );
-        parent = Some(r.id());
-    }
-    let r = app
-        .call(
-            "POST",
-            "/v1/folders",
-            Some(json!({ "space_id": g, "parent_id": parent, "name": "too-deep" })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
-    assert_eq!(r.json()["reason"], "folder_too_deep");
-
-    // Moving a top-level folder under the deepest one is refused the same way.
-    let top = app
-        .call(
-            "POST",
-            "/v1/folders",
-            Some(json!({ "space_id": g, "name": "top" })),
-        )
-        .await
-        .json();
-    let r = app
-        .call(
-            "PATCH",
-            &format!("/v1/folders/{}", top["id"].as_str().unwrap()),
-            Some(json!({ "parent_id": parent })),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
-    assert_eq!(r.json()["reason"], "folder_too_deep");
 }
