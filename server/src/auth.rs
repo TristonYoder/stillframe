@@ -1035,6 +1035,21 @@ pub async fn last_known_roles_conn(
     ))
 }
 
+/// `(role, space_ids, created_by)` of the calling key; `access_changed` when it is gone.
+async fn key_grant_row(
+    conn: &mut sqlx::SqliteConnection,
+    p: &Principal,
+) -> ApiResult<(String, Option<String>, String)> {
+    let Some(key_id) = p.subject.strip_prefix("apikey:") else {
+        return Err(ApiError::forbidden().because("access_changed"));
+    };
+    sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
+        .bind(key_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| ApiError::forbidden().because("access_changed"))
+}
+
 /// Recompute the caller's effective role in `space` from the DB inside a granting tx.
 /// API keys must still exist. Users are checked against stored idp groups + space_members rows.
 pub async fn require_fresh_space_role_conn(
@@ -1048,17 +1063,7 @@ pub async fn require_fresh_space_role_conn(
     match p.kind {
         Kind::Bootstrap => Ok(()),
         Kind::ApiKey => {
-            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
-            let row: Option<(String, Option<String>, String)> =
-                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
-                    .bind(key_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            let Some((role, space_ids, created_by)) = row else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
+            let (role, space_ids, created_by) = key_grant_row(conn, p).await?;
             if role == "monitor" {
                 return Err(ApiError::forbidden().because("access_changed"));
             }
@@ -1113,17 +1118,7 @@ pub async fn require_fresh_org_admin_conn(
     match p.kind {
         Kind::Bootstrap => Ok(()),
         Kind::ApiKey => {
-            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
-            let row: Option<(String, Option<String>, String)> =
-                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
-                    .bind(key_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            let Some((role, space_ids, created_by)) = row else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
+            let (role, space_ids, created_by) = key_grant_row(conn, p).await?;
             let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
             let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
             let ok = role == "admin" && space_ids.is_none() && creator_admin;
@@ -1209,17 +1204,7 @@ pub async fn require_fresh_pair_conn(
     match p.kind {
         Kind::Bootstrap => Ok(()),
         Kind::ApiKey => {
-            let Some(key_id) = p.subject.strip_prefix("apikey:") else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
-            let row: Option<(String, Option<String>, String)> =
-                sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
-                    .bind(key_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            let Some((role, key_space_ids, created_by)) = row else {
-                return Err(ApiError::forbidden().because("access_changed"));
-            };
+            let (role, key_space_ids, created_by) = key_grant_row(conn, p).await?;
             if role == "monitor" {
                 return Err(ApiError::forbidden().because("access_changed"));
             }
