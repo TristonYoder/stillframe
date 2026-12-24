@@ -94,7 +94,11 @@ Upgrading to schema version 40 removes spaces' sign-in group bindings. Someone w
 
 ### Mac display outputs
 
-A Mac display output runs full screen or in a window (assignment setting `show_as`). It needs a current Studio, Node app and server: older ones drop the setting when they save assignments, which puts the output back to full screen.
+A Mac display output runs in a window (the default) or full screen (assignment setting `show_as`). Choosing full screen needs a current Studio, Node app and server: older ones drop the setting when they save assignments, which puts the output back in a window.
+
+### Screen audio
+
+A screen output plays audio unless it is turned off (assignment setting `audio`). One output per screen: a second one starts off, and mirrors don't take it. Update the Node app along with the server: an older one leaves the setting out when audio is off, which now means on.
 
 ### Screen groups and what plays
 
