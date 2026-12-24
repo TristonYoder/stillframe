@@ -504,6 +504,11 @@ pub async fn assign_output(
     let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let node = visible(&s, &p, &id).await?;
+    if !super::assignments::can_manage_node(&p, &s.node_spaces(&id).await) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &id));
+    }
     let outputs = outputs_of(&node);
     if !outputs.iter().any(|o| o.key == output_key) {
         return Err(ApiError::unprocessable(

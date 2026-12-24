@@ -1729,6 +1729,23 @@ async fn placing_a_screen_needs_editor_on_the_target_device_s_space() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
 
+    // Nor to give one of its outputs a job, even for a screen the caller edits.
+    for body in [
+        json!({ "action": "confidence", "screen_id": screen }),
+        json!({ "action": "off" }),
+    ] {
+        let r = app
+            .call_as(
+                &op,
+                "POST",
+                &format!("/v1/nodes/{node}/outputs/b/assign"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+        assert_eq!(r.json()["reason"], "node_manage_required");
+    }
+
     // An editor of the device's space may.
     let ed = o.idp.token("u-mix-ed", &["lobby-ed", "kitchen-ed"]);
     app.call_as(

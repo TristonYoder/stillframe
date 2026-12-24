@@ -228,14 +228,15 @@ pub struct MoveInput {
     output_key: String,
 }
 
-/// Makes `output_key` on `node_id` the screen's only program output. Old outputs go off.
-fn can_manage_node(p: &Principal, node_spaces: &[String]) -> bool {
+/// Whether the caller may change what this device does.
+pub(super) fn can_manage_node(p: &Principal, node_spaces: &[String]) -> bool {
     p.is_org_admin()
         || node_spaces
             .iter()
             .any(|s| p.role_in(s).is_some_and(|r| r >= SpaceRole::Editor))
 }
 
+/// Makes `output_key` on `node_id` the screen's only program output. Old outputs go off.
 pub async fn move_screen(
     State(s): State<AppState>,
     p: Principal,
