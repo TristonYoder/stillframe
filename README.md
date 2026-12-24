@@ -90,6 +90,8 @@ Space roles come from people added by hand and from email invitations; the highe
 
 Upgrading a database from before spaces (schema version 21 or lower) replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
 
+Upgrading to schema version 40 removes spaces' sign-in group bindings. Someone whose only access to a space came from a binding loses it, and their API keys stop working. Before upgrading, add those people to their spaces as members (Studio, Spaces, then the space's People).
+
 ### Screen groups and what plays
 
 A **screen group** is a target like a screen: it can be scheduled, overridden, sent commands and given a background playlist. It belongs to one or more spaces, and its playlists come from them; a group can show a space's content on a screen that is not otherwise in that space. `All screens` and one group per space exist automatically. Org admins manage any group, a space admin those of their own spaces and screens.

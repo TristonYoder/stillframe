@@ -3301,7 +3301,7 @@ async fn replacing_a_screen_by_claim_checks_the_screens_current_spaces() {
 
 #[tokio::test]
 async fn a_domain_member_reaches_only_everyone_spaces() {
-    let o = org().await;
+    let o = org_with(|c| c.domain_members = true).await;
     let app = &o.app;
     let joiner = o.idp.token("u-joined", &["stillframe-domain-member"]);
     assert!(
@@ -3320,4 +3320,14 @@ async fn a_domain_member_reaches_only_everyone_spaces() {
     // Without the group, someone with no role sees nothing.
     let nobody = o.idp.token("u-nobody", &[]);
     assert!(roles(&me(app, &nobody).await).is_empty());
+}
+
+#[tokio::test]
+async fn without_a_hosting_gateway_the_domain_member_group_means_nothing() {
+    let o = org().await;
+    let app = &o.app;
+    app.new_space(json!({ "name": "Shared", "everyone": true }))
+        .await;
+    let person = o.idp.token("u-joined", &["stillframe-domain-member"]);
+    assert!(roles(&me(app, &person).await).is_empty());
 }

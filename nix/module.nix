@@ -136,8 +136,8 @@ in
       endpoint = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "https://<account>.r2.cloudflarestorage.com";
-        description = "S3 endpoint of your own storage (R2, Garage, Versity, AWS and so on). The server and every device must reach it, because files go directly to it. Leave unset when using localStorage.";
+        example = "https://s3.example.com";
+        description = "S3 endpoint of your own storage (AWS, Garage, Versity and so on). The server and every device must reach it, because files go directly to it. Leave unset when using localStorage.";
       };
       region = lib.mkOption { type = lib.types.str; default = "auto"; };
       bucket = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };

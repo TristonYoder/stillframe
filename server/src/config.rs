@@ -85,6 +85,8 @@ pub struct Config {
     pub trust_forwarded_for: bool,
     /// `<SLUG>_UNKNOWN_GROUPS`: `trust` (default) or `empty`.
     pub unknown_groups: UnknownGroups,
+    /// Honour the gateway's domain-joiner group. Off unless a hosting gateway signs the tokens.
+    pub domain_members: bool,
     /// `<SLUG>_RECONCILE_BUCKET`: the daily job that removes objects nothing in the database owns.
     /// Off by default.
     pub reconcile_bucket: bool,
@@ -124,6 +126,7 @@ impl Config {
             listen_mode: 0o666,
             trust_forwarded_for: false,
             unknown_groups: UnknownGroups::Trust,
+            domain_members: false,
             reconcile_bucket: false,
             tls: true,
             tls_cert_file: None,
@@ -303,6 +306,9 @@ impl Config {
                 cfg.listen_mode & 0o600 == 0o600,
                 "listen_mode must at least give the owner read and write (e.g. 660)"
             );
+        }
+        if let Some(v) = get("domain_members") {
+            cfg.domain_members = truthy(&v);
         }
         if let Some(v) = get("unknown_groups") {
             cfg.unknown_groups = UnknownGroups::parse(&v).ok_or_else(|| {

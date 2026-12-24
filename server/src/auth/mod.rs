@@ -624,6 +624,10 @@ async fn user_principal(
     };
     token_groups.sort();
     token_groups.dedup();
+    // A sign-in provider's group of the same name means nothing without a hosting gateway.
+    if !state.cfg.domain_members {
+        token_groups.retain(|g| g != DOMAIN_MEMBER_GROUP);
+    }
     let service = subject == SERVICE_SUBJECT && token_groups.iter().any(|g| g == SERVICE_GROUP);
 
     // The groups are kept, so keys, invites and approvals made by this person can be held to

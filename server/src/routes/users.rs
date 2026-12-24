@@ -53,6 +53,9 @@ pub async fn put_access(
         .because("groups_invalid"));
     }
     let mut groups = input.groups;
+    if !s.cfg.domain_members {
+        groups.retain(|g| g != crate::auth::DOMAIN_MEMBER_GROUP);
+    }
     groups.sort();
     groups.dedup();
     let groups_json = serde_json::to_string(&groups)?;
