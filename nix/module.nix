@@ -86,14 +86,14 @@ in
     orgName = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "Grace Church";
-      description = "Organization name shown in the apps and on paired TVs. null leaves it to Studio's first-run setup; set, it is locked.";
+      example = "Example Org";
+      description = "Organization name shown in the apps and on paired TVs. null leaves it to Studio's first-run setup; set, Studio cannot change it.";
     };
     orgTimezone = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "America/Chicago";
-      description = "IANA zone for every schedule. null uses the host zone (else UTC) and lets Studio change it; set, it is locked.";
+      description = "IANA zone for every schedule. null uses the host zone (else UTC) and lets Studio change it; set, Studio cannot change it.";
     };
     listen = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

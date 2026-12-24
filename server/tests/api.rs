@@ -634,7 +634,7 @@ async fn organizations() {
         .call(
             "POST",
             "/v1/organizations",
-            Some(json!({ "name": "Grace", "timezone": "UTC", "first_space_name": "Production" })),
+            Some(json!({ "name": "Example", "timezone": "UTC", "first_space_name": "Production" })),
         )
         .await
         .forbidden();
@@ -709,7 +709,7 @@ async fn organizations() {
     app.call(
         "PATCH",
         "/v1/settings",
-        Some(json!({ "org_name": "Grace Church" })),
+        Some(json!({ "org_name": "Example Org" })),
     )
     .await;
     let r = app
@@ -723,7 +723,7 @@ async fn organizations() {
         )
         .await
         .ok();
-    assert_eq!(r.json()["organization_name"], "Grace Church");
+    assert_eq!(r.json()["organization_name"], "Example Org");
 }
 
 #[tokio::test]
@@ -824,11 +824,11 @@ async fn org_settings_first_run() {
         .call(
             "PATCH",
             "/v1/settings",
-            Some(json!({ "org_name": " Grace Church ", "timezone": "America/Chicago" })),
+            Some(json!({ "org_name": " Example Org ", "timezone": "America/Chicago" })),
         )
         .await
         .ok();
-    assert_eq!(r.json()["org_name"], "Grace Church");
+    assert_eq!(r.json()["org_name"], "Example Org");
     assert_eq!(r.json()["timezone"], "America/Chicago");
     assert_eq!(r.json()["configured"], true);
 
@@ -838,7 +838,7 @@ async fn org_settings_first_run() {
         .await;
     assert_eq!(r.json()["timezone"], "America/Chicago");
     let r = app.call("GET", "/v1/me/organizations", None).await;
-    assert_eq!(r.json()["organizations"][0]["name"], "Grace Church");
+    assert_eq!(r.json()["organizations"][0]["name"], "Example Org");
 }
 
 #[tokio::test]
@@ -907,13 +907,13 @@ async fn org_picture_is_set_shown_and_removed() {
 #[tokio::test]
 async fn org_settings_from_env_are_locked() {
     let app = App::with(|c| {
-        c.org_name = Some("Grace Church".into());
+        c.org_name = Some("Example Org".into());
         c.org_timezone = Some("Europe/London".into());
     })
     .await;
     let r = app.call("GET", "/v1/settings", None).await;
     let v = r.json();
-    assert_eq!(v["org_name"], "Grace Church");
+    assert_eq!(v["org_name"], "Example Org");
     assert_eq!(v["timezone"], "Europe/London");
     assert_eq!(v["configured"], true);
     assert_eq!(v["locked"], json!(["org_name", "timezone"]));
@@ -13330,7 +13330,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     app.call(
         "PATCH",
         "/v1/settings",
-        Some(json!({ "org_name": "Grace Church", "theme": "charcoal" })),
+        Some(json!({ "org_name": "Example Org", "theme": "charcoal" })),
     )
     .await;
     let light = app.upload_bucket(b"org light").await;
@@ -13359,7 +13359,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     assert_eq!(v["status"], "claimed");
     assert_eq!(v["screen_name"], "Lobby TV");
     assert_eq!(v["node_name"], "Lobby TV");
-    assert_eq!(v["org_name"], "Grace Church");
+    assert_eq!(v["org_name"], "Example Org");
     assert_eq!(v["theme"], "charcoal");
     assert_eq!(
         v["logos"],

@@ -6017,7 +6017,7 @@ components:
           type: array
           items: { $ref: '#/components/schemas/PickerNode' }
         organization_id: { type: string, description: 'The org this screen is paired to (self-hosted: server_id)' }
-        organization_name: { type: string, description: 'Shown on the TV, e.g. "Paired to Grace Church"' }
+        organization_name: { type: string, description: 'Shown on the TV, e.g. "Paired to Example Org"' }
         theme: { $ref: '#/components/schemas/Theme' }
         logos: { $ref: '#/components/schemas/DeviceLogos' }
         guest_remote_enabled: { type: boolean, description: 'Whether guest remote links may be created for this screen (the effective setting: space override, else the org default).' }

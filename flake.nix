@@ -96,7 +96,7 @@
                 enable = true;
                 package = self.packages.${system}.server;
                 bonjour = false;
-                orgName = "Grace Church";
+                orgName = "Example Org";
                 # The bundled storage, reached on loopback.
                 localStorage = { enable = true; publicUrl = "http://127.0.0.1:7470"; };
                 # Continuous replication of the database, to a local directory for the test.
@@ -131,7 +131,7 @@
               machine.wait_until_succeeds("find /var/lib/${slug}-replica -type f | grep -q .")
               machine.succeed(
                 "curl -sf -H \"Authorization: Bearer $(cat /var/lib/${slug}/bootstrap-token)\" "
-                "http://localhost:${toString port}/v1/me/organizations | grep 'Grace Church'"
+                "http://localhost:${toString port}/v1/me/organizations | grep 'Example Org'"
               )
             '';
           };
