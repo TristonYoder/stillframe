@@ -268,10 +268,11 @@ async fn database_at(dir: &std::path::Path, version: usize) -> sqlx::SqlitePool 
     )
     .await
     .unwrap();
-    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/legacy"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
     files.sort();
     for file in files.iter().take(version) {
         let sql = std::fs::read_to_string(file).unwrap();
@@ -717,4 +718,144 @@ async fn migration_38_marks_known_org_level_history() {
             "system"
         ]
     );
+}
+
+/// Every row `sql` returns, as one string per row.
+async fn lines(db: &sqlx::SqlitePool, sql: &str) -> Vec<String> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_all(db)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// SQL text without comments, quoted names or layout.
+fn plain(sql: &str) -> String {
+    let code: Vec<&str> = sql
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect();
+    let mut s = code.join(" ").replace('"', "");
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (from, to) in [("( ", "("), (" )", ")"), (" (", "("), (" ,", ",")] {
+        s = s.replace(from, to);
+    }
+    s
+}
+
+/// Tables, columns, keys, indexes, triggers and views.
+async fn schema(db: &sqlx::SqlitePool) -> Vec<String> {
+    let mut out: Vec<String> = lines(
+        db,
+        "SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_master ORDER BY type, name",
+    )
+    .await
+    .iter()
+    .map(|s| plain(s))
+    .collect();
+    for sql in [
+        "SELECT concat_ws('|', 'column', m.name, c.cid, c.name, c.type, c.\"notnull\", c.dflt_value, c.pk, c.hidden)
+         FROM sqlite_master m, pragma_table_xinfo(m.name) c WHERE m.type = 'table' ORDER BY m.name, c.cid",
+        "SELECT concat_ws('|', 'key', m.name, k.\"table\", k.seq, k.\"from\", k.\"to\", k.on_update, k.on_delete, k.\"match\")
+         FROM sqlite_master m, pragma_foreign_key_list(m.name) k WHERE m.type = 'table' ORDER BY 1",
+        "SELECT concat_ws('|', 'index', m.name, i.name, i.\"unique\", i.origin, i.partial, c.seqno, c.cid, c.name, c.\"desc\", c.coll, c.key)
+         FROM sqlite_master m, pragma_index_list(m.name) i, pragma_index_xinfo(i.name) c WHERE m.type = 'table' ORDER BY m.name, i.name, c.seqno",
+    ] {
+        out.extend(lines(db, sql).await);
+    }
+    out
+}
+
+/// Every row of every table, with well-formed seed timestamps masked.
+async fn rows(db: &sqlx::SqlitePool) -> Vec<String> {
+    let tables = lines(
+        db,
+        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+    )
+    .await;
+    let mut out = Vec::new();
+    for table in tables {
+        let columns: Vec<String> = lines(
+            db,
+            &format!("SELECT name FROM pragma_table_info('{table}')"),
+        )
+        .await
+        .iter()
+        .map(|c| match c.as_str() {
+            "created_at" | "updated_at" => {
+                format!("iif(\"{c}\" GLOB '????-??-??T??:??:??.???Z', 'time', quote(\"{c}\"))")
+            }
+            // `server_id` is made at start-up.
+            "value" => "iif(key = 'server_id', 'id', quote(value))".into(),
+            _ => format!("quote(\"{c}\")"),
+        })
+        .collect();
+        let sql = format!(
+            "SELECT concat_ws('|', '{table}', {}) FROM \"{table}\" ORDER BY rowid",
+            columns.join(", ")
+        );
+        out.extend(lines(db, &sql).await);
+    }
+    out
+}
+
+async fn started(dir: &std::path::Path) -> sqlx::SqlitePool {
+    let mut c = Config::defaults(dir.to_path_buf());
+    c.bonjour = false;
+    build_state(c).await.unwrap().db.clone()
+}
+
+async fn version(db: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_database_matches_one_built_by_the_legacy_chain() {
+    let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    database_at(old.path(), 39).await.close().await;
+    let old = started(old.path()).await;
+    let fresh = started(new.path()).await;
+    assert_eq!(version(&fresh).await, 39);
+    assert_eq!(schema(&fresh).await, schema(&old).await);
+    let seeded = rows(&fresh).await;
+    assert_eq!(
+        seeded.len(),
+        4,
+        "space, two profiles, server id: {seeded:?}"
+    );
+    assert_eq!(seeded, rows(&old).await);
+    assert!(!new.path().join("backups").exists());
+}
+
+#[tokio::test]
+async fn a_version_39_database_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 39).await;
+    for sql in [
+        "INSERT INTO settings (key, value) VALUES ('server_id', 'mine')",
+        "INSERT INTO screens (id, name, created_at) VALUES ('s', 'Hall', 'now')",
+    ] {
+        sqlx::query(sql).execute(&db).await.unwrap();
+    }
+    let before = (schema(&db).await, rows(&db).await);
+    db.close().await;
+    let db = started(dir.path()).await;
+    assert_eq!(version(&db).await, 39);
+    assert_eq!((schema(&db).await, rows(&db).await), before);
+    assert!(!dir.path().join("backups").exists());
+}
+
+#[tokio::test]
+async fn every_old_version_upgrades_to_the_baseline_schema() {
+    let new = tempfile::tempdir().unwrap();
+    let want = schema(&started(new.path()).await).await;
+    for from in 1..39 {
+        let old = tempfile::tempdir().unwrap();
+        database_at(old.path(), from).await.close().await;
+        let db = started(old.path()).await;
+        assert_eq!(version(&db).await, 39, "from {from}");
+        assert_eq!(schema(&db).await, want, "from {from}");
+    }
 }

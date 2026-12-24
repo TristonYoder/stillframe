@@ -77,7 +77,7 @@ A **space** holds folders of media and playlists. A new server has one, `Main`. 
 
 Space roles come from a space's sign-in group bindings (the IdP groups claim), from people added by hand, and from email invitations; the highest wins. An invitation sends no mail: it becomes membership the first time someone signs in with that address and the provider says it is verified (`email_verified: true`), so the provider must send `email` and `email_verified`.
 
-Upgrading to this release replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
+Upgrading a database from before spaces (schema version 21 or lower) replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
 
 ### Screen groups and what plays
 

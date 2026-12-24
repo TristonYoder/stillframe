@@ -345,52 +345,58 @@ fn load_or_create_bootstrap(dir: &std::path::Path) -> anyhow::Result<String> {
     Ok(token)
 }
 
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/0001_init.sql"),
-    include_str!("../migrations/0002_schedule.sql"),
-    include_str!("../migrations/0003_skip_dates.sql"),
-    include_str!("../migrations/0004_floor_plans.sql"),
-    include_str!("../migrations/0005_teams.sql"),
-    include_str!("../migrations/0006_nodes.sql"),
-    include_str!("../migrations/0007_screen_tags.sql"),
-    include_str!("../migrations/0008_libraries.sql"),
-    include_str!("../migrations/0009_media_uploads.sql"),
-    include_str!("../migrations/0010_source_sha256.sql"),
-    include_str!("../migrations/0011_api_keys.sql"),
-    include_str!("../migrations/0012_limits_and_index.sql"),
-    include_str!("../migrations/0013_access_model.sql"),
-    include_str!("../migrations/0014_content_groups.sql"),
-    include_str!("../migrations/0015_node_creator.sql"),
-    include_str!("../migrations/0016_events_index.sql"),
-    include_str!("../migrations/0017_node_capabilities.sql"),
-    include_str!("../migrations/0018_upload_targets.sql"),
-    include_str!("../migrations/0019_bucket_blobs.sql"),
-    include_str!("../migrations/0020_s3_only.sql"),
-    include_str!("../migrations/0021_thumbnail_index.sql"),
-    include_str!("../migrations/0022_spaces.sql"),
-    include_str!("../migrations/0023_screen_groups.sql"),
-    include_str!("../migrations/0024_placement_look.sql"),
-    include_str!("../migrations/0025_screen_last_node.sql"),
-    include_str!("../migrations/0026_logos.sql"),
-    include_str!("../migrations/0027_repair.sql"),
-    include_str!("../migrations/0028_guest_links.sql"),
-    include_str!("../migrations/0029_space_theme.sql"),
-    include_str!("../migrations/0030_unified_folders.sql"),
-    include_str!("../migrations/0031_quality_profiles.sql"),
-    include_str!("../migrations/0032_source_fingerprint.sql"),
-    include_str!("../migrations/0033_soundtracks.sql"),
-    include_str!("../migrations/0034_playlist_soundtracks.sql"),
-    include_str!("../migrations/0035_beds_to_soundtracks.sql"),
-    include_str!("../migrations/0036_upload_hardening.sql"),
-    include_str!("../migrations/0037_rights_follow_people.sql"),
-    include_str!("../migrations/0038_round3_hardening.sql"),
-    include_str!("../migrations/0039_max_screens.sql"),
+/// Creates schema version 39 in an empty database.
+const BASELINE: &str = include_str!("../migrations/0039_baseline.sql");
+const BASELINE_VERSION: i64 = 39;
+/// Migrations from version 40 on, in order.
+const NEXT: &[&str] = &[];
+/// Upgrades a database at version 1 to 38; step `n` leaves it at version `n`. Never edit these.
+const LEGACY: &[&str] = &[
+    include_str!("../migrations/legacy/0001_init.sql"),
+    include_str!("../migrations/legacy/0002_schedule.sql"),
+    include_str!("../migrations/legacy/0003_skip_dates.sql"),
+    include_str!("../migrations/legacy/0004_floor_plans.sql"),
+    include_str!("../migrations/legacy/0005_teams.sql"),
+    include_str!("../migrations/legacy/0006_nodes.sql"),
+    include_str!("../migrations/legacy/0007_screen_tags.sql"),
+    include_str!("../migrations/legacy/0008_libraries.sql"),
+    include_str!("../migrations/legacy/0009_media_uploads.sql"),
+    include_str!("../migrations/legacy/0010_source_sha256.sql"),
+    include_str!("../migrations/legacy/0011_api_keys.sql"),
+    include_str!("../migrations/legacy/0012_limits_and_index.sql"),
+    include_str!("../migrations/legacy/0013_access_model.sql"),
+    include_str!("../migrations/legacy/0014_content_groups.sql"),
+    include_str!("../migrations/legacy/0015_node_creator.sql"),
+    include_str!("../migrations/legacy/0016_events_index.sql"),
+    include_str!("../migrations/legacy/0017_node_capabilities.sql"),
+    include_str!("../migrations/legacy/0018_upload_targets.sql"),
+    include_str!("../migrations/legacy/0019_bucket_blobs.sql"),
+    include_str!("../migrations/legacy/0020_s3_only.sql"),
+    include_str!("../migrations/legacy/0021_thumbnail_index.sql"),
+    include_str!("../migrations/legacy/0022_spaces.sql"),
+    include_str!("../migrations/legacy/0023_screen_groups.sql"),
+    include_str!("../migrations/legacy/0024_placement_look.sql"),
+    include_str!("../migrations/legacy/0025_screen_last_node.sql"),
+    include_str!("../migrations/legacy/0026_logos.sql"),
+    include_str!("../migrations/legacy/0027_repair.sql"),
+    include_str!("../migrations/legacy/0028_guest_links.sql"),
+    include_str!("../migrations/legacy/0029_space_theme.sql"),
+    include_str!("../migrations/legacy/0030_unified_folders.sql"),
+    include_str!("../migrations/legacy/0031_quality_profiles.sql"),
+    include_str!("../migrations/legacy/0032_source_fingerprint.sql"),
+    include_str!("../migrations/legacy/0033_soundtracks.sql"),
+    include_str!("../migrations/legacy/0034_playlist_soundtracks.sql"),
+    include_str!("../migrations/legacy/0035_beds_to_soundtracks.sql"),
+    include_str!("../migrations/legacy/0036_upload_hardening.sql"),
+    include_str!("../migrations/legacy/0037_rights_follow_people.sql"),
+    include_str!("../migrations/legacy/0038_round3_hardening.sql"),
+    include_str!("../migrations/legacy/0039_max_screens.sql"),
 ];
 
 /// Apply pending migrations; refuse newer schemas; snapshot existing DBs.
 async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<()> {
     let (current,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(db).await?;
-    let latest = MIGRATIONS.len() as i64;
+    let latest = BASELINE_VERSION + NEXT.len() as i64;
     anyhow::ensure!(
         current <= latest,
         "the database is at schema version {current} but this server only knows version {latest}: it was written by a newer server. Run the newer server, or restore a backup"
@@ -398,12 +404,17 @@ async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<
     if current > 0 && current < latest {
         snapshot(db, data_dir, current, latest).await?;
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    let start: Vec<(i64, &str)> = if current == 0 {
+        vec![(BASELINE_VERSION, BASELINE)]
+    } else {
+        (1..).zip(LEGACY.iter().copied()).collect()
+    };
+    let next = (BASELINE_VERSION + 1..).zip(NEXT.iter().copied());
+    for (version, sql) in start.into_iter().chain(next).filter(|(v, _)| *v > current) {
         let mut tx = db.begin().await?;
-        sqlx::raw_sql(*sql).execute(&mut *tx).await?;
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "PRAGMA user_version = {}",
-            i + 1
+            "PRAGMA user_version = {version}"
         )))
         .execute(&mut *tx)
         .await?;
