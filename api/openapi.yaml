@@ -5536,6 +5536,7 @@ components:
         enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
         pixel_format: { type: string, enum: [v210, 2vuy, BGRA], description: 'DeckLink pixel format: 10-bit, 8-bit or BGRA. Absent means the node''s default.' }
         idle: { type: string, enum: [black, hold, off], description: 'DeckLink: what the output shows when no job plays. Absent means black.' }
+        show_as: { type: string, enum: [full_screen, window], description: 'A Mac''s own display (kind `display`): take over the whole display, or run in an ordinary window. Absent means full screen. Other output kinds ignore it.' }
 
     Assignment:
       type: object

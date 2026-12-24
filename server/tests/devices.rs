@@ -1183,10 +1183,21 @@ async fn controller_mode_limits_jobs() {
     // `control` and `confidence` can target any screen on any controller output.
     let r = put_n(&app, &node, 0, json!([
         { "output_key": "a", "job": "control", "screen_id": screen, "settings": { "view": "operator", "clock": 24 } },
-        { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12 } },
+        { "output_key": "b", "job": "confidence", "screen_id": screen, "settings": { "clock": 12, "show_as": "window" } },
         { "output_key": "dl", "job": "off", "settings": { "format": "1920x1080@50", "enabled": true, "pixel_format": "2vuy", "idle": "hold" } },
     ])).await.ok();
     assert_eq!(r.json()["assignments"].as_array().unwrap().len(), 3);
+    // Window mode is stored and returned; absent stays absent (full screen).
+    let shown = |key: &str| {
+        r.json()["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["output_key"] == key)
+            .unwrap()["settings"]["show_as"]
+            .clone()
+    };
+    assert_eq!((shown("a"), shown("b")), (Value::Null, json!("window")));
     // Shared output keeps chosen mode and on switch even with no job.
     let dl = r.json()["assignments"]
         .as_array()

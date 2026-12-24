@@ -92,6 +92,10 @@ Upgrading a database from before spaces (schema version 21 or lower) replaces te
 
 Upgrading to schema version 40 removes spaces' sign-in group bindings. Someone whose only access to a space came from a binding loses it, and their API keys stop working. Before upgrading, add those people to their spaces as members (Studio, Spaces, then the space's People).
 
+### Mac display outputs
+
+A Mac display output runs full screen or in a window (assignment setting `show_as`). It needs a current Studio, Node app and server: older ones drop the setting when they save assignments, which puts the output back to full screen.
+
 ### Screen groups and what plays
 
 A **screen group** is a target like a screen: it can be scheduled, overridden, sent commands and given a background playlist. It belongs to one or more spaces, and its playlists come from them; a group can show a space's content on a screen that is not otherwise in that space. `All screens` and one group per space exist automatically. Org admins manage any group, a space admin those of their own spaces and screens.

@@ -97,8 +97,29 @@ pub enum View {
     Operator,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowAs {
+    FullScreen,
+    Window,
+}
+
+/// A value this server does not know means full screen. It must not refuse the set, or lose the
+/// output's other settings.
+fn known_show_as<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ShowAs>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(ShowAs::deserialize(value).ok())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AssignmentSettings {
+    /// Mac display outputs only; absent = full screen.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_show_as"
+    )]
+    pub show_as: Option<ShowAs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,5 +1057,23 @@ mod tests {
         assert_eq!(raised_job(&playing, &[job("b", Job::Program, "s")]), None);
         assert_eq!(raised_job(&playing, &[job("b", Job::Control, "s")]), None);
         assert!(raised_job(&playing, &[job("b", Job::Control, "t")]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod show_as_tests {
+    use super::{AssignmentSettings, ShowAs};
+
+    #[test]
+    fn unknown_show_as_is_full_screen_and_keeps_the_other_settings() {
+        for value in ["\"picture_in_picture\"", "7", "null"] {
+            let json = format!(r#"{{"show_as":{value},"clock":24}}"#);
+            let settings: AssignmentSettings = serde_json::from_str(&json).expect("settings parse");
+            assert_eq!(settings.show_as, None);
+            assert_eq!(settings.clock, Some(24));
+        }
+        let settings: AssignmentSettings =
+            serde_json::from_str(r#"{"show_as":"window"}"#).expect("settings parse");
+        assert_eq!(settings.show_as, Some(ShowAs::Window));
     }
 }
