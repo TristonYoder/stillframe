@@ -1072,7 +1072,7 @@ pub async fn node(State(s): State<AppState>, p: Principal) -> ApiResult<Json<ser
 }
 
 /// Maximum outputs, and therefore screens, one device may have.
-const MAX_OUTPUTS: usize = 64;
+pub(super) const MAX_OUTPUTS: usize = 64;
 /// Display modes one output may list as supported.
 const MAX_OUTPUT_FORMATS: usize = 128;
 
@@ -1199,13 +1199,7 @@ pub async fn create_screen(
     let node = super::nodes::fetch_row(&s, &node_id)
         .await
         .map_err(|_| ApiError::unauthorized())?;
-    if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
-        return Err(ApiError::unprocessable(
-            "job_not_allowed_in_mode",
-            "only player devices own screens",
-        )
-        .because("screens_need_player"));
-    }
+    super::screens::require_player(&node)?;
     let mut outputs = super::nodes::outputs_of(&node);
     let Some(output) = outputs.iter_mut().find(|o| o.key == input.output_key) else {
         return Err(ApiError::unprocessable(
@@ -1219,42 +1213,7 @@ pub async fn create_screen(
     output.screen_id = Some(id.clone());
     output.role = crate::models::OutputRole::Program;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    // Count screens ever created in-transaction. Releasing, recreating, or racing can't bypass cap.
-    let made: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
-            .bind(&node_id)
-            .bind(&node_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
-        .bind(&node_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if made >= max_screens {
-        return Err(ApiError::new(
-            axum::http::StatusCode::CONFLICT,
-            "screen_limit",
-            "this device already has the maximum number of screens",
-        )
-        .because("screen_limit")
-        .with("max", max_screens));
-    }
-    if made >= MAX_OUTPUTS as i64 {
-        return Err(ApiError::unprocessable(
-            "too_many_screens",
-            "this device already has the maximum number of screens",
-        )
-        .with("max", MAX_OUTPUTS));
-    }
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
-        .fetch_one(&mut *tx)
-        .await?;
-    if total >= crate::limits::MAX_SCREENS {
-        return Err(ApiError::unprocessable(
-            "too_many_screens",
-            "this organization already has the maximum number of screens",
-        ));
-    }
+    super::screens::check_screen_room(&mut tx, &node_id).await?;
     let taken: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
     )

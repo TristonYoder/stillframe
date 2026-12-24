@@ -883,6 +883,61 @@ pub struct DeletedScreens {
     pub removed_node: Option<String>,
 }
 
+pub(super) fn require_player(node: &crate::models::NodeRow) -> ApiResult<()> {
+    if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
+        return Err(ApiError::unprocessable(
+            "job_not_allowed_in_mode",
+            "only player devices own screens",
+        )
+        .because("screens_need_player"));
+    }
+    Ok(())
+}
+
+/// Room for one more screen on this node and in the organization. Run it in the inserting tx.
+/// Counting screens ever created means releasing or recreating can't get around the node's cap.
+pub(super) async fn check_screen_room(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &str,
+) -> ApiResult<()> {
+    let made: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?")
+            .bind(node_id)
+            .bind(node_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
+        .bind(node_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if made >= max_screens {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "screen_limit",
+            "this device already has the maximum number of screens",
+        )
+        .because("screen_limit")
+        .with("max", max_screens));
+    }
+    if made >= super::device::MAX_OUTPUTS as i64 {
+        return Err(ApiError::unprocessable(
+            "too_many_screens",
+            "this device already has the maximum number of screens",
+        )
+        .with("max", super::device::MAX_OUTPUTS));
+    }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
+        .fetch_one(&mut *conn)
+        .await?;
+    if total >= crate::limits::MAX_SCREENS {
+        return Err(ApiError::unprocessable(
+            "too_many_screens",
+            "this organization already has the maximum number of screens",
+        ));
+    }
+    Ok(())
+}
+
 /// Deletes screens with `DELETE /v1/screens/{id}` rules. `remove_node` also unpairs a node.
 pub async fn delete_rows(
     s: &AppState,

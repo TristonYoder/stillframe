@@ -669,13 +669,7 @@ pub async fn assign_output(
                     ));
                 }
             }
-            if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
-                return Err(ApiError::unprocessable(
-                    "job_not_allowed_in_mode",
-                    "only player devices own screens",
-                )
-                .because("screens_need_player"));
-            }
+            super::screens::require_player(&node)?;
             if existing
                 .as_ref()
                 .is_some_and(|a| a.job == crate::assignments::Job::Program && a.screen_id.is_some())
@@ -705,42 +699,7 @@ pub async fn assign_output(
             if p.kind == crate::auth::Kind::User {
                 crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
             }
-            let made: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?",
-            )
-            .bind(&id)
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
-                .bind(&id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if made >= max_screens {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "screen_limit",
-                    "this device already has the maximum number of screens",
-                )
-                .because("screen_limit")
-                .with("max", max_screens));
-            }
-            if made >= 64 {
-                return Err(ApiError::unprocessable(
-                    "too_many_screens",
-                    "this device already has the maximum number of screens",
-                )
-                .with("max", 64));
-            }
-            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
-                .fetch_one(&mut *tx)
-                .await?;
-            if total >= crate::limits::MAX_SCREENS {
-                return Err(ApiError::unprocessable(
-                    "too_many_screens",
-                    "this organization already has the maximum number of screens",
-                ));
-            }
+            super::screens::check_screen_room(&mut tx, &id).await?;
             let taken: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
             )
