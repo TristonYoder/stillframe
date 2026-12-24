@@ -33,6 +33,15 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
     }
 }
 
+/// A guest's one screen. Naming any other is 404.
+async fn guest_screen(s: &AppState, gid: &str, explicit: Option<&str>) -> ApiResult<ScreenRow> {
+    let id = explicit.unwrap_or(gid);
+    if id != gid {
+        return Err(ApiError::not_found());
+    }
+    super::screens::fetch_row(s, id).await
+}
+
 /// Screen for a device call. `screen_id` defaults to the node's only screen.
 /// Explicit `screen_id` must match an allowed screen. Guests can access only theirs.
 async fn device_screen(
@@ -41,11 +50,7 @@ async fn device_screen(
     explicit: Option<&str>,
 ) -> ApiResult<ScreenRow> {
     if let Some(gid) = &p.guest_screen_id {
-        let id = explicit.unwrap_or(gid.as_str());
-        if id != gid {
-            return Err(ApiError::not_found());
-        }
-        return super::screens::fetch_row(s, id).await;
+        return guest_screen(s, gid, explicit).await;
     }
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
@@ -80,11 +85,7 @@ async fn controlled_screen(
     explicit: Option<&str>,
 ) -> ApiResult<ScreenRow> {
     if let Some(gid) = &p.guest_screen_id {
-        let id = explicit.unwrap_or(gid.as_str());
-        if id != gid {
-            return Err(ApiError::not_found());
-        }
-        return super::screens::fetch_row(s, id).await;
+        return guest_screen(s, gid, explicit).await;
     }
     let node_id = device_node(p)?;
     if let Some(id) = explicit {
