@@ -3298,3 +3298,26 @@ async fn replacing_a_screen_by_claim_checks_the_screens_current_spaces() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
 }
+
+#[tokio::test]
+async fn a_domain_member_reaches_only_everyone_spaces() {
+    let o = org().await;
+    let app = &o.app;
+    let joiner = o.idp.token("u-joined", &["stillframe-domain-member"]);
+    assert!(
+        roles(&me(app, &joiner).await).is_empty(),
+        "no shared space yet"
+    );
+    let shared = app
+        .new_space(json!({ "name": "Shared", "everyone": true }))
+        .await;
+    let joiner = o.idp.token("u-joined", &["stillframe-domain-member"]);
+    let m = me(app, &joiner).await;
+    assert!(m.get("org_role").is_none(), "{m}");
+    let r = roles(&m);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[&shared], "operator");
+    // Without the group, someone with no role sees nothing.
+    let nobody = o.idp.token("u-nobody", &[]);
+    assert!(roles(&me(app, &nobody).await).is_empty());
+}

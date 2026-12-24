@@ -19,7 +19,8 @@ info:
     - Org roles come from sign-in only: `admin` (admin groups, bootstrap token) and `editor` (editor groups),
       who acts as space editor everywhere. Space roles are `operator` < `editor` < `admin`, from members added by
       hand and claimed invites. An `everyone` space holds every
-      screen, and each person with any space role holds their highest one there, up to `editor`.
+      screen, and each person with any space role holds their highest one there, up to `editor`. A person whose
+      sign-in groups include `stillframe-domain-member` (hosted: joined by email domain) is at least `operator` there.
     - See a space and its content: any role there. Add or change content: editor there. A playlist uses media of its
       own space only (items it already holds stay). A playlist is available on a screen when its space is one of
       the screen's. See a screen: any role in one of its spaces; override and commands: operator there; schedule,

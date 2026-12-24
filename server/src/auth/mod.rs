@@ -323,6 +323,8 @@ const BOOTSTRAP_SUBJECT: &str = "bootstrap";
 /// The hosting gateway signs its own calls with this subject and `SERVICE_GROUP`.
 pub const SERVICE_SUBJECT: &str = "stillframe-gateway";
 pub const SERVICE_GROUP: &str = "org-admin";
+/// A member with no org role who joined by email domain: operator in `everyone` spaces.
+pub const DOMAIN_MEMBER_GROUP: &str = "stillframe-domain-member";
 
 /// The route only the hosting gateway calls: `PUT /v1/users/{subject}/access`.
 fn is_access_route(parts: &Parts) -> bool {
@@ -658,7 +660,7 @@ async fn user_principal(
             claim_invites(state, &subject, email).await?;
         }
     }
-    let memberships = memberships_of(state, &subject).await?;
+    let memberships = memberships_of(state, &subject, &idp_groups).await?;
 
     // A change of groups is written at once; the rest of the row at most once a minute.
     let res = if write_groups {

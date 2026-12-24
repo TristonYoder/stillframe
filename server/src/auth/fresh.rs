@@ -67,16 +67,19 @@ pub async fn require_fresh_key_conn(
 pub(super) async fn memberships_of(
     state: &AppState,
     subject: &str,
+    groups: &[String],
 ) -> Result<Vec<Membership>, ApiError> {
     let mut conn = state.db.acquire().await?;
-    memberships_of_conn(&mut conn, subject).await
+    memberships_of_conn(&mut conn, subject, groups).await
 }
 
-/// Space roles: membership, then Everyone.
+/// Space roles: membership, then Everyone. Domain members always reach Everyone spaces.
 async fn memberships_of_conn(
     conn: &mut sqlx::SqliteConnection,
     subject: &str,
+    groups: &[String],
 ) -> Result<Vec<Membership>, ApiError> {
+    let domain_member = groups.iter().any(|g| g == DOMAIN_MEMBER_GROUP);
     let spaces: Vec<(String, String, bool, Option<String>)> = sqlx::query_as(
         "SELECT s.id, s.name, s.everyone, m.role FROM spaces s
          LEFT JOIN space_members m ON m.space_id = s.id AND m.subject = ?
@@ -97,7 +100,8 @@ async fn memberships_of_conn(
         .iter()
         .filter_map(|(.., role)| *role)
         .max()
-        .map(|r| r.min(SpaceRole::Editor));
+        .map(|r| r.min(SpaceRole::Editor))
+        .max(domain_member.then_some(SpaceRole::Operator));
     Ok(granted
         .into_iter()
         .filter_map(|(space_id, space_name, everyone, role)| {
@@ -118,7 +122,7 @@ pub(super) async fn roles_for_groups_conn(
     groups: &[String],
 ) -> ApiResult<Principal> {
     let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(groups));
-    let memberships = memberships_of_conn(conn, subject).await?;
+    let memberships = memberships_of_conn(conn, subject, groups).await?;
     Ok(Principal {
         kind: Kind::User,
         subject: subject.to_string(),

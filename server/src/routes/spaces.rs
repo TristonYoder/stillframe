@@ -565,12 +565,19 @@ pub async fn delete_member(
             .fetch_optional(&mut *tx)
             .await?
             .flatten();
-    let org_role = groups
+    let groups: Vec<String> = groups
         .as_deref()
-        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
-        .and_then(|g| s.oidc.as_ref().and_then(|o| o.org_role_for(&g)));
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    // Groups that still give a role somewhere keep the keys.
+    let holds_a_role = s
+        .oidc
+        .as_ref()
+        .and_then(|o| o.org_role_for(&groups))
+        .is_some()
+        || groups.iter().any(|g| g == crate::auth::DOMAIN_MEMBER_GROUP);
     let mut revoked: Vec<(String, String)> = vec![];
-    if remaining == 0 && org_role.is_none() {
+    if remaining == 0 && !holds_a_role {
         let keys: Vec<(String, String)> =
             sqlx::query_as("SELECT id, name FROM api_keys WHERE created_by = ?")
                 .bind(&subject)
