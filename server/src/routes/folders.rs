@@ -46,7 +46,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Folder> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::FOLDER))
 }
 
 /// Folders shape the device picker, so devices refetch their manifests.

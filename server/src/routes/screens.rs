@@ -168,7 +168,7 @@ pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<ScreenRow> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::SCREEN))
 }
 
 pub async fn list(
@@ -284,16 +284,16 @@ pub async fn patch(
     }
     if let Some(Some(pl)) = &patch.placement {
         if !(0.0..=1.0).contains(&pl.x) || !(0.0..=1.0).contains(&pl.y) {
-            return Err(
-                ApiError::bad_request("placement x and y must be between 0 and 1")
-                    .because("placement_invalid"),
-            );
+            return Err(ApiError::bad_request(
+                "That spot is off the floor plan. Place the screen on the plan.",
+            )
+            .because("placement_invalid"));
         }
         if !(MIN_PLACEMENT_WIDTH..=MAX_PLACEMENT_WIDTH).contains(&pl.width) {
-            return Err(
-                ApiError::bad_request("placement width must be between 0.04 and 0.6")
-                    .because("placement_invalid"),
-            );
+            return Err(ApiError::bad_request(
+                "That screen size is out of range. Make it smaller or larger.",
+            )
+            .because("placement_invalid"));
         }
         let found: Option<String> = sqlx::query_scalar("SELECT id FROM floor_plans WHERE id = ?")
             .bind(&pl.floor_plan_id)
@@ -302,7 +302,7 @@ pub async fn patch(
         if found.is_none() {
             return Err(ApiError::unprocessable(
                 "invalid_floor_plan",
-                "floor plan does not exist",
+                "That floor plan doesn't exist. Refresh and pick another.",
             ));
         }
     }
@@ -373,7 +373,7 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
         out.push(Warning {
             code: "fallback_unavailable",
             message: format!(
-                "{}: the fallback playlist is no longer available; the home menu shows instead",
+                "{}: the fallback playlist is gone, so the home menu shows. Pick a new fallback.",
                 row.name
             ),
             screen_id: Some(row.id.clone()),
@@ -386,7 +386,7 @@ pub fn availability_warnings(w: &World, row: &ScreenRow) -> Vec<Warning> {
         out.push(Warning {
             code: "override_unavailable",
             message: format!(
-                "{}: the override playlist is no longer available and is skipped",
+                "{}: the override playlist is gone and is skipped. Pick another playlist.",
                 row.name
             ),
             screen_id: Some(row.id.clone()),
@@ -571,7 +571,7 @@ pub async fn set_override_row(
     if until.is_some_and(|u| u <= chrono::Utc::now()) {
         return Err(ApiError::unprocessable(
             "invalid_override",
-            "until must be in the future",
+            "The end time has passed. Pick a later time.",
         ));
     }
     let actor = Actor::of(p, w, &row.id);
@@ -780,7 +780,7 @@ fn bulk_targets(
     if targets.is_empty() {
         return Err(ApiError::unprocessable(
             "no_screens",
-            "no screens you operate match",
+            "None of the screens you can operate match. Pick other screens or ask an admin.",
         ));
     }
     Ok(targets)
@@ -819,7 +819,10 @@ pub async fn bulk_override(
         } else if playlist.is_some_and(|pl| !w.override_holds(&id, Some(pl), group.as_deref())) {
             warnings.push(Warning {
                 code: "override_unavailable",
-                message: format!("{}: the playlist is not available on this screen", row.name),
+                message: format!(
+                    "{}: that playlist can't play on this screen. Pick another.",
+                    row.name
+                ),
                 screen_id: Some(id.clone()),
                 playlist_id: input.playlist_id.clone(),
             });
@@ -887,7 +890,7 @@ pub(super) fn require_player(node: &crate::models::NodeRow) -> ApiResult<()> {
     if crate::assignments::Mode::parse(&node.mode) != crate::assignments::Mode::Player {
         return Err(ApiError::unprocessable(
             "job_not_allowed_in_mode",
-            "only player devices own screens",
+            "This kind of device can't own screens. Pick a player device.",
         )
         .because("screens_need_player"));
     }
@@ -914,7 +917,7 @@ pub(super) async fn check_screen_room(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "screen_limit",
-            "this device already has the maximum number of screens",
+            "This device has the most screens it can. Remove one first.",
         )
         .because("screen_limit")
         .with("max", max_screens));
@@ -922,7 +925,7 @@ pub(super) async fn check_screen_room(
     if made >= super::device::MAX_OUTPUTS as i64 {
         return Err(ApiError::unprocessable(
             "too_many_screens",
-            "this device already has the maximum number of screens",
+            "This device has the most screens it can. Remove one first.",
         )
         .with("max", super::device::MAX_OUTPUTS));
     }
@@ -932,7 +935,7 @@ pub(super) async fn check_screen_room(
     if total >= crate::limits::MAX_SCREENS {
         return Err(ApiError::unprocessable(
             "too_many_screens",
-            "this organization already has the maximum number of screens",
+            "Your organization has the most screens allowed. Remove one first.",
         ));
     }
     Ok(())
@@ -1171,19 +1174,28 @@ pub async fn command(
 pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiResult<StatusCode> {
     if matches!(cmd.name, CommandName::Jump) && cmd.item_index.is_none_or(|i| i < 0) {
         return Err(
-            ApiError::bad_request("jump requires a non-negative item_index")
+            ApiError::bad_request("Jump needs an item number of 0 or more. Pick an item.")
                 .because("item_index_invalid"),
         );
     }
     if cmd.step_index.is_some_and(|i| i < 0) {
         return Err(
-            ApiError::bad_request("step_index must not be negative").because("step_index_invalid")
+            ApiError::bad_request("The page number must be 0 or more. Pick a page.")
+                .because("step_index_invalid"),
         );
     }
     if cmd.on.is_some() && !matches!(cmd.name, CommandName::Blackout) {
-        return Err(ApiError::bad_request("on only applies to blackout").because("on_invalid"));
+        return Err(ApiError::bad_request(
+            "Only blackout takes an on or off value. Remove it and try again.",
+        )
+        .because("on_invalid"));
     }
-    let offline = || ApiError::conflict("screen_offline", "screen is offline");
+    let offline = || {
+        ApiError::conflict(
+            "screen_offline",
+            "That screen is offline. Check that its device is on and connected.",
+        )
+    };
     let online = row.node_id.as_deref().is_some_and(|n| s.hub.is_online(n));
     if !online {
         return Err(offline());

@@ -47,14 +47,15 @@ pub struct FloorPlanInput {
 fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
     input.name = crate::util::clean_name(&input.name)?;
     if input.image_sha256.as_deref().is_some_and(|h| !is_sha256(h)) {
-        return Err(
-            ApiError::bad_request("image_sha256 must be 64 lowercase hex characters")
-                .because("sha256_invalid"),
-        );
+        return Err(ApiError::bad_request(
+            "The image checksum isn't valid. Update the app and try again.",
+        )
+        .because("sha256_invalid"));
     }
     if input.image_width.is_some_and(|w| w < 1) || input.image_height.is_some_and(|h| h < 1) {
         return Err(
-            ApiError::bad_request("image size must be positive").because("image_size_invalid")
+            ApiError::bad_request("That image size isn't valid. Pick another image.")
+                .because("image_size_invalid"),
         );
     }
     Ok(())
@@ -63,10 +64,11 @@ fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
 async fn check_blob(s: &AppState, input: &FloorPlanInput) -> ApiResult<()> {
     if let Some(sha) = &input.image_sha256 {
         if !library::bucket_blob_valid(s, sha).await? {
-            return Err(
-                ApiError::unprocessable("blob_missing", "upload the image blob first")
-                    .because("image"),
-            );
+            return Err(ApiError::unprocessable(
+                "blob_missing",
+                "The image hasn't finished uploading. Upload it again, then save.",
+            )
+            .because("image"));
         }
     }
     Ok(())
@@ -79,7 +81,7 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<FloorPlan> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::FLOOR_PLAN))
 }
 
 fn broadcast_floor_plans_changed(s: &AppState) {

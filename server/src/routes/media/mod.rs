@@ -102,7 +102,7 @@ async fn visible(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, &'s
     super::assignments::require_user(p)?;
     let m = library::fetch_media(s, id).await?;
     let access = access::media_access(p, &m.space_id, m.missing_at.is_some())
-        .ok_or_else(ApiError::not_found)?;
+        .ok_or_else(|| ApiError::missing(crate::error::missing::FILE))?;
     Ok((m, access))
 }
 
@@ -141,7 +141,7 @@ async fn name_free(
     match taken {
         Some(_) => Err(ApiError::conflict(
             "name_taken",
-            "the folder already has a file with that name",
+            "That folder already has a file with that name. Use a different name.",
         )
         .because("file")),
         None => Ok(()),
@@ -171,7 +171,7 @@ async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()>
     if !library::bucket_blob_valid(s, t).await? {
         return Err(ApiError::unprocessable(
             "blob_missing",
-            "thumbnail blob has not been uploaded",
+            "The thumbnail hasn't finished uploading. Try the upload again.",
         )
         .because("thumbnail"));
     }
@@ -180,10 +180,11 @@ async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()>
 
 fn taken_or(e: sqlx::Error) -> ApiError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => {
-            ApiError::conflict("name_taken", "the folder already has a file with that name")
-                .because("file")
-        }
+        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict(
+            "name_taken",
+            "That folder already has a file with that name. Use a different name.",
+        )
+        .because("file"),
         _ => e.into(),
     }
 }
@@ -214,7 +215,10 @@ pub async fn create(
     check_sha(&input.sha256)?;
     check_media_caps(&s, &p).await?;
     if input.mime.trim().is_empty() {
-        return Err(ApiError::bad_request("mime is required").because("mime_required"));
+        return Err(ApiError::bad_request(
+            "The file type is missing. Try uploading the file again.",
+        )
+        .because("mime_required"));
     }
     let (space, name, path) = target(&s, &p, &input.folder_id, &input.name).await?;
     name_free(&s, &input.folder_id, &name, None).await?;
@@ -294,7 +298,7 @@ async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tr
             access::require_space(p, &m.space_id, SpaceRole::Editor)?;
             return Err(ApiError::unprocessable(
                 "media_missing",
-                "the file was deleted",
+                "That file was deleted. Refresh and pick another.",
             ));
         }
     }
@@ -346,7 +350,7 @@ pub async fn patch(
         if !users.is_empty() || !st_users.is_empty() {
             return Err(ApiError::conflict(
                 "media_in_use",
-                "playlists or soundtracks in this space use the file; copy it instead",
+                "Playlists or soundtracks use this file. Copy it instead of moving it.",
             )
             .with("playlist_ids", users)
             .with("soundtrack_ids", st_users));
@@ -485,7 +489,7 @@ pub(super) async fn copy_into_space(
         if let Some((_, max)) = over {
             return Err(ApiError::unprocessable(
                 "quota_exceeded",
-                "the copy would make too many media files",
+                "Copying would pass the media file limit. Delete some files and try again.",
             )
             .with("what", "media files")
             .with("max", max));
@@ -563,7 +567,7 @@ pub(super) async fn copy_row(
     .await
     .map_err(taken_or)?;
     if done.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::FILE));
     }
     tx.commit().await?;
     Ok(id)
@@ -591,7 +595,7 @@ pub async fn copy(
     if source.missing_at.is_some() {
         return Err(ApiError::unprocessable(
             "media_missing",
-            "the file was deleted",
+            "That file was deleted. Refresh and pick another.",
         ));
     }
     if !library::space_holds_object(&s, &dest.space_id, &source.object_key).await? {
@@ -658,7 +662,10 @@ pub async fn replace(
         check_sha(h)?;
     }
     if input.mime.trim().is_empty() {
-        return Err(ApiError::bad_request("mime is required").because("mime_required"));
+        return Err(ApiError::bad_request(
+            "The file type is missing. Try uploading the file again.",
+        )
+        .because("mime_required"));
     }
     check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
     let (m, _) = editable(&s, &p, &id).await?;
@@ -689,7 +696,10 @@ pub async fn replace(
     if input.kind.as_str() != m.kind {
         return Err(ApiError::unprocessable(
             "kind_mismatch",
-            format!("a {} can only be replaced with another {}", m.kind, m.kind),
+            format!(
+                "A {} can only be replaced with another {}. Pick a matching file.",
+                m.kind, m.kind
+            ),
         )
         .with("kind", &m.kind));
     }
@@ -707,7 +717,7 @@ pub async fn replace(
         None => {
             return Err(ApiError::conflict(
                 "media_changed",
-                "the file was replaced while this replace ran",
+                "Someone else replaced this file while you were. Refresh and try again.",
             ))
         }
     };

@@ -64,10 +64,11 @@ pub(super) async fn require_target(s: &AppState, object_key: &str) -> ApiResult<
     if waiting {
         Ok(())
     } else {
-        Err(
-            ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-                .because("file"),
+        Err(ApiError::unprocessable(
+            "blob_missing",
+            "The file didn't reach storage. Upload it again.",
         )
+        .because("file"))
     }
 }
 
@@ -85,11 +86,17 @@ pub(super) async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String
         }
     }
     Err(if found_wrong {
-        ApiError::unprocessable("hash_mismatch", "the object in S3 does not match sha256")
-            .because("object")
+        ApiError::unprocessable(
+            "hash_mismatch",
+            "The uploaded file is damaged. Upload it again.",
+        )
+        .because("object")
     } else {
-        ApiError::unprocessable("blob_missing", "the file has not been uploaded to S3")
-            .because("file")
+        ApiError::unprocessable(
+            "blob_missing",
+            "The file didn't reach storage. Upload it again.",
+        )
+        .because("file")
     })
 }
 
@@ -105,24 +112,27 @@ pub async fn upload(
     if let Some(id) = replaces {
         let (m, _) = editable(&s, &p, id).await?;
         if m.folder_id.as_deref() != Some(input.folder_id.as_str()) {
-            return Err(
-                ApiError::bad_request("folder_id must be the replaced file's folder")
-                    .because("folder_mismatch"),
-            );
+            return Err(ApiError::bad_request(
+                "A replacement must stay in the file's folder. Try again from that folder.",
+            )
+            .because("folder_mismatch"));
         }
         if m.sha256 == input.sha256 {
             return Ok(Json(json!({ "already_present": true })));
         }
     }
     if input.size < 0 {
-        return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
+        return Err(ApiError::bad_request(
+            "The file size isn't valid. Try uploading the file again.",
+        )
+        .because("size_negative"));
     }
     let b = s.storage()?;
     if input.size > S3_MAX_OBJECT {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "file_too_large",
-            "S3 objects are limited to 5 TiB",
+            "Files over 5 TiB are not supported. Pick a smaller file.",
         ));
     }
     // Re-requesting the same file reuses its key and signed bytes. Anything else gets a new key.
@@ -192,7 +202,7 @@ pub async fn upload(
         if kept.rows_affected() == 0 {
             // The reservation went with its space meanwhile.
             let _ = b.abort_multipart(&key, &s3_upload_id).await;
-            return Err(ApiError::not_found());
+            return Err(ApiError::missing(crate::error::missing::UPLOAD));
         }
         return Ok(Json(json!({
             "already_present": false,
@@ -261,7 +271,9 @@ async fn upload_row(s: &AppState, id: &str) -> ApiResult<Option<UploadRow>> {
 /// Caller's multipart upload if they can still add files to its space, plus the bucket.
 async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
     crate::routes::assignments::require_user(p)?;
-    let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
+    let row = upload_row(s, id)
+        .await?
+        .ok_or_else(|| ApiError::missing(crate::error::missing::UPLOAD))?;
     if row.created_by != p.subject {
         return Err(ApiError::forbidden());
     }
@@ -272,7 +284,9 @@ async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadR
 /// An upload the caller may cancel: their own, or anyone's in a space they administer.
 async fn cancellable_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
     crate::routes::assignments::require_user(p)?;
-    let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
+    let row = upload_row(s, id)
+        .await?
+        .ok_or_else(|| ApiError::missing(crate::error::missing::UPLOAD))?;
     if row.created_by == p.subject {
         access::require_space(p, &row.space_id, SpaceRole::Editor)?;
     } else {
@@ -432,10 +446,10 @@ pub async fn upload_parts(
 ) -> ApiResult<Json<Value>> {
     let (row, b) = own_upload(&s, &p, &id).await?;
     if input.parts.is_empty() || input.parts.len() > 100 {
-        return Err(
-            ApiError::bad_request("sign between 1 and 100 parts at a time")
-                .because("part_batch_invalid"),
-        );
+        return Err(ApiError::bad_request(
+            "The upload asked for too many parts at once. Update the app and try again.",
+        )
+        .because("part_batch_invalid"));
     }
     let expires = (chrono::Utc::now()
         + chrono::Duration::from_std(crate::storage::PRESIGN_TTL).unwrap_or_default())
@@ -445,7 +459,7 @@ pub async fn upload_parts(
         check_sha(&part.sha256)?;
         if part.number < 1 || part.number > row.part_count {
             return Err(ApiError::bad_request(format!(
-                "part numbers run from 1 to {}",
+                "Part numbers run from 1 to {}. Restart the upload.",
                 row.part_count
             ))
             .because("part_number_invalid")
@@ -520,7 +534,7 @@ async fn finish_upload(
         let (true, Some(etag)) = (signed.contains(&(n,)), etags.get(&n)) else {
             return Err(ApiError::unprocessable(
                 "upload_incomplete",
-                format!("part {n} was not signed or has no ETag"),
+                format!("Part {n} of the upload didn't finish. Retry the upload."),
             )
             .because("part_unsigned")
             .with("part", n));
@@ -530,15 +544,18 @@ async fn finish_upload(
     b.complete_multipart(&row.object_key, &row.s3_upload_id, &parts)
         .await?;
     let info = b.head_info(&row.object_key).await?.ok_or_else(|| {
-        ApiError::unprocessable("upload_incomplete", "the joined file is not in S3")
-            .because("not_joined")
+        ApiError::unprocessable(
+            "upload_incomplete",
+            "The upload didn't finish in storage. Upload the file again.",
+        )
+        .because("not_joined")
     })?;
     if info.size != row.size {
         library::delete_object(&s, &row.object_key).await?;
         forget_upload(&s, &row.id).await?;
         return Err(ApiError::unprocessable(
             "hash_mismatch",
-            "the joined file does not match the declared size",
+            "The uploaded file is the wrong size. Upload it again.",
         )
         .because("joined"));
     }

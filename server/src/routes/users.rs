@@ -42,14 +42,15 @@ pub async fn put_access(
     }
     if subject.is_empty() || subject.len() > MAX_SUBJECT_LEN {
         return Err(
-            ApiError::bad_request("subject is empty or too long").because("subject_invalid")
+            ApiError::bad_request("That user ID isn't valid. Check it and try again.")
+                .because("subject_invalid"),
         );
     }
     if input.groups.len() > MAX_GROUPS || input.groups.iter().any(|g| g.len() > MAX_GROUP_LEN) {
-        return Err(
-            ApiError::bad_request("too many groups or a group name is too long")
-                .because("groups_invalid"),
-        );
+        return Err(ApiError::bad_request(
+            "Too many groups, or a group name is too long. Trim them and try again.",
+        )
+        .because("groups_invalid"));
     }
     let mut groups = input.groups;
     groups.sort();

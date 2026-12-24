@@ -89,13 +89,17 @@ pub async fn start(
     let input: StartInput = if body.iter().all(u8::is_ascii_whitespace) {
         StartInput::default()
     } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
+        serde_json::from_slice(&body).map_err(|e| {
+            ApiError::bad_request(format!(
+                "The server couldn't read the request. Try again. ({e})"
+            ))
+            .because("invalid_body")
+        })?
     };
     let mode = input.mode.unwrap_or_default();
     if matches!(input.kind, PairingKind::Single) && mode != crate::assignments::Mode::Player {
         return Err(ApiError::bad_request(
-            "mode only applies to kind node; single-screen devices are players",
+            "This device has one screen and can't take a mode. Pair it without one.",
         )
         .because("mode_needs_node"));
     }
@@ -117,7 +121,7 @@ pub async fn start(
     .await?;
     if pending >= MAX_PENDING_PAIRINGS {
         return Err(super::device_auth::too_many_waiting(
-            "too many pairing codes are waiting, try again shortly",
+            "Too many pairing codes are waiting. Wait a few minutes and try again.",
         ));
     }
     if let Some(ip) = &ip {
@@ -128,7 +132,7 @@ pub async fn start(
             .count() as i64;
         if mine >= allowance {
             return Err(super::device_auth::too_many_waiting(
-                "this address has too many pairing codes waiting",
+                "This address has too many pairing codes waiting. Pair one, or wait a few minutes.",
             ));
         }
     }
@@ -254,14 +258,14 @@ pub async fn claim(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "pairing_not_found",
-            "unknown or expired code",
+            "That code isn't valid or has expired. Get a new code from the screen.",
         ));
     };
     super::api_keys::release_attempt(&s, "pairing", &p.subject);
     let single = kind == "single";
     if !single && input.playlist_id.is_some() {
         return Err(
-            ApiError::bad_request("playlist_id only applies to single-screen pairings")
+            ApiError::bad_request("This device has several screens, so it can't take a playlist here. Set it on each screen after pairing.")
                 .because("single_screen_only"),
         );
     }
@@ -354,7 +358,7 @@ pub async fn claim(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "pairing_not_found",
-            "unknown or expired code",
+            "That code isn't valid or has expired. Get a new code from the screen.",
         ));
     }
     tx.commit().await?;
@@ -422,7 +426,7 @@ fn code_not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "pairing_not_found",
-        "unknown or expired code",
+        "That code isn't valid or has expired. Get a new code from the screen.",
     )
 }
 
@@ -478,7 +482,7 @@ pub async fn preview(
     if claimed.is_some() {
         return Err(ApiError::conflict(
             "device_in_use",
-            "that device belongs to a screen already",
+            "That device already has a screen. Remove it from that screen first.",
         ));
     }
     super::api_keys::release_attempt(&s, budget, &p.subject);
@@ -529,14 +533,14 @@ async fn claim_replace(
     if claimed.is_some() {
         return Err(ApiError::conflict(
             "device_in_use",
-            "that device belongs to a screen already",
+            "That device already has a screen. Remove it from that screen first.",
         ));
     }
     super::api_keys::release_attempt(s, "repair", &p.subject);
     if kind != "single" {
         return Err(ApiError::unprocessable(
             "replace_needs_screen_device",
-            "this code is from a Mac or iPad node, not a single-screen device such as an Apple TV",
+            "This code is from a Mac or iPad, so it can't replace a screen. Use a code from an Apple TV.",
         ));
     }
     // A different network is allowed when the admin types the screen's name.
@@ -545,7 +549,7 @@ async fn claim_replace(
     {
         return Err(ApiError::unprocessable(
             "different_network",
-            "the new device is on a different network: type the screen's name to confirm",
+            "The new device is on a different network. Type the screen's name to confirm.",
         ));
     }
     let name = match input.name.trim() {
@@ -738,7 +742,8 @@ pub async fn poll(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let secret = poll_secret(&headers).ok_or_else(ApiError::not_found)?;
+    let secret =
+        poll_secret(&headers).ok_or_else(|| ApiError::missing(crate::error::missing::PAIRING))?;
     poll_response(&s, &id, &secret).await
 }
 
@@ -757,10 +762,10 @@ async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Respon
             .bind(id)
             .fetch_optional(&s.db)
             .await?
-            .ok_or_else(ApiError::not_found)?;
+            .ok_or_else(|| ApiError::missing(crate::error::missing::PAIRING))?;
     let given = sha256_hex(secret.as_bytes());
     if !bool::from(given.as_bytes().ct_eq(row.secret_hash.as_bytes())) {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::PAIRING));
     }
     if let Some(node_id) = row.node_id {
         let mut v = serde_json::json!({ "status": "claimed", "node_id": node_id });

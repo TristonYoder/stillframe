@@ -3809,74 +3809,90 @@ components:
         code:
           type: string
           description: |
-            Stable machine code. Clients word their own messages from `code`, `reason` and `params`;
-            `message` is English for logs and API users. Codes and the reasons each can carry:
-            - `audio_conflict`: `one_output`, `other_device`
-            - `automatic_group`: an automatic group can't be edited or deleted
-            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`
-            - `blob_missing`: `file`, `image`, `logo`, `thumbnail`
-            - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503)
-            - `control_needs_input`
-            - `file_too_large`
-            - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `soundtrack_edit_required`, `space_admin_required`, `space_editor_required`
-            - `hash_mismatch`: `joined`, `object`
-            - `insufficient_storage`
-            - `internal`
-            - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`
-            - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16)
-            - `invalid_floor_plan`
-            - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`
-            - `invalid_outputs`: `output_empty`, `output_repeated`
-            - `invalid_override`
-            - `invalid_playlist`: `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `transition_too_long`
-            - `invalid_soundtrack`: `folder_unknown`, `soundtrack_fade`, `soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`
-            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`
-            - `invalid_space`: `space_unknown`
-            - `soundtrack_in_use`: delete blocked while playlists reference the soundtrack (`params.playlists`)
-            - `invalid_timezone`
-            - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`
-            - `kind_mismatch`
-            - `last_space`
-            - `media_in_use`: playlists or soundtracks of the file's space use it (`params.playlist_ids`, `params.soundtrack_ids`)
-            - `media_changed`: another replace got there first
-            - `media_missing`
-            - `name_taken`: `file`, `folder`
-            - `no_screens`
-            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `soundtrack_not_visible`, `space_not_visible`
-            - `not_supported`: `single_organization`
-            - `organization_not_found`
-            - `output_has_screen`
-            - `pairing_not_found`: one wording for a code that never existed and one that expired, so codes cannot be probed
-            - `device_in_use`: the code belongs to a device that already has a screen (409)
-            - `different_network`: replacing a device from another network needs `confirm_screen_name` (422)
-            - `replace_needs_screen_device`: the code is from a Mac or iPad node, not a single-screen device (422)
-            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per space (org admins are exempt), or per person (media files and pairing claims)
-            - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429)
-            - `playlist_unavailable`: `not_on_group`, `not_on_screen`, `playlist_unknown`
-            - `schedule_conflict`
-            - `invalid_theme`: not one of the ten theme ids (`params.themes`)
-            - `logo_too_large`: a logo blob is over 1 MiB (`params.field`, `params.max_bytes`)
-            - `screen_id_required`
-            - `screen_must_be_local`
-            - `screen_offline`
-            - `screen_required`
-            - `setting_locked`: `org_name`, `timezone`
-            - `space_not_empty`
-            - `space_not_held`
-            - `space_required`
-            - `no_spaces`
-            - `storage_not_configured`: the server configuration provides no storage
-            - `storage_unreachable`: `s3`
-            - `target_not_assigned`
-            - `too_many_requests`: too many pairing or sign-in starts, or codes waiting; wait `params.retry_after_secs` (429)
-            - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
-            - `unauthorized`: reason `screen_not_controlled` when a guest link's device no longer plays or controls its screen; reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why
-            - `unknown_node`
-            - `unknown_output`
-            - `unknown_screen`
-            - `unknown_user`
-            - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`
-            - `version_conflict`: `assignments`, `playlist`, `soundtrack`
+            Stable machine code. `message` says in plain English what happened and what to try; clients may word
+            their own from `code`, `reason` and `params`. Codes, the reasons each can carry, and what to try:
+            - `audio_conflict`: `one_output`, `other_device`. Try: turn audio off on the other output.
+            - `automatic_group`: an automatic group can't be edited or deleted. Try: change the spaces instead.
+            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`. Try: correct the value named in the message, or update the app.
+            - `blob_missing`: `file`, `image`, `logo`, `thumbnail`. Try: upload the file again.
+            - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503). Try: wait a moment and retry.
+            - `control_needs_input`. Try: pick an output that takes input.
+            - `file_too_large`. Try: pick a smaller file.
+            - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `soundtrack_edit_required`, `space_admin_required`, `space_editor_required`. Try: ask an admin for the needed role.
+            - `hash_mismatch`: `joined`, `object`. Try: upload the file again.
+            - `insufficient_storage`. Try: delete files or finish uploads.
+            - `internal`. Try: retry, then check the server logs.
+            - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`. Try: correct the job and save again.
+            - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16). Try: update the device app.
+            - `invalid_floor_plan`. Try: pick another floor plan.
+            - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`. Try: pick another folder.
+            - `invalid_outputs`: `output_empty`, `output_repeated`. Try: update the device app and reconnect.
+            - `invalid_override`. Try: pick a later end time.
+            - `invalid_playlist`: `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `transition_too_long`. Try: fix the item named in the message.
+            - `invalid_soundtrack`: `folder_unknown`, `soundtrack_fade`, `soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`. Try: fix the track or level named in the message.
+            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`. Try: check the dates, times and targets.
+            - `invalid_space`: `space_unknown`. Try: pick another space.
+            - `soundtrack_in_use`: delete blocked while playlists reference the soundtrack (`params.playlists`). Try: remove it from its playlists first.
+            - `invalid_timezone`. Try: pick a time zone from the list.
+            - `job_not_allowed_in_mode`: `mode_jobs`, `screens_need_player`. Try: pick a job the device supports.
+            - `kind_mismatch`. Try: pick a file of the same kind.
+            - `last_space`. Try: add another space first.
+            - `media_in_use`: playlists or soundtracks of the file's space use it (`params.playlist_ids`, `params.soundtrack_ids`). Try: copy the file instead.
+            - `media_changed`: another replace got there first. Try: reload and try again.
+            - `media_missing`. Try: pick another file.
+            - `name_taken`: `file`, `folder`. Try: use a different name.
+            - `no_screens`. Try: pick other screens.
+            - `not_found`: `folder_unknown`, `group_not_visible`, `playlist_not_visible`, `soundtrack_not_visible`, `space_not_visible`. Try: refresh and pick another.
+            - `not_supported`: `single_organization`. Try: change it in the server configuration or sign-in provider.
+            - `organization_not_found`. Try: check the server address and organization.
+            - `output_has_screen`. Try: pick another output.
+            - `pairing_not_found`: one wording for a code that never existed and one that expired, so codes cannot be probed. Try: get a new code from the screen.
+            - `device_in_use`: the code belongs to a device that already has a screen (409). Try: remove the device from its screen first.
+            - `different_network`: replacing a device from another network needs `confirm_screen_name` (422). Try: confirm with the screen name.
+            - `replace_needs_screen_device`: the code is from a Mac or iPad node, not a single-screen device (422). Try: use a code from a single-screen device.
+            - `quota_exceeded`: the server already holds the most of this kind of object it allows (`params.what`, `params.max`); the cap may be server-wide, per space (org admins are exempt), or per person (media files and pairing claims). Try: delete some and retry.
+            - `rate_limited`: too many writes or new sockets; wait `params.retry_after_secs` (429). Try: wait and retry.
+            - `playlist_unavailable`: `not_on_group`, `not_on_screen`, `playlist_unknown`. Try: pick a playlist from one of the screen's spaces.
+            - `schedule_conflict`. Try: repeat with a resolution.
+            - `invalid_theme`: not one of the ten theme ids (`params.themes`). Try: pick a listed theme.
+            - `logo_too_large`: a logo blob is over 1 MiB (`params.field`, `params.max_bytes`). Try: pick a smaller image.
+            - `screen_id_required`. Try: choose a screen.
+            - `screen_must_be_local`. Try: move the screen to this device instead.
+            - `screen_offline`. Try: check the device is on and connected.
+            - `screen_required`. Try: choose a screen.
+            - `setting_locked`: `org_name`, `timezone`. Try: change it in the server configuration.
+            - `space_not_empty`. Try: move or delete its content first.
+            - `space_not_held`. Try: pick another space or ask an admin.
+            - `space_required`. Try: choose a space.
+            - `no_spaces`. Try: ask an admin to add you to a space.
+            - `storage_not_configured`: the server configuration provides no storage. Try: ask the server admin to set up storage.
+            - `storage_unreachable`: `s3`. Try: retry, then check storage settings.
+            - `target_not_assigned`. Try: assign the screen in Studio.
+            - `too_many_requests`: too many pairing or sign-in starts, or codes waiting; wait `params.retry_after_secs` (429). Try: wait `params.retry_after_secs` and retry.
+            - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429). Try: close some apps or tabs.
+            - `unauthorized`: reason `screen_not_controlled` when a guest link's device no longer plays or controls its screen; reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why. Try: sign in or pair again.
+            - `unknown_node`. Try: refresh and pick another device.
+            - `unknown_output`. Try: refresh and pick another output.
+            - `unknown_screen`. Try: refresh and pick another screen.
+            - `unknown_user`. Try: invite them by email.
+            - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`. Try: upload the file again.
+            - `version_conflict`: `assignments`, `playlist`, `soundtrack`. Try: reload and redo the change.
+            - `default_profile`: Try: make another profile the default first.
+            - `default_required`: Try: make another profile the default.
+            - `folder_path_too_long`: Try: use shorter names or fewer levels.
+            - `folder_too_deep`: Try: move the folder higher up.
+            - `guest_remote_disabled`: Try: ask an admin to turn guest remote on.
+            - `invalid_duration`: Try: choose 5 to 43200 minutes.
+            - `invalid_expiry`: Try: pick a date between five minutes and two years away.
+            - `job_not_allowed`: Try: change the job in Studio.
+            - `not_via_code`: Try: create that key in Studio.
+            - `profile_in_use`: Try: change the spaces using it first.
+            - `screen_limit`: Try: remove a screen from the device first.
+            - `screen_not_played`: Try: pick a screen that has a device.
+            - `too_many_attempts`: Try: wait a few minutes and retry.
+            - `too_many_keys`: Try: revoke a key first.
+            - `too_many_screens`: Try: remove a screen first.
+            - `unknown_space`: Try: refresh and pick another space.
         reason:
           type: string
           description: Finer cause within `code` (listed under `code`). Absent when the code has one cause.
@@ -3889,7 +3905,7 @@ components:
             `soundtrack_ids`, `screen`, `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
             `claim_value`, `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
             on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
-        message: { type: string, description: English description for logs; not for display. }
+        message: { type: string, description: 'Plain English, what happened and one thing to try. May change between versions.' }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
         current:
           description: |

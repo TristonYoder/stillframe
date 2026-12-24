@@ -114,14 +114,14 @@ fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
     for b in bindings {
         b.claim_value = b.claim_value.trim().to_string();
         if b.claim_value.is_empty() {
-            return Err(
-                ApiError::bad_request("oidc_bindings claim_value must not be empty")
-                    .because("claim_value_empty"),
-            );
+            return Err(ApiError::bad_request(
+                "A sign-in group mapping is empty. Enter a group name.",
+            )
+            .because("claim_value_empty"));
         }
         if !seen.insert(b.claim_value.clone()) {
             return Err(ApiError::bad_request(format!(
-                "oidc_bindings lists {} more than once",
+                "The sign-in group {} is listed twice. Remove one.",
                 b.claim_value
             ))
             .because("claim_value_repeated")
@@ -134,7 +134,8 @@ fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
 fn check_quota(quota: Option<i64>) -> ApiResult<()> {
     if quota.is_some_and(|q| q < 0) {
         return Err(
-            ApiError::bad_request("quota_bytes must not be negative").because("quota_negative")
+            ApiError::bad_request("The storage limit can't be negative. Enter 0 or more.")
+                .because("quota_negative"),
         );
     }
     Ok(())
@@ -300,9 +301,11 @@ pub async fn patch(
                 .fetch_one(&s.db)
                 .await?;
         if !exists {
-            return Err(ApiError::bad_request("unknown quality profile")
-                .because("unknown_quality_profile")
-                .with("quality_profile_id", pid));
+            return Err(ApiError::bad_request(
+                "That quality profile doesn't exist. Refresh and pick another.",
+            )
+            .because("unknown_quality_profile")
+            .with("quality_profile_id", pid));
         }
     }
     let name = match &input.name {
@@ -420,7 +423,7 @@ pub async fn delete(
     if media > 0 || playlists > 0 || soundtracks > 0 {
         return Err(ApiError::conflict(
             "space_not_empty",
-            "move or delete the space's media, playlists and soundtracks first",
+            "Move or delete this space's media, playlists and soundtracks first.",
         )
         .with("media", media)
         .with("playlists", playlists)
@@ -429,7 +432,7 @@ pub async fn delete(
     if spaces <= 1 {
         return Err(ApiError::conflict(
             "last_space",
-            "the only space can't be removed",
+            "You can't remove the only space. Add another first.",
         ));
     }
     drop_uploads(&s, &id).await?;
@@ -531,7 +534,7 @@ pub async fn put_member(
     if known.is_none() {
         return Err(ApiError::unprocessable(
             "unknown_user",
-            "no one with that id has signed in; invite them by email",
+            "No one with that ID has signed in. Invite them by email instead.",
         ));
     }
     let was: Option<String> =
@@ -591,7 +594,7 @@ pub async fn delete_member(
         .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::MEMBER));
     }
     // With no memberships and no org role left, nothing justifies the keys they made.
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
@@ -722,7 +725,10 @@ pub async fn create_invite(
         .split_once('@')
         .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
     if !shaped || email.len() > 254 || email.contains(char::is_whitespace) {
-        return Err(ApiError::bad_request("email is not an address").because("email_invalid"));
+        return Err(
+            ApiError::bad_request("That email address isn't valid. Check it.")
+                .because("email_invalid"),
+        );
     }
     crate::limits::quota_for_space(
         &s,
@@ -785,7 +791,7 @@ pub async fn delete_invite(
         .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::INVITE));
     }
     tx.commit().await?;
     audit::record(

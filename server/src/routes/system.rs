@@ -38,8 +38,10 @@ pub async fn logo(State(s): State<AppState>, Path(variant): Path<String>) -> Api
         "dark" => dark,
         _ => None,
     }
-    .ok_or_else(ApiError::not_found)?;
-    let bucket = s.storage().map_err(|_| ApiError::not_found())?;
+    .ok_or_else(|| ApiError::missing(crate::error::missing::LOGO))?;
+    let bucket = s
+        .storage()
+        .map_err(|_| ApiError::missing(crate::error::missing::LOGO))?;
     Ok((
         StatusCode::FOUND,
         [
@@ -144,7 +146,7 @@ pub async fn patch_me(
         {
             return Err(ApiError::unprocessable(
                 "invalid_timezone",
-                "timezone must be an IANA zone",
+                "That time zone is not recognized. Pick one from the list.",
             ));
         }
         sqlx::query(

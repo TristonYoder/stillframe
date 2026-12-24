@@ -70,8 +70,10 @@ impl<'a> Check<'a> {
         self.nodes.set(self.nodes.get() + 1);
         if self.depth > MAX_DEPTH || self.nodes.get() > MAX_JSON_NODES {
             return Err(self.bad(
-                ApiError::bad_request("the request body is too deeply nested or too large")
-                    .because("too_complex"),
+                ApiError::bad_request(
+                    "That request is too large or too complex. Send less at once.",
+                )
+                .because("too_complex"),
             ));
         }
         Ok(())
@@ -116,7 +118,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
             let k = self.key.as_deref();
             return Err(self.bad(too_big(
                 "field_too_long",
-                format!("{} is longer than {cap} characters", k.unwrap_or("a value")),
+                format!(
+                    "{} is longer than {cap} characters. Shorten it and try again.",
+                    k.unwrap_or("a value")
+                ),
                 k,
                 cap,
             )));
@@ -136,7 +141,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
                 let k = self.key.as_deref();
                 return Err(self.bad(too_big(
                     "too_many_items",
-                    format!("{} has more than {cap} entries", k.unwrap_or("a list")),
+                    format!(
+                        "{} has more than {cap} entries. Remove some and try again.",
+                        k.unwrap_or("a list")
+                    ),
                     k,
                     cap,
                 )));
@@ -151,14 +159,17 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
             if k.len() > 256 {
                 return Err(self.bad(too_big(
                     "field_too_long",
-                    "a field name is too long".into(),
+                    "A field name is too long. Update the app and try again.".into(),
                     None,
                     256,
                 )));
             }
             if !seen.insert(k.clone()) {
                 return Err(self.bad(
-                    ApiError::bad_request(format!("{k} appears twice")).because("duplicate_field"),
+                    ApiError::bad_request(format!(
+                        "The request lists {k} twice. Remove one and try again."
+                    ))
+                    .because("duplicate_field"),
                 ));
             }
             map.next_value_seed(self.child(Some(k)))?;
@@ -184,7 +195,12 @@ pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
     if let Some(e) = fail.into_inner() {
         return Err(e);
     }
-    r.map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")).because("invalid_body"))
+    r.map_err(|e| {
+        ApiError::bad_request(format!(
+            "The server couldn't read the request. Update the app and try again. ({e})"
+        ))
+        .because("invalid_body")
+    })
 }
 
 /// Slowest bucket takes 15 minutes to refill; idle buckets can be dropped.
@@ -221,8 +237,12 @@ impl Budgets {
 }
 
 fn limited(wait: u64) -> ApiError {
-    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "slow down")
-        .with("retry_after_secs", wait)
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "Too many changes too quickly. Wait a few seconds and try again.",
+    )
+    .with("retry_after_secs", wait)
 }
 
 /// Applies write rate limits per principal.
@@ -290,7 +310,7 @@ fn busy() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "busy",
-        "the server is busy with other large requests, try again shortly",
+        "The server is busy with other large requests. Wait a moment and try again.",
     )
 }
 
@@ -370,7 +390,7 @@ pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'
 pub(crate) fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
     ApiError::unprocessable(
         "quota_exceeded",
-        format!("{owner} already holds the maximum number of {what}"),
+        format!("The limit on {what} for {owner} has been reached. Remove some and try again."),
     )
     .with("what", what)
     .with("max", max)

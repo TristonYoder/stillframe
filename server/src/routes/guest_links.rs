@@ -273,7 +273,7 @@ pub async fn create_for_device_screen(
             if crate::assignments::targets(&s, node_id, &screen_id, true).await? {
                 return Err(ApiError::forbidden().because("screen_not_controlled"));
             }
-            return Err(ApiError::not_found());
+            return Err(ApiError::missing(crate::error::missing::SCREEN));
         }
     }
     let (enabled, duration_minutes) = effective_enabled_duration(&s, &screen_id).await?;
@@ -281,7 +281,7 @@ pub async fn create_for_device_screen(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "guest_remote_disabled",
-            "guest remote links are disabled for this screen",
+            "Guest remote is turned off for this screen. Ask an admin to turn it on.",
         ));
     }
     let id = new_id();
@@ -368,7 +368,7 @@ pub async fn revoke_for_screen(
             .fetch_optional(&mut *tx)
             .await?;
     let Some((_id, revoked_at)) = row else {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::LINK));
     };
     let newly_revoked = revoked_at.is_none();
     if newly_revoked {

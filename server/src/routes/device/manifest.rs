@@ -13,7 +13,7 @@ pub async fn manifest(
     let screen = if let Some(gid) = &p.guest_screen_id {
         let id = q.screen_id.as_deref().unwrap_or(gid.as_str());
         if id != gid {
-            return Err(ApiError::not_found());
+            return Err(ApiError::missing(crate::error::missing::SCREEN));
         }
         crate::routes::screens::fetch_row(&s, id).await?
     } else {
@@ -75,8 +75,10 @@ pub async fn manifest(
     // Files already charged to the budget, so one shared by several playlists counts once.
     let mut charged: HashSet<String> = HashSet::new();
     let manifest_too_large = || {
-        ApiError::bad_request("the manifest is too large for this screen")
-            .because("manifest_too_large")
+        ApiError::bad_request(
+            "This screen has too much to play. Shorten its playlists or schedule.",
+        )
+        .because("manifest_too_large")
     };
     for id in &wanted {
         if let Ok(mut pl) = crate::routes::playlists::fetch(&s, id).await {
@@ -382,10 +384,10 @@ pub async fn manifest(
     }
     let bytes = serde_json::to_vec(&body)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(
-            ApiError::bad_request("the manifest is too large for this screen")
-                .because("manifest_too_large"),
-        );
+        return Err(ApiError::bad_request(
+            "This screen has too much to play. Shorten its playlists or schedule.",
+        )
+        .because("manifest_too_large"));
     }
     Ok((
         [

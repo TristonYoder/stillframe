@@ -23,7 +23,7 @@ pub async fn fetch_row(s: &AppState, id: &str) -> ApiResult<NodeRow> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::DEVICE))
 }
 
 pub fn outputs_of(row: &NodeRow) -> Vec<Output> {
@@ -62,7 +62,7 @@ pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<No
     super::assignments::require_user(p)?;
     let row = fetch_row(s, node_id).await?;
     if !can_see(s, p, &World::load(s).await?, node_id).await {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::DEVICE));
     }
     Ok(row)
 }
@@ -186,10 +186,10 @@ pub async fn patch(
     }
     if let Some(max) = input.max_screens {
         if !(0..=64).contains(&max) {
-            return Err(
-                ApiError::bad_request("max_screens must be between 0 and 64")
-                    .because("max_screens_invalid"),
-            );
+            return Err(ApiError::bad_request(
+                "Screen limit must be between 0 and 64. Enter a number in that range.",
+            )
+            .because("max_screens_invalid"));
         }
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
         let spaces = crate::reach::without_everyone(
@@ -508,7 +508,7 @@ pub async fn assign_output(
     if !outputs.iter().any(|o| o.key == output_key) {
         return Err(ApiError::unprocessable(
             "unknown_output",
-            "output_key is not in the node's reported outputs",
+            "The device doesn't have that output. Refresh and pick another.",
         ));
     }
     let w = World::load(&s).await?;
@@ -524,7 +524,7 @@ pub async fn assign_output(
                     let sid = input.screen_id.as_deref().ok_or_else(|| {
                         ApiError::unprocessable(
                             "screen_required",
-                            "screen_id is required for confidence",
+                            "A confidence output needs a screen. Choose one.",
                         )
                     })?;
                     super::screens::fetch_row(&s, sid).await?;
@@ -549,14 +549,14 @@ pub async fn assign_output(
                         .ok_or_else(|| {
                             ApiError::unprocessable(
                                 "screen_required",
-                                "mirror_of is required for a mirror",
+                                "A mirror needs a screen to copy. Choose one.",
                             )
                         })?;
                     let screen = super::screens::fetch_row(&s, target).await?;
                     if screen.node_id.as_deref() != Some(id.as_str()) {
                         return Err(ApiError::unprocessable(
                             "screen_must_be_local",
-                            "a mirror can only show a screen played by this node",
+                            "A mirror can only copy a screen this device plays. Pick one of its screens.",
                         ));
                     }
                     crate::assignments::Assignment {
@@ -607,9 +607,12 @@ pub async fn assign_output(
                 .as_deref()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
-                .ok_or_else(|| ApiError::bad_request("name is required for a new screen"))?;
+                .ok_or_else(|| ApiError::bad_request("A new screen needs a name. Enter one."))?;
             if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
-                return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+                return Err(
+                    ApiError::bad_request("That name is too long. Use a shorter one.")
+                        .because("name_too_long"),
+                );
             }
             // Like deleting the device: an org admin, or an admin of every space it is in.
             let audience = s.node_spaces(&id).await;
@@ -665,7 +668,7 @@ pub async fn assign_output(
                 if exists.is_none() {
                     return Err(ApiError::unprocessable(
                         "unknown_space",
-                        "space does not exist",
+                        "That space doesn't exist. Refresh and pick another.",
                     ));
                 }
             }
@@ -676,7 +679,7 @@ pub async fn assign_output(
             {
                 return Err(ApiError::conflict(
                     "output_has_screen",
-                    "that output already has a screen",
+                    "That output already has a screen. Pick another output or remove that screen.",
                 ));
             }
 
@@ -707,7 +710,7 @@ pub async fn assign_output(
             if taken.is_some() {
                 return Err(ApiError::conflict(
                     "output_has_screen",
-                    "that output already has a screen",
+                    "That output already has a screen. Pick another output or remove that screen.",
                 ));
             }
             sqlx::query("INSERT INTO screens (id, name, node_id, created_by_node, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -778,8 +781,9 @@ pub async fn assign_output(
                 ),
             ))
         }
-        other => {
-            Err(ApiError::bad_request(format!("unknown action {other}")).because("unknown_action"))
-        }
+        other => Err(ApiError::bad_request(format!(
+            "The server doesn't know the action {other}. Update the app and try again."
+        ))
+        .because("unknown_action")),
     }
 }

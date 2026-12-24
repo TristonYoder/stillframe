@@ -165,7 +165,7 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?;
-    let row = row.ok_or_else(ApiError::not_found)?;
+    let row = row.ok_or_else(|| ApiError::missing(crate::error::missing::PLAYLIST))?;
     Ok(row.into_playlist()?)
 }
 
@@ -243,26 +243,28 @@ fn check_cue(
     };
     if let Some(v) = cue.volume {
         if !(0.0..=1.0).contains(&v) {
-            return Err(bad(invalid("soundtrack cue volume must be within 0..1")
-                .because("soundtrack_cue_volume")));
+            return Err(bad(invalid(
+                "Cue volume must be between 0 and 1. Change it and save.",
+            )
+            .because("soundtrack_cue_volume")));
         }
     }
     match cue.mode {
         CueMode::Set => {
             let id = cue.soundtrack_id.ok_or_else(|| {
-                bad(invalid("soundtrack cue needs a soundtrack_id")
+                bad(invalid("A soundtrack cue needs a soundtrack. Choose one.")
                     .because("soundtrack_cue_invalid"))
             })?;
             let key = id.to_string();
             match known.get(&key) {
                 None => Err(bad(invalid(
-                    "soundtrack cue references an unknown soundtrack",
+                    "A cue uses a soundtrack that doesn't exist. Pick another.",
                 )
                 .because("soundtrack_unknown")
                 .with("soundtrack", id))),
                 Some(space) if space == space_id => Ok(()),
                 Some(_) => Err(bad(invalid(
-                    "soundtrack cue references a soundtrack from another space",
+                    "A cue uses a soundtrack from another space. Pick one from this space.",
                 )
                 .because("soundtrack_wrong_space")
                 .with("soundtrack", id))),
@@ -271,7 +273,7 @@ fn check_cue(
         CueMode::Inherit | CueMode::Off => {
             if cue.soundtrack_id.is_some() || cue.volume.is_some() {
                 return Err(bad(invalid(
-                    "inherit/off cue must not carry soundtrack_id or volume",
+                    "An inherit or off cue can't set a soundtrack or volume. Remove them and save.",
                 )
                 .because("soundtrack_cue_invalid")));
             }
@@ -306,31 +308,36 @@ async fn validate(
         match media.get(&key) {
             None => Err(access::media_not_addable(&key, space_id)),
             Some(k) if k == kind => Ok(()),
-            Some(k) => Err(invalid(format!("media {id} is {k}, expected {kind}"))
-                .because("media_kind")
-                .with("media", id)
-                .with("kind", k)
-                .with("expected", kind)),
+            Some(k) => Err(invalid(format!(
+                "Media {id} is {k}, but this needs {kind}. Pick a matching file."
+            ))
+            .because("media_kind")
+            .with("media", id)
+            .with("kind", k)
+            .with("expected", kind)),
         }
     };
 
     if defaults.transition.duration_ms > 10000 {
         return Err(
-            invalid("transition duration_ms must be <= 10000").because("transition_too_long")
+            invalid("Transitions can be 10 seconds at most. Shorten it and save.")
+                .because("transition_too_long"),
         );
     }
     let mut ids: HashSet<Uuid> = HashSet::new();
     for (i, item) in items.iter_mut().enumerate() {
         let id = *item.id.get_or_insert_with(Uuid::new_v4);
         if !ids.insert(id) {
-            return Err(invalid(format!("duplicate item id {id}"))
-                .because("item_repeated")
-                .with("item_id", id));
+            return Err(
+                invalid(format!("Item {id} appears twice. Remove one and save."))
+                    .because("item_repeated")
+                    .with("item_id", id),
+            );
         }
         match item.kind {
             ItemKind::Video | ItemKind::Image => {
                 let m = item.media_id.as_ref().ok_or_else(|| {
-                    invalid(format!("item {i} requires media_id"))
+                    invalid(format!("Item {i} needs a file. Pick one."))
                         .because("item_needs_media")
                         .with("item", i)
                 })?;
@@ -343,15 +350,17 @@ async fn validate(
                     },
                 )?;
                 if item.pages.is_some() {
-                    return Err(invalid(format!("item {i} must not have pages"))
-                        .because("item_has_pages")
-                        .with("item", i));
+                    return Err(invalid(format!(
+                        "Item {i} can't have pages. Remove them and save."
+                    ))
+                    .because("item_has_pages")
+                    .with("item", i));
                 }
             }
             ItemKind::Sequence => {
                 let pages = item.pages.as_ref().filter(|p| !p.is_empty());
                 let pages = pages.ok_or_else(|| {
-                    invalid(format!("item {i} requires pages"))
+                    invalid(format!("Item {i} needs pages. Add at least one."))
                         .because("item_needs_pages")
                         .with("item", i)
                 })?;
@@ -361,20 +370,22 @@ async fn validate(
             }
         }
         if item.volume.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
-            return Err(invalid(format!("item {i} volume must be within 0..1"))
-                .because("item_volume")
-                .with("item", i));
+            return Err(invalid(format!(
+                "Item {i} volume must be between 0 and 1. Change it and save."
+            ))
+            .because("item_volume")
+            .with("item", i));
         }
         if item
             .transition
             .as_ref()
             .is_some_and(|t| t.duration_ms > 10000)
         {
-            return Err(
-                invalid(format!("item {i} transition duration_ms must be <= 10000"))
-                    .because("item_transition_too_long")
-                    .with("item", i),
-            );
+            return Err(invalid(format!(
+                "Item {i} transition can be 10 seconds at most. Shorten it and save."
+            ))
+            .because("item_transition_too_long")
+            .with("item", i));
         }
     }
 
@@ -668,7 +679,7 @@ pub async fn update(
     let conflict = |cur: &Playlist| -> ApiError {
         let mut e = ApiError::conflict(
             "version_conflict",
-            "playlist was modified; base_version is stale",
+            "Someone else changed this playlist. Reload and make your change again.",
         )
         .because("playlist");
         e.details.current = serde_json::to_value(cur).ok();

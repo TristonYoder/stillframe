@@ -36,7 +36,10 @@ pub fn check_theme(theme: &str) -> Result<(), ApiError> {
     }
     Err(ApiError::unprocessable(
         "invalid_theme",
-        format!("theme must be one of {}", THEMES.join(", ")),
+        format!(
+            "That theme is not available. Pick one of {}.",
+            THEMES.join(", ")
+        ),
     )
     .with("themes", THEMES))
 }
@@ -78,7 +81,7 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
 }
 
 pub async fn create(Unscoped(_): Unscoped) -> ApiError {
-    ApiError::not_supported("this server hosts a single organization")
+    ApiError::not_supported("This server has one organization. Use the existing one.")
         .because("single_organization")
 }
 
@@ -86,13 +89,13 @@ pub async fn create(Unscoped(_): Unscoped) -> ApiError {
 /// organization or account belong to a hosting gateway.
 pub async fn hosted_only(Unscoped(_): Unscoped) -> ApiError {
     ApiError::not_supported(
-        "this is managed by the server's own configuration and sign-in provider",
+        "This is set by the server's configuration or your sign-in provider. Change it there.",
     )
     .because("hosted_only")
 }
 
 pub async fn accept_invite(Unscoped(_): Unscoped, Path(_id): Path<String>) -> ApiError {
-    ApiError::not_found()
+    ApiError::missing(crate::error::missing::INVITE)
 }
 
 fn settings_json(s: &AppState) -> Value {
@@ -165,12 +168,15 @@ pub async fn patch_settings(
     let name = input.org_name.map(|n| n.trim().to_string());
     let timezone = input.timezone.map(|t| t.trim().to_string());
     if name.as_deref() == Some("") {
-        return Err(ApiError::bad_request("org_name must not be empty").because("org_name_empty"));
+        return Err(
+            ApiError::bad_request("Your organization needs a name. Enter one.")
+                .because("org_name_empty"),
+        );
     }
     if name.is_some() && s.cfg.org_name.is_some() {
         return Err(ApiError::conflict(
             "setting_locked",
-            "org_name is set by an environment variable",
+            "The organization name is set in the server configuration. Change it there.",
         )
         .because("org_name"));
     }
@@ -178,7 +184,7 @@ pub async fn patch_settings(
         if s.cfg.org_timezone.is_some() {
             return Err(ApiError::conflict(
                 "setting_locked",
-                "timezone is set by an environment variable",
+                "The time zone is set in the server configuration. Change it there.",
             )
             .because("timezone"));
         }
@@ -188,16 +194,17 @@ pub async fn patch_settings(
     let image = input.image_sha256;
     if let Some(sha) = image.as_deref().filter(|sha| !sha.is_empty()) {
         if !crate::util::is_sha256(sha) {
-            return Err(
-                ApiError::bad_request("image_sha256 must be 64 lowercase hex characters")
-                    .because("sha256_invalid"),
-            );
+            return Err(ApiError::bad_request(
+                "The image checksum isn't valid. Update the app and try again.",
+            )
+            .because("sha256_invalid"));
         }
         if !library::bucket_blob_valid(&s, sha).await? {
-            return Err(
-                ApiError::unprocessable("blob_missing", "upload the image blob first")
-                    .because("image"),
-            );
+            return Err(ApiError::unprocessable(
+                "blob_missing",
+                "The image hasn't finished uploading. Upload it again, then save.",
+            )
+            .because("image"));
         }
     }
 

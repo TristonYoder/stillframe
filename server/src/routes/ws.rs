@@ -86,7 +86,7 @@ fn too_many_sockets() -> ApiError {
     ApiError::new(
         axum::http::StatusCode::TOO_MANY_REQUESTS,
         "too_many_sockets",
-        "too many open connections for this account",
+        "Too many open connections for this account. Close some apps or tabs and try again.",
     )
 }
 

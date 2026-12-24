@@ -42,7 +42,10 @@ pub struct SpaceRow {
 pub const SPACE_COLUMNS: &str = "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes, theme, quality_profile_id";
 
 pub fn storage_not_configured() -> ApiError {
-    ApiError::unprocessable("storage_not_configured", "no storage is configured")
+    ApiError::unprocessable(
+        "storage_not_configured",
+        "File storage is not set up on this server. Ask your server admin to set it up.",
+    )
 }
 
 pub async fn space(s: &AppState, id: &str) -> ApiResult<SpaceRow> {
@@ -52,7 +55,7 @@ pub async fn space(s: &AppState, id: &str) -> ApiResult<SpaceRow> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::SPACE))
 }
 
 /// New random key for one upload/copy; two uploads never share an object.
@@ -112,7 +115,8 @@ pub async fn ensure_server_room(
         let free = (max - server_used_bytes(s, exclude_key).await?).max(0);
         if free < size {
             let mut e = insufficient(free).because("organization");
-            e.message = "not enough storage left for this organization".into();
+            e.message =
+                "Your organization is out of storage. Delete some files and try again.".into();
             return Err(e);
         }
     }
@@ -143,7 +147,7 @@ pub fn insufficient(free: i64) -> ApiError {
     let mut e = ApiError::new(
         axum::http::StatusCode::INSUFFICIENT_STORAGE,
         "insufficient_storage",
-        "not enough space left in this space",
+        "This space is out of storage. Delete some files or raise its storage limit.",
     )
     .with("free_bytes", free);
     e.details.extra = Some(json!({ "free_bytes": free }));
@@ -270,9 +274,9 @@ pub async fn ensure_person_room_in(
         (allowed < size).then(|| {
             let mut e = insufficient(allowed).because("unfinished_uploads");
             e.message = if others_hold && held == 0 {
-                "another upload already holds space; try again after it finishes or is cancelled".into()
+                "Another upload is using the space left. Try again after it finishes or is cancelled.".into()
             } else {
-                "your unfinished uploads already hold half of the storage left; finish or cancel some first".into()
+                "Your unfinished uploads use half the storage left. Finish or cancel some first.".into()
             };
             e
         })
@@ -335,7 +339,7 @@ pub fn check_name(name: &str) -> ApiResult<String> {
     let n = name.trim();
     if n.is_empty() || n.len() > 255 || n.starts_with('.') || n.contains(['/', '\\', '\0']) {
         return Err(ApiError::bad_request(
-            "names can't be empty, start with a dot, or contain / or \\",
+            "That name can't be used. Use a name that isn't empty, doesn't start with a dot and has no / or \\.",
         )
         .because("name_invalid"));
     }
@@ -386,7 +390,9 @@ impl Tree {
     }
 
     pub fn get(&self, id: &str) -> ApiResult<&FolderRow> {
-        self.folders.get(id).ok_or_else(ApiError::not_found)
+        self.folders
+            .get(id)
+            .ok_or_else(|| ApiError::missing(crate::error::missing::FOLDER))
     }
 
     /// Ancestors, nearest first (not including `id`).
@@ -441,7 +447,7 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::FILE))
 }
 
 /// Bucket key of `sha` if `p` may read it; hot path, plain queries.
@@ -584,28 +590,30 @@ pub const LOGO_MAX_BYTES: i64 = 1024 * 1024;
 /// Logo must exist + be small; transparent PNG + <=4096px checked client-side.
 pub async fn check_logo(s: &AppState, sha: &str, field: &'static str) -> ApiResult<()> {
     if !crate::util::is_sha256(sha) {
-        return Err(
-            ApiError::bad_request(format!("{field} must be 64 lowercase hex characters"))
-                .because("sha256_invalid")
-                .with("field", field),
-        );
+        return Err(ApiError::bad_request(format!(
+            "The {field} checksum isn't valid. Update the app and try again."
+        ))
+        .because("sha256_invalid")
+        .with("field", field));
     }
     if !bucket_blob_valid(s, sha).await? {
-        return Err(
-            ApiError::unprocessable("blob_missing", "upload the logo blob first")
-                .because("logo")
-                .with("field", field),
-        );
+        return Err(ApiError::unprocessable(
+            "blob_missing",
+            "The logo hasn't finished uploading. Upload it again, then save.",
+        )
+        .because("logo")
+        .with("field", field));
     }
     if bucket_blob_size(s, sha)
         .await?
         .is_some_and(|n| n > LOGO_MAX_BYTES)
     {
-        return Err(
-            ApiError::unprocessable("logo_too_large", "a logo is limited to 1 MiB")
-                .with("field", field)
-                .with("max_bytes", LOGO_MAX_BYTES),
-        );
+        return Err(ApiError::unprocessable(
+            "logo_too_large",
+            "The logo is over 1 MiB. Pick a smaller image.",
+        )
+        .with("field", field)
+        .with("max_bytes", LOGO_MAX_BYTES));
     }
     Ok(())
 }
@@ -702,7 +710,7 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let m = m.ok_or_else(ApiError::not_found)?;
+    let m = m.ok_or_else(|| ApiError::missing(crate::error::missing::FILE))?;
     crate::auth::require_fresh_key_conn(&mut tx, p).await?;
     crate::auth::require_fresh_space_role_conn(
         &mut tx,

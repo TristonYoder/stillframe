@@ -65,7 +65,7 @@ fn to_json(p: &Principal, w: &World, names: &HashMap<String, String>, id: &str) 
 async fn presented(s: &AppState, p: &Principal, id: &str) -> ApiResult<Value> {
     let w = World::load(s).await?;
     if !w.groups.contains_key(id) {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::GROUP));
     }
     Ok(to_json(p, &w, &screen_names(s).await?, id))
 }
@@ -125,7 +125,7 @@ async fn check_group_spaces(s: &AppState, p: &Principal, ids: &[String]) -> ApiR
     if ids.is_empty() {
         return Err(ApiError::unprocessable(
             "space_required",
-            "a group needs at least one space",
+            "A group needs at least one space. Add one.",
         ));
     }
     if !p.is_org_admin() {
@@ -147,7 +147,7 @@ fn check_members(p: &Principal, w: &World, spaces: &[String], screens: &[String]
                 .because("screen_not_yours")
                 .with("screen", screen)
         } else {
-            ApiError::not_found().with("screen", screen)
+            ApiError::missing(crate::error::missing::SCREEN).with("screen", screen)
         });
     }
     Ok(())
@@ -289,7 +289,7 @@ pub async fn patch(
         if old.automatic {
             return Err(ApiError::conflict(
                 "automatic_group",
-                "this group follows from its spaces and can't be edited",
+                "This group is built from its spaces, so you can't edit it. Change the spaces instead.",
             ));
         }
         if !access::can_manage_group(&p, old.automatic, &old.spaces) {
@@ -477,7 +477,7 @@ pub async fn delete(
     if g.automatic {
         return Err(ApiError::conflict(
             "automatic_group",
-            "this group follows from its spaces and can't be removed",
+            "This group is built from its spaces, so you can't remove it. Change the spaces instead.",
         ));
     }
     if !access::can_manage_group(&p, g.automatic, &g.spaces) {

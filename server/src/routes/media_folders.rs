@@ -29,15 +29,21 @@ fn path_depth(path: &str) -> usize {
 }
 
 fn folder_too_deep() -> ApiError {
-    ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
-        .because("folder_too_deep")
-        .with("max_depth", MAX_FOLDER_DEPTH as i64)
+    ApiError::unprocessable(
+        "folder_too_deep",
+        "Folders are nested too deep. Move this one higher up.",
+    )
+    .because("folder_too_deep")
+    .with("max_depth", MAX_FOLDER_DEPTH as i64)
 }
 
 fn folder_path_too_long() -> ApiError {
-    ApiError::unprocessable("folder_path_too_long", "folder path is too long")
-        .because("folder_path_too_long")
-        .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64)
+    ApiError::unprocessable(
+        "folder_path_too_long",
+        "The folder path is too long. Use shorter names or fewer levels.",
+    )
+    .because("folder_path_too_long")
+    .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64)
 }
 
 /// Validates a folder's place in the tree for a write (the name was checked by the caller,
@@ -58,15 +64,16 @@ pub(super) async fn check_folder_write(
     let mut cur = parent.map(str::to_string);
     while let Some(id) = cur {
         if !seen.insert(id.clone()) {
-            return Err(
-                ApiError::unprocessable("invalid_folder", "the folder tree has a loop")
-                    .because("folder_cycle"),
-            );
+            return Err(ApiError::unprocessable(
+                "invalid_folder",
+                "These folders contain each other. Move one out and try again.",
+            )
+            .because("folder_cycle"));
         }
         if Some(id.as_str()) == moving {
             return Err(ApiError::unprocessable(
                 "invalid_folder",
-                "a folder can't move into itself or a descendant",
+                "A folder can't move into itself or its subfolders. Pick another destination.",
             )
             .because("move_into_self"));
         }
@@ -78,14 +85,14 @@ pub(super) async fn check_folder_write(
         let Some((space, next, n)) = row else {
             return Err(ApiError::unprocessable(
                 "invalid_folder",
-                "parent folder does not exist in the space",
+                "That parent folder isn't in this space. Refresh and pick another.",
             )
             .because("parent_unknown"));
         };
         if space != space_id {
             return Err(ApiError::unprocessable(
                 "invalid_folder",
-                "the parent folder is in another space",
+                "That parent folder is in another space. Pick one in this space.",
             )
             .because("parent_other_space"));
         }
@@ -180,9 +187,11 @@ fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
 
 pub(super) fn name_taken(e: sqlx::Error) -> ApiError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => {
-            ApiError::conflict("name_taken", "that name is already used here").because("folder")
-        }
+        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict(
+            "name_taken",
+            "That name is already used here. Pick a different name.",
+        )
+        .because("folder"),
         _ => e.into(),
     }
 }
@@ -279,7 +288,7 @@ pub async fn create(
         if parent.space_id != input.space_id {
             return Err(ApiError::unprocessable(
                 "invalid_folder",
-                "the parent folder is in another space",
+                "That parent folder is in another space. Pick one in this space.",
             )
             .because("parent_other_space"));
         }
@@ -347,7 +356,7 @@ pub async fn patch(
             if target.space_id != folder.space_id || tree.subtree(&id).contains(pid) {
                 return Err(ApiError::unprocessable(
                     "invalid_folder",
-                    "a folder can't move into itself, a subfolder, or another space",
+                    "A folder can't move into itself, a subfolder or another space. Pick another destination.",
                 )
                 .because("move_invalid"));
             }

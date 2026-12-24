@@ -345,7 +345,10 @@ pub async fn check_spaces(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>
 }
 
 pub fn unknown_space(id: &str) -> ApiError {
-    ApiError::unprocessable("invalid_space", format!("space {id} does not exist"))
-        .because("space_unknown")
-        .with("space", id)
+    ApiError::unprocessable(
+        "invalid_space",
+        format!("Space {id} doesn't exist. Refresh and pick another."),
+    )
+    .because("space_unknown")
+    .with("space", id)
 }

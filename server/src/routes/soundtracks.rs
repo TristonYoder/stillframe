@@ -67,7 +67,7 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Soundtrack> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?;
-    let row = row.ok_or_else(ApiError::not_found)?;
+    let row = row.ok_or_else(|| ApiError::missing(crate::error::missing::SOUNDTRACK))?;
     Ok(row.into_soundtrack()?)
 }
 
@@ -108,11 +108,15 @@ fn invalid(msg: impl Into<String>) -> ApiError {
 fn check_numbers(volume: f64, duck_volume: f64, fade_ms: i64) -> ApiResult<()> {
     if !(0.0..=1.0).contains(&volume) || !(0.0..=1.0).contains(&duck_volume) {
         return Err(
-            invalid("volume and duck_volume must be within 0..1").because("soundtrack_volume")
+            invalid("Volume levels must be between 0 and 1. Change them and save.")
+                .because("soundtrack_volume"),
         );
     }
     if !(0..=60000).contains(&fade_ms) {
-        return Err(invalid("fade_ms must be within 0..60000").because("soundtrack_fade"));
+        return Err(
+            invalid("Fades can be 60 seconds at most. Shorten it and save.")
+                .because("soundtrack_fade"),
+        );
     }
     Ok(())
 }
@@ -125,9 +129,8 @@ async fn validate_tracks(
     tracks: &[Uuid],
 ) -> ApiResult<()> {
     if tracks.is_empty() {
-        return Err(
-            invalid("soundtrack requires at least one track").because("soundtrack_needs_track")
-        );
+        return Err(invalid("A soundtrack needs at least one track. Add one.")
+            .because("soundtrack_needs_track"));
     }
     let rows: Vec<(String, String, String, bool)> =
         sqlx::query_as("SELECT id, kind, space_id, missing_at IS NOT NULL FROM media")
@@ -147,7 +150,7 @@ async fn validate_tracks(
             None => {
                 return Err(ApiError::unprocessable(
                     "invalid_soundtrack",
-                    format!("track {i} is not available in the soundtrack's space"),
+                    format!("Track {i} isn't in this soundtrack's space. Pick another file."),
                 )
                 .because("soundtrack_track_invalid")
                 .with("track", i)
@@ -157,7 +160,7 @@ async fn validate_tracks(
             Some((kind, _)) => {
                 return Err(ApiError::unprocessable(
                     "invalid_soundtrack",
-                    format!("track {i} must be audio"),
+                    format!("Track {i} must be an audio file. Pick another."),
                 )
                 .because("soundtrack_track_invalid")
                 .with("track", i)
@@ -272,10 +275,11 @@ async fn in_use(s: &AppState, id: &str) -> ApiResult<()> {
         .iter()
         .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
         .collect();
-    Err(
-        ApiError::conflict("soundtrack_in_use", "soundtrack is used by playlists")
-            .with("playlists", list),
+    Err(ApiError::conflict(
+        "soundtrack_in_use",
+        "Playlists use this soundtrack. Remove it from them first.",
     )
+    .with("playlists", list))
 }
 
 pub async fn patch(
@@ -322,7 +326,7 @@ pub async fn update(
     let conflict = |cur: &Soundtrack| -> ApiError {
         let mut e = ApiError::conflict(
             "version_conflict",
-            "soundtrack was modified; base_version is stale",
+            "Someone else changed this soundtrack. Reload and make your change again.",
         )
         .because("soundtrack");
         e.details.current = serde_json::to_value(cur).ok();

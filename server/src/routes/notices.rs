@@ -55,7 +55,7 @@ pub async fn dismiss(
     .execute(&s.db)
     .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::NOTICE));
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -140,7 +140,9 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Entry> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?;
-    Ok(row.ok_or_else(ApiError::not_found)?.into_entry())
+    Ok(row
+        .ok_or_else(|| ApiError::missing(crate::error::missing::ENTRY))?
+        .into_entry())
 }
 
 fn dedup(ids: &mut Vec<String>) {
@@ -162,7 +164,7 @@ fn check_targets(
         .skip_screen_ids
         .retain(|id| w.screen_spaces.contains_key(id));
     if input.screen_ids.is_empty() && input.group_ids.is_empty() {
-        return Err(invalid("name at least one screen or group").because("targets_required"));
+        return Err(invalid("Pick at least one screen or group.").because("targets_required"));
     }
     for screen in &input.screen_ids {
         access::require_screen(p, w, screen, SpaceRole::Editor)?;
@@ -173,10 +175,11 @@ fn check_targets(
     if let Some(playlist) = &input.playlist_id {
         let known = w.playlist_space.contains_key(playlist);
         if !known || (kept != Some(playlist) && !access::can_see_playlist(p, w, playlist)) {
-            return Err(
-                ApiError::unprocessable("invalid_playlist", "playlist does not exist")
-                    .because("playlist_unknown"),
-            );
+            return Err(ApiError::unprocessable(
+                "invalid_playlist",
+                "That playlist doesn't exist or was deleted. Pick another.",
+            )
+            .because("playlist_unknown"));
         }
         if let Some(screen) = input
             .screen_ids
@@ -214,15 +217,17 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             input.days.dedup();
             if input.days.is_empty() || input.days.iter().any(|d| !(1..=7).contains(d)) {
                 return Err(
-                    invalid("days must list weekdays 1 (Monday) to 7").because("days_invalid")
+                    invalid("Pick weekdays from 1 (Monday) to 7 (Sunday).").because("days_invalid")
                 );
             }
             let (Some(a), Some(b)) = (
                 input.start_time.as_deref().and_then(schedule::parse_time),
                 input.end_time.as_deref().and_then(schedule::parse_time),
             ) else {
-                return Err(invalid("start_time and end_time must be HH:MM or HH:MM:SS")
-                    .because("time_invalid"));
+                return Err(
+                    invalid("Times must look like HH:MM. Check the start and end times.")
+                        .because("time_invalid"),
+                );
             };
             input.start_time = Some(schedule::format_time(a));
             input.end_time = Some(schedule::format_time(b));
@@ -230,8 +235,10 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
                 match v {
                     None => Ok(None),
                     Some(d) => schedule::parse_date(d).map(Some).ok_or_else(|| {
-                        invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
-                            .because("date_invalid")
+                        invalid(
+                            "Dates must look like YYYY-MM-DD, between 2000 and 2200. Check them.",
+                        )
+                        .because("date_invalid")
                     }),
                 }
             };
@@ -243,9 +250,10 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             check_skip_count(&input.skip_dates)?;
             if let (Some(a), Some(b)) = (on(&input.starts_on)?, on(&input.ends_on)?) {
                 if b < a {
-                    return Err(
-                        invalid("ends_on must not be before starts_on").because("range_reversed")
-                    );
+                    return Err(invalid(
+                        "The end date is before the start date. Pick a later end date.",
+                    )
+                    .because("range_reversed"));
                 }
             }
             input.starts_at = None;
@@ -257,12 +265,13 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
                 input.ends_at.as_deref().and_then(schedule::parse_local),
             ) else {
                 return Err(invalid(
-                    "starts_at and ends_at must be YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, in the years 2000 to 2200",
+                    "Start and end must look like YYYY-MM-DDTHH:MM, between 2000 and 2200. Check them.",
                 )
                 .because("datetime_invalid"));
             };
             if b <= a {
-                return Err(invalid("ends_at must be after starts_at").because("end_before_start"));
+                return Err(invalid("The end is before the start. Pick a later end.")
+                    .because("end_before_start"));
             }
             input.starts_at = Some(schedule::format_local(a));
             input.ends_at = Some(schedule::format_local(b));
@@ -282,9 +291,11 @@ pub const MAX_SKIP_DATES: usize = 500;
 
 fn check_skip_count(dates: &[String]) -> ApiResult<()> {
     if dates.len() > MAX_SKIP_DATES {
-        return Err(invalid("a weekly entry can skip at most 500 dates")
-            .because("too_many_skip_dates")
-            .with("max", MAX_SKIP_DATES));
+        return Err(
+            invalid("A weekly entry can skip 500 dates at most. Remove some.")
+                .because("too_many_skip_dates")
+                .with("max", MAX_SKIP_DATES),
+        );
     }
     Ok(())
 }
@@ -372,7 +383,7 @@ async fn resolve_conflicts(
                     .iter()
                     .all(|sc| cand.skip_screen_ids.contains(sc))
             {
-                return Err(invalid("every screen is taken, so nothing would be left")
+                return Err(invalid("Every screen is already taken then, so nothing would be left. Pick other screens or times.")
                     .because("nothing_left"));
             }
             Ok(vec![])
@@ -686,16 +697,17 @@ pub async fn patch(
     }
     if !input.skip_add.is_empty() || !input.skip_remove.is_empty() {
         if entry.kind != EntryKind::Weekly {
-            return Err(
-                invalid("skip dates only apply to weekly entries").because("skip_not_weekly")
-            );
+            return Err(invalid(
+                "Only weekly entries can skip dates. Make it weekly or remove the dates.",
+            )
+            .because("skip_not_weekly"));
         }
         for d in input.skip_add.iter().chain(&input.skip_remove) {
             if schedule::parse_date(d).is_none() {
-                return Err(
-                    invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
-                        .because("date_invalid"),
-                );
+                return Err(invalid(
+                    "Dates must look like YYYY-MM-DD, between 2000 and 2200. Check them.",
+                )
+                .because("date_invalid"));
             }
         }
         entry.skip_dates.retain(|d| !input.skip_remove.contains(d));
@@ -953,10 +965,10 @@ pub async fn timeline(
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
     if q.to <= q.from || q.to - q.from > schedule::MAX_RANGE {
-        return Err(
-            ApiError::bad_request("to must be after from and at most 14 days later")
-                .because("timeline_range_invalid"),
-        );
+        return Err(ApiError::bad_request(
+            "Pick a date range that ends after it starts and spans 14 days or less.",
+        )
+        .because("timeline_range_invalid"));
     }
     let tz = s.org_tz();
     let w = World::load(&s).await?;

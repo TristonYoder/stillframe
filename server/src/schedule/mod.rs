@@ -424,7 +424,7 @@ pub fn check_timezone(tz: &str) -> ApiResult<()> {
     if parse_tz(tz.trim()).is_none() {
         return Err(ApiError::unprocessable(
             "invalid_timezone",
-            "timezone must be an IANA zone name",
+            "That time zone is not recognized. Pick one from the list.",
         ));
     }
     Ok(())

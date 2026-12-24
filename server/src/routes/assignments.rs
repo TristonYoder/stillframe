@@ -59,7 +59,7 @@ pub async fn device_put(
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "target_not_assigned",
-                "a device can only use screens it is already assigned to; assign new screens in Studio",
+                "This device can only use screens already given to it. Add new screens in Studio.",
             ));
         }
         let current = assignments::load(&s, &node.id).await?;
@@ -67,7 +67,7 @@ pub async fn device_put(
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "job_not_allowed",
-                "a device can't give itself more control of a screen; change jobs in Studio",
+                "A device can't give itself more control of a screen. Change its jobs in Studio.",
             )
             .because("job_raised")
             .with("screen", raised));
@@ -120,7 +120,7 @@ pub async fn device_command(
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     "forbidden",
-                    "a confidence screen may only send next, prev and blackout",
+                    "A confidence screen can only send next, previous and blackout. Use a control screen for other commands.",
                 )
                 .because("confidence_command_not_allowed")
                 .with("command", cmd.name)
@@ -140,7 +140,7 @@ pub async fn device_screen_status(
 ) -> ApiResult<Json<Value>> {
     if let Some(gid) = &p.guest_screen_id {
         if gid != &id {
-            return Err(ApiError::not_found());
+            return Err(ApiError::missing(crate::error::missing::SCREEN));
         }
     } else {
         let node_id = device_node(&p)?;
@@ -148,7 +148,7 @@ pub async fn device_screen_status(
         if row_check.node_id.as_deref() != Some(node_id)
             && !assignments::targets(&s, node_id, &id, true).await?
         {
-            return Err(ApiError::not_found());
+            return Err(ApiError::missing(crate::error::missing::SCREEN));
         }
     }
     let row = super::screens::fetch_row(&s, &id).await?;
@@ -246,9 +246,12 @@ pub async fn move_screen(
     let w = World::load(&s).await?;
     let screen = super::screens::fetch_row(&s, &id).await?;
     access::require_screen(&p, &w, &id, SpaceRole::Editor)?;
-    let target = nodes::visible(&s, &p, &input.node_id)
-        .await
-        .map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
+    let target = nodes::visible(&s, &p, &input.node_id).await.map_err(|_| {
+        ApiError::unprocessable(
+            "unknown_node",
+            "That device no longer exists. Refresh and pick another.",
+        )
+    })?;
     let target_spaces = s.node_spaces(&target.id).await;
     if !can_manage_node(&p, &target_spaces) {
         return Err(ApiError::forbidden()
@@ -258,7 +261,7 @@ pub async fn move_screen(
     if Mode::parse(&target.mode) != Mode::Player {
         return Err(ApiError::unprocessable(
             "job_not_allowed_in_mode",
-            "only player devices can play screens",
+            "This kind of device can't play screens. Pick a player device.",
         )
         .because("screens_need_player"));
     }
@@ -266,7 +269,7 @@ pub async fn move_screen(
     if !outputs.iter().any(|o| o.key == input.output_key) {
         return Err(ApiError::unprocessable(
             "unknown_output",
-            "output_key is not in the node's reported outputs",
+            "The device doesn't have that output. Refresh and pick another.",
         ));
     }
     let old_node_id = screen.node_id.clone();
@@ -398,7 +401,7 @@ pub async fn move_screen(
             .await?;
     let Some(fresh) = fresh else {
         drop(tx);
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::SCREEN));
     };
     if fresh != old_node_id {
         drop(tx);

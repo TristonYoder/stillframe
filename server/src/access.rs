@@ -72,7 +72,7 @@ pub fn can_see_screen(p: &Principal, w: &World, screen: &str) -> bool {
 /// Requires `min` role on the screen.
 pub fn require_screen(p: &Principal, w: &World, screen: &str, min: SpaceRole) -> ApiResult<()> {
     match screen_role(p, w, screen) {
-        None => Err(ApiError::not_found()),
+        None => Err(ApiError::missing(crate::error::missing::SCREEN)),
         Some(r) if r >= min => Ok(()),
         Some(_) => Err(ApiError::forbidden()
             .because(match min {
@@ -161,7 +161,7 @@ pub fn playlist_not_on_group(w: &World, playlist: &str, group: &str) -> ApiError
     spaces.sort();
     ApiError::unprocessable(
         "playlist_unavailable",
-        "playlist is not available on this group",
+        "That playlist can't play on this group. Pick a playlist from one of the group's spaces.",
     )
     .because("not_on_group")
     .with("playlist", playlist)
@@ -201,7 +201,7 @@ pub fn require_edit_entry(
         return Ok(());
     }
     if !can_see_entry(p, w, screens, groups) {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::ENTRY));
     }
 
     let lacks_editor_role = |role: Option<SpaceRole>| role.is_none_or(|r| r < SpaceRole::Editor);
@@ -249,7 +249,7 @@ pub fn playlist_unavailable(
 ) -> ApiError {
     let mut e = ApiError::unprocessable(
         "playlist_unavailable",
-        "playlist is not available on this screen",
+        "That playlist can't play on this screen. Pick a playlist from one of the screen's spaces.",
     )
     .because(reason)
     .with("playlist", playlist)
@@ -339,7 +339,7 @@ pub fn media_usable(playlist_space: &str, media_space: &str, already_used: bool)
 pub fn media_not_addable(media_id: &str, space: &str) -> ApiError {
     ApiError::unprocessable(
         "invalid_playlist",
-        format!("media {media_id} is not in the playlist's space; copy or move it there first"),
+        format!("Media {media_id} is in a different space from the playlist. Copy or move it into that space first."),
     )
     .because("media_unreachable")
     .with("media", media_id)
@@ -379,7 +379,7 @@ pub fn require_pair(p: &Principal, spaces: Option<&[String]>) -> ApiResult<()> {
     if spaces.is_empty() {
         return Err(ApiError::unprocessable(
             "space_required",
-            "choose a space you administer for the new screen",
+            "The new screen needs a space. Choose one you manage.",
         ));
     }
     for space in spaces {

@@ -41,7 +41,7 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
 async fn guest_screen(s: &AppState, gid: &str, explicit: Option<&str>) -> ApiResult<ScreenRow> {
     let id = explicit.unwrap_or(gid);
     if id != gid {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::SCREEN));
     }
     super::screens::fetch_row(s, id).await
 }
@@ -62,7 +62,7 @@ async fn device_screen(
         return if row.node_id.as_deref() == Some(node_id) {
             Ok(row)
         } else {
-            Err(ApiError::not_found())
+            Err(ApiError::missing(crate::error::missing::SCREEN))
         };
     }
     let mut rows: Vec<ScreenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -76,7 +76,7 @@ async fn device_screen(
     } else {
         Err(ApiError::unprocessable(
             "screen_id_required",
-            "screen_id is required unless the node has exactly one screen",
+            "This device has more than one screen. Choose which screen.",
         ))
     }
 }
@@ -103,7 +103,7 @@ async fn controlled_screen(
             if crate::assignments::targets(s, node_id, id, true).await? {
                 ApiError::forbidden()
             } else {
-                ApiError::not_found()
+                ApiError::missing(crate::error::missing::SCREEN)
             },
         );
     }
@@ -640,11 +640,12 @@ pub async fn put_outputs(
     let node_id = device_node(&p)?;
     // Untrusted device reports are stored and shown to viewers. Apply socket limits.
     if outputs.len() > MAX_OUTPUTS {
-        return Err(
-            ApiError::unprocessable("invalid_outputs", "too many outputs")
-                .because("too_many_outputs")
-                .with("max", MAX_OUTPUTS),
-        );
+        return Err(ApiError::unprocessable(
+            "invalid_outputs",
+            "The device reported too many outputs. Disconnect some and try again.",
+        )
+        .because("too_many_outputs")
+        .with("max", MAX_OUTPUTS));
     }
     let long = |t: &str| t.chars().count() > crate::models::MAX_DEVICE_TEXT;
     if outputs.iter().any(|o| {
@@ -654,36 +655,41 @@ pub async fn put_outputs(
             || o.audio_device.as_deref().is_some_and(long)
             || o.supported_formats.iter().flatten().any(|f| long(f))
     }) {
-        return Err(
-            ApiError::unprocessable("invalid_outputs", "an output field is too long")
-                .because("output_too_long")
-                .with("max", crate::models::MAX_DEVICE_TEXT),
-        );
+        return Err(ApiError::unprocessable(
+            "invalid_outputs",
+            "The device reported an output name that is too long. Rename it and reconnect.",
+        )
+        .because("output_too_long")
+        .with("max", crate::models::MAX_DEVICE_TEXT));
     }
     if outputs.iter().any(|o| {
         o.supported_formats
             .as_ref()
             .is_some_and(|f| f.len() > MAX_OUTPUT_FORMATS)
     }) {
-        return Err(
-            ApiError::unprocessable("invalid_outputs", "too many supported formats")
-                .because("too_many_formats")
-                .with("max", MAX_OUTPUT_FORMATS),
-        );
+        return Err(ApiError::unprocessable(
+            "invalid_outputs",
+            "The device reported too many video formats. Update the app and reconnect it.",
+        )
+        .because("too_many_formats")
+        .with("max", MAX_OUTPUT_FORMATS));
     }
     let mut keys = HashSet::new();
     for o in &outputs {
         if o.key.trim().is_empty() || o.name.trim().is_empty() {
             return Err(ApiError::unprocessable(
                 "invalid_outputs",
-                "output key and name must not be empty",
+                "The device reported an unnamed output. Update the app and reconnect it.",
             )
             .because("output_empty"));
         }
         if !keys.insert(o.key.as_str()) {
             return Err(ApiError::unprocessable(
                 "invalid_outputs",
-                format!("duplicate output key {}", o.key),
+                format!(
+                    "The device reported output {} twice. Reconnect it and try again.",
+                    o.key
+                ),
             )
             .because("output_repeated")
             .with("output", &o.key));
@@ -750,7 +756,10 @@ pub async fn create_screen(
     let node_id = device_node(&p)?.to_string();
     let name = crate::util::clean_name(&input.name)?;
     if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
-        return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+        return Err(
+            ApiError::bad_request("That name is too long. Use a shorter one.")
+                .because("name_too_long"),
+        );
     }
     let node = super::nodes::fetch_row(&s, &node_id)
         .await
@@ -760,10 +769,15 @@ pub async fn create_screen(
     let Some(output) = outputs.iter_mut().find(|o| o.key == input.output_key) else {
         return Err(ApiError::unprocessable(
             "unknown_output",
-            "output_key is not in the node's reported outputs",
+            "The device doesn't have that output. Refresh and pick another.",
         ));
     };
-    let conflict = || ApiError::conflict("output_has_screen", "that output already has a screen");
+    let conflict = || {
+        ApiError::conflict(
+            "output_has_screen",
+            "That output already has a screen. Pick another output or remove that screen.",
+        )
+    };
 
     let id = new_id();
     output.screen_id = Some(id.clone());

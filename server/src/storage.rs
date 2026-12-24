@@ -195,7 +195,7 @@ fn scrub_urls(text: &str) -> String {
 
 fn s3_err(e: impl std::fmt::Display) -> ApiError {
     let text = scrub_urls(&e.to_string());
-    ApiError::unprocessable("storage_unreachable", format!("S3: {text}"))
+    ApiError::unprocessable("storage_unreachable", format!("The server couldn't reach file storage. Try again, or ask your admin to check storage. ({text})"))
         .because("s3")
         .with("detail", text)
 }
@@ -207,8 +207,10 @@ impl S3 {
             None => format!("https://s3.{}.amazonaws.com", cfg.region),
         };
         let url = url::Url::parse(&endpoint).map_err(|e| {
-            ApiError::bad_request(format!("invalid S3 endpoint: {e}"))
-                .because("s3_endpoint_invalid")
+            ApiError::bad_request(format!(
+                "The storage address isn't valid. Check the server configuration. ({e})"
+            ))
+            .because("s3_endpoint_invalid")
         })?;
         let style = if cfg.path_style {
             UrlStyle::Path
@@ -217,8 +219,10 @@ impl S3 {
         };
         let bucket =
             Bucket::new(url, style, cfg.bucket.clone(), cfg.region.clone()).map_err(|e| {
-                ApiError::bad_request(format!("invalid S3 bucket: {e}"))
-                    .because("s3_bucket_invalid")
+                ApiError::bad_request(format!(
+                    "The storage bucket name isn't valid. Check the server configuration. ({e})"
+                ))
+                .because("s3_bucket_invalid")
             })?;
         let prefix = cfg.prefix.trim_matches('/');
         Ok(S3 {
@@ -363,7 +367,7 @@ impl S3 {
             let code = xml_field(&text, "Code").unwrap_or_else(|| status.to_string());
             return Err(ApiError::unprocessable(
                 "upload_incomplete",
-                format!("S3 refused to join the parts: {code}"),
+                format!("Storage couldn't finish the upload. Upload the file again. ({code})"),
             )
             .because("s3_refused")
             .with("detail", &code));
@@ -578,7 +582,7 @@ fn urlencode(s: &str) -> String {
 
 pub fn sha_b64(sha: &str) -> ApiResult<String> {
     let bytes = hex::decode(sha).map_err(|_| {
-        ApiError::bad_request("sha256 must be 64 lowercase hex characters")
+        ApiError::bad_request("The file checksum isn't valid. Update the app and try again.")
             .because("sha256_invalid")
     })?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))

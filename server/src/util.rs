@@ -32,7 +32,7 @@ pub fn check_guest_remote_duration(v: i64) -> ApiResult<()> {
     if !(GUEST_REMOTE_MIN_MINUTES..=GUEST_REMOTE_MAX_MINUTES).contains(&v) {
         return Err(ApiError::unprocessable(
             "invalid_duration",
-            "guest_remote_duration_minutes must be between 5 and 43200",
+            "Guest remote time must be 5 minutes to 30 days. Change it and save.",
         ));
     }
     Ok(())
@@ -43,7 +43,7 @@ pub fn check_sha(sha: &str) -> ApiResult<()> {
         Ok(())
     } else {
         Err(
-            ApiError::bad_request("sha256 must be 64 lowercase hex characters")
+            ApiError::bad_request("The file checksum isn't valid. Update the app and try again.")
                 .because("sha256_invalid"),
         )
     }
@@ -52,7 +52,7 @@ pub fn check_sha(sha: &str) -> ApiResult<()> {
 pub fn clean_name(name: &str) -> ApiResult<String> {
     let n = name.trim();
     if n.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty").because("name_empty"));
+        return Err(ApiError::bad_request("Enter a name.").because("name_empty"));
     }
     Ok(n.to_string())
 }

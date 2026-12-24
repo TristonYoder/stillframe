@@ -94,7 +94,7 @@ pub async fn authorize(
     .await?;
     if pending >= MAX_PENDING {
         return Err(too_many_waiting(
-            "too many sign-in codes are waiting, try again shortly",
+            "Too many sign-in codes are waiting. Wait a few minutes and try again.",
         ));
     }
     if let Some(ip) = &ip {
@@ -105,7 +105,7 @@ pub async fn authorize(
         let mine = others.iter().filter(|o| same_source(o, ip)).count() as i64;
         if mine >= allowance {
             return Err(too_many_waiting(
-                "this address has too many sign-in codes waiting",
+                "This address has too many sign-in codes waiting. Finish one, or wait a few minutes.",
             ));
         }
     }
@@ -218,7 +218,12 @@ pub(super) async fn admit_start(s: &AppState, ip: Option<&str>) -> ApiResult<i64
             STARTS_PER_SEC,
             allowance as f64,
         )
-        .map_err(|wait| too_many("too many requests from this address, slow down", wait))?;
+        .map_err(|wait| {
+            too_many(
+                "This address is sending requests too fast. Wait a few seconds and try again.",
+                wait,
+            )
+        })?;
     Ok(allowance)
 }
 
@@ -293,11 +298,14 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     if form.grant_type != GRANT_TYPE {
         return Ok(oauth_error(
             "unsupported_grant_type",
-            "only the device_code grant is supported",
+            "This sign-in method is not supported. Use the device code sign-in.",
         ));
     }
     let Some(code) = form.device_code.filter(|c| !c.is_empty()) else {
-        return Ok(oauth_error("invalid_request", "device_code is required"));
+        return Ok(oauth_error(
+            "invalid_request",
+            "The sign-in request is missing its code. Start sign-in again.",
+        ));
     };
     let row: Option<Row> = sqlx::query_as(
         "SELECT id, expires_at, interval_secs, last_polled_at, grant_json, api_key_id FROM device_authorizations WHERE device_code_hash = ?",
@@ -306,20 +314,23 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     .fetch_optional(&s.db)
     .await?;
     let Some(row) = row else {
-        return Ok(oauth_error("invalid_grant", "unknown device_code"));
+        return Ok(oauth_error(
+            "invalid_grant",
+            "That sign-in code isn't valid. Start sign-in again.",
+        ));
     };
 
     // Handed over already. The code is spent.
     if row.api_key_id.is_some() {
         return Ok(oauth_error(
             "invalid_grant",
-            "the key was already collected",
+            "This sign-in was already used. Start sign-in again.",
         ));
     }
     if row.expires_at.as_str() <= now().as_str() {
         return Ok(oauth_error(
             "expired_token",
-            "the code expired, request a new one",
+            "The code expired. Start sign-in again to get a new one.",
         ));
     }
     // Polling too fast returns `slow_down`. The interval grows by 5 seconds.
@@ -443,7 +454,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     if marked == 0 {
         return Ok(oauth_error(
             "invalid_grant",
-            "the key was already collected",
+            "This sign-in was already used. Start sign-in again.",
         ));
     }
     super::api_keys::insert_key(&mut tx, &key_id, &token, &grant).await?;

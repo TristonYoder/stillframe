@@ -67,10 +67,11 @@ async fn check_item_folder(s: &AppState, space_id: &str, folder: Option<&str>) -
             .await?;
     match found {
         Some(space) if space == space_id => Ok(()),
-        _ => Err(
-            ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
-                .because("folder_unknown"),
-        ),
+        _ => Err(ApiError::unprocessable(
+            "invalid_folder",
+            "That folder isn't in this space. Refresh and pick another.",
+        )
+        .because("folder_unknown")),
     }
 }
 
@@ -233,7 +234,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))
         .route("/v1/device/screens/{id}/status", get(assignments::device_screen_status))
         .route("/v1/ws", get(ws::upgrade))
-        .fallback(|| async { ApiError::not_found() })
+        .fallback(|| async { ApiError::missing(crate::error::missing::ADDRESS) })
         .layer(axum::middleware::from_fn_with_state(state.clone(), system::count_requests))
         .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
             tracing::info_span!("http", method = %req.method(), path = %req.uri().path())

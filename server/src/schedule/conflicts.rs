@@ -266,7 +266,7 @@ pub async fn playlist_names(s: &AppState) -> ApiResult<HashMap<String, String>> 
 pub fn conflict_error(conflicts: &[Conflict]) -> ApiError {
     let mut e = ApiError::conflict(
         "schedule_conflict",
-        "something else already has some of those screens then; repeat with a resolution",
+        "Another entry uses some of those screens then. Choose how to handle the overlap.",
     );
     e.details.conflicts = Some(json!(conflicts));
     e

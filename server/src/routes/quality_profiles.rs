@@ -52,7 +52,7 @@ pub async fn fetch(state: &AppState, id: &str) -> ApiResult<QualityProfileRow> {
     .bind(id)
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(|| ApiError::missing(crate::error::missing::PROFILE))
 }
 
 pub async fn default_id(state: &AppState) -> ApiResult<Option<String>> {
@@ -67,7 +67,10 @@ fn check_name(name: &str) -> ApiResult<String> {
     let name = clean_name(name)?;
     let len = name.chars().count();
     if !(1..=60).contains(&len) {
-        return Err(ApiError::bad_request("name must be 1 to 60 characters").because("name_length"));
+        return Err(ApiError::bad_request(
+            "The name must be 1 to 60 characters. Change it and save.",
+        )
+        .because("name_length"));
     }
     Ok(name)
 }
@@ -76,7 +79,7 @@ fn check_max_long_edge(v: Option<i64>) -> ApiResult<()> {
     if let Some(n) = v {
         if !(240..=7680).contains(&n) {
             return Err(ApiError::bad_request(
-                "max_long_edge must be null or between 240 and 7680",
+                "The longest side must be empty or 240 to 7680 pixels. Change it and save.",
             )
             .because("max_long_edge_invalid"));
         }
@@ -86,10 +89,10 @@ fn check_max_long_edge(v: Option<i64>) -> ApiResult<()> {
 
 fn check_bitrate(v: i64) -> ApiResult<()> {
     if !(500_000..=200_000_000).contains(&v) {
-        return Err(ApiError::bad_request(
-            "video_bitrate_bps must be between 500000 and 200000000",
-        )
-        .because("video_bitrate_bps_invalid"));
+        return Err(
+            ApiError::bad_request("Bitrate must be 0.5 to 200 Mbps. Change it and save.")
+                .because("video_bitrate_bps_invalid"),
+        );
     }
     Ok(())
 }
@@ -97,7 +100,9 @@ fn check_bitrate(v: i64) -> ApiResult<()> {
 fn check_codec(codec: &str) -> ApiResult<String> {
     let c = codec.trim().to_lowercase();
     if c != "hevc" && c != "h264" {
-        return Err(ApiError::bad_request("codec must be hevc or h264").because("codec_invalid"));
+        return Err(
+            ApiError::bad_request("Pick HEVC or H.264 as the codec.").because("codec_invalid")
+        );
     }
     Ok(c)
 }
@@ -165,7 +170,7 @@ pub async fn create(
             if db.is_unique_violation() {
                 return Err(ApiError::conflict(
                     "name_taken",
-                    "a profile with this name already exists",
+                    "A quality profile with that name already exists. Use a different name.",
                 )
                 .because("name_taken"));
             }
@@ -246,7 +251,7 @@ pub async fn patch(
             if db.is_unique_violation() {
                 return Err(ApiError::conflict(
                     "name_taken",
-                    "a profile with this name already exists",
+                    "A quality profile with that name already exists. Use a different name.",
                 )
                 .because("name_taken"));
             }
@@ -268,7 +273,7 @@ async fn ensure_default_exists(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> 
     if !has {
         return Err(ApiError::conflict(
             "default_required",
-            "exactly one quality profile must be the default",
+            "One quality profile must be the default. Make another the default first.",
         )
         .because("default_required"));
     }
@@ -285,7 +290,7 @@ pub async fn delete(
     if cur.is_default != 0 {
         return Err(ApiError::conflict(
             "default_profile",
-            "the default quality profile cannot be deleted",
+            "You can't delete the default quality profile. Make another the default first.",
         )
         .because("default_profile"));
     }
@@ -297,7 +302,7 @@ pub async fn delete(
     if used {
         return Err(ApiError::conflict(
             "profile_in_use",
-            "this quality profile is assigned to one or more spaces",
+            "Spaces use this quality profile. Change those spaces first.",
         )
         .because("profile_in_use"));
     }
@@ -308,7 +313,7 @@ pub async fn delete(
         .await?;
     tx.commit().await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::PROFILE));
     }
     Ok(StatusCode::NO_CONTENT)
 }

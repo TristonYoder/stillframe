@@ -222,7 +222,7 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
         if *job == Job::Off || !seen.insert(*job) {
             return Err(ApiError::unprocessable(
                 "invalid_capabilities",
-                "jobs must list program, control, confidence or mirror once each",
+                "The device reported its features wrongly. Update the app and reconnect it.",
             )
             .because("capabilities_invalid")
             .with("field", "jobs"));
@@ -231,7 +231,7 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
     if !(0..=16).contains(&input.max_virtual_outputs) {
         return Err(ApiError::unprocessable(
             "invalid_capabilities",
-            "max_virtual_outputs must be between 0 and 16",
+            "The device reported too many virtual outputs. Update the app and reconnect it.",
         )
         .because("capabilities_invalid")
         .with("field", "max_virtual_outputs")
@@ -258,7 +258,7 @@ fn check_capabilities(node: &NodeRow, set: &[Assignment]) -> ApiResult<()> {
     for a in set {
         if !caps.supports(a.job) {
             return Err(invalid(format!(
-                "job {} is not supported on {}",
+                "The {} job isn't supported on {}. Pick a different job.",
                 a.job.as_str(),
                 caps.platform.as_str()
             ))
@@ -351,7 +351,10 @@ fn invalid(msg: impl Into<String>) -> ApiError {
 }
 
 fn unknown_screen() -> ApiError {
-    ApiError::unprocessable("unknown_screen", "screen does not exist")
+    ApiError::unprocessable(
+        "unknown_screen",
+        "That screen no longer exists. Refresh and pick another.",
+    )
 }
 
 /// `None` if no screen `id`; inner `None` if it plays no node.
@@ -391,9 +394,11 @@ async fn check(
 
     // Limit untrusted input size. Even off assignments need a size cap.
     if set.len() > MAX_ASSIGNMENTS {
-        return Err(invalid("too many assignments")
-            .because("too_many_assignments")
-            .with("max", MAX_ASSIGNMENTS));
+        return Err(
+            invalid("Too many jobs for one device. Remove some and save again.")
+                .because("too_many_assignments")
+                .with("max", MAX_ASSIGNMENTS),
+        );
     }
     let too_long = |text: &str| text.chars().count() > crate::models::MAX_DEVICE_TEXT;
     if set.iter().any(|a| {
@@ -405,26 +410,33 @@ async fn check(
                 .and_then(|audio| audio.device.as_deref())
                 .is_some_and(too_long)
     }) {
-        return Err(invalid("an assignment field is too long")
-            .because("assignment_too_long")
-            .with("max", crate::models::MAX_DEVICE_TEXT));
+        return Err(
+            invalid("Part of a job is too long. Shorten it and save again.")
+                .because("assignment_too_long")
+                .with("max", crate::models::MAX_DEVICE_TEXT),
+        );
     }
 
     let mut keys = HashSet::new();
     let mut kept_confidence: Option<HashSet<String>> = None;
     for a in set {
         if a.output_key.trim().is_empty() {
-            return Err(invalid("output_key must not be empty").because("output_key_empty"));
-        }
-        if !keys.insert(a.output_key.as_str()) {
             return Err(
-                invalid(format!("duplicate assignment for output {}", a.output_key))
-                    .because("output_repeated")
-                    .with("output", &a.output_key),
+                invalid("A job is missing its output. Pick an output and save again.")
+                    .because("output_key_empty"),
             );
         }
+        if !keys.insert(a.output_key.as_str()) {
+            return Err(invalid(format!(
+                "Output {} has two jobs. Keep one and save again.",
+                a.output_key
+            ))
+            .because("output_repeated")
+            .with("output", &a.output_key));
+        }
         if a.settings.clock.is_some_and(|c| c != 12 && c != 24) {
-            return Err(invalid("clock must be 12 or 24").because("clock_invalid"));
+            return Err(invalid("The clock style must be 12 or 24 hour. Pick one.")
+                .because("clock_invalid"));
         }
         if a.settings
             .pixel_format
@@ -432,7 +444,8 @@ async fn check(
             .is_some_and(|f| !matches!(f, "v210" | "2vuy" | "BGRA"))
         {
             return Err(
-                invalid("pixel_format must be v210, 2vuy or BGRA").because("pixel_format_invalid")
+                invalid("That pixel format is not supported. Choose v210, 2vuy or BGRA.")
+                    .because("pixel_format_invalid"),
             );
         }
         if a.settings
@@ -440,13 +453,16 @@ async fn check(
             .as_deref()
             .is_some_and(|i| !matches!(i, "black" | "hold" | "off"))
         {
-            return Err(invalid("idle must be black, hold or off").because("idle_invalid"));
+            return Err(
+                invalid("The idle setting must be black, hold or off. Pick one.")
+                    .because("idle_invalid"),
+            );
         }
         if mode != Mode::Player && !matches!(a.job, Job::Control | Job::Confidence | Job::Off) {
             return Err(ApiError::unprocessable(
                 "job_not_allowed_in_mode",
                 format!(
-                    "{} devices can only use control, confidence or off",
+                    "A device in {} mode can only use control, confidence or off. Pick one of those.",
                     mode.as_str()
                 ),
             )
@@ -460,7 +476,7 @@ async fn check(
             return Err(ApiError::unprocessable(
                 "unknown_output",
                 format!(
-                    "output {} is not in the node's reported outputs",
+                    "The device doesn't report output {}. Refresh and pick another output.",
                     a.output_key
                 ),
             )
@@ -471,7 +487,10 @@ async fn check(
         {
             return Err(ApiError::unprocessable(
                 "control_needs_input",
-                format!("output {} cannot take input", output.key),
+                format!(
+                    "Output {} can't take input. Pick an output that can.",
+                    output.key
+                ),
             )
             .with("output", &output.key));
         }
@@ -479,7 +498,7 @@ async fn check(
             let Some(target) = a.mirror_of.as_deref() else {
                 return Err(ApiError::unprocessable(
                     "screen_required",
-                    "mirror_of is required for a mirror job",
+                    "A mirror needs a screen to copy. Choose one.",
                 ));
             };
             let Some(owner) = screen_owner(s, target).await? else {
@@ -491,7 +510,7 @@ async fn check(
             if owner.as_deref() != Some(&node.id) && !claimed_here && !releasing.contains(target) {
                 return Err(ApiError::unprocessable(
                     "screen_must_be_local",
-                    "a mirror can only show a screen played by this node",
+                    "A mirror can only copy a screen this device plays. Pick one of its screens.",
                 ));
             }
             continue;
@@ -502,7 +521,7 @@ async fn check(
             }
             return Err(ApiError::unprocessable(
                 "screen_required",
-                "screen_id is required for this job",
+                "This job needs a screen. Choose one.",
             ));
         };
         let Some(owner) = screen_owner(s, screen_id).await? else {
@@ -532,7 +551,7 @@ async fn check(
                 {
                     return Err(ApiError::unprocessable(
                         "screen_not_played",
-                        "a confidence output can only show a screen that a device plays",
+                        "That screen has no device playing it. Pick a screen with a device, or pair one.",
                     )
                     .because("confidence_needs_program")
                     .with("screen", screen_id));
@@ -546,7 +565,7 @@ async fn check(
         {
             return Err(ApiError::unprocessable(
                 "screen_must_be_local",
-                "that screen is played by another node; move it instead",
+                "Another device plays that screen. Move the screen to this device instead.",
             ));
         }
     }
@@ -561,7 +580,7 @@ async fn check(
     if audio.values().any(|n| *n > 1) {
         return Err(ApiError::unprocessable(
             "audio_conflict",
-            "a screen can play audio on one output only",
+            "A screen can play audio on one output only. Turn audio off on the other output.",
         )
         .because("one_output"));
     }
@@ -585,7 +604,7 @@ async fn check(
             {
                 return Err(ApiError::unprocessable(
                     "audio_conflict",
-                    "another device already plays audio for that screen",
+                    "Another device already plays audio for that screen. Turn it off there first.",
                 )
                 .because("other_device"));
             }
@@ -744,7 +763,7 @@ pub async fn apply_set(
             if res.rows_affected() == 0 {
                 return Err(ApiError::conflict(
                     "version_conflict",
-                    "assignments were modified; base_version is stale",
+                    "Someone else changed these screen jobs. Reload and make your change again.",
                 )
                 .because("assignments"));
             }
@@ -879,7 +898,7 @@ pub async fn sync_reported_outputs(
 pub fn version_conflict(current: serde_json::Value) -> ApiError {
     let mut e = ApiError::conflict(
         "version_conflict",
-        "assignments were modified; base_version is stale",
+        "Someone else changed these screen jobs. Reload and make your change again.",
     )
     .because("assignments");
     e.details.current = Some(current);

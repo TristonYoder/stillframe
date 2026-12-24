@@ -123,19 +123,22 @@ fn expiry_for(
         None => Ok(Some(iso(now + Days::days(DEFAULT_LIFETIME_DAYS)))),
         Some(e) if e <= now => Err(ApiError::unprocessable(
             "invalid_expiry",
-            "expires_at must be in the future",
+            "The expiry time has passed. Pick a later date.",
         )
         .because("in_the_past")),
         Some(e) if e < now + Days::minutes(5) => Err(ApiError::unprocessable(
             "invalid_expiry",
-            "expires_at must be at least five minutes away",
+            "The expiry is too soon. Pick a time at least five minutes away.",
         )
         .because("too_soon")),
-        Some(e) if (capped || !p.is_org_admin()) && e > now + Days::days(MAX_LIFETIME_DAYS) => Err(
-            ApiError::unprocessable("invalid_expiry", "expires_at is more than two years away")
-                .because("too_far")
-                .with("max_days", MAX_LIFETIME_DAYS),
-        ),
+        Some(e) if (capped || !p.is_org_admin()) && e > now + Days::days(MAX_LIFETIME_DAYS) => {
+            Err(ApiError::unprocessable(
+                "invalid_expiry",
+                "The expiry is more than two years away. Pick an earlier date.",
+            )
+            .because("too_far")
+            .with("max_days", MAX_LIFETIME_DAYS))
+        }
         Some(e) => Ok(Some(iso(e))),
     }
 }
@@ -158,7 +161,10 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     require_person(p)?;
     let name = clean_name(&input.name)?;
     if name.chars().count() > 80 {
-        return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+        return Err(
+            ApiError::bad_request("That name is too long. Use a shorter one.")
+                .because("name_too_long"),
+        );
     }
     let expires_at = expiry_for(p, input.expires_at, input.never, via_claim)?;
     let wanted_role = input.role.unwrap_or(KeyRole::Editor);
@@ -167,7 +173,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     if held >= MAX_KEYS_PER_PERSON {
         return Err(ApiError::unprocessable(
             "too_many_keys",
-            "you already hold the maximum number of API keys, revoke one first",
+            "You have the most API keys allowed. Revoke one and try again.",
         )
         .with("max", MAX_KEYS_PER_PERSON));
     }
@@ -203,7 +209,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
             if let Some(bad) = access::spaces_not_held(p, role, &ids) {
                 return Err(ApiError::unprocessable(
                     "space_not_held",
-                    format!("you do not hold the {} role in that space", role.as_str()),
+                    format!("You don't have the {} role in that space. Pick another space or ask an admin.", role.as_str()),
                 )
                 .with("space", bad));
             }
@@ -227,7 +233,10 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     if space_ids.as_ref().is_some_and(Vec::is_empty) {
         return Err(ApiError::unprocessable(
             "no_spaces",
-            format!("you hold no space with the {} role", role.as_str()),
+            format!(
+                "You have no space with the {} role. Ask an admin to add you to one.",
+                role.as_str()
+            ),
         ));
     }
     Ok(grant(role.as_str(), space_ids))
@@ -348,7 +357,9 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<ApiKey> {
     .bind(id)
     .fetch_optional(&s.db)
     .await?;
-    Ok(key.ok_or_else(ApiError::not_found)?.parse())
+    Ok(key
+        .ok_or_else(|| ApiError::missing(crate::error::missing::KEY))?
+        .parse())
 }
 
 pub async fn create(
@@ -399,7 +410,7 @@ async fn manageable(s: &AppState, p: &Principal, id: &str) -> ApiResult<ApiKey> 
     require_person(p)?;
     let key = fetch(s, id).await?;
     if !p.is_org_admin() && key.created_by != p.subject {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::KEY));
     }
     Ok(key)
 }
@@ -471,8 +482,12 @@ pub async fn renew(
     let input: RenewInput = if body.iter().all(u8::is_ascii_whitespace) {
         RenewInput::default()
     } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::bad_request(e.to_string()).because("invalid_body"))?
+        serde_json::from_slice(&body).map_err(|e| {
+            ApiError::bad_request(format!(
+                "The server couldn't read the request. Try again. ({e})"
+            ))
+            .because("invalid_body")
+        })?
     };
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
@@ -548,7 +563,7 @@ pub(super) fn reserve(s: &AppState, kind: &str, person: &str, max: u32) -> ApiRe
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_attempts",
-            "too many wrong codes, wait before trying again",
+            "Too many wrong codes. Wait a few minutes and try again.",
         )
         .with("retry_after_secs", wait));
     }
@@ -604,7 +619,7 @@ async fn find_pending(s: &AppState, p: &Principal, user_code: &str) -> ApiResult
             Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "pairing_not_found",
-                "unknown or expired code",
+                "That code isn't valid or has expired. Get a new code and try again.",
             ))
         }
     }
@@ -653,7 +668,11 @@ pub async fn claim(
     require_person(&p)?;
     // Admin, monitor, and never-expiring keys require direct, authenticated creation.
     if input.key.never || matches!(input.key.role, Some(KeyRole::Admin | KeyRole::Monitor)) {
-        return Err(ApiError::unprocessable("not_via_code", "admin, monitor and never-expiring keys are created directly, not through a device code").because("direct_create_only"));
+        return Err(ApiError::unprocessable(
+            "not_via_code",
+            "A device code can't create that kind of key. Create it in Studio instead.",
+        )
+        .because("direct_create_only"));
     }
     // Approving a code creates a key. It uses the creation budget and isn't refunded.
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
@@ -689,7 +708,7 @@ pub async fn claim(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "pairing_not_found",
-            "unknown or expired code",
+            "That code isn't valid or has expired. Get a new code and try again.",
         ));
     }
     tx.commit().await?;

@@ -99,7 +99,10 @@ pub async fn upload(
     }
     check_sha(&input.sha256)?;
     if input.size < 0 {
-        return Err(ApiError::bad_request("size must not be negative").because("size_negative"));
+        return Err(ApiError::bad_request(
+            "The file size isn't valid. Try uploading the file again.",
+        )
+        .because("size_negative"));
     }
     let max = if input.folder_id.is_none() && p.is_org_admin() {
         ADMIN_BLOB_MAX_BYTES
@@ -110,7 +113,10 @@ pub async fn upload(
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "file_too_large",
-            format!("this blob is limited to {} MiB", max / (1024 * 1024)),
+            format!(
+                "That file is over the {} MiB limit. Pick a smaller one.",
+                max / (1024 * 1024)
+            ),
         )
         .with("max_bytes", max));
     }
@@ -194,12 +200,14 @@ pub async fn get(
 ) -> ApiResult<Response> {
     // A file the caller may not see answers like one that doesn't exist.
     if !crate::util::is_sha256(&sha) {
-        return Err(ApiError::not_found());
+        return Err(ApiError::missing(crate::error::missing::FILE));
     }
     let key = library::blob_readable(&s, &p, &sha)
         .await?
-        .ok_or_else(ApiError::not_found)?;
-    let bucket = s.storage().map_err(|_| ApiError::not_found())?;
+        .ok_or_else(|| ApiError::missing(crate::error::missing::FILE))?;
+    let bucket = s
+        .storage()
+        .map_err(|_| ApiError::missing(crate::error::missing::FILE))?;
     Ok(Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, bucket.get_url(&key))
