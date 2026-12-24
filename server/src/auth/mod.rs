@@ -195,6 +195,10 @@ fn guest_path_allowed(method: &axum::http::Method, path: &str) -> bool {
         ("PUT", "/v1/device/playlist") => true,
         ("POST", "/v1/guest-link/extend") => true,
         ("DELETE", "/v1/guest-link") => true,
+        ("GET", "/v1/guest-link") => true,
+        // The live socket and thumbnails, both narrowed to the link's one screen.
+        ("GET", "/v1/ws") => true,
+        ("GET" | "HEAD", p) if p.starts_with("/v1/blobs/") => true,
         ("POST", p) if p.starts_with("/v1/device/screens/") && p.ends_with("/command") => true,
         ("GET", p) if p.starts_with("/v1/device/screens/") && p.ends_with("/status") => true,
         _ => false,

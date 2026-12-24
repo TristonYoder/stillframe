@@ -1033,6 +1033,8 @@ paths:
         - Devices: the file or thumbnail of media in a playlist available on one of their own screens, or on a screen
           they hold a `control` or `confidence` assignment on; the org logo; and the logos of the spaces of those same
           screens (`Manifest.logos`). Not floor plans, the org picture, or the logo of a space they do not play in.
+        - Guest links: thumbnails (never the media itself) of media in playlists available on the link's screen, the
+          org logo, and the logos of that screen's spaces.
       responses:
         '302':
           description: Fetch the bytes from `Location`
@@ -2213,6 +2215,21 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/guest-link:
+    get:
+      operationId: getGuestLinkSelf
+      tags: [device]
+      description: |
+        Guest token only (403 otherwise). What the Remote app shows about the link it holds. Reading it never
+        extends the link. `expires_at` is when the link stops at the latest; `theme` is the theme of the space
+        holding what the screen plays now, else the organization's. Nothing about who made the link.
+      responses:
+        '200':
+          description: The link and its screen
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuestLinkSelf' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     delete:
       operationId: revokeOwnGuestLink
       tags: [device]
@@ -3715,8 +3732,9 @@ paths:
         (1 s doubling, max 30 s) and refetch the manifests on reconnect. A device socket belongs to a
         node and serves all of its screens, so device-facing messages carry `screen_id`; the server
         announces `screen_online`/`screen_offline` for each screen of the node.
-        A guest remote link token is refused here with 403 (reason `guest_not_allowed`): a guest link is for
-        the Remote app's HTTP screen actions, not the live socket.
+        A guest remote link token gets a narrowed socket for its one screen: `hello`, then `screen_online`,
+        `screen_offline`, `screen_status`, `screen_updated` and `manifest_changed` for that screen and nothing else
+        (no activity entries, no organization broadcasts). The server closes it when the link stops working.
       parameters:
         - { $ref: '#/components/parameters/TokenQuery' }
       responses:
@@ -5943,6 +5961,17 @@ components:
           type: string
           enum: [active, expired, revoked]
           description: "`active` while the link has not been revoked and has not run out; `expired` or `revoked`."
+
+    GuestLinkSelf:
+      type: object
+      required: [id, screen_id, screen_name, expires_at, organization_name, theme]
+      properties:
+        id: { type: string, format: uuid }
+        screen_id: { type: string, format: uuid }
+        screen_name: { type: string }
+        expires_at: { type: string, format: date-time }
+        organization_name: { type: string }
+        theme: { $ref: '#/components/schemas/Theme' }
 
     GuestLinkExtended:
       type: object

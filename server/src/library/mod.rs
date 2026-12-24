@@ -450,6 +450,9 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
 
 /// Bucket key of `sha` if `p` may read it; hot path, plain queries.
 pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
+    if let Some(screen) = p.guest_screen_id.as_deref() {
+        return guest_blob_readable(s, screen, sha).await;
+    }
     // Which media rows the caller may read; ?2 is the device's node id or the person's space ids.
     let (scope, who) = if p.is_device() {
         (
@@ -492,6 +495,55 @@ pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<
         }
     }
     Ok(None)
+}
+
+/// A guest sees pictures only: thumbnails of what its screen can play, and the logos that screen
+/// shows. Never the media itself.
+async fn guest_blob_readable(
+    s: &AppState,
+    screen_id: &str,
+    sha: &str,
+) -> ApiResult<Option<String>> {
+    if !bucket_blob_known(s, sha).await? {
+        return Ok(None);
+    }
+    let w = crate::reach::World::load(s).await?;
+    let screen: crate::models::ScreenRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM screens WHERE id = ?",
+        crate::models::SCREEN_COLUMNS
+    )))
+    .bind(screen_id)
+    .fetch_one(&s.db)
+    .await?;
+    let groups: Vec<String> = w
+        .groups
+        .iter()
+        .filter(|(_, g)| g.screens.contains(&screen.id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let entries = crate::schedule::entries_for_screen(s, &screen.id, &groups).await?;
+    let playlists =
+        crate::schedule::playable(&w, &screen, &entries, &s.org_tz(), chrono::Utc::now());
+    let (found,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (
+             SELECT 1 FROM playlist_media pm
+             JOIN playlists pl ON pl.id = pm.playlist_id
+             JOIN media m ON m.id = pm.media_id AND m.space_id = pl.space_id
+             WHERE pl.id IN (SELECT value FROM json_each(?2))
+               AND m.missing_at IS NULL AND m.thumbnail_sha256 = ?1)
+         OR EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark') AND value = ?1)
+         OR EXISTS (
+             SELECT 1 FROM spaces sp
+             WHERE (sp.logo_light_sha256 = ?1 OR sp.logo_dark_sha256 = ?1)
+               AND (sp.everyone OR EXISTS (
+                   SELECT 1 FROM screen_spaces ss WHERE ss.screen_id = ?3 AND ss.space_id = sp.id)))",
+    )
+    .bind(sha)
+    .bind(serde_json::to_string(&playlists)?)
+    .bind(screen_id)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(found.then(|| bucket_blob_key(sha)))
 }
 
 /// The key of `sha` among the media rows `scope` admits (`?2` is bound to `who`).
