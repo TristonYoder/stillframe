@@ -1453,6 +1453,7 @@ async fn tls_connect(
     addr: std::net::SocketAddr,
     pin: &str,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.clone().into())
         .with_safe_default_protocol_versions()

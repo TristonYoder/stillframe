@@ -59,6 +59,9 @@ pub fn load(cfg: &Config) -> anyhow::Result<Option<Tls>> {
         tracing::warn!("the TLS certificate is not valid at the current time");
     }
     let pin = sha256_hex(parsed.public_key().raw);
+    // ring keeps the build free of C toolchains; newer rustls deprecates it only for lacking
+    // post-quantum key exchange.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
