@@ -346,8 +346,9 @@ pub async fn patch(
             g.fallback = fallback.clone();
             g.fallback_skip.clear();
         }
-        let conflicts =
+        let mut conflicts =
             schedule::background_conflicts(&w, &id, &schedule::playlist_names(&s).await?);
+        schedule::redact_conflicts(&p, &w, &[], &mut conflicts);
         if !conflicts.is_empty() {
             match input.resolution {
                 None => return Err(schedule::conflict_error(&conflicts)),

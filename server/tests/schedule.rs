@@ -247,7 +247,8 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
     let seen = app.call_as(&o.ke, "GET", "/v1/schedule", None).await.json();
     assert_eq!(seen["entries"][0]["id"], first.as_str());
     assert_eq!(seen["entries"][0]["access"], "view");
-    assert_eq!(seen["entries"][0]["playlist_name"], "P");
+    // The playlist is another space's, so it isn't named.
+    assert!(seen["entries"][0].get("playlist_name").is_none());
     for (method, body) in [
         ("DELETE", None),
         ("PATCH", Some(json!({ "enabled": false }))),
@@ -1054,8 +1055,8 @@ async fn a_clash_is_refused_until_replaced_or_skipped() {
     assert_eq!(preview["conflicts"], e["conflicts"]);
     let c = &e["conflicts"][0];
     assert_eq!(c["entry_id"], theirs.as_str());
-    assert_eq!(c["title"], "Breakfast");
-    assert_eq!(c["playlist_name"], "Kitchen loop");
+    // They can't see that entry or its playlist, so neither is named.
+    assert!(c.get("title").is_none() && c.get("playlist_name").is_none());
     assert_eq!(c["kind"], "weekly");
     assert_eq!(c["screen_ids"], json!([g.back]));
     assert!(c["starts_at"].is_string() && c["ends_at"].is_string());
@@ -1697,4 +1698,56 @@ async fn a_screen_that_changes_spaces_leaves_the_groups_of_its_old_space() {
         std::slice::from_ref(&both),
         "left {lobby_only}, kept the group that still has it"
     );
+}
+
+#[tokio::test]
+async fn a_shared_screen_does_not_name_another_space_s_playlists() {
+    let o = org().await;
+    let app = &o.app;
+    let (screen, _) = pair_into(app, "Shared", json!([o.lobby, o.kitchen])).await;
+    let (secret, _) = one_image(app, &app.token, &o.kitchen, "Layoffs").await;
+    let (mine, _) = one_image(app, &o.le, &o.lobby, "Welcome").await;
+    let (start, end) = around_now();
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(daily(&secret, &[&screen], &[], &start, &end)),
+    )
+    .await
+    .created();
+
+    let now = chrono::Utc::now();
+    let z = |d: chrono::DateTime<chrono::Utc>| d.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let timeline = format!(
+        "/v1/schedule/timeline?from={}&to={}",
+        z(now),
+        z(now + chrono::Duration::days(1))
+    );
+    for path in ["/v1/schedule", timeline.as_str()] {
+        let seen = app.get_as(&o.le, path).await.to_string();
+        assert!(!seen.contains("Layoffs"), "{path}: {seen}");
+        assert!(
+            app.get(path).await.to_string().contains("Layoffs"),
+            "{path}"
+        );
+    }
+    let entry = daily(&mine, &[&screen], &[], &start, &end);
+    for (path, status) in [
+        ("/v1/schedule", StatusCode::CONFLICT),
+        ("/v1/schedule/preview", StatusCode::OK),
+    ] {
+        let r = app.call_as(&o.le, "POST", path, Some(entry.clone())).await;
+        assert_eq!(r.status, status, "{:?}", r.body);
+        assert_eq!(r.json()["conflicts"][0]["screen_ids"], json!([screen]));
+        assert!(!r.json().to_string().contains("Layoffs"), "{:?}", r.body);
+    }
+
+    let mut long = entry;
+    long["title"] = json!("t".repeat(201));
+    long["resolution"] = json!("replace");
+    let r = app
+        .call("POST", "/v1/schedule", Some(long))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "title_too_long");
 }

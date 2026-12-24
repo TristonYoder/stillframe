@@ -246,6 +246,28 @@ pub fn background_conflicts(
         .collect()
 }
 
+/// Clears the names of entries, groups and playlists the caller can't see.
+pub fn redact_conflicts(p: &Principal, w: &World, entries: &[Entry], conflicts: &mut [Conflict]) {
+    for c in conflicts {
+        let entry = entries.iter().find(|e| Some(&e.id) == c.entry_id.as_ref());
+        let group = c.group_id.as_ref().and_then(|g| w.groups.get(g));
+        let visible = match (entry, &c.group_id) {
+            (Some(e), _) => crate::access::can_see_entry(p, w, &e.screen_ids, &e.group_ids),
+            (None, Some(g)) => crate::access::can_see_entry(p, w, &[], std::slice::from_ref(g)),
+            (None, None) => false,
+        };
+        if !visible {
+            c.title = None;
+        }
+        let playlist = entry
+            .and_then(|e| e.playlist_id.as_ref())
+            .or_else(|| group.and_then(|g| g.fallback.as_ref()));
+        if !playlist.is_some_and(|id| crate::access::can_see_playlist(p, w, id)) {
+            c.playlist_name = None;
+        }
+    }
+}
+
 /// How a save deals with what is in the way.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

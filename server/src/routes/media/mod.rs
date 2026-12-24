@@ -357,7 +357,7 @@ pub async fn patch(
         }
         if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
             let space = library::space(&s, &dest.space_id).await?;
-            library::ensure_space(&s, &space, m.size).await?;
+            library::ensure_space_room(&s, &space, m.size, None).await?;
         }
     }
     let path = format!("{}/{name}", tree.path(&folder));
@@ -471,7 +471,7 @@ pub(super) async fn copy_into_space(
         }
     }
     if !to_copy.is_empty() {
-        library::ensure_space(s, dest_space, new_bytes.values().sum()).await?;
+        library::ensure_space_room(s, dest_space, new_bytes.values().sum(), None).await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
             .fetch_one(&s.db)
             .await?;
@@ -600,7 +600,7 @@ pub async fn copy(
     }
     if !library::space_holds_object(&s, &dest.space_id, &source.object_key).await? {
         let space = library::space(&s, &dest.space_id).await?;
-        library::ensure_space(&s, &space, source.size).await?;
+        library::ensure_space_room(&s, &space, source.size, None).await?;
     }
     let new = copy_row(
         &s,

@@ -44,6 +44,8 @@ pub struct FloorPlanInput {
     position: Option<i64>,
 }
 
+const MAX_IMAGE_SIDE: i64 = 100_000;
+
 fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
     input.name = crate::util::clean_name(&input.name)?;
     if input.image_sha256.as_deref().is_some_and(|h| !is_sha256(h)) {
@@ -57,6 +59,16 @@ fn validate(input: &mut FloorPlanInput) -> ApiResult<()> {
             ApiError::bad_request("That image size isn't valid. Pick another image.")
                 .because("image_size_invalid"),
         );
+    }
+    if input.image_width.is_some_and(|w| w > MAX_IMAGE_SIDE)
+        || input.image_height.is_some_and(|h| h > MAX_IMAGE_SIDE)
+    {
+        return Err(ApiError::unprocessable(
+            "invalid_floor_plan",
+            "That image is too large. Use one of 100,000 pixels a side or less.",
+        )
+        .because("image_too_large")
+        .with("max", MAX_IMAGE_SIDE));
     }
     Ok(())
 }

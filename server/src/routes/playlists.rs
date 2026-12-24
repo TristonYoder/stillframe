@@ -223,6 +223,9 @@ pub async fn patch(
     Ok(Json(for_caller(&p, fetch(&s, &id).await?)))
 }
 
+const MAX_ITEMS: usize = 1000;
+const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_playlist", msg)
 }
@@ -324,6 +327,23 @@ async fn validate(
                 .because("transition_too_long"),
         );
     }
+    if items.len() > MAX_ITEMS {
+        return Err(invalid(format!(
+            "A playlist can have {MAX_ITEMS} items at most. Remove some and save."
+        ))
+        .because("too_many_items")
+        .with("max", MAX_ITEMS));
+    }
+    let too_long = |ms: u64| {
+        (ms > MAX_DURATION_MS).then(|| {
+            invalid("An item can show for 24 hours at most. Shorten it and save.")
+                .because("duration_too_long")
+                .with("max_ms", MAX_DURATION_MS)
+        })
+    };
+    if let Some(e) = too_long(defaults.image_duration_ms) {
+        return Err(e);
+    }
     let mut ids: HashSet<Uuid> = HashSet::new();
     for (i, item) in items.iter_mut().enumerate() {
         let id = *item.id.get_or_insert_with(Uuid::new_v4);
@@ -375,6 +395,9 @@ async fn validate(
                     check(m, "image")?;
                 }
             }
+        }
+        if let Some(e) = item.duration_ms.and_then(too_long) {
+            return Err(e.with("item", i));
         }
         if item.volume.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
             return Err(invalid(format!(

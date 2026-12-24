@@ -4992,3 +4992,89 @@ async fn folder_depth_and_path_length_are_capped_on_both_folder_routes() {
         "should hit path length cap, created={created}"
     );
 }
+
+/// Bytes already signed for unfinished uploads are spoken for: copies and moves can't take them.
+#[tokio::test]
+async fn copies_and_moves_leave_room_reserved_by_uploads() {
+    let app = App::new().await;
+    let from = app.space().await;
+    let (file, _) = app.media(&from, "image", "image/png", &[7u8; 50]).await;
+    let playlist = app
+        .playlist(
+            &app.token,
+            &from,
+            "P",
+            json!([{ "kind": "image", "media_id": file }]),
+        )
+        .await;
+    let (loose, _) = app.media(&from, "image", "image/png", &[8u8; 50]).await;
+    let to = app
+        .new_space(json!({ "name": "Q", "quota_bytes": 100 }))
+        .await;
+    let folder = app.folder(&to).await;
+    s3_target(&app, &folder, "Pending.png", &sha256_hex(b"p"), 60)
+        .await
+        .ok();
+
+    for (method, uri, body) in [
+        (
+            "POST",
+            format!("/v1/media/{file}/copy"),
+            json!({ "folder_id": folder }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/media/{loose}"),
+            json!({ "folder_id": folder }),
+        ),
+        (
+            "POST",
+            format!("/v1/playlists/{playlist}/copy"),
+            json!({ "space_id": to }),
+        ),
+    ] {
+        let r = app.call(method, &uri, Some(body)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{method} {uri}: {:?}",
+            r.body
+        );
+        assert_eq!(r.json()["reason"], "space");
+    }
+}
+
+#[tokio::test]
+async fn playlist_lengths_and_durations_are_bounded() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (image, _) = app.media(&g, "image", "image/png", b"i").await;
+    let item = json!({ "kind": "image", "media_id": image });
+    let day = 24 * 60 * 60 * 1000u64;
+    let mut long = item.clone();
+    long["duration_ms"] = json!(day + 1);
+    for (body, reason) in [
+        (json!({ "items": [long] }), "duration_too_long"),
+        (
+            json!({ "items": [], "defaults": { "image_duration_ms": u64::MAX } }),
+            "duration_too_long",
+        ),
+        (
+            json!({ "items": many(1001, |_| item.clone()) }),
+            "too_many_items",
+        ),
+    ] {
+        let mut body = body;
+        body["space_id"] = json!(g);
+        body["name"] = json!("P");
+        let r = app
+            .call("POST", "/v1/playlists", Some(body))
+            .await
+            .unprocessable();
+        assert_eq!(r.json()["reason"], reason);
+    }
+    let mut most = item.clone();
+    most["duration_ms"] = json!(day);
+    app.playlist(&app.token, &g, "Most", json!(many(1000, |_| most.clone())))
+        .await;
+}

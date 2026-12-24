@@ -3831,13 +3831,13 @@ components:
             - `internal`. Try: retry, then check the server logs.
             - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`. Try: correct the job and save again.
             - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16). Try: update the device app.
-            - `invalid_floor_plan`. Try: pick another floor plan.
+            - `invalid_floor_plan`: `image_too_large`. Try: pick another floor plan.
             - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`. Try: pick another folder.
             - `invalid_outputs`: `output_empty`, `output_repeated`. Try: update the device app and reconnect.
             - `invalid_override`. Try: pick a later end time.
-            - `invalid_playlist`: `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `transition_too_long`. Try: fix the item named in the message.
+            - `invalid_playlist`: `duration_too_long`, `item_has_media`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `too_many_items`, `transition_too_long`. Try: fix the item named in the message.
             - `invalid_soundtrack`: `folder_unknown`, `soundtrack_fade`, `soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`. Try: fix the track or level named in the message.
-            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`. Try: check the dates, times and targets.
+            - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`, `title_too_long`. Try: check the dates, times and targets.
             - `invalid_space`: `space_unknown`. Try: pick another space.
             - `soundtrack_in_use`: delete blocked while playlists reference the soundtrack (`params.playlists`). Try: remove it from its playlists first.
             - `invalid_timezone`. Try: pick a time zone from the list.

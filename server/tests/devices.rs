@@ -269,6 +269,17 @@ async fn floor_plans_and_placement() {
         .await.created().json();
     assert_eq!(plan["name"], "Ground");
     assert_eq!(plan["position"], 0);
+    for (w, h) in [(100_001, 900), (1600, i64::MAX)] {
+        let r = app
+            .call(
+                "POST",
+                "/v1/floor-plans",
+                Some(json!({ "name": "Huge", "image_width": w, "image_height": h })),
+            )
+            .await
+            .unprocessable();
+        assert_eq!(r.json()["reason"], "image_too_large");
+    }
     let plan_id = plan["id"].as_str().unwrap().to_string();
     let r = app
         .call(

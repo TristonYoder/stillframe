@@ -76,7 +76,11 @@ fn entry_for_caller(
             "view"
         },
     );
-    e.playlist_name = e.playlist_id.as_ref().and_then(|id| names.get(id).cloned());
+    e.playlist_name = e
+        .playlist_id
+        .as_ref()
+        .filter(|id| access::can_see_playlist(p, w, id))
+        .and_then(|id| names.get(id).cloned());
     e
 }
 
@@ -204,6 +208,8 @@ fn check_targets(
     Ok(())
 }
 
+const MAX_TITLE: usize = 200;
+
 /// Normalizes input in place. Trims the title. Drops fields not used by `kind`.
 fn validate(input: &mut EntryInput) -> ApiResult<()> {
     input.title = input
@@ -211,6 +217,17 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
         .take()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    if input
+        .title
+        .as_ref()
+        .is_some_and(|t| t.chars().count() > MAX_TITLE)
+    {
+        return Err(
+            invalid("That title is too long. Use 200 characters or fewer.")
+                .because("title_too_long")
+                .with("max", MAX_TITLE),
+        );
+    }
     match input.kind {
         EntryKind::Weekly => {
             input.days.sort();
@@ -335,20 +352,28 @@ fn candidate(input: &EntryInput, id: &str, created_at: &str, created_by: Option<
     }
 }
 
-/// Returns conflicts that saving `cand` would encounter.
-async fn conflicts_with(s: &AppState, w: &World, cand: &Entry) -> ApiResult<Vec<Conflict>> {
+/// Returns conflicts that saving `cand` would encounter, named only as far as `p` can see.
+async fn conflicts_with(
+    s: &AppState,
+    p: &Principal,
+    w: &World,
+    cand: &Entry,
+) -> ApiResult<Vec<Conflict>> {
     if !cand.enabled {
         return Ok(vec![]);
     }
-    Ok(schedule::entry_conflicts(
+    let entries = schedule::all_entries(s).await?;
+    let mut out = schedule::entry_conflicts(
         w,
         &schedule::all_screens(s).await?,
-        &schedule::all_entries(s).await?,
+        &entries,
         cand,
         &playlist_names(s).await?,
         &s.org_tz(),
         Utc::now(),
-    ))
+    );
+    schedule::redact_conflicts(p, w, &entries, &mut out);
+    Ok(out)
 }
 
 /// An older entry changed when a newer one takes some screens.
@@ -366,7 +391,7 @@ async fn resolve_conflicts(
     cand: &mut Entry,
     resolution: Option<Resolution>,
 ) -> ApiResult<Vec<Replaced>> {
-    let conflicts = conflicts_with(s, w, cand).await?;
+    let conflicts = conflicts_with(s, p, w, cand).await?;
     if conflicts.is_empty() {
         return Ok(vec![]);
     }
@@ -832,7 +857,7 @@ pub async fn preview(
         .map(|e| e.created_at.clone())
         .unwrap_or_else(now);
     let cand = candidate(&input, &id, &created, existing.and_then(|e| e.created_by));
-    let conflicts = conflicts_with(&s, &w, &cand).await?;
+    let conflicts = conflicts_with(&s, &p, &w, &cand).await?;
     let others: Vec<Entry> = schedule::all_entries(&s)
         .await?
         .into_iter()
@@ -992,6 +1017,7 @@ pub async fn timeline(
                     seg.playlist_name = seg
                         .playlist_id
                         .as_ref()
+                        .filter(|id| access::can_see_playlist(&p, &w, id))
                         .and_then(|id| names.get(id).cloned());
                 }
                 ScreenTimeline {
