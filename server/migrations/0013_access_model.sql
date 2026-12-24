@@ -1,7 +1,6 @@
--- A simpler access model: playlists belong to one or more teams, and a library lists the teams that may add its media
--- to playlists. Folder grants, folder tags and folder inheritance are gone.
+-- Playlists belong to teams; libraries list the teams that may use their media.
 
--- The old single team stays as the team whose folders organise the playlist; access comes from playlist_teams.
+-- home_team_id only picks the playlist's folder tree; access comes from playlist_teams.
 ALTER TABLE playlists RENAME COLUMN team_id TO home_team_id;
 
 CREATE TABLE playlist_teams (
@@ -17,7 +16,7 @@ CREATE TABLE library_teams (
   team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   PRIMARY KEY (library_id, team_id)
 );
--- Whatever a team could reach through a folder grant, or through a tag on a folder, it now reaches through the library.
+-- Carry folder grants and folder tags over to library access.
 INSERT OR IGNORE INTO library_teams (library_id, team_id)
   SELECT f.library_id, g.team_id FROM media_folder_grants g JOIN media_folders f ON f.id = g.folder_id;
 INSERT OR IGNORE INTO library_teams (library_id, team_id)

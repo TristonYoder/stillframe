@@ -1,5 +1,4 @@
--- One kind of storage, S3. Local libraries go, with their folders and media. A library with no `s3` settings of its
--- own uses default storage. Playlists that used the removed media are emptied.
+-- S3 is the only storage. Drops local libraries with their media, emptying playlists that used it.
 UPDATE playlists SET items = '[]', beds = '[]', version = version + 1 WHERE id IN (
   SELECT pm.playlist_id FROM playlist_media pm JOIN media m ON m.id = pm.media_id
   JOIN libraries l ON l.id = m.library_id WHERE l.kind = 'local');

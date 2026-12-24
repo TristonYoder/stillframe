@@ -1,24 +1,21 @@
--- API keys for unattended control surfaces (Bitfocus Companion and the like).
--- A key acts with a role on a snapshot of teams, capped by what its creator held. The token is stored hashed.
+-- API keys for unattended control surfaces. The token is stored hashed.
 CREATE TABLE api_keys (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
-  role TEXT NOT NULL,            -- viewer | editor | admin | monitor (admin = server admin, monitor = may read metrics; both minted only by a server admin)
-  team_ids TEXT,                 -- JSON array of team ids; NULL = every team, now and later (server admins only)
+  role TEXT NOT NULL,
+  team_ids TEXT,
   created_by TEXT NOT NULL,
   created_by_name TEXT,
   created_at TEXT NOT NULL,
-  expires_at TEXT,               -- NULL = never (server admins only)
+  expires_at TEXT,
   last_used_at TEXT
 );
 
 -- Where a pairing code was requested from, so one address cannot hold every slot.
 ALTER TABLE pairings ADD COLUMN requester_ip TEXT;
 
--- OAuth 2.0 Device Authorization Grant (RFC 8628): a control surface shows `user_code`, a signed-in person approves
--- it (recording a grant), and the surface collects the key once with `device_code`. The key is minted at that moment,
--- so no usable token is ever stored.
+-- OAuth 2.0 device grant (RFC 8628). The key is minted when collected; no usable token is stored.
 CREATE TABLE device_authorizations (
   id TEXT PRIMARY KEY,
   device_code_hash TEXT NOT NULL UNIQUE,
@@ -37,7 +34,7 @@ CREATE TABLE device_authorizations (
 CREATE INDEX device_authorizations_user_code ON device_authorizations(user_code);
 CREATE INDEX device_authorizations_ip ON device_authorizations(requester_ip);
 
--- Security-relevant events (key lifecycle for now). Server admins read it; nothing prunes it.
+-- Security-relevant events.
 CREATE TABLE audit_log (
   id TEXT PRIMARY KEY,
   at TEXT NOT NULL,

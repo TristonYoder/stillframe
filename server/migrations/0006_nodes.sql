@@ -1,6 +1,5 @@
--- Nodes own the device token. A node reports outputs; each output is assigned a job, and a screen
--- is played by one output of one node. Pre-node screens and pairings are dev data and are dropped:
--- devices re-pair.
+-- Nodes own the device token. Each output is assigned a job; one output of one node plays a screen.
+-- Drops existing screens and pairings, so devices re-pair.
 DELETE FROM pairings;
 DROP TABLE screens;
 

@@ -1,5 +1,4 @@
--- Media moves into folders of org-owned libraries. Existing media is dev data and is dropped,
--- along with the playlist items and bed tracks that used it.
+-- Media lives in folders of org-owned libraries. Drops existing media and what used it.
 DELETE FROM playlist_media;
 UPDATE playlists SET items = '[]', beds = '[]', version = version + 1;
 DROP TABLE playlist_media;

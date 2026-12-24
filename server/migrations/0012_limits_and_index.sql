@@ -1,7 +1,4 @@
--- Migration 0011 is frozen. Later additions go here.
-
--- Screens a device made for itself (POST /v1/device/screens). Counted for life, not only while the device plays them,
--- so releasing and recreating screens cannot get round the per-device cap.
+-- Screens a device made (POST /v1/device/screens), counted for life so deleting can't reset the cap.
 ALTER TABLE screens ADD COLUMN created_by_node TEXT;
 
 -- The once-per-code audit check and filtered reads by action.

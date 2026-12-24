@@ -1,4 +1,4 @@
--- "Tags" are now "content groups". Same data, new names; nothing is copied or lost.
+-- Rename tags to content groups.
 ALTER TABLE tags RENAME TO content_groups;
 ALTER TABLE team_tags RENAME TO team_content_groups;
 ALTER TABLE screen_tags RENAME TO screen_content_groups;
@@ -16,8 +16,7 @@ CREATE INDEX team_content_groups_group ON team_content_groups(content_group_id);
 CREATE INDEX playlist_content_groups_group ON playlist_content_groups(content_group_id);
 CREATE INDEX screen_content_groups_group ON screen_content_groups(content_group_id);
 
--- teams.screen_access stored the word 'tags' (the default too); SQLite cannot change a default in place, so the
--- column is rebuilt.
+-- SQLite can't change a column default in place, so teams.screen_access is rebuilt.
 ALTER TABLE teams ADD COLUMN screen_access_new TEXT NOT NULL DEFAULT 'content_groups';
 UPDATE teams SET screen_access_new = CASE screen_access WHEN 'tags' THEN 'content_groups' ELSE screen_access END;
 ALTER TABLE teams DROP COLUMN screen_access;

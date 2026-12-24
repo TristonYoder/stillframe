@@ -1,5 +1,4 @@
--- Spaces replace libraries, teams and content groups. A space is where content lives and who may touch it; screens
--- belong to spaces. Content, schedules and API keys are test data and are dropped. Screens and devices stay paired.
+-- Spaces hold content and access. Drops content, schedules and API keys; devices stay paired.
 
 DELETE FROM notices;
 DELETE FROM screen_events;
@@ -7,7 +6,7 @@ DELETE FROM api_keys;
 DELETE FROM device_authorizations;
 UPDATE screens SET fallback_playlist_id = NULL, override_set = 0, override_playlist_id = NULL, override_until = NULL,
   override_set_at = NULL, override_set_by = NULL, override_set_by_name = NULL, override_team_id = NULL;
--- Images lived under a library's prefix; they have to be uploaded again.
+-- Images have to be uploaded again.
 UPDATE floor_plans SET image_sha256 = NULL, image_width = NULL, image_height = NULL;
 DELETE FROM settings WHERE key = 'org_image';
 

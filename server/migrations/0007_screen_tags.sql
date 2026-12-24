@@ -1,6 +1,5 @@
--- Screens, nodes, floor plans and tags move to the org. Teams keep content and gain reach through tags.
--- Screens, nodes, assignments, floor plans, pairings and schedule entries are dev data and are dropped:
--- devices re-pair.
+-- Screens, nodes, floor plans and tags belong to the org. Teams reach screens through tags.
+-- Drops screens, nodes, assignments, floor plans, pairings and schedule entries.
 DROP TABLE assignments;
 DROP TABLE screens;
 DROP TABLE nodes;
