@@ -46,7 +46,7 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_UNKNOWN_GROUPS` | trust | what a person's roles are when the server has never seen their sign-in groups (they made a key or an invitation before groups were kept and haven't signed in since). `trust`: their keys and invitations keep the rights they were made with, and the server logs at startup the keys older than 30 days that rely on this. `empty`: no org role, no monitor role, and space roles only from their own space membership rows. Hosted runs `empty` |
 | `STILLFRAME_RECONCILE_BUCKET` | false | turn on the daily job that moves objects nothing in the database owns to `.stillframe/trash/` (see below) |
 
-The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as locked), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
+The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as read-only), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
 
 **Bucket reconciliation** (`STILLFRAME_RECONCILE_BUCKET=true`) compares `spaces/` and `.stillframe/blobs/` under the storage prefix with the database once a day and cleans up what a lost race left behind. It is careful by design:
 
@@ -106,10 +106,6 @@ Control surfaces such as the Bitfocus Companion module sign in with an API key i
 - **Lifetime.** Keys expire after a year (`POST /v1/api-keys/{id}/renew`). Renewing needs the rights the key carries, so a person removed from a space cannot keep their key alive. Revoking (`DELETE /v1/api-keys/{id}`) closes the key's sockets. Roles are fixed when a key is made, so a key outlives its owner leaving a space until it expires or is revoked: review keys when people leave.
 - **Format.** `sfk_` followed by 56 hex characters (the last 8 are a checksum), so secret scanners can match `sfk_[0-9a-f]{56}`. Org admins read the audit log at `GET /v1/audit-log` (kept 400 days).
 
-## Upgrading from a development build
-
-Migrations are applied in order and recorded in `PRAGMA user_version`. `0011` and `0012` belong to this release and are now frozen. A database that already ran an earlier development draft of `0011` (before the API-key work was merged) can miss columns or tables, and must be recreated: this only concerns developer machines, not a database upgraded from a released version (the upgrade path from schema 7 and from 10 is tested).
-
 ## Limits
 
 Every principal is budgeted so one client cannot exhaust the server: writes (a paired player 5 per second with a burst
@@ -136,7 +132,7 @@ every ten minutes trims old screen events, resolved notices, long-expired keys a
   services.stillframe = {
     enable = true;
     openFirewall = true;
-    orgName = "Grace Church";       # null = set in Studio's first-run setup
+    orgName = "Example Org";        # null = set in Studio's first-run setup
     orgTimezone = "America/Chicago"; # null = host zone (time.timeZone), editable in Studio
     bootstrapTokenFile = "/run/secrets/stillframe-token";
     oidc = {
