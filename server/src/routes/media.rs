@@ -1,5 +1,7 @@
 use crate::error::ApiQuery;
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -1190,6 +1192,105 @@ async fn unused_name(s: &AppState, folder_id: &str, name: &str) -> ApiResult<Str
     }
     name_free(s, folder_id, &candidate, None).await?;
     Ok(candidate)
+}
+
+/// A folder name made from the copied item's name.
+fn folder_name(name: &str) -> String {
+    let mut n: String = name
+        .replace(['/', '\\', '\0'], "-")
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
+    let mut cut = n.len().min(200);
+    while !n.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    n.truncate(cut);
+    if library::check_name(&n).is_err() {
+        return "Copied".into();
+    }
+    n.trim().to_string()
+}
+
+/// Gives `dest_space` the present files in `used`, reusing held objects. Returns old id to new id.
+/// Everything that can fail is checked before writing.
+pub(super) async fn copy_into_space(
+    s: &AppState,
+    p: &Principal,
+    used: &[Media],
+    dest_space: &crate::library::SpaceRow,
+    source_name: &str,
+) -> ApiResult<HashMap<String, String>> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut to_copy: Vec<&Media> = vec![];
+    let mut new_bytes: HashMap<&str, i64> = HashMap::new();
+    for m in used.iter().filter(|m| m.missing_at.is_none()) {
+        // Access to the source item doesn't grant access to files from another space.
+        if !access::can_see_space(p, &m.space_id) {
+            return Err(access::media_not_addable(&m.id, &dest_space.id));
+        }
+        let held: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM media WHERE space_id = ? AND object_key = ? AND missing_at IS NULL
+             ORDER BY id != ?, created_at LIMIT 1",
+        )
+        .bind(&dest_space.id)
+        .bind(&m.object_key)
+        .bind(&m.id)
+        .fetch_optional(&s.db)
+        .await?;
+        match held {
+            Some(held) => {
+                map.insert(m.id.clone(), held);
+            }
+            None => {
+                new_bytes.insert(&m.object_key, m.size);
+                to_copy.push(m);
+            }
+        }
+    }
+    if !to_copy.is_empty() {
+        library::ensure_space(s, dest_space, new_bytes.values().sum()).await?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
+            .fetch_one(&s.db)
+            .await?;
+        let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE created_by = ?")
+            .bind(p.person())
+            .fetch_one(&s.db)
+            .await?;
+        let adding = to_copy.len() as i64;
+        let over = [
+            (count, crate::limits::MAX_MEDIA),
+            (mine, s.cfg.max_media_per_person),
+        ]
+        .into_iter()
+        .find(|(held, max)| held + adding > *max);
+        if let Some((_, max)) = over {
+            return Err(ApiError::unprocessable(
+                "quota_exceeded",
+                "the copy would make too many media files",
+            )
+            .with("what", "media files")
+            .with("max", max));
+        }
+        crate::limits::charge_rows(s, p, to_copy.len())?;
+        let folder =
+            super::media_folders::landing_folder(s, p, &dest_space.id, &folder_name(source_name))
+                .await?;
+        let tree = Tree::load(s).await?;
+        let path = tree.path(&folder);
+        // Rows that share an object share the copy too.
+        let mut by_key: HashMap<&str, String> = HashMap::new();
+        for m in to_copy {
+            let new = match by_key.get(m.object_key.as_str()) {
+                Some(new) => new.clone(),
+                None => super::media::copy_row(s, p, m, &dest_space.id, &folder, &path).await?,
+            };
+            by_key.insert(&m.object_key, new.clone());
+            map.insert(m.id.clone(), new);
+        }
+        library::notify_media_changed(s, &dest_space.id, Some(&folder));
+    }
+    Ok(map)
 }
 
 /// Adds a row for the same object in `folder_id`. Returns id. `media_gate` must be held.
