@@ -570,42 +570,10 @@ async fn claim_replace(
     .fetch_all(&mut *tx)
     .await?;
     let target_spaces = reach::without_everyone(s, &spaces).await?;
-    if target_spaces.is_empty() {
-        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
-    } else {
-        for sid_space in &target_spaces {
-            crate::auth::require_fresh_space_role_conn(
-                &mut tx,
-                s,
-                p,
-                sid_space,
-                crate::auth::SpaceRole::Admin,
-            )
-            .await?;
-        }
-        if p.kind == crate::auth::Kind::User {
-            crate::auth::require_fresh_user_conn(&mut tx, p).await?;
-        }
-    }
+    crate::auth::require_fresh_admin_of_conn(&mut tx, s, p, &target_spaces).await?;
     if old_node.is_some() {
         let old_spaces = reach::without_everyone(s, &audience).await?;
-        if old_spaces.is_empty() {
-            crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
-        } else {
-            for sid_space in &old_spaces {
-                crate::auth::require_fresh_space_role_conn(
-                    &mut tx,
-                    s,
-                    p,
-                    sid_space,
-                    crate::auth::SpaceRole::Admin,
-                )
-                .await?;
-            }
-            if p.kind == crate::auth::Kind::User {
-                crate::auth::require_fresh_user_conn(&mut tx, p).await?;
-            }
-        }
+        crate::auth::require_fresh_admin_of_conn(&mut tx, s, p, &old_spaces).await?;
     }
     if target_spaces.is_empty() && old_node.is_none() && p.kind == crate::auth::Kind::User {
         crate::auth::require_fresh_user_conn(&mut tx, p).await?;

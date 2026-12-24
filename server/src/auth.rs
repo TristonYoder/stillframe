@@ -1220,6 +1220,22 @@ pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<Write
     Ok(tx)
 }
 
+/// Admin of every one of `spaces`; an empty list needs an org admin.
+pub async fn require_fresh_admin_of_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+    spaces: &[String],
+) -> ApiResult<()> {
+    if spaces.is_empty() {
+        return require_fresh_org_admin_conn(conn, state, p).await;
+    }
+    for space_id in spaces {
+        require_fresh_space_role_conn(conn, state, p, space_id, SpaceRole::Admin).await?;
+    }
+    Ok(())
+}
+
 /// Recomputes the caller's effective role in any of `spaces` inside a granting tx.
 /// An empty list only succeeds for an org admin. Returns `access_changed` when none hold `min`.
 pub async fn require_fresh_any_space_role_conn(

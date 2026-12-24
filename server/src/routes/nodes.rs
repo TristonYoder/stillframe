@@ -202,23 +202,7 @@ pub async fn patch(
             .await?,
         )
         .await?;
-        if spaces.is_empty() {
-            crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
-        } else {
-            for sid in &spaces {
-                crate::auth::require_fresh_space_role_conn(
-                    &mut tx,
-                    &s,
-                    &p,
-                    sid,
-                    crate::auth::SpaceRole::Admin,
-                )
-                .await?;
-            }
-            if p.kind == crate::auth::Kind::User {
-                crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-            }
-        }
+        crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &spaces).await?;
         sqlx::query("UPDATE nodes SET max_screens = ? WHERE id = ?")
             .bind(max)
             .bind(&id)
@@ -716,34 +700,8 @@ pub async fn assign_output(
                 .await?,
             )
             .await?;
-            if audience_now.is_empty() {
-                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
-            } else {
-                for sid in &audience_now {
-                    crate::auth::require_fresh_space_role_conn(
-                        &mut tx,
-                        &s,
-                        &p,
-                        sid,
-                        crate::auth::SpaceRole::Admin,
-                    )
-                    .await?;
-                }
-            }
-            if space_ids.is_empty() {
-                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
-            } else {
-                for sp in &space_ids {
-                    crate::auth::require_fresh_space_role_conn(
-                        &mut tx,
-                        &s,
-                        &p,
-                        sp,
-                        crate::auth::SpaceRole::Admin,
-                    )
-                    .await?;
-                }
-            }
+            crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &audience_now).await?;
+            crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &space_ids).await?;
             if p.kind == crate::auth::Kind::User {
                 crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
             }
