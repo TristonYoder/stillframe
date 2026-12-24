@@ -603,7 +603,9 @@ paths:
       tags: [organizations]
       description: |
         Check a bucket, then move the organization's files to it. A failed check answers `422`
-        `storage_check_failed` with the `step` that failed, and changes nothing. Hosted only.
+        `storage_check_failed` with the `step` that failed, and changes nothing. `403` `not_allowed`
+        unless the host allows this organization its own bucket. `region` defaults to `auto`.
+        Hosted only.
       requestBody:
         required: true
         content:
@@ -3890,9 +3892,16 @@ components:
           description: |
             Stable machine code. `message` says in plain English what happened and what to try; clients may word
             their own from `code`, `reason` and `params`. Codes, the reasons each can carry, and what to try:
+            - `already_own`: the organization already uses its own bucket (hosted). Try: move back first.
+            - `already_ours`: the organization already uses the host's storage (hosted). Try: refresh.
             - `audio_conflict`: `one_output`, `other_device`. Try: turn audio off on the other output.
             - `automatic_group`: an automatic group can't be edited or deleted. Try: change the spaces instead.
             - `bad_request`: `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`. Try: correct the value named in the message, or update the app.
+            - `not_allowed`: this organization may not do that (hosted). Try: ask an organization admin or support.
+            - `storage_check_failed`: a new bucket failed the check named in the body's `step` (`settings`, `upload`, `download`, `file_info`, `multipart`, `delete`); nothing changed. Try: check the settings and key.
+            - `switching`: files are already being moved (409). Try: wait for it to finish.
+            - `invalid`: storage settings missing or malformed (422 or 400, hosted). Try: enter every field.
+            - `too_many_switches`: storage was changed or tried 3 times today (429). Try: try again tomorrow.
             - `blob_missing`: `file`, `image`, `logo`, `thumbnail`. Try: upload the file again.
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503). Try: wait a moment and retry.
             - `control_needs_input`. Try: pick an output that takes input.
@@ -4288,28 +4297,40 @@ components:
 
     OrganizationStorage:
       type: object
-      required: [kind, own_allowed]
+      required: [kind, own_allowed, status]
       properties:
         kind: { type: string, enum: [ours, own], description: The host's storage or the organization's own bucket }
         own_allowed: { type: boolean, description: Whether this organization may use its own bucket }
-        status: { type: string, enum: [ok, moving, unreachable], description: Own bucket only }
-        endpoint: { type: string }
-        region: { type: string }
+        own:
+          oneOf:
+            - { $ref: '#/components/schemas/OrganizationOwnBucket' }
+            - { type: 'null' }
+          description: The own bucket's settings, once one was set. Never the secret.
+        switching: { type: [string, 'null'], enum: [to_own, to_ours, null], description: A move in progress }
+        status: { type: string, enum: [ok, unreachable, switch_failed] }
+        last_error: { type: [string, 'null'] }
+        checked_at: { type: [string, 'null'], format: date-time }
+
+    OrganizationOwnBucket:
+      type: object
+      required: [bucket]
+      properties:
+        endpoint: { type: [string, 'null'] }
+        region: { type: [string, 'null'] }
         bucket: { type: string }
-        prefix: { type: string }
-        path_style: { type: boolean }
-        access_key_hint: { type: string, description: Last 4 characters of the access key id }
-        checked_at: { type: string, format: date-time, nullable: true }
+        prefix: { type: [string, 'null'] }
+        path_style: { type: [boolean, 'null'] }
+        access_key_id_last4: { type: string }
 
     OrganizationStorageInput:
       type: object
-      required: [endpoint, region, bucket, access_key_id, secret_access_key]
+      required: [endpoint, bucket, access_key_id, secret_access_key]
       properties:
         endpoint: { type: string, description: https URL of the S3-compatible service }
         region: { type: string }
         bucket: { type: string }
         prefix: { type: string }
-        path_style: { type: boolean, default: false }
+        path_style: { type: boolean, default: true }
         access_key_id: { type: string }
         secret_access_key: { type: string, writeOnly: true }
 
