@@ -285,6 +285,20 @@ paths:
   /v1/organization/invites:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationInvites
+      tags: [organizations]
+      description: |
+        Pending organization invites, newest first; space invites are not listed. Org admins only. Hosted
+        only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Pending invites
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationPendingInviteList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
       operationId: inviteToOrganization
       tags: [organizations]
@@ -305,6 +319,186 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/organization/invites/{inviteId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/InviteId' }
+    delete:
+      operationId: revokeOrganizationInvite
+      tags: [organizations]
+      description: |
+        Revoke a pending organization invite. Org admins only. `402` `payment_required` while the
+        organization is read-only. Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402':
+          description: The organization is read-only until its subscription is paid (code `payment_required`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/membership:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    delete:
+      operationId: leaveOrganization
+      tags: [organizations]
+      description: |
+        The caller leaves the organization and all its spaces. Any role may call this; the only admin
+        can't (`409` `last_admin`). Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Left
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LeaveOrganizationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/organization:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    delete:
+      operationId: deleteOrganization
+      tags: [organizations]
+      description: |
+        Schedule the organization for deletion and stop it now. Org admins only. `confirm` must be the
+        organization's exact name (`422` `confirm_mismatch`). `503` `stop_failed` means deletion started
+        but did not finish. Hosted only: a self-hosted server answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeleteOrganizationInput' }
+      responses:
+        '200':
+          description: Deletion scheduled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeleteOrganizationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '503':
+          description: Deletion started but did not finish (code `stop_failed`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/organization/billing:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getBilling
+      tags: [organizations]
+      description: |
+        Billing and storage summary. Org admins only. Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Billing summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/organization/billing/checkout:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: startCheckout
+      tags: [organizations]
+      description: |
+        Start a checkout page for a subscription. Org admins only. `409` `billing_disabled`,
+        `complimentary`, `already_subscribed` or `open_invoice`. Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Page to open
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingRedirect' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502':
+          description: The payment service could not be reached (code `billing_unavailable`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/organization/billing/portal:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: openBillingPortal
+      tags: [organizations]
+      description: |
+        Open the payment service's customer portal. Org admins only. `409` `billing_disabled` or
+        `no_customer`. Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Page to open
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillingRedirect' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502':
+          description: The payment service could not be reached (code `billing_unavailable`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/organization/billing/invoices:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listInvoices
+      tags: [organizations]
+      description: |
+        The latest 24 invoices, newest first; empty when nothing was bought. Org admins only. Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Invoices
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InvoiceList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502':
+          description: The payment service could not be reached (code `billing_unavailable`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/organization/audit-log:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationAuditLog
+      tags: [organizations]
+      description: |
+        The hosting service's log for the organization (members, invites, billing, deletion), newest
+        first. Separate from `/v1/audit-log`. Org admins only. Hosted only: a self-hosted server answers `403` `not_supported`.
+      parameters:
+        - { name: before, in: query, required: false, description: 'Only entries with a smaller id (`next_before` of the last page)', schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: One page of entries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationAuditLog' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/organization/storage:
     parameters:
@@ -3714,6 +3908,7 @@ components:
         api_version: { type: integer, description: Major API version (1) }
         server_id: { type: string, format: uuid, description: Stable per-installation ID }
         oidc_enabled: { type: boolean }
+        hosted: { type: boolean, description: 'True on the hosted service, where the hosted-only routes work. Absent on a self-hosted server.' }
         public_url: { type: string, description: 'Externally reachable base URL, when configured (`<SLUG>_PUBLIC_URL`)' }
         public_claim_url: { type: string, format: uri, description: 'The public claim page (`<public_url>/claim`), for a QR code. Present only when the server has a public URL (`<SLUG>_PUBLIC_URL`); without it the TV and Mac show the code only.' }
 
@@ -3831,6 +4026,138 @@ components:
         email: { type: string }
         role: { type: string, enum: [admin, editor] }
         expires_at: { type: string, format: date-time }
+
+    OrganizationPendingInvite:
+      type: object
+      required: [id, email, role, invited_by, created_at, expires_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [admin, editor] }
+        invited_by:
+          type: [object, 'null']
+          description: Null when the sender's account is gone
+          required: [id, name, email]
+          properties:
+            id: { type: string }
+            name: { type: [string, 'null'] }
+            email: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+
+    OrganizationPendingInviteList:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationPendingInvite' }
+
+    LeaveOrganizationResult:
+      type: object
+      required: [api_keys, revoked_api_keys, revocation]
+      properties:
+        api_keys:
+          type: [array, 'null']
+          description: Keys the caller made that still work. Empty once revocation is done, null while pending.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+        revoked_api_keys: { type: [integer, 'null'], description: Keys revoked; null when not yet known }
+        revocation: { type: string, enum: [done, pending], description: '`pending`: the service keeps retrying' }
+
+    DeleteOrganizationInput:
+      type: object
+      required: [confirm]
+      properties:
+        confirm: { type: string, description: The organization's exact name }
+
+    DeleteOrganizationResult:
+      type: object
+      required: [delete_after]
+      properties:
+        delete_after: { type: string, format: date-time, description: When the data is deleted }
+        billing: { type: string, description: Present only when the subscription's renewal could not be stopped }
+
+    BillingSummary:
+      type: object
+      required: [enabled, plan, status, trial_ends_at, current_period_end, suspend_at, delete_at, screens, storage_limit_bytes, storage_per_screen_bytes, subscribed_storage_bytes, storage]
+      properties:
+        enabled: { type: boolean, description: Whether billing is in use }
+        plan: { type: string, description: '`standard` or `complimentary`' }
+        status: { type: string, enum: [none, trialing, active, past_due, read_only, suspended] }
+        trial_ends_at: { type: [string, 'null'], format: date-time }
+        current_period_end: { type: [string, 'null'], format: date-time }
+        suspend_at: { type: [string, 'null'], format: date-time, description: Set while read-only }
+        delete_at: { type: [string, 'null'], format: date-time, description: When files are deleted if nothing changes }
+        screens: { type: integer }
+        storage_limit_bytes: { type: [integer, 'null'], format: int64 }
+        storage_per_screen_bytes: { type: [integer, 'null'], format: int64, description: Set only when the limit follows the screen count }
+        subscribed_storage_bytes: { type: [integer, 'null'], format: int64, description: What a subscription includes for the current screens }
+        storage:
+          type: object
+          required: [used_bytes, allowance_bytes]
+          properties:
+            used_bytes: { type: [integer, 'null'], format: int64 }
+            allowance_bytes: { type: [integer, 'null'], format: int64 }
+
+    BillingRedirect:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string, format: uri }
+
+    Invoice:
+      type: object
+      required: [id, number, created, status, total, currency, period_start, period_end, hosted_invoice_url, invoice_pdf]
+      properties:
+        id: { type: string }
+        number: { type: [string, 'null'] }
+        created: { type: [string, 'null'], format: date-time }
+        status: { type: [string, 'null'] }
+        total: { type: integer, format: int64, description: In the currency's smallest unit }
+        currency: { type: string }
+        period_start: { type: [string, 'null'], format: date-time }
+        period_end: { type: [string, 'null'], format: date-time }
+        hosted_invoice_url: { type: [string, 'null'] }
+        invoice_pdf: { type: [string, 'null'] }
+
+    InvoiceList:
+      type: object
+      required: [invoices]
+      properties:
+        invoices:
+          type: array
+          items: { $ref: '#/components/schemas/Invoice' }
+
+    OrganizationAuditLogEntry:
+      type: object
+      required: [id, at, action, actor, detail]
+      properties:
+        id: { type: integer, format: int64 }
+        at: { type: string, format: date-time }
+        action: { type: string }
+        actor:
+          type: [object, 'null']
+          description: Null for actions by the service itself
+          required: [id, name, email]
+          properties:
+            id: { type: string }
+            name: { type: [string, 'null'] }
+            email: { type: [string, 'null'] }
+        detail: { type: [string, 'null'] }
+
+    OrganizationAuditLog:
+      type: object
+      required: [entries, next_before]
+      properties:
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationAuditLogEntry' }
+        next_before: { type: [integer, 'null'], format: int64, description: Null on the last page }
 
     OrganizationStorage:
       type: object
