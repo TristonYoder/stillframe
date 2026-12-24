@@ -470,3 +470,48 @@ pub async fn usage(
     .await?;
     Ok(Json(library::usage(&s, &p, &ids).await?))
 }
+
+/// The top-level folder a copy lands its files in: found by name, or made within the server's
+/// and the space's folder caps (playlist and soundtrack copies share it).
+pub(super) async fn landing_folder(
+    s: &AppState,
+    p: &crate::auth::Principal,
+    space_id: &str,
+    name: &str,
+) -> ApiResult<String> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM media_folders WHERE space_id = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
+    )
+    .bind(space_id)
+    .bind(name)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    crate::limits::quota(
+        s,
+        "SELECT COUNT(*) FROM media_folders",
+        crate::limits::MAX_MEDIA_FOLDERS,
+        "media folders",
+    )
+    .await?;
+    crate::limits::quota_for_space(
+        s,
+        p,
+        "SELECT COUNT(*) FROM media_folders WHERE space_id = ?",
+        space_id,
+        crate::limits::MAX_MEDIA_FOLDERS_PER_SPACE,
+        "media folders",
+    )
+    .await?;
+    let id = new_id();
+    sqlx::query("INSERT INTO media_folders (id, space_id, name, created_at) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(space_id)
+        .bind(name)
+        .bind(now())
+        .execute(&s.db)
+        .await?;
+    Ok(id)
+}

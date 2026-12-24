@@ -257,6 +257,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(patch): ApiJson<ScreenPatch>,
 ) -> ApiResult<Json<Screen>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let (row, w) = held(&s, &p, &id, SpaceRole::Editor).await?;
     // Arranging floor plans is org-admin only. Everyone else can look.
     if patch.placement.is_some() {
@@ -447,6 +449,8 @@ pub async fn put_spaces(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<SpaceIds>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     access::require_screen(&p, &w, &id, SpaceRole::Operator)?;
@@ -655,6 +659,8 @@ pub async fn set_override(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<ScreenOverrideInput>,
 ) -> ApiResult<Json<Screen>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     let until = override_until(&s, &row, input.until, input.until_next_change).await?;
     set_override_row(&s, &w, &p, &row, input.playlist_id.as_deref(), until, None).await?;
@@ -668,6 +674,8 @@ pub async fn clear_override(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Screen>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     clear_override_row(&s, &w, &p, &row).await?;
     Ok(Json(
@@ -783,6 +791,8 @@ pub async fn bulk_override(
     p: Principal,
     ApiJson(input): ApiJson<BulkOverride>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let playlist = input.playlist_id.as_deref().filter(|_| !input.clear);
@@ -1087,6 +1097,8 @@ pub async fn command(
     Path(id): Path<String>,
     ApiJson(cmd): ApiJson<ScreenCommand>,
 ) -> ApiResult<StatusCode> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let (row, w) = held(&s, &p, &id, SpaceRole::Operator).await?;
     let status = send_command(&s, &row, &cmd)?;
     notices::log(
@@ -1169,6 +1181,8 @@ pub async fn bulk_command(
     p: Principal,
     ApiJson(input): ApiJson<BulkCommand>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let w = World::load(&s).await?;
     let targets = bulk_targets(

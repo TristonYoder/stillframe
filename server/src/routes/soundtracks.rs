@@ -237,6 +237,8 @@ pub async fn create(
     p: Principal,
     ApiJson(input): ApiJson<SoundtrackInput>,
 ) -> ApiResult<(StatusCode, Json<Soundtrack>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     library::space(&s, &input.space_id).await?;
@@ -299,6 +301,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<SoundtrackPatch>,
 ) -> ApiResult<Json<Soundtrack>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
     check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     // Moving across spaces is blocked while referenced.
@@ -329,6 +333,8 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<SoundtrackUpdate>,
 ) -> ApiResult<Json<Soundtrack>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
     let conflict = |cur: &Soundtrack| -> ApiError {
         let mut e = ApiError::conflict(
@@ -417,36 +423,6 @@ fn folder_name(name: &str) -> String {
     n.trim().to_string()
 }
 
-/// Top-level media folder with this name, created if it isn't there.
-async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<String> {
-    let found: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM media_folders WHERE space_id = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
-    )
-    .bind(space_id)
-    .bind(name)
-    .fetch_optional(&s.db)
-    .await?;
-    if let Some(id) = found {
-        return Ok(id);
-    }
-    crate::limits::quota(
-        s,
-        "SELECT COUNT(*) FROM media_folders",
-        crate::limits::MAX_MEDIA_FOLDERS,
-        "media folders",
-    )
-    .await?;
-    let id = new_id();
-    sqlx::query("INSERT INTO media_folders (id, space_id, name, created_at) VALUES (?, ?, ?, ?)")
-        .bind(&id)
-        .bind(space_id)
-        .bind(name)
-        .bind(now())
-        .execute(&s.db)
-        .await?;
-    Ok(id)
-}
-
 /// Copies a soundtrack's tracks into `dest_space`, reusing held objects.
 async fn copy_tracks(
     s: &AppState,
@@ -517,7 +493,9 @@ async fn copy_tracks(
             .with("max", max));
         }
         crate::limits::charge_rows(s, p, to_copy.len())?;
-        let folder = landing_folder(s, &dest_space.id, &folder_name(&source.name)).await?;
+        let folder =
+            super::media_folders::landing_folder(s, p, &dest_space.id, &folder_name(&source.name))
+                .await?;
         let tree = Tree::load(s).await?;
         let path = tree.path(&folder);
         let mut by_key: HashMap<&str, String> = HashMap::new();
@@ -590,6 +568,8 @@ pub async fn copy(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<CopyInput>,
 ) -> ApiResult<(StatusCode, Json<Soundtrack>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     visible(&s, &p, &id).await?;
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     let space = library::space(&s, &input.space_id).await?;

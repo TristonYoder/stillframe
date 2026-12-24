@@ -766,15 +766,18 @@ pub async fn abort_upload(
     if p.kind == crate::auth::Kind::User {
         crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     }
-    if !row.s3_upload_id.is_empty() {
-        b.abort_multipart(&row.object_key, &row.s3_upload_id)
-            .await?;
-    }
     sqlx::query("DELETE FROM media_uploads WHERE id = ?")
         .bind(&row.id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // After the commit: a slow bucket must not hold the organization's one write lock. Parts
+    // a failed abort leaves behind are the bucket's to expire.
+    if !row.s3_upload_id.is_empty() {
+        if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
+            tracing::warn!(upload = row.id, "aborting the multipart upload: {e:?}");
+        }
+    }
     delete_if_unowned(&s, &row.object_key).await?;
     Ok(StatusCode::NO_CONTENT)
 }

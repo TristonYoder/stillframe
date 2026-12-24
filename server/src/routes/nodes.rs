@@ -517,6 +517,8 @@ pub async fn assign_output(
     Path((id, output_key)): Path<(String, String)>,
     ApiJson(input): ApiJson<AssignOutputInput>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let node = visible(&s, &p, &id).await?;
     let outputs = outputs_of(&node);

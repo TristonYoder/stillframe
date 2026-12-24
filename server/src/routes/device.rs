@@ -653,6 +653,9 @@ pub async fn manifest(
     // Items and pages make playlists the bulk of the manifest. Keep half the budget for
     // media, assets, soundtracks, the timeline and the rest of the body.
     const MANIFEST_PLAYLIST_BUDGET: usize = MAX_MANIFEST_BYTES / 2;
+    // What one referenced file adds to the manifest (its media object and asset entry), on the
+    // generous side, so optional playlists that pull in thousands of files are trimmed too.
+    const MEDIA_ESTIMATE: usize = 1200;
     let mut wanted: Vec<String> = vec![];
     let mut seen: HashSet<String> = HashSet::new();
     for seg in &timeline {
@@ -669,6 +672,8 @@ pub async fn manifest(
     // picker already lists what it can choose.
     let mut playlists: Vec<Playlist> = vec![];
     let mut playlist_bytes = 0usize;
+    // Files already charged to the budget, so one shared by several playlists counts once.
+    let mut charged: HashSet<String> = HashSet::new();
     let manifest_too_large = || {
         ApiError::bad_request("the manifest is too large for this screen")
             .because("manifest_too_large")
@@ -684,6 +689,13 @@ pub async fn manifest(
                 // The timeline alone is over the budget; there is nothing left to trim.
                 return Err(manifest_too_large());
             }
+            // Charged after the hard check: an estimate never refuses what is scheduled, it
+            // only leaves less room for optional playlists.
+            for m in media_refs(&pl) {
+                if charged.insert(m) {
+                    playlist_bytes += MEDIA_ESTIMATE;
+                }
+            }
             playlists.push(pl);
         }
     }
@@ -698,11 +710,18 @@ pub async fn manifest(
             let Ok(pl) = super::playlists::fetch(&s, &id).await else {
                 continue;
             };
-            let size = serde_json::to_vec(&pl)?.len();
+            let new_media: Vec<String> = media_refs(&pl)
+                .into_iter()
+                .filter(|m| !charged.contains(m))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let size = serde_json::to_vec(&pl)?.len() + new_media.len() * MEDIA_ESTIMATE;
             if playlist_bytes + size > MANIFEST_PLAYLIST_BUDGET {
                 break;
             }
             playlist_bytes += size;
+            charged.extend(new_media);
             seen.insert(id.clone());
             wanted.push(id);
             playlists.push(pl);
@@ -1323,4 +1342,24 @@ pub async fn create_screen(
         StatusCode::CREATED,
         Json(super::screens::screen_from_row(&s, None, row).await?),
     ))
+}
+
+/// The files a playlist's items point at, as the manifest gathers them.
+fn media_refs(pl: &Playlist) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in &pl.items {
+        match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                if let Some(m) = &item.media_id {
+                    out.push(m.to_string());
+                }
+            }
+            ItemKind::Sequence => {
+                for m in item.pages.iter().flatten() {
+                    out.push(m.to_string());
+                }
+            }
+        }
+    }
+    out
 }

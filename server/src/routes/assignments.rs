@@ -202,6 +202,8 @@ pub async fn node_put(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let node = nodes::visible(&s, &p, &id).await?;
     let w = World::load(&s).await?;
     let node_spaces = s.node_spaces(&node.id).await;

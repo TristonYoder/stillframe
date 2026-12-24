@@ -943,6 +943,27 @@ pub async fn may_still_grant(
         .is_some_and(|p| p.role_in(space).is_some_and(|r| r >= role)))
 }
 
+/// The caller as they are now. The principal is resolved from the token before the request
+/// body arrives, and a body can be held back while the person loses access, so write routes
+/// call this once the body is in, then run their usual checks on the result. Users get their
+/// org role and space memberships re-read; API keys must still exist and be unchanged.
+pub async fn refreshed(state: &AppState, p: &Principal) -> ApiResult<Principal> {
+    let mut conn = state.db.acquire().await?;
+    require_fresh_key_conn(&mut conn, p).await?;
+    if p.kind != Kind::User {
+        return Ok(p.clone());
+    }
+    require_fresh_user_conn(&mut conn, p).await?;
+    let Some(current) = last_known_roles_conn(&mut conn, state, &p.subject).await? else {
+        return Err(ApiError::forbidden().because("access_changed"));
+    };
+    Ok(Principal {
+        org_role: current.org_role,
+        memberships: current.memberships,
+        ..p.clone()
+    })
+}
+
 /// Refuses a stale user token when the gateway has pushed newer access for this person.
 /// This closes the in-flight grant window: a request parsed before removal must not write after.
 pub async fn require_fresh_user_conn(

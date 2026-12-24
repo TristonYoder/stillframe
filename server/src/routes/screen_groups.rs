@@ -176,6 +176,8 @@ pub async fn create(
     p: Principal,
     ApiJson(input): ApiJson<GroupInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     if !p.is_org_admin() && !p.memberships.iter().any(|m| m.role == SpaceRole::Admin) {
         return Err(ApiError::forbidden().because("admin_required"));
@@ -275,6 +277,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<GroupPatch>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let gate = s.schedule_gate.lock().await;
     let mut w = World::load(&s).await?;
