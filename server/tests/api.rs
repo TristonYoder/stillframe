@@ -271,6 +271,15 @@ impl App {
         }
     }
 
+    /// The body of a GET that must answer 200.
+    async fn get(&self, uri: &str) -> Value {
+        self.get_as(&self.token, uri).await
+    }
+
+    async fn get_as(&self, token: &str, uri: &str) -> Value {
+        self.call_as(token, "GET", uri, None).await.ok().json()
+    }
+
     async fn public(&self, method: &str, uri: &str) -> Resp {
         // Tests write a pairing poll as `/v1/pairing/{id}?secret=…` for brevity; the secret goes
         // where the apps send it, in the x-pairing-secret header (the URL form is refused).
@@ -770,7 +779,7 @@ async fn the_claim_page_function_matches_the_route() {
 #[tokio::test]
 async fn org_settings_first_run() {
     let app = App::new().await;
-    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    let v = app.get("/v1/settings").await;
     assert_eq!(v["configured"], false);
     assert_eq!(v["org_name"], "Stillframe");
     assert_eq!(v["locked"], json!([]));
@@ -1279,11 +1288,7 @@ async fn playlist_preview_media_ids() {
         .await
         .no_content();
 
-    let list = app
-        .call("GET", &format!("/v1/playlists?space_id={g}"), None)
-        .await
-        .ok()
-        .json();
+    let list = app.get(&format!("/v1/playlists?space_id={g}")).await;
     let list = list.as_array().unwrap();
     let find = |id: &str| {
         list.iter()
@@ -1300,11 +1305,7 @@ async fn playlist_preview_media_ids() {
     assert_eq!(find(&pmiss)["preview_media_ids"], json!([m2, m4]));
 
     // list and get agree
-    let get = app
-        .call("GET", &format!("/v1/playlists/{p6}"), None)
-        .await
-        .ok()
-        .json();
+    let get = app.get(&format!("/v1/playlists/{p6}")).await;
     let mut expect = Vec::new();
     for item in get["items"].as_array().unwrap() {
         let kind = item["kind"].as_str().unwrap_or("");
@@ -1390,11 +1391,7 @@ async fn playlist_preview_media_ids_sequences() {
         .await
         .no_content();
 
-    let list = app
-        .call("GET", &format!("/v1/playlists?space_id={g}"), None)
-        .await
-        .ok()
-        .json();
+    let list = app.get(&format!("/v1/playlists?space_id={g}")).await;
     let list = list.as_array().unwrap();
     let find = |id: &str| {
         list.iter()
@@ -1413,11 +1410,7 @@ async fn playlist_preview_media_ids_sequences() {
 
     // List and single-playlist responses agree.
     for id in [&seq6, &vseq, &seq_miss, &dup] {
-        let get = app
-            .call("GET", &format!("/v1/playlists/{id}"), None)
-            .await
-            .ok()
-            .json();
+        let get = app.get(&format!("/v1/playlists/{id}")).await;
         let mut expect = Vec::new();
         for item in get["items"].as_array().unwrap() {
             let kind = item["kind"].as_str().unwrap_or("");
@@ -1709,15 +1702,8 @@ async fn playlist_copy_soundtrack_cues() {
         .to_string();
     assert_ne!(new_sid, sid);
     let new_st = app
-        .call_as(
-            &org_editor,
-            "GET",
-            &format!("/v1/soundtracks/{new_sid}"),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&org_editor, &format!("/v1/soundtracks/{new_sid}"))
+        .await;
     assert_eq!(new_st["space_id"], o.kitchen.as_str());
     assert_ne!(new_st["tracks"][0], aud);
 }
@@ -1886,11 +1872,7 @@ async fn device_selects_playlist() {
     let foreign = app.playlist(&app.token, &other, "X", json!([])).await;
     let (screen_id, token) = pair(&app, &g, "Hall", None).await;
 
-    let tree = app
-        .call_as(&token, "GET", "/v1/device/playlists", None)
-        .await
-        .ok()
-        .json();
+    let tree = app.get_as(&token, "/v1/device/playlists").await;
     assert_eq!(tree.as_array().unwrap().len(), 1);
     assert_eq!(
         (tree[0]["kind"].as_str(), tree[0]["id"].as_str()),
@@ -6257,15 +6239,8 @@ async fn copying_a_playlist_brings_the_media_it_needs() {
         .to_string();
     assert_ne!(new_st, sid);
     let new_st_obj = app
-        .call_as(
-            &org_editor,
-            "GET",
-            &format!("/v1/soundtracks/{new_st}"),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&org_editor, &format!("/v1/soundtracks/{new_st}"))
+        .await;
     assert_eq!(new_st_obj["space_id"], o.kitchen.as_str());
     let new_track = new_st_obj["tracks"][0].as_str().unwrap().to_string();
     assert_ne!(new_track, track);
@@ -6349,11 +6324,7 @@ async fn new_playlist_defaults_then_to_hold() {
     .execute(&app.state.db)
     .await
     .unwrap();
-    let old = app
-        .call("GET", "/v1/playlists/oldpl", None)
-        .await
-        .ok()
-        .json();
+    let old = app.get("/v1/playlists/oldpl").await;
     assert_eq!(old["defaults"]["then"], "auto");
     assert_eq!(old["defaults"]["while_waiting"], "hold_last_frame");
 
@@ -7015,15 +6986,8 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // List
     let list = app
-        .call_as(
-            &o.le,
-            "GET",
-            &format!("/v1/folders?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&o.le, &format!("/v1/folders?space_id={}", o.lobby))
+        .await;
     let ids: Vec<String> = list
         .as_array()
         .unwrap()
@@ -7047,15 +7011,8 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
 
     // A view-only caller (operator) can list but cannot create/patch/delete.
     let listed = app
-        .call_as(
-            &o.lo,
-            "GET",
-            &format!("/v1/folders?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&o.lo, &format!("/v1/folders?space_id={}", o.lobby))
+        .await;
     assert_eq!(listed.as_array().unwrap()[0]["access"], "view");
     let _r = app
         .call_as(
@@ -7102,11 +7059,7 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
         .no_content();
 
     // Playlist moved up to top (child's parent).
-    let plr = app
-        .call_as(&o.le, "GET", &format!("/v1/playlists/{pl}"), None)
-        .await
-        .ok()
-        .json();
+    let plr = app.get_as(&o.le, &format!("/v1/playlists/{pl}")).await;
     assert_eq!(plr["folder_id"], top_id);
     // Media moved up to top and path rewritten.
     let row: (Option<String>, String) =
@@ -7132,15 +7085,8 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
         assert!(a.get(key).is_some(), "missing {key}");
     }
     let alist = app
-        .call_as(
-            &o.le,
-            "GET",
-            &format!("/v1/playlist-folders?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&o.le, &format!("/v1/playlist-folders?space_id={}", o.lobby))
+        .await;
     let first = &alist.as_array().unwrap()[0];
     for key in ["id", "space_id", "name", "position", "created_at", "access"] {
         assert!(first.get(key).is_some(), "missing {key}");
@@ -7181,15 +7127,8 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
     assert!(m.get("path").is_some());
     assert!(m.get("position").is_none());
     let mlist = app
-        .call_as(
-            &o.le,
-            "GET",
-            &format!("/v1/media-folders?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&o.le, &format!("/v1/media-folders?space_id={}", o.lobby))
+        .await;
     assert!(mlist.as_array().unwrap()[0].get("path").is_some());
 }
 
@@ -14151,11 +14090,7 @@ async fn the_picker_counts_items_and_playlists() {
     assert_eq!(mk("C", None, json!([])).await.status, StatusCode::CREATED);
 
     let (_screen, token) = pair_into(&app, "Front", json!([g])).await;
-    let tree = app
-        .call_as(&token, "GET", "/v1/device/playlists", None)
-        .await
-        .ok()
-        .json();
+    let tree = app.get_as(&token, "/v1/device/playlists").await;
     let space = &tree[0];
     assert_eq!(space["kind"], "space");
     assert_eq!(space["playlist_count"], 3);
@@ -14541,10 +14476,8 @@ async fn node_outputs_list_and_assign_actions() {
         .ok();
 
     let list = app
-        .call("GET", &format!("/v1/nodes/{node_id}/outputs"), None)
+        .get(&format!("/v1/nodes/{node_id}/outputs"))
         .await
-        .ok()
-        .json()
         .as_array()
         .unwrap()
         .clone();
@@ -14554,14 +14487,8 @@ async fn node_outputs_list_and_assign_actions() {
 
     // Unassigned. No active assignment.
     let unassigned = app
-        .call(
-            "GET",
-            &format!("/v1/nodes/{node_id}/outputs?unassigned=true"),
-            None,
-        )
+        .get(&format!("/v1/nodes/{node_id}/outputs?unassigned=true"))
         .await
-        .ok()
-        .json()
         .as_array()
         .unwrap()
         .clone();
@@ -14805,10 +14732,8 @@ async fn guest_link_lifecycle_and_scope() {
 
     // Studio screen editor or admin can list link.
     let list = app
-        .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
+        .get(&format!("/v1/screens/{screen_a}/guest-links"))
         .await
-        .ok()
-        .json()
         .as_array()
         .unwrap()
         .clone();
@@ -14885,11 +14810,7 @@ async fn guest_link_lifecycle_and_scope() {
         .no_content();
     // Even on a screen with no schedule, a guest's choice is an override that ends with the
     // link, never the screen's lasting default.
-    let screen = app
-        .call("GET", &format!("/v1/screens/{screen_a}"), None)
-        .await
-        .ok()
-        .json();
+    let screen = app.get(&format!("/v1/screens/{screen_a}")).await;
     assert_eq!(screen["fallback_playlist_id"], Value::Null, "{screen}");
     assert_eq!(screen["override"]["playlist_id"], pl);
     let until = screen["override"]["until"].as_str().unwrap();
@@ -15354,10 +15275,8 @@ async fn guest_link_host_revoke_and_expiry() {
 
     // List shows statuses.
     let list = app
-        .call("GET", &format!("/v1/screens/{screen_a}/guest-links"), None)
+        .get(&format!("/v1/screens/{screen_a}/guest-links"))
         .await
-        .ok()
-        .json()
         .as_array()
         .unwrap()
         .clone();
@@ -15466,17 +15385,15 @@ async fn space_guest_remote_overrides_via_api() {
     let path = format!("/v1/spaces/{}", o.lobby);
 
     // Org admin sees override fields. Null by default.
-    let body = app.call("GET", &path, None).await.ok().json();
+    let body = app.get(&path).await;
     assert!(body.get("guest_remote_enabled").is_some());
     assert!(body["guest_remote_enabled"].is_null());
     assert!(body["guest_remote_duration_minutes"].is_null());
 
     // Space admin can see. Editor/operator can't.
     assert!(app
-        .call_as(&la, "GET", &path, None)
+        .get_as(&la, &path)
         .await
-        .ok()
-        .json()
         .get("guest_remote_enabled")
         .is_some());
     for token in [&o.le, &o.lo] {
@@ -15710,11 +15627,7 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     app.put_screen(&screen, &[&kids, &other]).await;
     assert_eq!(theme(token.clone()).await, "gaff");
     // The manifest still names each space's own theme, for the chooser.
-    let m = app
-        .call_as(&token, "GET", "/v1/device/manifest", None)
-        .await
-        .ok()
-        .json();
+    let m = app.get_as(&token, "/v1/device/manifest").await;
     let spaces = m["spaces"].as_array().unwrap();
     let of = |id: &str| spaces.iter().find(|s| s["id"] == id).unwrap().clone();
     assert_eq!(of(&kids)["theme"], "charcoal");
@@ -15929,11 +15842,7 @@ async fn quality_profiles_crud_and_space_assignment() {
         .await
         .ok();
     assert_eq!(r.json()["is_default"], true);
-    let list = app
-        .call("GET", "/v1/quality-profiles", None)
-        .await
-        .ok()
-        .json();
+    let list = app.get("/v1/quality-profiles").await;
     let defaults: Vec<_> = list
         .as_array()
         .unwrap()
@@ -15972,11 +15881,7 @@ async fn quality_profiles_crud_and_space_assignment() {
     assert_eq!(r.json()["reason"], "default_profile");
 
     // Space assignment and effective id fallback.
-    let s = app
-        .call("GET", &format!("/v1/spaces/{}", o.lobby), None)
-        .await
-        .ok()
-        .json();
+    let s = app.get(&format!("/v1/spaces/{}", o.lobby)).await;
     assert_eq!(s["quality_profile_id"], json!(null));
     assert_eq!(s["effective_quality_profile_id"], "standard-1080p");
 
@@ -16027,11 +15932,7 @@ async fn quality_profiles_crud_and_space_assignment() {
         .call("DELETE", "/v1/quality-profiles/high-4k", None)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let list = app
-        .call("GET", "/v1/quality-profiles", None)
-        .await
-        .ok()
-        .json();
+    let list = app.get("/v1/quality-profiles").await;
     assert!(list
         .as_array()
         .unwrap()
@@ -16105,27 +16006,15 @@ async fn device_playlist_preview() {
         .await
         .ok();
 
-    let img_name = app
-        .call("GET", &format!("/v1/media/{img}"), None)
-        .await
-        .ok()
-        .json()["name"]
+    let img_name = app.get(&format!("/v1/media/{img}")).await["name"]
         .as_str()
         .unwrap()
         .to_string();
-    let vid_name = app
-        .call("GET", &format!("/v1/media/{vid}"), None)
-        .await
-        .ok()
-        .json()["name"]
+    let vid_name = app.get(&format!("/v1/media/{vid}")).await["name"]
         .as_str()
         .unwrap()
         .to_string();
-    let img2_name = app
-        .call("GET", &format!("/v1/media/{img2}"), None)
-        .await
-        .ok()
-        .json()["name"]
+    let img2_name = app.get(&format!("/v1/media/{img2}")).await["name"]
         .as_str()
         .unwrap()
         .to_string();
@@ -16134,15 +16023,8 @@ async fn device_playlist_preview() {
     let (_screen_id, token) = pair(&app, &g, "Hall", Some(&pid)).await;
 
     let r = app
-        .call_as(
-            &token,
-            "GET",
-            &format!("/v1/device/playlists/{pid}/preview"),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&token, &format!("/v1/device/playlists/{pid}/preview"))
+        .await;
     assert_eq!(r["id"], pid);
     assert_eq!(r["name"], "Preview");
     assert_eq!(r["loop"], true);
@@ -16186,15 +16068,8 @@ async fn device_playlist_preview() {
         .await
         .unwrap();
     let r2 = app
-        .call_as(
-            &token,
-            "GET",
-            &format!("/v1/device/playlists/{pid}/preview"),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&token, &format!("/v1/device/playlists/{pid}/preview"))
+        .await;
     let items2 = r2["items"].as_array().unwrap();
     assert_eq!(items2[1]["media_id"], vid);
     assert!(items2[1]["duration_ms"].is_null());
@@ -16261,22 +16136,14 @@ async fn soundtracks_lifecycle() {
     assert_eq!(created["access"], "edit");
     assert!(created.get("folder_id").is_none());
 
-    let list = app
-        .call("GET", &format!("/v1/soundtracks?space_id={g}"), None)
-        .await
-        .ok()
-        .json();
+    let list = app.get(&format!("/v1/soundtracks?space_id={g}")).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["id"], id);
     assert_eq!(list[0]["track_count"], 1);
     assert_eq!(list[0]["access"], "edit");
     assert!(list[0].get("tracks").is_none());
 
-    let got = app
-        .call("GET", &format!("/v1/soundtracks/{id}"), None)
-        .await
-        .ok()
-        .json();
+    let got = app.get(&format!("/v1/soundtracks/{id}")).await;
     assert_eq!(got["name"], "Music");
     assert_eq!(got["tracks"], json!([a1.clone()]));
 
@@ -16355,11 +16222,7 @@ async fn soundtracks_lifecycle() {
         .call("DELETE", &format!("/v1/folders/{inner}"), None)
         .await
         .no_content();
-    let reparented = app
-        .call("GET", &format!("/v1/soundtracks/{id}"), None)
-        .await
-        .ok()
-        .json();
+    let reparented = app.get(&format!("/v1/soundtracks/{id}")).await;
     assert_eq!(reparented["folder_id"], outer.as_str());
     assert_eq!(reparented["version"], 2);
 
@@ -16464,24 +16327,12 @@ async fn soundtrack_roles_and_copy_permissions() {
         .json();
     let id = created["id"].as_str().unwrap();
 
-    let seen = o
-        .app
-        .call_as(&o.lo, "GET", &format!("/v1/soundtracks/{id}"), None)
-        .await
-        .ok()
-        .json();
+    let seen = o.app.get_as(&o.lo, &format!("/v1/soundtracks/{id}")).await;
     assert_eq!(seen["access"], "view");
     let list = o
         .app
-        .call_as(
-            &o.lo,
-            "GET",
-            &format!("/v1/soundtracks?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&o.lo, &format!("/v1/soundtracks?space_id={}", o.lobby))
+        .await;
     assert_eq!(list[0]["access"], "view");
 
     let update = json!({
@@ -16648,11 +16499,7 @@ async fn soundtrack_copy_and_manifest_summary() {
     let copied_id = copied["id"].as_str().unwrap();
     let track = copied["tracks"][0].as_str().unwrap();
     assert_ne!(track, audio.as_str());
-    let file = app
-        .call("GET", &format!("/v1/media/{track}"), None)
-        .await
-        .ok()
-        .json();
+    let file = app.get(&format!("/v1/media/{track}")).await;
     assert_eq!(file["kind"], "audio");
     assert_eq!(file["space_id"], dest.as_str());
     let linked: Vec<(String,)> =
@@ -16783,11 +16630,7 @@ async fn manifest_soundtracks_embed_and_prune() {
 
     // second screen sharing the soundtrack gets it too
     let (_s2, dev2) = pair(&app, &g, "Hall 2", Some(&pl2_id)).await;
-    let m2 = app
-        .call_as(&dev2, "GET", "/v1/device/manifest", None)
-        .await
-        .ok()
-        .json();
+    let m2 = app.get_as(&dev2, "/v1/device/manifest").await;
     let sts2 = m2["soundtracks"].as_array().unwrap();
     assert_eq!(sts2.len(), 1);
     assert_eq!(sts2[0]["id"], st1_id);
@@ -16799,11 +16642,7 @@ async fn manifest_soundtracks_embed_and_prune() {
         .execute(&app.state.db)
         .await
         .unwrap();
-    let m3 = app
-        .call_as(&dev1, "GET", "/v1/device/manifest", None)
-        .await
-        .ok()
-        .json();
+    let m3 = app.get_as(&dev1, "/v1/device/manifest").await;
     let st = &m3["soundtracks"][0];
     let tracks: Vec<String> = st["tracks"]
         .as_array()
@@ -16839,11 +16678,7 @@ async fn soundtrack_media_use_and_sweeping() {
         .json();
     let id = created["id"].as_str().unwrap();
 
-    let usage = app
-        .call("GET", &format!("/v1/media/{audio}/usage"), None)
-        .await
-        .ok()
-        .json();
+    let usage = app.get(&format!("/v1/media/{audio}/usage")).await;
     assert_eq!(usage["soundtracks"][0]["id"], id);
     assert_eq!(usage["soundtracks"][0]["media_id"], audio.as_str());
     assert_eq!(usage["soundtracks"][0]["member"], true);
@@ -16884,28 +16719,16 @@ async fn soundtrack_media_use_and_sweeping() {
         )
         .await
         .ok();
-    let bumped = app
-        .call("GET", &format!("/v1/soundtracks/{id}"), None)
-        .await
-        .ok()
-        .json();
+    let bumped = app.get(&format!("/v1/soundtracks/{id}")).await;
     assert_eq!(bumped["version"], 2);
 
     let _r = app
         .call("DELETE", &format!("/v1/media/{audio}"), None)
         .await
         .no_content();
-    let missing = app
-        .call("GET", &format!("/v1/media/{audio}"), None)
-        .await
-        .ok()
-        .json();
+    let missing = app.get(&format!("/v1/media/{audio}")).await;
     assert_eq!(missing["missing"], true);
-    let bumped = app
-        .call("GET", &format!("/v1/soundtracks/{id}"), None)
-        .await
-        .ok()
-        .json();
+    let bumped = app.get(&format!("/v1/soundtracks/{id}")).await;
     assert_eq!(bumped["version"], 3);
     assert_eq!(bumped["tracks"], json!([audio.clone()]));
 
@@ -17213,7 +17036,7 @@ async fn server_storage_cap_counts_a_shared_file_once() {
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    let v = app.get("/v1/settings").await;
     assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
     s3_target(&app, &folder, "Rest.png", &sha256_hex(b"rest"), 50)
         .await
@@ -17223,7 +17046,7 @@ async fn server_storage_cap_counts_a_shared_file_once() {
 #[tokio::test]
 async fn settings_report_the_storage_cap() {
     let app = App::new().await;
-    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    let v = app.get("/v1/settings").await;
     assert!(v["storage"]["limit_bytes"].is_null(), "{v}");
     assert_eq!(v["storage"]["used_bytes"], 0);
 
@@ -17234,7 +17057,7 @@ async fn settings_report_the_storage_cap() {
     s3_target(&app, &folder, "Pending.png", &sha256_hex(b"p"), 20)
         .await
         .ok();
-    let v = app.call("GET", "/v1/settings", None).await.ok().json();
+    let v = app.get("/v1/settings").await;
     assert_eq!(v["storage"]["limit_bytes"], 500);
     assert_eq!(v["storage"]["used_bytes"], 50, "{v}");
 }
@@ -17281,7 +17104,7 @@ async fn blobs_count_against_the_storage_cap() {
     let app = App::with(|c| c.max_storage_bytes = Some(100)).await;
     let first = vec![1u8; 60];
     let sha = app.upload_bucket(&first).await;
-    let used = app.call("GET", "/v1/settings", None).await.ok().json()["storage"]["used_bytes"]
+    let used = app.get("/v1/settings").await["storage"]["used_bytes"]
         .as_i64()
         .unwrap();
     assert_eq!(used, 60, "a blob takes storage like a file");
@@ -17989,11 +17812,7 @@ async fn deleting_a_top_level_folder_deletes_its_files() {
         .not_found();
     assert!(!app.store.lock().unwrap().contains_key(&key));
     // A subfolder moves up with its files.
-    let m = app
-        .call("GET", &format!("/v1/media/{kept}"), None)
-        .await
-        .ok()
-        .json();
+    let m = app.get(&format!("/v1/media/{kept}")).await;
     assert_eq!(m["folder_id"], sub);
 }
 
@@ -18365,7 +18184,7 @@ async fn space_invites_are_worth_what_their_sender_still_holds() {
     let app = &o.app;
     let invites = |space: &str| {
         let url = format!("/v1/spaces/{space}/invites");
-        async move { app.call("GET", &url, None).await.ok().json() }
+        async move { app.get(&url).await }
     };
     let invite = |token: &str, space: &str, email: &str| {
         let token = token.to_string();
@@ -18607,11 +18426,7 @@ async fn thumbnails_count_against_their_space() {
     let token = app.token.clone();
     app.upload_bucket_in(&token, Some(&folder), &[1u8; 60])
         .await;
-    let v = app
-        .call("GET", &format!("/v1/spaces/{space}"), None)
-        .await
-        .ok()
-        .json();
+    let v = app.get(&format!("/v1/spaces/{space}")).await;
     assert_eq!(v["used_bytes"], 60, "{v}");
     let second = [2u8; 60];
     let r = app
@@ -19220,19 +19035,11 @@ async fn the_guest_manifest_leaves_out_who_made_things_and_file_origins() {
         .as_str()
         .unwrap()
         .to_string();
-    let seen = app
-        .call_as(&device, "GET", "/v1/device/manifest", None)
-        .await
-        .ok()
-        .json();
+    let seen = app.get_as(&device, "/v1/device/manifest").await;
     assert_eq!(seen["media"][0]["source_filename"], "holiday-final-v3.key");
     assert!(seen["media"][0]["created_by"].is_string());
     assert!(seen["playlists"][0]["updated_by"].is_string());
-    let m = app
-        .call_as(&guest, "GET", "/v1/device/manifest", None)
-        .await
-        .ok()
-        .json();
+    let m = app.get_as(&guest, "/v1/device/manifest").await;
     assert_eq!(m["media"][0]["id"], media, "{m}");
     assert_eq!(m["media"][0]["source_filename"], Value::Null);
     assert_eq!(m["media"][0]["created_by"], Value::Null);
@@ -19798,11 +19605,7 @@ async fn one_person_s_key_rows_stay_bounded_and_long_expired_keys_are_not_listed
     assert!(kept, "the most recently expired stay");
 
     // The list leaves out keys that expired more than a day ago, unless asked.
-    let listed = app
-        .call_as(&o.le, "GET", "/v1/api-keys", None)
-        .await
-        .ok()
-        .json();
+    let listed = app.get_as(&o.le, "/v1/api-keys").await;
     let names: Vec<&str> = listed
         .as_array()
         .unwrap()
@@ -19810,14 +19613,10 @@ async fn one_person_s_key_rows_stay_bounded_and_long_expired_keys_are_not_listed
         .map(|k| k["name"].as_str().unwrap())
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
-    let all = app
-        .call_as(&o.le, "GET", "/v1/api-keys?include_expired=true", None)
-        .await
-        .ok()
-        .json();
+    let all = app.get_as(&o.le, "/v1/api-keys?include_expired=true").await;
     assert_eq!(all.as_array().unwrap().len(), 100);
     // An org admin sees everyone's, bounded the same way.
-    let admin = app.call("GET", "/v1/api-keys", None).await.ok().json();
+    let admin = app.get("/v1/api-keys").await;
     assert_eq!(admin.as_array().unwrap().len(), 2);
 }
 
@@ -20015,11 +19814,7 @@ async fn space_admins_can_list_and_cancel_other_peoples_uploads() {
         .json();
     let upload = up["multipart"]["upload_id"].as_str().unwrap().to_string();
     // A kitchen editor can neither see nor cancel it.
-    let rows = app
-        .call_as(&o.ke, "GET", "/v1/media/uploads", None)
-        .await
-        .ok()
-        .json();
+    let rows = app.get_as(&o.ke, "/v1/media/uploads").await;
     assert!(rows.as_array().unwrap().is_empty());
     let _r = app
         .call_as(
@@ -20033,15 +19828,8 @@ async fn space_admins_can_list_and_cancel_other_peoples_uploads() {
     // The lobby admin sees it and cancels it.
     let la = space_admin(&o).await;
     let rows = app
-        .call_as(
-            &la,
-            "GET",
-            &format!("/v1/media/uploads?space_id={}", o.lobby),
-            None,
-        )
-        .await
-        .ok()
-        .json();
+        .get_as(&la, &format!("/v1/media/uploads?space_id={}", o.lobby))
+        .await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
     app.call_as(&la, "DELETE", &format!("/v1/media/uploads/{upload}"), None)
         .await
