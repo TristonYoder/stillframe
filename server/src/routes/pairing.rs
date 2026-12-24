@@ -436,6 +436,15 @@ pub struct PreviewQuery {
     replace_screen_id: Option<String>,
 }
 
+/// kind, model, device_name, requester_ip, node_id
+type LookupRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// Previews a code's device. Replacement checks `same_network`. Wrong codes count.
 pub async fn preview(
     State(s): State<AppState>,
@@ -460,7 +469,7 @@ pub async fn preview(
         "pairing"
     };
     let code = normalize_code(&q.code);
-    let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+    let row: Option<LookupRow> = sqlx::query_as(
         "SELECT kind, model, device_name, requester_ip, node_id FROM pairings WHERE code = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
@@ -491,6 +500,15 @@ pub async fn preview(
     Ok(Json(v))
 }
 
+/// id, kind, node_id, requester_ip, device_name
+type ReplaceRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// `POST /v1/pairing/claim` with `replace_screen_id`. Replaces a screen's device atomically.
 /// Revokes the old token as it binds the new one. No two devices are live at once.
 async fn claim_replace(
@@ -502,7 +520,7 @@ async fn claim_replace(
     let screen = replace_target(s, p, &screen_id).await?;
     super::api_keys::reserve(s, "repair", &p.subject, 5)?;
     let code = normalize_code(&input.code);
-    let pairing: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+    let pairing: Option<ReplaceRow> = sqlx::query_as(
         "SELECT id, kind, node_id, requester_ip, device_name FROM pairings WHERE code = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&code)
@@ -771,7 +789,7 @@ async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Respon
             if let Some(name) = name {
                 v["screen_name"] = serde_json::json!(name);
             }
-            spaces = reach::screen_space_ids(&s, &screen_id).await?;
+            spaces = reach::screen_space_ids(s, &screen_id).await?;
             v["screen_id"] = serde_json::json!(screen_id);
         }
         let mut claimed: Vec<String> = if spaces.is_empty() {
@@ -781,8 +799,8 @@ async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Respon
         };
         claimed.sort();
         v["space_ids"] = serde_json::json!(claimed);
-        v["theme"] = serde_json::json!(super::device::theme_for(&s, &claimed).await?);
-        v["logos"] = super::device::logos_json(&s, &claimed).await?;
+        v["theme"] = serde_json::json!(super::device::theme_for(s, &claimed).await?);
+        v["logos"] = super::device::logos_json(s, &claimed).await?;
         // Mint a token at hand-over and store only its hash. Racing polls get one token.
         let token = random_token(32);
         let taken = sqlx::query("UPDATE nodes SET token_hash = ? WHERE id = ? AND token_hash = ?")

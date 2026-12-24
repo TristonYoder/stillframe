@@ -34,7 +34,6 @@ pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
 }
 
 /// A guest's one screen. Naming any other is 404.
-#[allow(clippy::result_large_err)]
 async fn guest_screen(s: &AppState, gid: &str, explicit: Option<&str>) -> ApiResult<ScreenRow> {
     let id = explicit.unwrap_or(gid);
     if id != gid {

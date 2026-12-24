@@ -882,7 +882,7 @@ pub fn version_conflict(current: serde_json::Value) -> ApiError {
         "assignments were modified; base_version is stale",
     )
     .because("assignments");
-    e.current = Some(current);
+    e.details.current = Some(current);
     e
 }
 

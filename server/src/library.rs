@@ -143,7 +143,7 @@ pub fn insufficient(free: i64) -> ApiError {
         "not enough space left in this space",
     )
     .with("free_bytes", free);
-    e.extra = Some(json!({ "free_bytes": free }));
+    e.details.extra = Some(json!({ "free_bytes": free }));
     e
 }
 

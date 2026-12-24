@@ -12,12 +12,18 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// Machine reason within `code`, for clients wording their own messages.
+    pub reason: Option<&'static str>,
+    /// The bulkier body fields, boxed so `Result<T, ApiError>` stays small.
+    pub details: Box<ErrorDetails>,
+}
+
+#[derive(Debug, Default)]
+pub struct ErrorDetails {
     pub current: Option<Value>,
     pub conflicts: Option<Value>,
     /// Extra top-level fields for the body.
     pub extra: Option<Value>,
-    /// Machine reason within `code`, for clients wording their own messages.
-    pub reason: Option<&'static str>,
     /// Values referenced in `message` (item index, space id, output key...).
     pub params: serde_json::Map<String, Value>,
 }
@@ -28,11 +34,8 @@ impl ApiError {
             status,
             code,
             message: message.into(),
-            current: None,
-            conflicts: None,
-            extra: None,
             reason: None,
-            params: Default::default(),
+            details: Box::default(),
         }
     }
     pub fn unauthorized() -> Self {
@@ -76,7 +79,7 @@ impl ApiError {
         self
     }
     pub fn with(mut self, key: &str, value: impl serde::Serialize) -> Self {
-        self.params.insert(
+        self.details.params.insert(
             key.to_string(),
             serde_json::to_value(value).unwrap_or(Value::Null),
         );
@@ -94,20 +97,26 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let ErrorDetails {
+            current,
+            conflicts,
+            extra,
+            params,
+        } = *self.details;
         let mut body = json!({ "code": self.code, "message": self.message });
         if let Some(reason) = self.reason {
             body["reason"] = json!(reason);
         }
-        if !self.params.is_empty() {
-            body["params"] = Value::Object(self.params);
+        if !params.is_empty() {
+            body["params"] = Value::Object(params);
         }
-        if let Some(cur) = self.current {
+        if let Some(cur) = current {
             body["current"] = cur;
         }
-        if let Some(c) = self.conflicts {
+        if let Some(c) = conflicts {
             body["conflicts"] = c;
         }
-        if let Some(Value::Object(extra)) = self.extra {
+        if let Some(Value::Object(extra)) = extra {
             for (k, v) in extra {
                 body[k] = v;
             }

@@ -325,7 +325,7 @@ pub async fn update(
             "soundtrack was modified; base_version is stale",
         )
         .because("soundtrack");
-        e.current = serde_json::to_value(cur).ok();
+        e.details.current = serde_json::to_value(cur).ok();
         e
     };
     if input.base_version != current.version {

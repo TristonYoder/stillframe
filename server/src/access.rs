@@ -536,7 +536,7 @@ mod tests {
         assert!(require_screen(&op, &w, "both", SpaceRole::Operator).is_ok());
         let err = require_screen(&op, &w, "sa", SpaceRole::Editor).unwrap_err();
         assert_eq!(err.reason, Some("screen_editor_required"));
-        assert_eq!(err.params["screen"], "sa");
+        assert_eq!(err.details.params["screen"], "sa");
         for hidden in ["sb", "bare", "nope"] {
             assert_eq!(
                 require_screen(&op, &w, hidden, SpaceRole::Operator)
@@ -594,7 +594,10 @@ mod tests {
         assert!(!can_see_screen(&editor, &w, "sb"));
         assert!(playlist_on_group(&w, "pa", "g"));
         assert!(!playlist_on_group(&w, "pb", "g"));
-        assert_eq!(playlist_not_on_group(&w, "pb", "g").params["group"], "g");
+        assert_eq!(
+            playlist_not_on_group(&w, "pb", "g").details.params["group"],
+            "g"
+        );
         let op = user("a", SpaceRole::Operator);
         assert_eq!(
             require_group(&op, &w, "g", SpaceRole::Editor)
@@ -640,8 +643,11 @@ mod tests {
         assert!(!playlist_available(&w, "pa", "bare"));
         assert_eq!(w.available_on("both"), vec!["pa", "pb"]);
         let err = playlist_unavailable(&w, "pa", "sb", "not_on_screen");
-        assert_eq!(err.params["space"], "a");
-        assert_eq!(err.params["screen_space_ids"], serde_json::json!(["b"]));
+        assert_eq!(err.details.params["space"], "a");
+        assert_eq!(
+            err.details.params["screen_space_ids"],
+            serde_json::json!(["b"])
+        );
         // An Everyone space holds every screen.
         w.spaces.get_mut("a").unwrap().everyone = true;
         w.add_screen("bare", []);

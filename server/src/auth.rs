@@ -488,10 +488,19 @@ fn claim_touch(state: &AppState, key: &str) -> bool {
     due
 }
 
+/// id, name, role, space_ids, expires_at, created_by
+type KeyRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
 /// API key principal; space roles only; no identity provider.
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(String, String, String, Option<String>, Option<String>, String)> =
+    let row: Option<KeyRow> =
         sqlx::query_as("SELECT id, name, role, space_ids, expires_at, created_by FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
     let (id, name, role, space_ids, expires_at, owner) = row.ok_or_else(ApiError::unauthorized)?;
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
@@ -558,9 +567,11 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     })
 }
 
+/// id, screen_id, expires_at, revoked_at, created_at, created_by
+type GuestRow = (String, String, String, Option<String>, String, String);
+
 async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(String, String, String, Option<String>, String, String)> = sqlx::query_as(
+    let row: Option<GuestRow> = sqlx::query_as(
         "SELECT id, screen_id, expires_at, revoked_at, created_at, created_by FROM guest_links WHERE token_hash = ?",
     )
     .bind(hash)
@@ -1036,7 +1047,6 @@ pub async fn last_known_roles_conn(
 }
 
 /// `(role, space_ids, created_by)` of the calling key; `access_changed` when it is gone.
-#[allow(clippy::result_large_err)]
 async fn key_grant_row(
     conn: &mut sqlx::SqliteConnection,
     p: &Principal,
@@ -1059,7 +1069,6 @@ struct KeyGrant {
 }
 
 impl KeyGrant {
-    #[allow(clippy::result_large_err)]
     async fn load(
         conn: &mut sqlx::SqliteConnection,
         state: &AppState,
@@ -1205,7 +1214,6 @@ pub async fn require_fresh_org_editor_conn(
 type WriteTx = sqlx::Transaction<'static, sqlx::Sqlite>;
 
 /// A write transaction for a caller who still edits `space_id`.
-#[allow(clippy::result_large_err)]
 pub async fn begin_space_edit(
     state: &AppState,
     p: &Principal,
@@ -1217,7 +1225,6 @@ pub async fn begin_space_edit(
 }
 
 /// A write transaction for a caller who is still an org admin.
-#[allow(clippy::result_large_err)]
 pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<WriteTx> {
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     require_fresh_org_admin_conn(&mut tx, state, p).await?;
@@ -1225,7 +1232,6 @@ pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<Write
 }
 
 /// Admin of every one of `spaces`; an empty list needs an org admin.
-#[allow(clippy::result_large_err)]
 pub async fn require_fresh_admin_of_conn(
     conn: &mut sqlx::SqliteConnection,
     state: &AppState,

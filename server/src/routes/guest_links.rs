@@ -185,6 +185,17 @@ async fn require_screen_editor_for_screen(
     access::require_screen(p, &w, screen_id, crate::auth::SpaceRole::Editor)
 }
 
+/// id, screen_id, created_at, expires_at, revoked_at, last_used_at, created_by_name
+type LinkRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 pub async fn list_for_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -192,15 +203,7 @@ pub async fn list_for_screen(
 ) -> ApiResult<Json<Vec<GuestLink>>> {
     super::screens::fetch_row(&s, &screen_id).await?;
     require_screen_editor_for_screen(&s, &p, &screen_id).await?;
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let rows: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, screen_id, created_at, expires_at, revoked_at, last_used_at, created_by_name
          FROM guest_links WHERE screen_id = ? ORDER BY created_at DESC",
     )

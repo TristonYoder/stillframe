@@ -981,7 +981,7 @@ pub fn conflict_error(conflicts: &[Conflict]) -> ApiError {
         "schedule_conflict",
         "something else already has some of those screens then; repeat with a resolution",
     );
-    e.conflicts = Some(json!(conflicts));
+    e.details.conflicts = Some(json!(conflicts));
     e
 }
 

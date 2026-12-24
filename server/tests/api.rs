@@ -7212,12 +7212,13 @@ async fn fake_s3_with(r2: bool, bad_checksum: bool) -> (String, S3Store) {
     fake_s3_serve(r2, bad_checksum, S3Log::default()).await
 }
 
+/// Keyed by endpoint and object key.
+type ModifiedTimes = std::collections::HashMap<(String, String), String>;
+
 /// Last-modified times the fake S3 lists, by endpoint and key. Objects put through it get the
 /// time of the PUT; objects a test inserts straight into the store were written long ago.
-#[allow(clippy::type_complexity)]
-static S3_MODIFIED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
-> = std::sync::LazyLock::new(Default::default);
+static S3_MODIFIED: std::sync::LazyLock<std::sync::Mutex<ModifiedTimes>> =
+    std::sync::LazyLock::new(Default::default);
 const S3_LONG_AGO: &str = "2000-01-01T00:00:00.000Z";
 
 /// Sets when the fake S3 behind `endpoint` says `key` (with its prefix) was last written.
@@ -15708,6 +15709,9 @@ async fn source_fingerprint_migration_keeps_existing_rows() {
     assert_eq!(got.as_deref(), Some(fpv.as_str()));
 }
 
+/// id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
+type ProfileRow = (String, String, Option<i64>, i64, String, i64, i64);
+
 #[tokio::test]
 async fn quality_profiles_migration_seeds_defaults() {
     let dir = tempfile::tempdir().unwrap();
@@ -15723,7 +15727,7 @@ async fn quality_profiles_migration_seeds_defaults() {
     c.bonjour = false;
     let db = build_state(c).await.unwrap().db.clone();
 
-    let rows: Vec<(String, String, Option<i64>, i64, String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<ProfileRow> = sqlx::query_as(
         "SELECT id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default
          FROM quality_profiles ORDER BY id",
     )
@@ -18553,11 +18557,11 @@ async fn guest_links_stop_when_their_device_no_longer_plays_or_controls_the_scre
                 .status
         }
     };
-    let (player_node, player_token, screen) = player(&app, &g, "Hall").await;
-    let (remote, remote_token) = pair_mode(&app, &g, "iPad", "controller").await;
-    outputs(&app, &remote_token).await;
+    let (player_node, player_token, screen) = player(app, &g, "Hall").await;
+    let (remote, remote_token) = pair_mode(app, &g, "iPad", "controller").await;
+    outputs(app, &remote_token).await;
     put_n(
-        &app,
+        app,
         &remote,
         0,
         json!([{ "output_key": "a", "job": "control", "screen_id": screen }]),
@@ -18571,9 +18575,9 @@ async fn guest_links_stop_when_their_device_no_longer_plays_or_controls_the_scre
 
     // The controller is lowered to a confidence monitor: its guest's link stops.
     put_n(
-        &app,
+        app,
         &remote,
-        node_version(&app, &remote).await,
+        node_version(app, &remote).await,
         json!([{ "output_key": "a", "job": "confidence", "screen_id": screen }]),
     )
     .await
@@ -18583,9 +18587,9 @@ async fn guest_links_stop_when_their_device_no_longer_plays_or_controls_the_scre
 
     // The player stops playing the screen: its guest's link stops too.
     put_n(
-        &app,
+        app,
         &player_node,
-        node_version(&app, &player_node).await,
+        node_version(app, &player_node).await,
         json!([{ "output_key": "a", "job": "off" }]),
     )
     .await
@@ -18617,7 +18621,7 @@ async fn a_screen_that_changes_spaces_leaves_the_groups_of_its_old_space() {
             .unwrap();
     assert_eq!(
         members,
-        [both.clone()],
+        std::slice::from_ref(&both),
         "left {lobby_only}, kept the group that still has it"
     );
 }
@@ -19446,7 +19450,7 @@ async fn r5_03_attack_a_space_demotion_cannot_self_grant_via_stale_principal() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.reason.as_deref(), Some("access_changed"));
+    assert_eq!(err.reason, Some("access_changed"));
 }
 
 #[tokio::test]
@@ -19489,11 +19493,11 @@ async fn r5_03_attack_b_org_removal_cannot_claim_pairing() {
         &mut tx,
         &app.state,
         &stale,
-        Some(&[o.lobby.clone()]),
+        Some(std::slice::from_ref(&o.lobby)),
     )
     .await
     .unwrap_err();
-    assert_eq!(err.reason.as_deref(), Some("access_changed"));
+    assert_eq!(err.reason, Some("access_changed"));
 }
 
 #[tokio::test]
@@ -20334,7 +20338,6 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
     let g = app.space().await;
     // Depth cap: create 32 nested folders (depth 1..32) then fail on 33rd.
     let mut parent: Option<String> = None;
-    let mut last = String::new();
     for i in 0..32 {
         let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
         let r = app.call("POST", "/v1/media-folders", Some(body)).await;
@@ -20345,8 +20348,7 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
             i + 1,
             r.body
         );
-        last = r.id();
-        parent = Some(last.clone());
+        parent = Some(r.id());
     }
     let r = app
         .call(

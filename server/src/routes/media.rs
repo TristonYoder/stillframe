@@ -467,6 +467,19 @@ pub struct UploadListQuery {
     space_id: Option<String>,
 }
 
+/// id, space_id, folder_id, name, size, created_by, created_at, part_count, parts_signed
+type ListedUpload = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+);
+
 /// Lists unfinished uploads. Space admins see uploads in spaces they administer; others see their own.
 pub async fn list_uploads(
     State(s): State<AppState>,
@@ -474,7 +487,7 @@ pub async fn list_uploads(
     ApiQuery(q): ApiQuery<UploadListQuery>,
 ) -> ApiResult<Json<Vec<UploadInfo>>> {
     super::assignments::require_user(&p)?;
-    let rows: Vec<(String, String, String, String, i64, String, String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<ListedUpload> = sqlx::query_as(
         "SELECT u.id, u.space_id, u.folder_id, u.name, u.size, u.created_by, u.created_at, u.part_count,
                 (SELECT COUNT(*) FROM media_upload_parts p WHERE p.upload_id = u.id)
            FROM media_uploads u ORDER BY u.created_at DESC, u.id",
@@ -1214,7 +1227,6 @@ fn folder_name(name: &str) -> String {
 
 /// Gives `dest_space` the present files in `used`, reusing held objects. Returns old id to new id.
 /// Everything that can fail is checked before writing.
-#[allow(clippy::result_large_err)]
 pub(super) async fn copy_into_space(
     s: &AppState,
     p: &Principal,

@@ -362,7 +362,7 @@ pub async fn patch(
                         let Some(other) = &c.group_id else { continue };
                         let og = &w.groups[other];
                         if !access::can_manage_group(&p, og.automatic, &og.spaces) {
-                            return Err(schedule::conflict_error(&[c.clone()]));
+                            return Err(schedule::conflict_error(std::slice::from_ref(c)));
                         }
                         let mut skip = og.fallback_skip.clone();
                         skip.extend(c.screen_ids.iter().cloned());
