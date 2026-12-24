@@ -199,23 +199,6 @@ pub async fn get(
     Ok(Json(visible(&s, &p, &id).await?))
 }
 
-/// A playlist's folder is one of its space's folders.
-async fn check_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
-    let Some(f) = folder else { return Ok(()) };
-    let found: Option<String> =
-        sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
-            .bind(f)
-            .fetch_optional(&s.db)
-            .await?;
-    match found {
-        Some(space) if space == space_id => Ok(()),
-        _ => Err(
-            ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
-                .because("folder_unknown"),
-        ),
-    }
-}
-
 #[derive(Deserialize)]
 pub struct PlaylistPatch {
     folder_id: Option<String>,
@@ -230,7 +213,7 @@ pub async fn patch(
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
-    check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     sqlx::query("UPDATE playlists SET folder_id = ? WHERE id = ?")
         .bind(&input.folder_id)
         .bind(&id)
@@ -536,7 +519,7 @@ pub async fn create(
         .defaults
         .take()
         .unwrap_or_else(PlaylistDefaults::for_new_playlist);
-    check_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
     // Hold `media_gate` so media can't change space between check and save.
     let gate = s.media_gate.lock().await;
     validate(
@@ -570,14 +553,6 @@ pub async fn create(
     ))
 }
 
-#[derive(Deserialize)]
-pub struct CopyInput {
-    space_id: String,
-    folder_id: Option<String>,
-    /// Copy name. Source name is used when left out.
-    name: Option<String>,
-}
-
 /// Gives copied items new ids so they can't be confused with source.
 fn renumber(pl: &mut Playlist) {
     for item in &mut pl.items {
@@ -590,7 +565,7 @@ pub async fn copy(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<CopyInput>,
+    ApiJson(input): ApiJson<super::CopyInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
@@ -598,7 +573,7 @@ pub async fn copy(
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     let space = library::space(&s, &input.space_id).await?;
     check_caps(&s, &p, &space.id).await?;
-    check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &space.id, input.folder_id.as_deref()).await?;
     let name = match &input.name {
         Some(n) => Some(clean_name(n)?),
         None => None,

@@ -36,12 +36,41 @@ use axum::{
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
 
 /// Query for list routes that can filter by space.
 #[derive(Deserialize)]
 pub struct ListQuery {
     space_id: Option<String>,
+}
+
+/// Body of the playlist and soundtrack copy routes.
+#[derive(Deserialize)]
+pub struct CopyInput {
+    pub(super) space_id: String,
+    pub(super) folder_id: Option<String>,
+    /// Copy name. Source name is used when left out.
+    pub(super) name: Option<String>,
+}
+
+/// A playlist's or soundtrack's folder is one of its space's folders.
+async fn check_item_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
+    let Some(f) = folder else { return Ok(()) };
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
+            .bind(f)
+            .fetch_optional(&s.db)
+            .await?;
+    match found {
+        Some(space) if space == space_id => Ok(()),
+        _ => Err(
+            ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
+                .because("folder_unknown"),
+        ),
+    }
 }
 
 pub fn router(state: AppState) -> Router {

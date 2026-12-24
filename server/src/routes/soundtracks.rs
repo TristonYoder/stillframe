@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
@@ -99,23 +99,6 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Soundtrack>> {
     Ok(Json(visible(&s, &p, &id).await?))
-}
-
-/// A soundtrack's folder is one of its space's folders.
-async fn check_folder(s: &AppState, space_id: &str, folder: Option<&str>) -> ApiResult<()> {
-    let Some(f) = folder else { return Ok(()) };
-    let found: Option<String> =
-        sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
-            .bind(f)
-            .fetch_optional(&s.db)
-            .await?;
-    match found {
-        Some(space) if space == space_id => Ok(()),
-        _ => Err(
-            ApiError::unprocessable("invalid_folder", "folder does not exist in the space")
-                .because("folder_unknown"),
-        ),
-    }
 }
 
 fn invalid(msg: impl Into<String>) -> ApiError {
@@ -247,7 +230,7 @@ pub async fn create(
     let duck_volume = input.duck_volume.unwrap_or(0.2);
     let fade_ms = input.fade_ms.unwrap_or(1500);
     check_numbers(volume, duck_volume, fade_ms)?;
-    check_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
     let gate = s.media_gate.lock().await;
     validate_tracks(&s, &input.space_id, &HashSet::new(), &input.tracks).await?;
     let id = insert(
@@ -304,7 +287,7 @@ pub async fn patch(
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
-    check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     // Moving across spaces is blocked while referenced.
     let dest_space: Option<String> = match &input.folder_id {
         Some(f) => {
@@ -398,13 +381,6 @@ pub async fn update(
     Ok(Json(for_caller(&p, fetch(&s, &id).await?)))
 }
 
-#[derive(Deserialize)]
-pub struct CopyInput {
-    space_id: String,
-    folder_id: Option<String>,
-    name: Option<String>,
-}
-
 /// Copies a soundtrack's tracks into `dest_space`, reusing held objects.
 async fn copy_tracks(
     s: &AppState,
@@ -482,14 +458,14 @@ pub async fn copy(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(input): ApiJson<CopyInput>,
+    ApiJson(input): ApiJson<super::CopyInput>,
 ) -> ApiResult<(StatusCode, Json<Soundtrack>)> {
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
     visible(&s, &p, &id).await?;
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     let space = library::space(&s, &input.space_id).await?;
-    check_folder(&s, &space.id, input.folder_id.as_deref()).await?;
+    super::check_item_folder(&s, &space.id, input.folder_id.as_deref()).await?;
     let name = match &input.name {
         Some(n) => clean_name(n)?,
         None => visible(&s, &p, &id).await?.name,
