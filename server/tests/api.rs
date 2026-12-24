@@ -124,6 +124,12 @@ impl Resp {
         self
     }
 
+    /// The `id` of the returned object.
+    #[track_caller]
+    fn id(&self) -> String {
+        self.json()["id"].as_str().unwrap().to_string()
+    }
+
     fn error_code(&self) -> String {
         self.json()["code"].as_str().unwrap_or_default().to_string()
     }
@@ -307,10 +313,7 @@ impl App {
         self.call("POST", "/v1/spaces", Some(body))
             .await
             .created()
-            .json()["id"]
-            .as_str()
-            .unwrap()
-            .to_string()
+            .id()
     }
 
     /// Puts a screen in these spaces as org admin.
@@ -337,7 +340,7 @@ impl App {
             )
             .await
             .created();
-        r.json()["id"].as_str().unwrap().to_string()
+        r.id()
     }
 
     /// Signs a bucket blob, uploads it, and returns its sha.
@@ -382,10 +385,7 @@ impl App {
             )
             .await
             .created()
-            .json()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+            .id();
         self.folders
             .lock()
             .unwrap()
@@ -427,7 +427,7 @@ impl App {
                 Some(json!({ "folder_id": folder, "name": name, "kind": kind, "sha256": sha, "mime": mime })),
             )
             .await.created();
-        (r.json()["id"].as_str().unwrap().to_string(), sha)
+        (r.id(), sha)
     }
 }
 
@@ -1033,7 +1033,7 @@ async fn media_lifecycle_and_delete_conflict() {
 
     let pid = app
         .call("POST", "/v1/playlists", Some(json!({ "space_id": g, "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
-        .await.created().json()["id"].as_str().unwrap().to_string();
+        .await.created().id();
 
     let r = app
         .call("GET", &format!("/v1/media/{media_id}/usage"), None)
@@ -1519,7 +1519,7 @@ async fn pair(app: &App, space: &str, name: &str, playlist: Option<&str>) -> (St
         .call("POST", "/v1/pairing/claim", Some(claim))
         .await
         .created();
-    let screen_id = r.json()["id"].as_str().unwrap().to_string();
+    let screen_id = r.id();
     assert_eq!(r.json()["online"], false);
     assert_eq!(r.json()["status"]["state"], "offline");
 
@@ -1983,7 +1983,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
     let (img, _) = app.media(&g, "image", "image/png", b"one").await;
     let (img2, sha2) = app.media(&g, "image", "image/png", b"two").await;
     let mk = |name: &str, m: &str| json!({ "space_id": g, "name": name, "items": [{ "kind": "image", "media_id": m }] });
-    let id = |r: Resp| r.json()["id"].as_str().unwrap().to_string();
+    let id = |r: Resp| r.id();
     let a = id(app.call("POST", "/v1/playlists", Some(mk("A", &img))).await);
     let b = id(app.call("POST", "/v1/playlists", Some(mk("B", &img))).await);
     let c = id(app
@@ -2011,7 +2011,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
         .await.created();
     assert_eq!(r.json()["start_time"], "07:00:15");
     assert_eq!(r.json()["end_time"], "08:00");
-    let seconds_entry = r.json()["id"].as_str().unwrap().to_string();
+    let seconds_entry = r.id();
     assert_eq!(
         app.call("DELETE", &format!("/v1/schedule/{seconds_entry}"), None)
             .await
@@ -2026,7 +2026,7 @@ async fn schedule_resolves_events_weekly_and_overrides() {
             "/v1/schedule",
             Some(json!({ "screen_ids": [screen], "playlist_id": b, "kind": "once", "title": "Launch", "starts_at": local(now - Duration::hours(1)), "ends_at": local(event_end) })),
         )
-        .await.created().json()["id"].as_str().unwrap().to_string();
+        .await.created().id();
     let _r = app
         .call(
             "POST",
@@ -2528,10 +2528,7 @@ async fn node_outputs_and_screen_creation() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let _r = app
         .call_as(&token, "GET", "/v1/device/manifest", None)
         .await
@@ -2620,17 +2617,11 @@ async fn node_socket_routes_screen_messages_and_jump() {
     let a = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("a")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let b = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("b")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Offline. A valid jump is delivered nowhere.
     let jump = json!({ "name": "jump", "item_index": 2, "step_index": 1 });
@@ -2734,17 +2725,11 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
     let a = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("a")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let b = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("b")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     app.put_screen(&a, &[&g]).await;
 
     // Schedule entry and space on first screen must survive deletion.
@@ -2755,7 +2740,7 @@ async fn delete_node_keeps_screens_unplaced_and_revokes_the_token() {
             "/v1/schedule",
             Some(json!({ "playlist_id": playlist, "kind": "once", "screen_ids": [a], "starts_at": at(1, 10), "ends_at": at(1, 12) })),
         )
-        .await.created().json()["id"].as_str().unwrap().to_string();
+        .await.created().id();
 
     let principal = screen_server::auth::authenticate(&app.state, &app.token)
         .await
@@ -2850,17 +2835,11 @@ async fn delete_node_deletes_its_screens_with_the_screen_logic() {
     let a = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("a")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let b = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("b")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Another node watches first screen. Its assignment must go off.
     let (controller, ct) = pair_mode(&app, &g, "iPad", "controller").await;
@@ -3018,10 +2997,7 @@ async fn player(app: &App, g: &str, name: &str) -> (String, String, String) {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let _r = app
         .call(
             "PUT",
@@ -3465,7 +3441,7 @@ async fn unplace_on_job_removal_and_mode_change() {
             Some(json!({ "output_key": "b", "name": "Second" })),
         )
         .await;
-    let second = r.json()["id"].as_str().unwrap().to_string();
+    let second = r.id();
 
     // Removing screen job unplaces. Never deletes.
     let v = version(&app, &token).await;
@@ -3755,10 +3731,7 @@ async fn placing_a_screen_needs_editor_on_the_target_device_s_space() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     app.call(
         "PUT",
         &format!("/v1/screens/{target_screen}/spaces"),
@@ -3843,7 +3816,7 @@ async fn program_outputs_and_moves_keep_their_own_audio() {
         )
         .await
         .created();
-    let second_id = second.json()["id"].as_str().unwrap().to_string();
+    let second_id = second.id();
     let v = version(&app, &token).await;
     let _r = put_a(&app, &token, v, json!([
         { "output_key": "a", "job": "program", "screen_id": screen },
@@ -4059,10 +4032,7 @@ async fn remote_command_manifest_and_blob_access() {
             Some(json!({ "space_id": g, "name": "Remote", "items": [] })),
         )
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let r = app
         .call_as(
             &ct,
@@ -4531,10 +4501,7 @@ async fn pair_into(app: &App, name: &str, spaces: Value) -> (String, String) {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let poll = pairing_poll(&s);
     let token = app.public("GET", &poll).await.json()["device_token"]
         .as_str()
@@ -4572,10 +4539,7 @@ async fn screens_belong_to_spaces() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Screens seen through spaces. No-space screens are org-admin only.
     let mine = app.call_as(&o.le, "GET", "/v1/screens", None).await.json();
@@ -5461,7 +5425,7 @@ async fn schedules_name_screens_and_overlapping_one_offs_are_refused() {
         )
         .await
         .created();
-    let first = r.json()["id"].as_str().unwrap().to_string();
+    let first = r.id();
     assert_eq!(r.json()["created_by"], "u-lobby");
     assert_eq!(r.json()["access"], "edit");
     assert_eq!(r.json()["playlist_name"], "P");
@@ -5567,10 +5531,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
         .call_as(&o.ke, "POST", "/v1/schedule", Some(once(&q, 11, 13)))
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Kitchen playlist stops. Lobby can take slot.
     app.put_screen(&screen, &[&o.lobby]).await;
@@ -5578,10 +5539,7 @@ async fn a_clash_that_appears_later_is_allowed_and_flagged() {
         .call_as(&o.le, "POST", "/v1/schedule", Some(once(&p, 10, 12)))
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Screen back in Kitchen. Both one-offs at 11-12.
     let r = app.put_screen(&screen, &[&o.lobby, &o.kitchen]).await;
@@ -5709,7 +5667,7 @@ fn stored(app: &App, key: &str) -> Option<Vec<u8>> {
 
 fn id(r: &Resp) -> String {
     assert!(r.status.is_success(), "{} {:?}", r.status, r.body);
-    r.json()["id"].as_str().unwrap().to_string()
+    r.id()
 }
 
 #[tokio::test]
@@ -7134,10 +7092,7 @@ async fn unified_folders_crud_delete_moves_up_and_aliases_match() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     sqlx::query("INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, size, created_at) VALUES ('m1', ?, ?, 'pic.png', 'Top2/Child/pic.png', 'k1', 'image', 's1', 'image/png', 1, 'now')")
         .bind(&o.lobby).bind(&child_id).execute(&app.state.db).await.unwrap();
 
@@ -8655,7 +8610,7 @@ async fn media_source_fingerprint_lookup_and_validation() {
         )
         .await
         .created();
-    let media_id = r.json()["id"].as_str().unwrap().to_string();
+    let media_id = r.id();
     assert_eq!(r.json()["source_fingerprint"], fp.as_str());
     assert_eq!(r.json()["source_sha256"], original.as_str());
 
@@ -8782,10 +8737,7 @@ async fn list_endpoints_are_scoped_to_visible_spaces() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let kp = app
         .call_as(
             &o.ke,
@@ -8795,10 +8747,7 @@ async fn list_endpoints_are_scoped_to_visible_spaces() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let pls = app
         .call_as(&o.le, "GET", "/v1/playlists", None)
         .await
@@ -8818,10 +8767,7 @@ async fn list_endpoints_are_scoped_to_visible_spaces() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let ke = app
         .call_as(
             &o.ke,
@@ -8831,10 +8777,7 @@ async fn list_endpoints_are_scoped_to_visible_spaces() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let sched = app.call_as(&o.le, "GET", "/v1/schedule", None).await.json();
     let sched_ids = ids(&sched["entries"]);
     assert!(sched_ids.contains(&le));
@@ -8914,7 +8857,7 @@ async fn media_replace_keeps_id_and_bumps_playlists() {
     let r = app
         .call("POST", "/v1/playlists", Some(json!({ "space_id": g, "name": "P", "items": [{ "kind": "video", "media_id": media_id }] })))
         .await;
-    let pid = r.json()["id"].as_str().unwrap().to_string();
+    let pid = r.id();
 
     let new_sha = sha256_hex(b"second-cut");
     let r = app
@@ -8980,17 +8923,11 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
     let a = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("a")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let b = app
         .call_as(&token, "POST", "/v1/device/screens", Some(mk("b")))
         .await
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
 
     // Offline screens reported. Not failed.
     let r = app
@@ -9115,7 +9052,7 @@ async fn bulk_commands_blackout_state_and_schedule_patch() {
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
-    let id = r.json()["id"].as_str().unwrap().to_string();
+    let id = r.id();
     let r = app
         .call(
             "PATCH",
@@ -14198,10 +14135,7 @@ async fn the_picker_counts_items_and_playlists() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let mk = |name: &str, folder: Option<&str>, items: Value| {
         let mut b = json!({ "space_id": g, "name": name, "items": items });
         if let Some(f) = folder {
@@ -14939,10 +14873,7 @@ async fn guest_link_lifecycle_and_scope() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let _r = app
         .call_as(
             &guest_token,
@@ -15459,7 +15390,7 @@ async fn guest_link_endpoints_require_auth() {
         )
         .await
         .created();
-    let link_id = r.json()["id"].as_str().unwrap().to_string();
+    let link_id = r.id();
     let guest_token = r.json()["token"].as_str().unwrap().to_string();
 
     // Unauthenticated refused.
@@ -16398,10 +16329,7 @@ async fn soundtracks_lifecycle() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let inner = app
         .call(
             "POST",
@@ -16410,10 +16338,7 @@ async fn soundtracks_lifecycle() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let moved = app
         .call(
             "PATCH",
@@ -16644,10 +16569,7 @@ async fn soundtrack_copy_and_manifest_summary() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     let (audio, _) = app.media(&g, "audio", "audio/mp4", b"music").await;
     let created = app
         .call(
@@ -18244,10 +18166,7 @@ async fn a_released_screen_keeps_its_watchers_and_still_counts() {
         )
         .await
         .created()
-        .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .id();
     put_n(
         &app,
         &spare,
@@ -20625,7 +20544,7 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
             i + 1,
             r.body
         );
-        last = r.json()["id"].as_str().unwrap().to_string();
+        last = r.id();
         parent = Some(last.clone());
     }
     let r = app
@@ -20655,7 +20574,7 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
             break;
         }
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-        p2 = Some(r.json()["id"].as_str().unwrap().to_string());
+        p2 = Some(r.id());
         created += 1;
     }
     assert!(
@@ -20679,7 +20598,7 @@ async fn r7_01_the_folders_route_keeps_the_depth_cap() {
             i + 1,
             r.body
         );
-        parent = Some(r.json()["id"].as_str().unwrap().to_string());
+        parent = Some(r.id());
     }
     let r = app
         .call(
