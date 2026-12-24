@@ -203,7 +203,10 @@ pub fn normalize_audio(set: &mut [Assignment]) {
         .filter(|a| a.settings.audio_on())
         .filter_map(|a| a.target_screen().map(String::from))
         .collect();
-    for a in set.iter_mut() {
+    // By output key, not by the order sent, so saving the same jobs again never moves the audio.
+    let mut by_key: Vec<&mut Assignment> = set.iter_mut().collect();
+    by_key.sort_by(|a, b| a.output_key.cmp(&b.output_key));
+    for a in by_key {
         if a.job != Job::Program || a.settings.audio.is_some() {
             continue;
         }
@@ -1142,6 +1145,15 @@ mod default_audio_tests {
             assignment("d", Job::Program, "t", None),
         ];
         assert_eq!(audio(&mut set), [None, Some(true), None, Some(true)]);
+    }
+
+    #[test]
+    fn the_request_order_does_not_move_the_audio() {
+        let mut set = [
+            assignment("b", Job::Program, "s", None),
+            assignment("a", Job::Program, "s", None),
+        ];
+        assert_eq!(audio(&mut set), [Some(false), Some(true)]);
     }
 
     #[test]
