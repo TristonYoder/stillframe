@@ -82,6 +82,14 @@ pub async fn create(Unscoped(_): Unscoped) -> ApiError {
         .because("single_organization")
 }
 
+/// Org members, admin invites, own storage and account deletion belong to a hosting gateway.
+pub async fn hosted_only(Unscoped(_): Unscoped) -> ApiError {
+    ApiError::not_supported(
+        "this is managed by the server's own configuration and sign-in provider",
+    )
+    .because("hosted_only")
+}
+
 pub async fn accept_invite(Unscoped(_): Unscoped, Path(_id): Path<String>) -> ApiError {
     ApiError::not_found()
 }
@@ -122,7 +130,12 @@ pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<
     if p.is_device() {
         return Err(ApiError::forbidden());
     }
-    Ok(Json(settings_json(&s)))
+    let mut settings = settings_json(&s);
+    settings["storage"] = json!({
+        "limit_bytes": s.cfg.max_storage_bytes,
+        "used_bytes": library::server_used_bytes(&s, None).await?,
+    });
+    Ok(Json(settings))
 }
 
 #[derive(Deserialize)]
@@ -211,7 +224,8 @@ pub async fn patch_settings(
     let before_theme = s.org_theme();
     let before_tz = s.org_tz();
     let before_name = s.org_name();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     for (key, value) in [
         ("org_name", &name),
         ("org_timezone", &timezone),

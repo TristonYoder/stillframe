@@ -62,6 +62,16 @@ pub async fn device_put(
                 "a device can only use screens it is already assigned to; assign new screens in Studio",
             ));
         }
+        let current = assignments::load(&s, &node.id).await?;
+        if let Some(raised) = assignments::raised_job(&current, &input.assignments) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "job_not_allowed",
+                "a device can't give itself more control of a screen; change jobs in Studio",
+            )
+            .because("job_raised")
+            .with("screen", raised));
+        }
     }
     let by = node.id.clone();
     Ok(Json(
@@ -80,9 +90,8 @@ pub async fn device_mode(
     ApiJson(input): ApiJson<ModeInput>,
 ) -> ApiResult<Json<Value>> {
     let node = device_row(&s, &p).await?;
-    let by = node.id.clone();
     let id = node.id.clone();
-    assignments::set_mode(&s, node, input.mode, &by, true).await?;
+    assignments::set_mode(&s, node, input.mode, &p, true).await?;
     let fresh = nodes::fetch_row(&s, &id).await?;
     Ok(Json(assignments::snapshot(&s, &fresh).await?))
 }
@@ -193,9 +202,17 @@ pub async fn node_put(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let node = nodes::visible(&s, &p, &id).await?;
+    let w = World::load(&s).await?;
+    let node_spaces = s.node_spaces(&node.id).await;
+    if !can_manage_node(&p, &node_spaces) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &node.id));
+    }
     if input.base_version == node.assignments_version {
-        let w = World::load(&s).await?;
         let current = assignments::load(&s, &node.id).await?;
         check_changes(&p, &w, &current, &input.assignments)?;
     }
@@ -212,6 +229,13 @@ pub struct MoveInput {
 }
 
 /// Makes `output_key` on `node_id` the screen's only program output. Old outputs go off.
+fn can_manage_node(p: &Principal, node_spaces: &[String]) -> bool {
+    p.is_org_admin()
+        || node_spaces
+            .iter()
+            .any(|s| p.role_in(s).is_some_and(|r| r >= SpaceRole::Editor))
+}
+
 pub async fn move_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -225,6 +249,12 @@ pub async fn move_screen(
     let target = nodes::visible(&s, &p, &input.node_id)
         .await
         .map_err(|_| ApiError::unprocessable("unknown_node", "node does not exist"))?;
+    let target_spaces = s.node_spaces(&target.id).await;
+    if !can_manage_node(&p, &target_spaces) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &target.id));
+    }
     if Mode::parse(&target.mode) != Mode::Player {
         return Err(ApiError::unprocessable(
             "job_not_allowed_in_mode",
@@ -254,13 +284,13 @@ pub async fn move_screen(
             super::screens::screen_from_row(&s, Some(&p), screen).await?,
         ));
     }
-    if let Some(displaced) = target_set
+    let displaced_id = target_set
         .iter()
         .find(|a| a.output_key == input.output_key && a.job != Job::Off)
-        .and_then(|a| a.screen_id.clone())
-    {
-        if displaced != id
-            && access::screen_role(&p, &w, &displaced).is_none_or(|r| r < SpaceRole::Editor)
+        .and_then(|a| a.screen_id.clone());
+    if let Some(displaced) = &displaced_id {
+        if displaced != &id
+            && access::screen_role(&p, &w, displaced).is_none_or(|r| r < SpaceRole::Editor)
         {
             return Err(ApiError::forbidden());
         }
@@ -327,6 +357,40 @@ pub async fn move_screen(
         .as_ref()
         .map(|(row, _)| (row.id.clone(), row.assignments_version));
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    let moved_spaces = w.spaces_of(&id);
+    crate::auth::require_fresh_any_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &moved_spaces,
+        SpaceRole::Editor,
+    )
+    .await?;
+    crate::auth::require_fresh_any_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &target_spaces,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if let Some(displaced) = &displaced_id {
+        if displaced != &id {
+            let spaces = w.spaces_of(displaced);
+            crate::auth::require_fresh_any_space_role_conn(
+                &mut tx,
+                &s,
+                &p,
+                &spaces,
+                SpaceRole::Editor,
+            )
+            .await?;
+        }
+    }
     let fresh: Option<Option<String>> =
         sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
             .bind(&id)

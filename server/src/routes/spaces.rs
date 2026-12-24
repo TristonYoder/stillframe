@@ -82,6 +82,14 @@ pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec
     Ok(Json(out))
 }
 
+/// Only people grant access to people: a leaked API key must not add members that outlive it.
+fn require_person(p: &Principal) -> ApiResult<()> {
+    if p.is_key() {
+        return Err(ApiError::forbidden().because("person_required"));
+    }
+    Ok(())
+}
+
 /// The space, for a caller holding at least `min` there.
 async fn held(s: &AppState, p: &Principal, id: &str, min: SpaceRole) -> ApiResult<SpaceRow> {
     super::assignments::require_user(p)?;
@@ -96,7 +104,9 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     let space = held(&s, &p, &id, SpaceRole::Operator).await?;
     let default_profile = super::quality_profiles::default_id(&s).await?;
-    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
+    Ok(Json(
+        to_json(&s, &p, &space, default_profile.as_deref()).await?,
+    ))
 }
 
 fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
@@ -169,11 +179,13 @@ pub async fn create(
         "spaces",
     )
     .await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let position = match input.position {
         Some(n) => n,
         None => {
             let max: Option<i64> = sqlx::query_scalar("SELECT MAX(position) FROM spaces")
-                .fetch_one(&s.db)
+                .fetch_one(&mut *tx)
                 .await?;
             max.map_or(0, |m| m + 1)
         }
@@ -189,8 +201,9 @@ pub async fn create(
     .bind(input.quota_bytes)
     .bind(position)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if input.everyone {
         reach_changed(&s, &p).await?;
     }
@@ -318,6 +331,12 @@ pub async fn patch(
     if let Some(v) = input.guest_remote_duration_minutes.and_then(|v| v) {
         check_guest_remote_duration(v)?;
     }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if other_touched || (!logo_touched && !guest_touched) {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    } else {
+        crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
+    }
     sqlx::query(
         "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
             logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ?,
@@ -335,8 +354,9 @@ pub async fn patch(
     .bind(&theme)
     .bind(&quality_profile_id)
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     for old in [&current.logo_light_sha256, &current.logo_dark_sha256]
         .into_iter()
         .flatten()
@@ -352,7 +372,9 @@ pub async fn patch(
     broadcast_spaces_changed(&s);
     let space = library::space(&s, &id).await?;
     let default_profile = super::quality_profiles::default_id(&s).await?;
-    Ok(Json(to_json(&s, &p, &space, default_profile.as_deref()).await?))
+    Ok(Json(
+        to_json(&s, &p, &space, default_profile.as_deref()).await?,
+    ))
 }
 
 /// Cancels pending and partially uploaded content for a space being deleted.
@@ -371,10 +393,11 @@ async fn drop_uploads(s: &AppState, space_id: &str) -> ApiResult<()> {
         return Ok(());
     }
     let bucket = s.storage()?;
-    for (key, upload_id) in uploads {
+    for (key, upload_id) in uploads.into_iter().filter(|(_, u)| !u.is_empty()) {
         bucket.abort_multipart(&key, &upload_id).await?;
     }
     for key in targets {
+        library::remember_deleted(s, &key).await?;
         bucket.delete(&key).await?;
     }
     Ok(())
@@ -420,7 +443,9 @@ pub async fn delete(
     .bind(&id)
     .fetch_all(&s.db)
     .await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let mut emptied = vec![];
     for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
@@ -498,10 +523,13 @@ pub async fn put_member(
     Path((id, subject)): Path<(String, String)>,
     ApiJson(input): ApiJson<RoleInput>,
 ) -> ApiResult<Json<Member>> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     let known: Option<String> = sqlx::query_scalar("SELECT subject FROM users WHERE subject = ?")
         .bind(&subject)
-        .fetch_optional(&s.db)
+        .fetch_optional(&mut *tx)
         .await?;
     if known.is_none() {
         return Err(ApiError::unprocessable(
@@ -509,6 +537,12 @@ pub async fn put_member(
             "no one with that id has signed in; invite them by email",
         ));
     }
+    let was: Option<String> =
+        sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND subject = ?")
+            .bind(&id)
+            .bind(&subject)
+            .fetch_optional(&mut *tx)
+            .await?;
     sqlx::query(
         "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (space_id, subject) DO UPDATE SET role = ?3",
@@ -517,10 +551,18 @@ pub async fn put_member(
     .bind(&subject)
     .bind(input.role.as_str())
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     // Close sockets holding the member's old rights.
     s.hub.close_subject(&subject);
+    if was
+        .as_deref()
+        .and_then(SpaceRole::parse)
+        .is_some_and(|r| r > input.role)
+    {
+        rights_lowered(&s, &subject, &id).await?;
+    }
     audit::record(
         &s,
         Some(&p),
@@ -542,16 +584,65 @@ pub async fn delete_member(
     p: Principal,
     Path((id, subject)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     let gone = sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = ?")
         .bind(&id)
         .bind(&subject)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    // R4-07: when a removed member has no remaining space memberships and no active group-based
+    // org role, keys they created can no longer be justified by any right.
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
+        .bind(&subject)
+        .fetch_one(&mut *tx)
+        .await?;
+    let groups: Option<String> =
+        sqlx::query_scalar("SELECT idp_groups FROM users WHERE subject = ?")
+            .bind(&subject)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let has_groups = groups
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+        .is_some_and(|v| !v.is_empty());
+    let mut revoked: Vec<(String, String)> = vec![];
+    if remaining == 0 && !has_groups {
+        let keys: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, name FROM api_keys WHERE created_by = ?")
+                .bind(&subject)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (kid, _name) in &keys {
+            sqlx::query("DELETE FROM api_keys WHERE id = ?")
+                .bind(kid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        revoked = keys;
+    }
+    tx.commit().await?;
+    let _ = super::media::drop_uploads_for_subject(&s, &subject, Some(&id)).await?;
     s.hub.close_subject(&subject);
+    rights_lowered(&s, &subject, &id).await?;
+    for (kid, name) in &revoked {
+        audit::record(
+            &s,
+            Some(&p),
+            "api_key.revoked",
+            Some(kid),
+            json!({ "name": name, "created_by": subject, "reason": "rights_lost" }),
+        )
+        .await;
+        s.hub.close_subject(&format!("apikey:{kid}"));
+        s.touched.lock().remove(&format!("apikey:{kid}"));
+    }
     audit::record(
         &s,
         Some(&p),
@@ -561,6 +652,29 @@ pub async fn delete_member(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// After `subject` was removed from `space` or lowered there: invitations they sent to it go
+/// unless they still administer it, approved device codes they haven't handed over yet go, and
+/// sockets of their API keys close, so the keys reconnect capped at what the person holds now.
+async fn rights_lowered(s: &AppState, subject: &str, space: &str) -> ApiResult<()> {
+    let admin = crate::auth::may_still_grant(s, subject, space, SpaceRole::Admin).await?;
+    if !admin {
+        sqlx::query("DELETE FROM space_invites WHERE space_id = ? AND created_by = ?")
+            .bind(space)
+            .bind(subject)
+            .execute(&s.db)
+            .await?;
+    }
+    super::device_auth::drop_uncollected_grants(s, subject).await?;
+    let keys: Vec<String> = sqlx::query_scalar("SELECT id FROM api_keys WHERE created_by = ?")
+        .bind(subject)
+        .fetch_all(&s.db)
+        .await?;
+    for key in keys {
+        s.hub.close_subject(&format!("apikey:{key}"));
+    }
+    Ok(())
 }
 
 // MARK: Invites
@@ -605,6 +719,7 @@ pub async fn create_invite(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<InviteInput>,
 ) -> ApiResult<(StatusCode, Json<Invite>)> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
     let email = input.email.trim().to_lowercase();
     let shaped = email
@@ -622,6 +737,8 @@ pub async fn create_invite(
         "invitations",
     )
     .await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     sqlx::query(
         "INSERT INTO space_invites (id, space_id, email, role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (space_id, email) DO UPDATE SET role = excluded.role, created_by = excluded.created_by",
@@ -632,8 +749,9 @@ pub async fn create_invite(
     .bind(input.role.as_str())
     .bind(&p.subject)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),
@@ -657,15 +775,23 @@ pub async fn delete_invite(
     p: Principal,
     Path((id, invite)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
+    require_person(&p)?;
     held(&s, &p, &id, SpaceRole::Admin).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     let gone = sqlx::query("DELETE FROM space_invites WHERE id = ? AND space_id = ?")
         .bind(&invite)
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),

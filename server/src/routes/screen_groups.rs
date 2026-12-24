@@ -176,6 +176,8 @@ pub async fn create(
     p: Principal,
     ApiJson(input): ApiJson<GroupInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     if !p.is_org_admin() && !p.memberships.iter().any(|m| m.role == SpaceRole::Admin) {
         return Err(ApiError::forbidden().because("admin_required"));
@@ -275,6 +277,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<GroupPatch>,
 ) -> ApiResult<Json<Value>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let gate = s.schedule_gate.lock().await;
     let mut w = World::load(&s).await?;
@@ -356,7 +360,11 @@ pub async fn patch(
                 Some(Resolution::Replace) => {
                     for c in &conflicts {
                         let Some(other) = &c.group_id else { continue };
-                        let mut skip = w.groups[other].fallback_skip.clone();
+                        let og = &w.groups[other];
+                        if !access::can_manage_group(&p, og.automatic, &og.spaces) {
+                            return Err(schedule::conflict_error(&[c.clone()]));
+                        }
+                        let mut skip = og.fallback_skip.clone();
                         skip.extend(c.screen_ids.iter().cloned());
                         others.push((other.clone(), sorted(&skip).into_iter().cloned().collect()));
                     }
@@ -477,7 +485,28 @@ pub async fn delete(
             .because("group_manage_required")
             .with("group", &id));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    let mut fresh_manage = false;
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await {
+            Ok(()) => fresh_manage = true,
+            Err(e) if e.reason == Some("access_changed") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if !fresh_manage {
+        if g.spaces.is_empty() {
+            return Err(ApiError::forbidden().because("access_changed"));
+        }
+        for sid in &g.spaces {
+            crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, sid, SpaceRole::Admin)
+                .await?;
+        }
+    }
     let emptied = drop_group(&mut tx, &id).await?;
     tx.commit().await?;
     drop(gate);

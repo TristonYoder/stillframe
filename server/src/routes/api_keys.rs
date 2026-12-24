@@ -26,6 +26,11 @@ const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const MAX_LIFETIME_DAYS: i64 = 730;
 /// Active keys one person may hold.
 pub const MAX_KEYS_PER_PERSON: i64 = 25;
+/// Rows one person's keys may take, expired ones included. Minting past it drops their oldest
+/// expired keys, so the list stays bounded however fast someone mints short-lived keys.
+pub const MAX_KEY_ROWS_PER_PERSON: i64 = 100;
+/// `GET /v1/api-keys` leaves out keys that expired longer ago than this, unless asked.
+const LISTED_EXPIRED_HOURS: i64 = 24;
 
 /// Per-person window for wrong-code attempts. `CLAIM_MAX_PER_PERSON` caps attempts.
 /// Per-person limits avoid letting one account deny everyone else.
@@ -228,13 +233,26 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     Ok(grant(role.as_str(), space_ids))
 }
 
-/// Inserts a key row for a grant. Only the token's SHA-256 hash is stored.
-pub async fn insert_key<'e>(
-    ex: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+/// Inserts a key row for a grant, first dropping the creator's oldest expired keys past
+/// `MAX_KEY_ROWS_PER_PERSON`. Only the token's SHA-256 hash is stored.
+pub async fn insert_key(
+    ex: &mut sqlx::SqliteConnection,
     id: &str,
     token: &str,
     g: &Grant,
 ) -> Result<(), sqlx::Error> {
+    // Live keys are capped well below the row cap, so expired ones alone make the room.
+    sqlx::query(
+        "DELETE FROM api_keys WHERE id IN (SELECT id FROM api_keys
+           WHERE created_by = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2
+           ORDER BY expires_at DESC, id LIMIT -1 OFFSET MAX(0, ?3 - 1 - (SELECT COUNT(*) FROM api_keys
+             WHERE created_by = ?1 AND (expires_at IS NULL OR expires_at > ?2))))",
+    )
+    .bind(&g.created_by)
+    .bind(now())
+    .bind(MAX_KEY_ROWS_PER_PERSON)
+    .execute(&mut *ex)
+    .await?;
     sqlx::query(
         "INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -247,9 +265,43 @@ pub async fn insert_key<'e>(
     .bind(&g.created_by_name)
     .bind(now())
     .bind(&g.expires_at)
-    .execute(ex)
+    .execute(&mut *ex)
     .await?;
     Ok(())
+}
+
+/// Whether a key's rights exceed what `holder` holds: a monitor key or an admin key for every
+/// space whose creator is no longer an org admin, a key for every space whose creator has no org
+/// role covering it, or a key for listed spaces where the creator lacks its role in one that
+/// still exists. A key that grants nothing (an unknown role or unreadable list) never exceeds.
+pub(crate) fn exceeds_holder(
+    holder: &Principal,
+    role: &str,
+    space_ids: Option<&str>,
+    spaces: &[String],
+) -> bool {
+    if role == "monitor" {
+        return !holder.is_org_admin();
+    }
+    let Some(role) = SpaceRole::parse(role) else {
+        return false;
+    };
+    match space_ids {
+        // Every space, including later ones: only an org role reaches those.
+        None => match role {
+            SpaceRole::Admin => !holder.is_org_admin(),
+            _ => holder.org_role.is_none(),
+        },
+        Some(json) => {
+            let Ok(listed) = serde_json::from_str::<Vec<String>>(json) else {
+                return false;
+            };
+            listed
+                .iter()
+                .filter(|s| spaces.contains(s))
+                .any(|s| holder.role_in(s).is_none_or(|r| r < role))
+        }
+    }
 }
 
 /// Validates, mints, and returns the key with its token. The token is shown once.
@@ -257,10 +309,34 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     // Hold `key_gate` across `plan` and insert. `plan` checks the per-person cap.
     reserve(s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let _gate = s.key_gate.lock().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
     let grant = plan(s, p, input, false).await?;
+    if input.never {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+    }
+    // Recompute caller's effective role from DB before granting.
+    match (grant.role.as_str(), &grant.space_ids) {
+        (r, Some(ids)) if r == "admin" || r == "editor" || r == "operator" => {
+            let min = crate::auth::SpaceRole::parse(r).unwrap_or(crate::auth::SpaceRole::Admin);
+            for sid in ids {
+                crate::auth::require_fresh_space_role_conn(&mut tx, s, p, sid, min).await?;
+            }
+        }
+        (r, None) if r == "admin" || r == "monitor" => {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+        }
+        _ => {
+            if p.is_org_admin() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+            }
+        }
+    }
     let id = new_id();
     let token = generate_key();
-    insert_key(&s.db, &id, &token, &grant).await?;
+    insert_key(&mut tx, &id, &token, &grant).await?;
+    tx.commit().await?;
     audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
@@ -287,23 +363,34 @@ pub async fn create(
     ))
 }
 
-/// Org admins see every key. Everyone else sees their own.
-pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<ApiKey>>> {
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    /// Also list keys that expired more than a day ago (kept for 30 days).
+    #[serde(default)]
+    include_expired: bool,
+}
+
+/// Org admins see every key. Everyone else sees their own. Keys that expired more than a day ago
+/// are left out unless `include_expired=true`.
+pub async fn list(
+    State(s): State<AppState>,
+    p: Principal,
+    crate::error::ApiQuery(q): crate::error::ApiQuery<ListQuery>,
+) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
-    let rows: Vec<ApiKey> = if p.is_org_admin() {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"
-        )))
-        .fetch_all(&s.db)
-        .await?
-    } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at DESC, id"
-        )))
-        .bind(&p.subject)
-        .fetch_all(&s.db)
-        .await?
-    };
+    let since = (Utc::now() - Days::hours(LISTED_EXPIRED_HOURS))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let rows: Vec<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM api_keys WHERE (?1 OR created_by = ?2)
+           AND (?3 OR expires_at IS NULL OR expires_at > ?4)
+         ORDER BY created_at DESC, id"
+    )))
+    .bind(p.is_org_admin())
+    .bind(&p.subject)
+    .bind(q.include_expired)
+    .bind(since)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(rows.into_iter().map(ApiKey::parse).collect()))
 }
 
@@ -325,10 +412,23 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await {
+            Ok(()) => {}
+            Err(e) if e.reason == Some("access_changed") && key.created_by == p.subject => {}
+            Err(e) => return Err(e),
+        }
+    }
     sqlx::query("DELETE FROM api_keys WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     s.hub.close_subject(&format!("apikey:{id}"));
     s.touched.lock().remove(&format!("apikey:{id}"));
     audit::record(
@@ -381,11 +481,19 @@ pub async fn renew(
         return Err(ApiError::forbidden().because("rights_lost"));
     }
     let expires_at = expiry_for(&p, input.expires_at, input.never, false)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if input.never || p.is_org_admin() {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    } else if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("UPDATE api_keys SET expires_at = ? WHERE id = ?")
         .bind(&expires_at)
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     audit::record(
         &s,
         Some(&p),
@@ -552,11 +660,30 @@ pub async fn claim(
     let pending = find_pending(&s, &p, &input.user_code).await?;
     let mut grant = plan(&s, &p, &input.key, true).await?;
     grant.client_name = pending.client_name.clone();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    match (grant.role.as_str(), &grant.space_ids) {
+        (r, Some(ids)) if r == "admin" || r == "editor" || r == "operator" => {
+            let min = crate::auth::SpaceRole::parse(r).unwrap_or(crate::auth::SpaceRole::Admin);
+            for sid in ids {
+                crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, sid, min).await?;
+            }
+        }
+        (r, None) if r == "admin" || r == "monitor" => {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+        }
+        _ => {
+            if p.is_org_admin() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+            }
+        }
+    }
     let res = sqlx::query("UPDATE device_authorizations SET grant_json = ?, approved_at = ? WHERE id = ? AND grant_json IS NULL")
         .bind(serde_json::to_string(&grant)?)
         .bind(now())
         .bind(&pending.id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::new(
@@ -565,6 +692,7 @@ pub async fn claim(
             "unknown or expired code",
         ));
     }
+    tx.commit().await?;
     audit::record(&s, Some(&p), "api_key.approved", Some(&pending.id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "client_name": grant.client_name, "requester_ip": pending.requester_ip })).await;
     Ok((
         StatusCode::CREATED,
@@ -587,6 +715,8 @@ pub async fn audit_log(
     crate::error::ApiQuery(q): crate::error::ApiQuery<AuditQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
     p.require_admin()?;
+    let mut conn = s.db.acquire().await?;
+    crate::auth::require_fresh_org_admin_conn(&mut conn, &s, &p).await?;
     #[derive(FromRow)]
     struct Row {
         id: String,

@@ -2,7 +2,8 @@ use crate::error::ApiQuery;
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{Duration, SecondsFormat, Utc};
@@ -77,12 +78,22 @@ fn short(s: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Secrets and device tokens must not be cached by a proxy or a browser.
+fn no_store(r: Response) -> Response {
+    let mut r = r;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    r.headers_mut()
+        .insert(header::PRAGMA, "no-cache".parse().unwrap());
+    r
+}
+
 /// Optional body. Absent, or `kind: "single"`, pairs a single-screen device.
 pub async fn start(
     State(s): State<AppState>,
     parts: axum::http::request::Parts,
     body: Bytes,
-) -> ApiResult<(StatusCode, Json<Session>)> {
+) -> ApiResult<Response> {
     let ip = super::device_auth::requester_ip(&s, &parts);
     let _gate = s.code_gate.lock().await;
     let input: StartInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -174,15 +185,18 @@ pub async fn start(
         .public_url
         .as_ref()
         .map(|base| format!("{base}/claim?code={code}"));
-    Ok((
-        StatusCode::CREATED,
-        Json(Session {
-            pairing_id: id,
-            code,
-            secret,
-            expires_at,
-            claim_url,
-        }),
+    Ok(no_store(
+        (
+            StatusCode::CREATED,
+            Json(Session {
+                pairing_id: id,
+                code,
+                secret,
+                expires_at,
+                claim_url,
+            }),
+        )
+            .into_response(),
     ))
 }
 
@@ -286,7 +300,8 @@ pub async fn claim(
     let node_id = new_id();
     let screen_id = single.then(new_id);
     let created = now();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_pair_conn(&mut tx, &s, &p, Some(&spaces)).await?;
     let outputs = match &screen_id {
         Some(sid) => serde_json::to_string(&[Output {
             key: "main".into(),
@@ -495,7 +510,6 @@ async fn claim_replace(
     screen_id: String,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let screen = replace_target(s, p, &screen_id).await?;
-    let spaces = reach::screen_space_ids(s, &screen_id).await?;
     super::api_keys::reserve(s, "repair", &p.subject, 5)?;
     let code = normalize_code(&input.code);
     let pairing: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
@@ -542,7 +556,60 @@ async fn claim_replace(
         Some(n) => s.node_spaces(n).await,
         None => vec![],
     };
+    // The old device's other jobs go too, so the caller needs rights over all its spaces.
+    if old_node.is_some() {
+        access::require_device_admin(p, &reach::without_everyone(s, &audience).await?)?;
+    }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
+    // Read the screen's current spaces inside the tx; the screen may have moved.
+    let spaces: Vec<String> = sqlx::query_scalar(
+        "SELECT space_id FROM screen_spaces WHERE screen_id = ? ORDER BY space_id",
+    )
+    .bind(&screen_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let target_spaces = reach::without_everyone(s, &spaces).await?;
+    if target_spaces.is_empty() {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+    } else {
+        for sid_space in &target_spaces {
+            crate::auth::require_fresh_space_role_conn(
+                &mut tx,
+                s,
+                p,
+                sid_space,
+                crate::auth::SpaceRole::Admin,
+            )
+            .await?;
+        }
+        if p.kind == crate::auth::Kind::User {
+            crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+        }
+    }
+    if old_node.is_some() {
+        let old_spaces = reach::without_everyone(s, &audience).await?;
+        if old_spaces.is_empty() {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+        } else {
+            for sid_space in &old_spaces {
+                crate::auth::require_fresh_space_role_conn(
+                    &mut tx,
+                    s,
+                    p,
+                    sid_space,
+                    crate::auth::SpaceRole::Admin,
+                )
+                .await?;
+            }
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+            }
+        }
+    }
+    if target_spaces.is_empty() && old_node.is_none() && p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    }
     if let Some(old) = &old_node {
         super::nodes::tombstone(&mut tx, old, "replaced").await?;
         sqlx::query("DELETE FROM assignments WHERE node_id = ?")
@@ -663,8 +730,24 @@ async fn claim_replace(
 }
 
 #[derive(Deserialize)]
-pub struct PollQuery {
+pub struct PollBody {
     secret: String,
+}
+
+/// The pairing secret travels in a header or a POST body, never the URL, where proxy and edge
+/// logs would keep it.
+fn poll_secret(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-pairing-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_string)
+        })
 }
 
 #[derive(sqlx::FromRow)]
@@ -681,15 +764,29 @@ struct PairingRow {
 pub async fn poll(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    ApiQuery(q): ApiQuery<PollQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let secret = poll_secret(&headers).ok_or_else(ApiError::not_found)?;
+    poll_response(&s, &id, &secret).await
+}
+
+/// Same as `poll`, with the secret in the body instead of the URL.
+pub async fn poll_post(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PollBody>,
+) -> ApiResult<Response> {
+    poll_response(&s, &id, &body.secret).await
+}
+
+async fn poll_response(s: &AppState, id: &str, secret: &str) -> ApiResult<Response> {
     let row: PairingRow =
         sqlx::query_as("SELECT secret_hash, expires_at, node_id, screen_id, replaced, device_token FROM pairings WHERE id = ?")
-            .bind(&id)
+            .bind(id)
             .fetch_optional(&s.db)
             .await?
             .ok_or_else(ApiError::not_found)?;
-    let given = sha256_hex(q.secret.as_bytes());
+    let given = sha256_hex(secret.as_bytes());
     if !bool::from(given.as_bytes().ct_eq(row.secret_hash.as_bytes())) {
         return Err(ApiError::not_found());
     }
@@ -739,14 +836,14 @@ pub async fn poll(
             .rows_affected();
         if taken > 0 {
             sqlx::query("UPDATE pairings SET token_delivered = 1 WHERE id = ?")
-                .bind(&id)
+                .bind(id)
                 .execute(&s.db)
                 .await?;
             v["device_token"] = serde_json::json!(token);
         } else if let Some(old) = &row.device_token {
             // Legacy pairings hold a token. Deliver it once and clear it.
             let cleared = sqlx::query("UPDATE pairings SET device_token = NULL, token_delivered = 1 WHERE id = ? AND device_token IS NOT NULL")
-                .bind(&id)
+                .bind(id)
                 .execute(&s.db)
                 .await?
                 .rows_affected();
@@ -754,12 +851,16 @@ pub async fn poll(
                 v["device_token"] = serde_json::json!(old);
             }
         }
-        return Ok(Json(v));
+        return Ok(no_store(Json(v).into_response()));
     }
     if row.expires_at.as_str() < now().as_str() {
-        return Ok(Json(serde_json::json!({ "status": "expired" })));
+        return Ok(no_store(
+            Json(serde_json::json!({ "status": "expired" })).into_response(),
+        ));
     }
-    Ok(Json(serde_json::json!({ "status": "pending" })))
+    Ok(no_store(
+        Json(serde_json::json!({ "status": "pending" })).into_response(),
+    ))
 }
 
 #[cfg(test)]

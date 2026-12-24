@@ -63,13 +63,13 @@ echo "playlist: $playlist"
 
 pairing="$(req POST /v1/pairing 201 "${json[@]}" -d '{"model":"smoke"}')"
 code="$(jq -r .code <<<"$pairing")"; pid="$(jq -r .pairing_id <<<"$pairing")"; secret="$(jq -r .secret <<<"$pairing")"
-req GET "/v1/pairing/$pid?secret=$secret" 200 | jq -e '.status == "pending"' >/dev/null
+req GET "/v1/pairing/$pid" 200 -H "x-pairing-secret: $secret" | jq -e '.status == "pending"' >/dev/null
 screen="$(req POST /v1/pairing/claim 201 "${auth[@]}" "${json[@]}" \
   -d '{"code":"'"$code"'","name":"Smoke TV","space_ids":["'"$space"'"],"playlist_id":"'"$playlist"'"}' | jq -r .id)"
-poll="$(req GET "/v1/pairing/$pid?secret=$secret" 200)"
+poll="$(req GET "/v1/pairing/$pid" 200 -H "x-pairing-secret: $secret")"
 device_token="$(jq -r .device_token <<<"$poll")"
 [ "$device_token" != "null" ] || { echo "FAIL no device token" >&2; exit 1; }
-req GET "/v1/pairing/$pid?secret=$secret" 200 | jq -e '.device_token == null' >/dev/null
+req GET "/v1/pairing/$pid" 200 -H "x-pairing-secret: $secret" | jq -e '.device_token == null' >/dev/null
 echo "screen:   $screen (paired)"
 
 manifest="$(req GET /v1/device/manifest 200 -H "Authorization: Bearer $device_token")"

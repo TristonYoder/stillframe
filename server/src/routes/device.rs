@@ -210,18 +210,22 @@ pub async fn picker(s: &AppState, w: &World, screen_id: &str) -> ApiResult<Vec<P
     if available.is_empty() {
         return Ok(vec![]);
     }
+    let spaces = w.spaces_of(screen_id);
+    let space_json = serde_json::to_string(&spaces)?;
     let playlists: Vec<(String, String, Option<String>, String, i64)> = sqlx::query_as(
-        "SELECT id, space_id, folder_id, name, json_array_length(items) FROM playlists ORDER BY name, id",
+        "SELECT id, space_id, folder_id, name, json_array_length(items) FROM playlists WHERE space_id IN (SELECT value FROM json_each(?1)) ORDER BY name, id",
     )
-            .fetch_all(&s.db)
-            .await?;
+    .bind(&space_json)
+    .fetch_all(&s.db)
+    .await?;
     let playlists: Vec<_> = playlists
         .into_iter()
         .filter(|p| available.contains(&p.0))
         .collect();
     let folders: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, space_id, parent_id, name FROM media_folders ORDER BY position, name, id",
+        "SELECT id, space_id, parent_id, name FROM media_folders WHERE space_id IN (SELECT value FROM json_each(?1)) ORDER BY position, name, id",
     )
+    .bind(&space_json)
     .fetch_all(&s.db)
     .await?;
 
@@ -343,14 +347,24 @@ pub async fn select_playlist(
         || base
             .first()
             .is_some_and(|g| g.source != schedule::Source::Default);
-    if scheduled {
+    // A guest's choice is a passing override that ends with their link at the latest; only
+    // people and devices change the screen's lasting default.
+    let guest_until = match p.is_guest() {
+        true => Some(super::guest_links::link_end(&s, &p).await?),
+        false => None,
+    };
+    if scheduled || guest_until.is_some() {
+        let until = match (schedule::next_change(&base), guest_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         super::screens::set_override_row(
             &s,
             &w,
             &p,
             &screen,
             selection.playlist_id.as_deref(),
-            schedule::next_change(&base),
+            until,
             None,
         )
         .await?;
@@ -594,6 +608,7 @@ pub async fn manifest(
     ApiQuery(q): ApiQuery<ScreenQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     // Read-only access also covers screens this node watches through control or confidence assignments.
     let screen = if let Some(gid) = &p.guest_screen_id {
         let id = q.screen_id.as_deref().unwrap_or(gid.as_str());
@@ -611,7 +626,13 @@ pub async fn manifest(
     };
     let now = Utc::now();
     let w = World::load(&s).await?;
-    let entries = schedule::all_entries(&s).await?;
+    let screen_group_ids: Vec<String> = w
+        .groups
+        .iter()
+        .filter(|(_, g)| g.screens.contains(&screen.id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let entries = schedule::entries_for_screen(&s, &screen.id, &screen_group_ids).await?;
     let org = s.org_tz();
     let timeline = schedule::screen_segments(
         &w,
@@ -625,9 +646,84 @@ pub async fn manifest(
     // The screen's own playlists plus any brought in by groups.
     let available = schedule::playable(&w, &screen, &entries, &org, now);
 
+    // Timeline playlists first, then other available playlists (capped). This keeps the
+    // manifest small while still including playlists a screen can switch to.
+    const MAX_MANIFEST_PLAYLISTS: usize = 200;
+    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+    // Items and pages make playlists the bulk of the manifest. Keep half the budget for
+    // media, assets, soundtracks, the timeline and the rest of the body.
+    const MANIFEST_PLAYLIST_BUDGET: usize = MAX_MANIFEST_BYTES / 2;
+    // What one referenced file adds to the manifest (its media object and asset entry), on the
+    // generous side, so optional playlists that pull in thousands of files are trimmed too.
+    const MEDIA_ESTIMATE: usize = 1200;
+    let mut wanted: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
+    for seg in &timeline {
+        if let Some(id) = &seg.playlist_id {
+            if seen.insert(id.clone()) {
+                wanted.push(id.clone());
+            }
+        }
+    }
+    let mut rest_available = available.clone();
+    rest_available.sort();
+    // Fetch while counting bytes, so optional playlists are trimmed as the manifest is
+    // built (the timeline is always kept). A guest remote only needs the timeline; the
+    // picker already lists what it can choose.
     let mut playlists: Vec<Playlist> = vec![];
-    for id in &available {
-        if let Ok(pl) = super::playlists::fetch(&s, id).await {
+    let mut playlist_bytes = 0usize;
+    // Files already charged to the budget, so one shared by several playlists counts once.
+    let mut charged: HashSet<String> = HashSet::new();
+    let manifest_too_large = || {
+        ApiError::bad_request("the manifest is too large for this screen")
+            .because("manifest_too_large")
+    };
+    for id in &wanted {
+        if let Ok(mut pl) = super::playlists::fetch(&s, id).await {
+            if p.is_guest() {
+                // Who edited what isn't a guest's business.
+                pl.updated_by = None;
+            }
+            playlist_bytes += serde_json::to_vec(&pl)?.len();
+            if playlist_bytes > MAX_MANIFEST_BYTES {
+                // The timeline alone is over the budget; there is nothing left to trim.
+                return Err(manifest_too_large());
+            }
+            // Charged after the hard check: an estimate never refuses what is scheduled, it
+            // only leaves less room for optional playlists.
+            for m in media_refs(&pl) {
+                if charged.insert(m) {
+                    playlist_bytes += MEDIA_ESTIMATE;
+                }
+            }
+            playlists.push(pl);
+        }
+    }
+    if !p.is_guest() {
+        for id in rest_available {
+            if wanted.len() >= MAX_MANIFEST_PLAYLISTS {
+                break;
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            let Ok(pl) = super::playlists::fetch(&s, &id).await else {
+                continue;
+            };
+            let new_media: Vec<String> = media_refs(&pl)
+                .into_iter()
+                .filter(|m| !charged.contains(m))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let size = serde_json::to_vec(&pl)?.len() + new_media.len() * MEDIA_ESTIMATE;
+            if playlist_bytes + size > MANIFEST_PLAYLIST_BUDGET {
+                break;
+            }
+            playlist_bytes += size;
+            charged.extend(new_media);
+            seen.insert(id.clone());
+            wanted.push(id);
             playlists.push(pl);
         }
     }
@@ -642,26 +738,17 @@ pub async fn manifest(
             prune_missing(pl, &missing);
         }
     }
-    // Download order: active playlist, later timeline playlists by start, then the rest by name.
-    let mut order: Vec<String> = vec![];
-    for seg in &timeline {
-        if let Some(id) = &seg.playlist_id {
-            if !order.contains(id) {
-                order.push(id.clone());
-            }
-        }
-    }
-    let mut rest: Vec<&Playlist> = playlists
-        .iter()
-        .filter(|pl| !order.contains(&pl.id))
-        .collect();
-    rest.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    order.extend(rest.into_iter().map(|pl| pl.id.clone()));
-    playlists.sort_by_key(|pl| {
-        order
+    // Download order: timeline playlists by start, then the rest by name.
+    let on_timeline = |id: &str| {
+        timeline
             .iter()
-            .position(|id| *id == pl.id)
-            .unwrap_or(usize::MAX)
+            .position(|g| g.playlist_id.as_deref() == Some(id))
+    };
+    playlists.sort_by(|a, b| match (on_timeline(&a.id), on_timeline(&b.id)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name).then(a.id.cmp(&b.id)),
     });
     let active = timeline
         .first()
@@ -690,13 +777,18 @@ pub async fn manifest(
     let theme = theme_for(&s, &space_ids).await?;
     // Each space's own theme, so the screen can show it when that space is chosen.
     let own_themes: std::collections::HashMap<String, String> =
-        sqlx::query_as::<_, (String, String)>("SELECT id, theme FROM spaces WHERE theme IS NOT NULL")
-            .fetch_all(&s.db)
-            .await?
-            .into_iter()
-            .collect();
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT id, theme FROM spaces WHERE theme IS NOT NULL",
+        )
+        .fetch_all(&s.db)
+        .await?
+        .into_iter()
+        .collect();
     for space in &mut spaces {
-        let own = space["id"].as_str().and_then(|id| own_themes.get(id)).cloned();
+        let own = space["id"]
+            .as_str()
+            .and_then(|id| own_themes.get(id))
+            .cloned();
         if let (Some(theme), Some(obj)) = (own, space.as_object_mut()) {
             obj.insert("theme".into(), json!(theme));
         }
@@ -713,6 +805,9 @@ pub async fn manifest(
         match super::soundtracks::fetch(&s, sid).await {
             Ok(mut st) => {
                 prune_soundtrack(&mut st, &missing);
+                if p.is_guest() {
+                    st.updated_by = None;
+                }
                 embedded.push(st);
             }
             Err(e) if e.status == StatusCode::NOT_FOUND => {}
@@ -753,8 +848,9 @@ pub async fn manifest(
     let mut media: Vec<Media> = vec![];
     let mut assets = vec![];
     let mut needed: Vec<String> = Vec::new();
+    let mut needed_seen: HashSet<String> = HashSet::new();
     let mut push_need = |id: String| {
-        if !needed.iter().any(|x| x == &id) {
+        if needed_seen.insert(id.clone()) {
             needed.push(id);
         }
     };
@@ -786,9 +882,18 @@ pub async fn manifest(
         .bind(serde_json::to_string(&needed)?)
         .fetch_all(&s.db)
         .await?;
+        let guest = p.is_guest();
         let by_id: HashMap<String, Media> = all
             .into_iter()
-            .map(|m| (m.id.clone(), m.with_access("view")))
+            .map(|mut m| {
+                if guest {
+                    // A guest's remote needs names, not who uploaded a file or what it was called
+                    // on their computer.
+                    m.created_by = None;
+                    m.source_filename = None;
+                }
+                (m.id.clone(), m.with_access("view"))
+            })
             .collect();
         let mut seen_media: HashSet<String> = HashSet::new();
         let mut seen_blob: HashSet<String> = HashSet::new();
@@ -848,8 +953,10 @@ pub async fn manifest(
             }
         }
     }
-    let soundtracks: Vec<serde_json::Value> =
-        embedded.iter().map(soundtrack_json).collect::<ApiResult<_>>()?;
+    let soundtracks: Vec<serde_json::Value> = embedded
+        .iter()
+        .map(soundtrack_json)
+        .collect::<ApiResult<_>>()?;
 
     let mut body = json!({
         "screen_id": screen.id,
@@ -872,7 +979,24 @@ pub async fn manifest(
     if let Some(pl) = active {
         body["playlist"] = serde_json::to_value(pl)?;
     }
-    Ok(([(header::ETAG, etag_value)], Json(body)).into_response())
+    let bytes = serde_json::to_vec(&body)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(
+            ApiError::bad_request("the manifest is too large for this screen")
+                .because("manifest_too_large"),
+        );
+    }
+    Ok((
+        [
+            (header::ETAG, etag_value),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Drops items with missing files.
@@ -1102,12 +1226,34 @@ pub async fn create_screen(
             .bind(&node_id)
             .fetch_one(&mut *tx)
             .await?;
+    let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
+        .bind(&node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if made >= max_screens {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "screen_limit",
+            "this device already has the maximum number of screens",
+        )
+        .because("screen_limit")
+        .with("max", max_screens));
+    }
     if made >= MAX_OUTPUTS as i64 {
         return Err(ApiError::unprocessable(
             "too_many_screens",
             "this device already has the maximum number of screens",
         )
         .with("max", MAX_OUTPUTS));
+    }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
+        .fetch_one(&mut *tx)
+        .await?;
+    if total >= crate::limits::MAX_SCREENS {
+        return Err(ApiError::unprocessable(
+            "too_many_screens",
+            "this organization already has the maximum number of screens",
+        ));
     }
     let taken: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",
@@ -1175,6 +1321,14 @@ pub async fn create_screen(
         json!({ "name": name, "node_id": node_id }),
     )
     .await;
+    crate::audit::record(
+        &s,
+        Some(&p),
+        "screen.created_by_device",
+        Some(&id),
+        json!({ "name": name, "node_id": node_id, "output_key": input.output_key }),
+    )
+    .await;
     crate::notices::sync_spaceless(&s, &id).await?;
     // The new screen joins automatic groups and may match their schedules.
     schedule::refresh_clashes(&s, None).await?;
@@ -1188,4 +1342,24 @@ pub async fn create_screen(
         StatusCode::CREATED,
         Json(super::screens::screen_from_row(&s, None, row).await?),
     ))
+}
+
+/// The files a playlist's items point at, as the manifest gathers them.
+fn media_refs(pl: &Playlist) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in &pl.items {
+        match item.kind {
+            ItemKind::Video | ItemKind::Image => {
+                if let Some(m) = &item.media_id {
+                    out.push(m.to_string());
+                }
+            }
+            ItemKind::Sequence => {
+                for m in item.pages.iter().flatten() {
+                    out.push(m.to_string());
+                }
+            }
+        }
+    }
+    out
 }

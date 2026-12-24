@@ -23,6 +23,26 @@ impl std::fmt::Debug for DefaultStorage {
     }
 }
 
+/// What a person's roles are when this server has never seen their sign-in groups: someone who
+/// made a key or an invitation before groups were kept and hasn't signed in since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownGroups {
+    /// Their keys and invitations keep the rights they were made with (the self-hosted default).
+    Trust,
+    /// No org role and no monitor role: space roles come only from their `space_members` rows.
+    Empty,
+}
+
+impl UnknownGroups {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_lowercase().as_str() {
+            "trust" => Some(Self::Trust),
+            "empty" => Some(Self::Empty),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
@@ -56,12 +76,19 @@ pub struct Config {
     pub max_schedule_entries_per_space: i64,
     pub max_media_per_person: i64,
     pub max_nodes_per_person: i64,
+    /// Server-wide storage cap in bytes (`<SLUG>_MAX_STORAGE_BYTES`); None = no cap.
+    pub max_storage_bytes: Option<i64>,
     /// Open sockets per person, shared across sessions + keys; tests lower it.
     pub max_user_sockets: usize,
     /// Unix socket permission bits (`<SLUG>_LISTEN_MODE`, octal); default 666.
     pub listen_mode: u32,
     /// Trust last `X-Forwarded-For` hop (`<SLUG>_TRUST_FORWARDED_FOR`); only behind a controlled proxy.
     pub trust_forwarded_for: bool,
+    /// `<SLUG>_UNKNOWN_GROUPS`: `trust` (default) or `empty`.
+    pub unknown_groups: UnknownGroups,
+    /// `<SLUG>_RECONCILE_BUCKET`: the daily job that removes objects nothing in the database owns.
+    /// Off by default.
+    pub reconcile_bucket: bool,
 }
 
 impl Config {
@@ -92,6 +119,9 @@ impl Config {
             max_user_sockets: crate::limits::MAX_USER_SOCKETS,
             listen_mode: 0o666,
             trust_forwarded_for: false,
+            unknown_groups: UnknownGroups::Trust,
+            reconcile_bucket: false,
+            max_storage_bytes: None,
             default_timezone: iana_time_zone::get_timezone()
                 .ok()
                 .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
@@ -267,6 +297,31 @@ impl Config {
                 "listen_mode must at least give the owner read and write (e.g. 660)"
             );
         }
+        if let Some(v) = get("unknown_groups") {
+            cfg.unknown_groups = UnknownGroups::parse(&v).ok_or_else(|| {
+                anyhow::anyhow!("{prefix}_UNKNOWN_GROUPS must be trust or empty, not {v}")
+            })?;
+        }
+        if let Some(v) = get("reconcile_bucket") {
+            cfg.reconcile_bucket = truthy(&v);
+        }
+        if let Some(v) = get("max_storage_bytes") {
+            let v: i64 = v.parse()?;
+            anyhow::ensure!(v > 0, "max_storage_bytes must be positive if set");
+            cfg.max_storage_bytes = Some(v);
+        }
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnknownGroups;
+
+    #[test]
+    fn unknown_groups_takes_trust_or_empty_only() {
+        assert_eq!(UnknownGroups::parse("trust"), Some(UnknownGroups::Trust));
+        assert_eq!(UnknownGroups::parse(" Empty "), Some(UnknownGroups::Empty));
+        assert_eq!(UnknownGroups::parse("none"), None);
     }
 }

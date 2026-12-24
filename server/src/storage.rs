@@ -6,7 +6,7 @@ use base64::Engine;
 use rusty_s3::{
     actions::{
         AbortMultipartUpload, CreateMultipartUpload, DeleteObject, GetObject, HeadObject,
-        PutObject, UploadPart,
+        ListObjectsV2, ListParts, PutObject, UploadPart,
     },
     Bucket, Credentials, S3Action, UrlStyle,
 };
@@ -35,6 +35,15 @@ pub struct S3Settings {
     pub cdn_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_size_mib: Option<i64>,
+}
+
+/// One object from a listing.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    /// Its path, without the configured prefix.
+    pub path: String,
+    pub modified: Option<String>,
+    pub size: Option<u64>,
 }
 
 pub struct S3 {
@@ -362,6 +371,23 @@ impl S3 {
         Ok(())
     }
 
+    /// How many parts have actually arrived for this multipart upload.
+    pub async fn list_parts_count(&self, path: &str, upload_id: &str) -> ApiResult<usize> {
+        let key = self.key(path);
+        let action = ListParts::new(&self.bucket, Some(&self.creds), &key, upload_id);
+        let url = action.sign(PRESIGN_TTL);
+        let resp = self.http.get(url).send().await.map_err(s3_err)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("list parts for {key}: {}", resp.status())));
+        }
+        let text = resp.text().await.map_err(s3_err)?;
+        // Count <Part> entries; any arrived part means bytes were actually sent.
+        Ok(text.matches("<Part>").count())
+    }
+
     pub async fn abort_multipart(&self, path: &str, upload_id: &str) -> ApiResult<()> {
         let key = self.key(path);
         let url = AbortMultipartUpload::new(&self.bucket, Some(&self.creds), &key, upload_id)
@@ -415,6 +441,115 @@ impl S3 {
             checksum: header("x-amz-checksum-sha256"),
             meta_sha: header("x-amz-meta-sha256").filter(|s| crate::util::is_sha256(s)),
         }))
+    }
+
+    /// One page of objects under `path_prefix`: each one's path (without the configured prefix),
+    /// last-modified time as S3 gave it and size, and the token of the next page.
+    pub async fn list_page(
+        &self,
+        path_prefix: &str,
+        token: Option<&str>,
+        max_keys: usize,
+    ) -> ApiResult<(Vec<Listed>, Option<String>)> {
+        let prefix = self.key(path_prefix);
+        let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
+        action.with_prefix(prefix.as_str());
+        action.with_max_keys(max_keys);
+        if let Some(t) = token {
+            action.with_continuation_token(t);
+        }
+        let url = action.sign(PRESIGN_TTL);
+        let resp = self.http.get(url).send().await.map_err(s3_err)?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("list {prefix}: {}", resp.status())));
+        }
+        let text = resp.text().await.map_err(s3_err)?;
+        let parsed = ListObjectsV2::parse_response(&text).map_err(s3_err)?;
+        let objects = parsed
+            .contents
+            .into_iter()
+            .filter_map(|o| {
+                let path = o.key.strip_prefix(&self.prefix)?.to_string();
+                Some(Listed {
+                    path,
+                    modified: o.last_modified,
+                    size: o.size,
+                })
+            })
+            .collect();
+        Ok((objects, parsed.next_continuation_token))
+    }
+
+    /// A small object's bytes, or None when it doesn't exist. Refuses more than `max` bytes.
+    pub async fn get_small(&self, path: &str, max: usize) -> ApiResult<Option<Vec<u8>>> {
+        let key = self.key(path);
+        let url = GetObject::new(&self.bucket, Some(&self.creds), &key).sign(PRESIGN_TTL);
+        let resp = self.http.get(url).send().await.map_err(s3_err)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("GET {key}: {}", resp.status())));
+        }
+        let bytes = resp.bytes().await.map_err(s3_err)?;
+        if bytes.len() > max {
+            return Err(s3_err(format!("GET {key}: larger than {max} bytes")));
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+
+    /// Writes a small object.
+    pub async fn put_small(&self, path: &str, body: Vec<u8>, content_type: &str) -> ApiResult<()> {
+        let key = self.key(path);
+        let mut action = PutObject::new(&self.bucket, Some(&self.creds), &key);
+        action
+            .headers_mut()
+            .insert("content-type", content_type.to_string());
+        let resp = self
+            .http
+            .put(action.sign(PRESIGN_TTL))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("PUT {key}: {}", resp.status())));
+        }
+        Ok(())
+    }
+
+    /// Copies an object inside the bucket (one CopyObject: at most 5 GiB).
+    pub async fn copy(&self, from: &str, to: &str) -> ApiResult<()> {
+        let source = format!(
+            "/{}/{}",
+            self.bucket.name(),
+            self.key(from)
+                .split('/')
+                .map(urlencode)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let key = self.key(to);
+        let mut action = PutObject::new(&self.bucket, Some(&self.creds), &key);
+        action
+            .headers_mut()
+            .insert("x-amz-copy-source", source.clone());
+        let resp = self
+            .http
+            .put(action.sign(PRESIGN_TTL))
+            .header("x-amz-copy-source", source)
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(s3_err)?;
+        // S3 may answer 200 with an error body when a copy fails part-way.
+        if !status.is_success() || xml_root_is(&text, "Error") {
+            return Err(s3_err(format!("copy to {key}: {status}")));
+        }
+        Ok(())
     }
 
     pub async fn delete(&self, path: &str) -> ApiResult<()> {

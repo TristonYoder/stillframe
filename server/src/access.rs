@@ -12,6 +12,18 @@ pub fn can_see_space(p: &Principal, space: &str) -> bool {
     p.role_in(space).is_some()
 }
 
+/// Space ids to scope list queries to. `None` means the caller can see every space.
+pub fn visible_space_ids(p: &Principal) -> Option<Vec<String>> {
+    if p.org_role.is_some() {
+        None
+    } else {
+        let mut ids: Vec<String> = p.memberships.iter().map(|m| m.space_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        Some(ids)
+    }
+}
+
 fn space_denial(min: SpaceRole) -> &'static str {
     match min {
         SpaceRole::Operator => "space_operator_required",
@@ -466,8 +478,10 @@ mod tests {
             node_id: None,
             monitor: false,
             token_exp: None,
+            token_iat: None,
             owner: None,
             guest_screen_id: None,
+            service: false,
         }
     }
 

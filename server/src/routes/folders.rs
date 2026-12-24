@@ -49,10 +49,6 @@ async fn fetch(s: &AppState, id: &str) -> ApiResult<Folder> {
     .ok_or_else(ApiError::not_found)
 }
 
-fn invalid(msg: &str) -> ApiError {
-    ApiError::unprocessable("invalid_folder", msg)
-}
-
 /// Folders shape the device picker, so devices refetch their manifests.
 async fn notify_folders_changed(s: &AppState) {
     crate::schedule::notify_screens(s).await;
@@ -89,31 +85,17 @@ pub struct FolderInput {
     position: Option<i64>,
 }
 
-async fn check_parent(
+/// Fresh access checks for a folder write inside its transaction.
+async fn require_fresh_editor(
+    tx: &mut sqlx::SqliteConnection,
     s: &AppState,
+    p: &Principal,
     space_id: &str,
-    parent: Option<&str>,
-    moving: Option<&str>,
 ) -> ApiResult<()> {
-    let mut cur = parent.map(String::from);
-    while let Some(id) = cur {
-        if Some(id.as_str()) == moving {
-            return Err(invalid("a folder can't move into itself or a descendant")
-                .because("move_into_self"));
-        }
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT space_id, parent_id FROM media_folders WHERE id = ?")
-                .bind(&id)
-                .fetch_optional(&s.db)
-                .await?;
-        match row {
-            Some((space, next)) if space == space_id => cur = next,
-            _ => {
-                return Err(
-                    invalid("parent folder does not exist in the space").because("parent_unknown")
-                )
-            }
-        }
+    crate::auth::require_fresh_key_conn(tx, p).await?;
+    crate::auth::require_fresh_space_role_conn(tx, s, p, space_id, SpaceRole::Editor).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(tx, p).await?;
     }
     Ok(())
 }
@@ -143,7 +125,17 @@ pub async fn create(
     )
     .await?;
     let name = clean_name(&input.name)?;
-    check_parent(&s, &input.space_id, input.parent_id.as_deref(), None).await?;
+    let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_editor(&mut tx, &s, &p, &input.space_id).await?;
+    let name = super::media_folders::check_folder_write(
+        &mut tx,
+        &input.space_id,
+        input.parent_id.as_deref(),
+        &name,
+        None,
+    )
+    .await?;
     let position = match input.position {
         Some(n) => n,
         None => {
@@ -152,12 +144,11 @@ pub async fn create(
             )
             .bind(&input.space_id)
             .bind(&input.parent_id)
-            .fetch_one(&s.db)
+            .fetch_one(&mut *tx)
             .await?;
             max.map_or(0, |m| m + 1)
         }
     };
-    let id = new_id();
     sqlx::query("INSERT INTO media_folders (id, space_id, parent_id, name, position, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&input.space_id)
@@ -165,9 +156,10 @@ pub async fn create(
         .bind(&name)
         .bind(position)
         .bind(now())
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await
         .map_err(super::media_folders::name_taken)?;
+    tx.commit().await?;
     notify_folders_changed(&s).await;
     Ok((
         StatusCode::CREATED,
@@ -196,21 +188,33 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<FolderPatch>,
 ) -> ApiResult<Json<Folder>> {
+    // Check and move under one lock, so two moves can't make a cycle between them.
+    let _gate = s.folder_gate.lock().await;
     let current = editable(&s, &p, &id).await?;
     let name = match &input.name {
         Some(n) => clean_name(n)?,
         None => current.name,
     };
     let parent = input.parent_id.unwrap_or(current.parent_id);
-    check_parent(&s, &current.space_id, parent.as_deref(), Some(&id)).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_editor(&mut tx, &s, &p, &current.space_id).await?;
+    let name = super::media_folders::check_folder_write(
+        &mut tx,
+        &current.space_id,
+        parent.as_deref(),
+        &name,
+        Some(&id),
+    )
+    .await?;
     sqlx::query("UPDATE media_folders SET parent_id = ?, name = ?, position = ? WHERE id = ?")
         .bind(&parent)
         .bind(&name)
         .bind(input.position.unwrap_or(current.position))
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await
         .map_err(super::media_folders::name_taken)?;
+    tx.commit().await?;
     notify_folders_changed(&s).await;
     Ok(Json(fetch(&s, &id).await?.for_caller(&p)))
 }
@@ -220,7 +224,19 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _gate = s.folder_gate.lock().await;
     let current = editable(&s, &p, &id).await?;
+    // Media lives in folders, so a top-level folder's own files have nowhere to move up to:
+    // they are deleted as `DELETE /v1/media/{id}` would (kept as missing if a playlist uses them).
+    if current.parent_id.is_none() {
+        let files: Vec<String> = sqlx::query_scalar("SELECT id FROM media WHERE folder_id = ?")
+            .bind(&id)
+            .fetch_all(&s.db)
+            .await?;
+        for file in &files {
+            crate::library::delete_media(&s, &p, file).await?;
+        }
+    }
     let tree = Tree::load(&s).await?;
     let sub = tree.subtree(&id);
     let old_path = tree.path(&id);
@@ -229,7 +245,8 @@ pub async fn delete(
         None => (String::new(), old_path.chars().count() as i64 + 2),
     };
     let sub_json = serde_json::to_string(&sub)?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_editor(&mut tx, &s, &p, &current.space_id).await?;
     sqlx::query(
         "UPDATE media SET path = ? || substr(path, ?) WHERE folder_id IN (SELECT value FROM json_each(?))",
     )

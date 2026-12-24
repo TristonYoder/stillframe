@@ -117,17 +117,31 @@ pub async fn list(
     ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<Vec<Summary>>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let space_filter_json = space_filter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let mut rows: Vec<Summary> = sqlx::query_as(
         "SELECT p.id, p.space_id, p.folder_id, p.name, p.version, json_array_length(p.items) AS item_count,
                 COALESCE((SELECT SUM(m.size) FROM playlist_media pm JOIN media m ON m.id = pm.media_id
                           WHERE pm.playlist_id = p.id), 0) AS total_bytes,
                 p.updated_at, p.items
-         FROM playlists p WHERE (?1 IS NULL OR p.space_id = ?1) ORDER BY p.name",
+         FROM playlists p
+         WHERE (?1 IS NULL OR p.space_id = ?1)
+           AND (?2 IS NULL OR p.space_id IN (SELECT value FROM json_each(?2)))
+         ORDER BY p.name",
     )
     .bind(&q.space_id)
+    .bind(&space_filter_json)
     .fetch_all(&s.db)
     .await?;
     rows.retain(|r| access::can_see_space(&p, &r.space_id));
@@ -213,6 +227,8 @@ pub async fn patch(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<PlaylistPatch>,
 ) -> ApiResult<Json<Playlist>> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
     check_folder(&s, &current.space_id, input.folder_id.as_deref()).await?;
     sqlx::query("UPDATE playlists SET folder_id = ? WHERE id = ?")
@@ -229,8 +245,19 @@ fn invalid(msg: impl Into<String>) -> ApiError {
 }
 
 /// Checks a cue against the playlist's space.
-fn check_cue(space_id: &str, cue: &SoundtrackCue, known: &HashMap<String, String>, item: Option<usize>) -> ApiResult<()> {
-    let bad = |e: ApiError| if let Some(i) = item { e.with("item", i) } else { e };
+fn check_cue(
+    space_id: &str,
+    cue: &SoundtrackCue,
+    known: &HashMap<String, String>,
+    item: Option<usize>,
+) -> ApiResult<()> {
+    let bad = |e: ApiError| {
+        if let Some(i) = item {
+            e.with("item", i)
+        } else {
+            e
+        }
+    };
     if let Some(v) = cue.volume {
         if !(0.0..=1.0).contains(&v) {
             return Err(bad(invalid("soundtrack cue volume must be within 0..1")
@@ -240,23 +267,30 @@ fn check_cue(space_id: &str, cue: &SoundtrackCue, known: &HashMap<String, String
     match cue.mode {
         CueMode::Set => {
             let id = cue.soundtrack_id.ok_or_else(|| {
-                bad(invalid("soundtrack cue needs a soundtrack_id").because("soundtrack_cue_invalid"))
+                bad(invalid("soundtrack cue needs a soundtrack_id")
+                    .because("soundtrack_cue_invalid"))
             })?;
             let key = id.to_string();
             match known.get(&key) {
-                None => Err(bad(invalid("soundtrack cue references an unknown soundtrack")
-                    .because("soundtrack_unknown")
-                    .with("soundtrack", id))),
+                None => Err(bad(invalid(
+                    "soundtrack cue references an unknown soundtrack",
+                )
+                .because("soundtrack_unknown")
+                .with("soundtrack", id))),
                 Some(space) if space == space_id => Ok(()),
-                Some(_) => Err(bad(invalid("soundtrack cue references a soundtrack from another space")
-                    .because("soundtrack_wrong_space")
-                    .with("soundtrack", id))),
+                Some(_) => Err(bad(invalid(
+                    "soundtrack cue references a soundtrack from another space",
+                )
+                .because("soundtrack_wrong_space")
+                .with("soundtrack", id))),
             }
         }
         CueMode::Inherit | CueMode::Off => {
             if cue.soundtrack_id.is_some() || cue.volume.is_some() {
-                return Err(bad(invalid("inherit/off cue must not carry soundtrack_id or volume")
-                    .because("soundtrack_cue_invalid")));
+                return Err(bad(invalid(
+                    "inherit/off cue must not carry soundtrack_id or volume",
+                )
+                .because("soundtrack_cue_invalid")));
             }
             Ok(())
         }
@@ -385,11 +419,19 @@ fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
     set
 }
 
-fn referenced_soundtracks(soundtrack: &Option<SoundtrackCue>, items: &[PlaylistItem]) -> HashSet<String> {
+fn referenced_soundtracks(
+    soundtrack: &Option<SoundtrackCue>,
+    items: &[PlaylistItem],
+) -> HashSet<String> {
     let mut set = HashSet::new();
     let one = |c: &SoundtrackCue| c.soundtrack_id.map(|id| id.to_string());
     set.extend(soundtrack.as_ref().and_then(one));
-    set.extend(items.iter().filter_map(|i| i.soundtrack.as_ref()).filter_map(one));
+    set.extend(
+        items
+            .iter()
+            .filter_map(|i| i.soundtrack.as_ref())
+            .filter_map(one),
+    );
     set
 }
 
@@ -483,6 +525,8 @@ pub async fn create(
     p: Principal,
     ApiJson(mut input): ApiJson<PlaylistInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     library::space(&s, &input.space_id).await?;
@@ -552,36 +596,6 @@ fn folder_name(name: &str) -> String {
     n.trim().to_string()
 }
 
-/// Top-level media folder with this name, created if it isn't there.
-async fn landing_folder(s: &AppState, space_id: &str, name: &str) -> ApiResult<String> {
-    let found: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM media_folders WHERE space_id = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
-    )
-    .bind(space_id)
-    .bind(name)
-    .fetch_optional(&s.db)
-    .await?;
-    if let Some(id) = found {
-        return Ok(id);
-    }
-    crate::limits::quota(
-        s,
-        "SELECT COUNT(*) FROM media_folders",
-        crate::limits::MAX_MEDIA_FOLDERS,
-        "media folders",
-    )
-    .await?;
-    let id = new_id();
-    sqlx::query("INSERT INTO media_folders (id, space_id, name, created_at) VALUES (?, ?, ?, ?)")
-        .bind(&id)
-        .bind(space_id)
-        .bind(name)
-        .bind(now())
-        .execute(&s.db)
-        .await?;
-    Ok(id)
-}
-
 /// Gives copied items new ids so they can't be confused with source.
 fn renumber(pl: &mut Playlist) {
     for item in &mut pl.items {
@@ -596,6 +610,8 @@ pub async fn copy(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<CopyInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     visible(&s, &p, &id).await?;
     access::require_space(&p, &input.space_id, SpaceRole::Editor)?;
     let space = library::space(&s, &input.space_id).await?;
@@ -677,7 +693,9 @@ pub async fn copy(
             .with("max", max));
         }
         crate::limits::charge_rows(&s, &p, to_copy.len())?;
-        let folder = landing_folder(&s, &space.id, &folder_name(&source.name)).await?;
+        let folder =
+            super::media_folders::landing_folder(&s, &p, &space.id, &folder_name(&source.name))
+                .await?;
         let tree = Tree::load(&s).await?;
         let path = tree.path(&folder);
         // Rows that share an object share the copy too.
@@ -715,7 +733,10 @@ pub async fn copy(
         let rewrite = |cue: &mut Option<SoundtrackCue>| {
             if let Some(c) = cue {
                 if let Some(id) = c.soundtrack_id.as_mut() {
-                    if let Some(new) = st_map.get(&id.to_string()).and_then(|n| Uuid::parse_str(n).ok()) {
+                    if let Some(new) = st_map
+                        .get(&id.to_string())
+                        .and_then(|n| Uuid::parse_str(n).ok())
+                    {
                         *id = new;
                     }
                 }
@@ -787,7 +808,19 @@ pub async fn update(
     )
     .await?;
 
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &current.space_id,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     let soundtrack = match &input.soundtrack {
         Some(c) => Some(serde_json::to_string(c)?),
         None => None,
@@ -837,19 +870,33 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    editable(&s, &p, &id).await?;
+    let current = editable(&s, &p, &id).await?;
     let affected = schedule::screens_playing(&s, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &current.space_id,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE screens SET {} WHERE override_playlist_id = ?",
         schedule::CLEAR_OVERRIDE
     )))
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM playlists WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     library::sweep_missing(&s).await?;
     schedule::refresh_clashes(&s, Some(&p)).await?;
     schedule::notify_screens(&s).await;

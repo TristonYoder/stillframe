@@ -1,12 +1,12 @@
 mod api_keys;
 mod assignments;
 mod blobs;
-mod claim;
+pub mod claim;
 mod device;
 pub(crate) mod device_auth;
 mod floor_plans;
 mod folders;
-mod guest_links;
+pub(crate) mod guest_links;
 mod media;
 mod media_folders;
 pub mod nodes;
@@ -15,14 +15,16 @@ mod org;
 mod pairing;
 mod playlists;
 pub mod quality_profiles;
-mod soundtracks;
 mod schedule;
 mod screen_groups;
 mod screens;
+mod soundtracks;
 mod spaces;
 mod system;
+mod users;
 mod ws;
 
+pub use guest_links::end_dead_guest_overrides;
 pub use media::{sweep_uploads, sweep_uploads_once};
 pub use org::{DEFAULT_THEME, THEMES};
 
@@ -49,10 +51,27 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/info", get(system::info))
         .route("/v1/info/logo/{variant}", get(system::logo))
         .route("/v1/auth/config", get(system::auth_config))
-        .route("/v1/me", get(system::me).patch(system::patch_me))
+        .route(
+            "/v1/me",
+            get(system::me)
+                .patch(system::patch_me)
+                .delete(org::hosted_only),
+        )
         .route("/v1/me/organizations", get(org::mine))
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
+        .route("/v1/organization/members", get(org::hosted_only))
+        .route(
+            "/v1/organization/members/{id}",
+            axum::routing::put(org::hosted_only).delete(org::hosted_only),
+        )
+        .route("/v1/organization/invites", post(org::hosted_only))
+        .route(
+            "/v1/organization/storage",
+            get(org::hosted_only)
+                .put(org::hosted_only)
+                .delete(org::hosted_only),
+        )
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
         .route(
             "/v1/quality-profiles",
@@ -80,7 +99,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/media-folders/{id}/usage", get(media_folders::usage))
         .route("/v1/media", get(media::list).post(media::create))
-        .route("/v1/media/uploads", post(media::upload))
+        .route("/v1/media/uploads", get(media::list_uploads).post(media::upload))
         .route("/v1/media/uploads/{id}", axum::routing::delete(media::abort_upload))
         .route("/v1/media/uploads/{id}/parts", post(media::upload_parts))
         .route("/v1/media/uploads/{id}/complete", post(media::complete_upload))
@@ -143,6 +162,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/api-keys/claim/preview", get(api_keys::claim_preview))
         .route("/v1/api-keys/{id}/renew", post(api_keys::renew))
         .route("/v1/audit-log", get(api_keys::audit_log))
+        .route("/v1/users/{subject}/access", put(users::put_access))
         .route("/v1/auth/device_authorization", post(device_auth::authorize))
         .route("/v1/auth/token", post(device_auth::token))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::delete))
@@ -150,7 +170,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/pairing", post(pairing::start))
         .route("/v1/pairing/claim", post(pairing::claim))
         .route("/v1/pairing/preview", get(pairing::preview))
-        .route("/v1/pairing/{id}", get(pairing::poll))
+        .route("/v1/pairing/{id}", get(pairing::poll).post(pairing::poll_post))
         .route("/v1/device", axum::routing::delete(nodes::device_disconnect))
         .route("/v1/device/manifest", get(device::manifest))
         .route("/v1/device/playlists", get(device::playlists))

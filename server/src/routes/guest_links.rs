@@ -43,7 +43,117 @@ pub(super) async fn enabled_for_screen(s: &AppState, screen_id: &str) -> ApiResu
     Ok(effective_enabled_duration(s, screen_id).await?.0)
 }
 
-async fn effective_enabled_duration(s: &AppState, screen_id: &str) -> ApiResult<(bool, i64)> {
+/// The longest a guest link lives, however often it is extended.
+pub const GUEST_LINK_MAX_LIFETIME: chrono::Duration = chrono::Duration::days(30);
+
+/// When a link made at `created_at` stops working at the latest.
+pub(crate) fn lifetime_end(created_at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(created_at)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc) + GUEST_LINK_MAX_LIFETIME)
+}
+
+/// When the guest link behind `p` stops: its expiry or its lifetime's end, whichever is first.
+pub(crate) async fn link_end(
+    s: &AppState,
+    p: &crate::auth::Principal,
+) -> ApiResult<chrono::DateTime<chrono::Utc>> {
+    let id = p.subject.strip_prefix("guest:").unwrap_or(&p.subject);
+    let (expires_at, created_at): (String, String) =
+        sqlx::query_as("SELECT expires_at, created_at FROM guest_links WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+    let expires = chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .map_err(ApiError::internal)?
+        .with_timezone(&chrono::Utc);
+    Ok(lifetime_end(&created_at).map_or(expires, |end| end.min(expires)))
+}
+
+/// Whether guest link `id` still works: not revoked, unexpired, within its lifetime, guest remote
+/// on for its screen, and the device that made it still plays or controls that screen.
+pub(crate) async fn link_live(s: &AppState, id: &str) -> ApiResult<bool> {
+    let row: Option<(String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT screen_id, expires_at, revoked_at, created_at, created_by FROM guest_links WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await?;
+    let Some((screen_id, expires_at, revoked_at, created_at, created_by)) = row else {
+        return Ok(false);
+    };
+    if revoked_at.is_some()
+        || expires_at.as_str() <= now().as_str()
+        || lifetime_end(&created_at).is_none_or(|end| end <= chrono::Utc::now())
+        || !effective_enabled_duration(s, &screen_id).await?.0
+    {
+        return Ok(false);
+    }
+    let (holds,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
+             OR EXISTS (SELECT 1 FROM assignments WHERE screen_id = ?1 AND node_id = ?2 AND job = 'control')",
+    )
+    .bind(&screen_id)
+    .bind(&created_by)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(holds)
+}
+
+/// Clears overrides set through guest links that no longer work, so a guest's choice (a blank
+/// screen included) never outlasts their link: revoked, expired, guest remote turned off, or
+/// its device gone. Returns the screens it cleared.
+pub async fn end_dead_guest_overrides(s: &AppState) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, override_set_by FROM screens WHERE override_set = 1 AND override_set_by LIKE 'guest:%'",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut cleared = vec![];
+    for (screen_id, set_by) in rows {
+        let link = set_by.strip_prefix("guest:").unwrap_or_default();
+        if link_live(s, link).await? {
+            continue;
+        }
+        let gone = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE screens SET {} WHERE id = ? AND override_set_by = ?",
+            crate::schedule::CLEAR_OVERRIDE
+        )))
+        .bind(&screen_id)
+        .bind(&set_by)
+        .execute(&s.db)
+        .await?
+        .rows_affected();
+        if gone == 0 {
+            continue;
+        }
+        let actor = crate::notices::Actor {
+            sub: set_by.clone(),
+            name: Some("Guest remote".into()),
+            space_id: None,
+        };
+        crate::notices::log(
+            s,
+            &screen_id,
+            "override_cleared",
+            &actor,
+            json!({ "reason": "guest_link_ended", "guest_link_id": link }),
+        )
+        .await;
+        if let Ok(row) = super::screens::fetch_row(s, &screen_id).await {
+            s.notify_manifest(row.node_id.as_deref(), &row.id, 0);
+            super::screens::broadcast_screen_updated(s, &row.id).await;
+        }
+        cleared.push(screen_id);
+    }
+    Ok(cleared)
+}
+
+pub(crate) async fn effective_enabled_duration(
+    s: &AppState,
+    screen_id: &str,
+) -> ApiResult<(bool, i64)> {
     // Per-space overrides replace org defaults when explicitly set.
     let rows: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT sp.guest_remote_enabled, sp.guest_remote_duration_minutes
@@ -123,6 +233,24 @@ pub async fn list_for_screen(
     ))
 }
 
+async fn require_fresh_screen_editor(
+    tx: &mut sqlx::SqliteConnection,
+    s: &AppState,
+    p: &Principal,
+    w: &crate::reach::World,
+    screen_id: &str,
+) -> ApiResult<()> {
+    let spaces = w.spaces_of(screen_id);
+    crate::auth::require_fresh_any_space_role_conn(
+        tx,
+        s,
+        p,
+        &spaces,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await
+}
+
 pub async fn create_for_device_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -136,8 +264,12 @@ pub async fn create_for_device_screen(
     let node_id = super::device::device_node(&p)?;
     let screen = super::screens::fetch_row(&s, &screen_id).await?;
     if screen.node_id.as_deref() != Some(node_id) {
-        // Nodes with control/confidence on this screen are accepted too.
-        if !crate::assignments::targets(&s, node_id, &screen_id, true).await? {
+        // A node controlling the screen may too. Confidence only watches, so its guests would
+        // get more than it has.
+        if !crate::assignments::targets(&s, node_id, &screen_id, false).await? {
+            if crate::assignments::targets(&s, node_id, &screen_id, true).await? {
+                return Err(ApiError::forbidden().because("screen_not_controlled"));
+            }
             return Err(ApiError::not_found());
         }
     }
@@ -157,6 +289,26 @@ pub async fn create_for_device_screen(
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let created_by = p.subject.clone();
     let created_by_name = screen.name.clone();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    // A device unpaired or a screen moved while the request was open loses the right to mint.
+    let node_alive: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?)")
+        .bind(node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !node_alive {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
+             OR EXISTS (SELECT 1 FROM assignments WHERE screen_id = ?1 AND node_id = ?2 AND job = 'control')",
+    )
+    .bind(&screen_id)
+    .bind(node_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !allowed {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
     sqlx::query(
         "INSERT INTO guest_links (id, screen_id, token_hash, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
@@ -167,8 +319,9 @@ pub async fn create_for_device_screen(
     .bind(Some(format!("{} (device)", created_by_name)))
     .bind(&created_at)
     .bind(&expires_at)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let actor = crate::notices::Actor {
         sub: created_by.clone(),
@@ -201,24 +354,30 @@ pub async fn revoke_for_screen(
     Path((screen_id, link_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     super::screens::fetch_row(&s, &screen_id).await?;
-    require_screen_editor_for_screen(&s, &p, &screen_id).await?;
+    let w = crate::reach::World::load(&s).await?;
+    access::require_screen(&p, &w, &screen_id, crate::auth::SpaceRole::Editor)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_screen_editor(&mut tx, &s, &p, &w, &screen_id).await?;
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT id, revoked_at FROM guest_links WHERE id = ? AND screen_id = ?")
             .bind(&link_id)
             .bind(&screen_id)
-            .fetch_optional(&s.db)
+            .fetch_optional(&mut *tx)
             .await?;
     let Some((_id, revoked_at)) = row else {
         return Err(ApiError::not_found());
     };
-    if revoked_at.is_none() {
+    let newly_revoked = revoked_at.is_none();
+    if newly_revoked {
         sqlx::query("UPDATE guest_links SET revoked_at = ? WHERE id = ?")
             .bind(now())
             .bind(&link_id)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
-        let actor =
-            crate::notices::Actor::of(&p, &crate::reach::World::load(&s).await?, &screen_id);
+    }
+    tx.commit().await?;
+    if newly_revoked {
+        let actor = crate::notices::Actor::of(&p, &w, &screen_id);
         crate::notices::log(
             &s,
             &screen_id,
@@ -228,6 +387,8 @@ pub async fn revoke_for_screen(
         )
         .await;
     }
+    // What the guest chose ends with their link.
+    end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -240,20 +401,31 @@ pub async fn extend_self(State(s): State<AppState>, p: Principal) -> ApiResult<J
         .strip_prefix("guest:")
         .unwrap_or(&p.subject)
         .to_string();
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT expires_at, revoked_at FROM guest_links WHERE id = ?")
+    let row: Option<(String, Option<String>, String)> =
+        sqlx::query_as("SELECT expires_at, revoked_at, created_at FROM guest_links WHERE id = ?")
             .bind(&link_id)
             .fetch_optional(&s.db)
             .await?;
-    let Some((expires_at, revoked_at)) = row else {
+    let Some((expires_at, revoked_at, created_at)) = row else {
         return Err(ApiError::unauthorized());
     };
     if revoked_at.is_some() || expires_at.as_str() <= now().as_str() {
         return Err(ApiError::unauthorized());
     }
-    let (_enabled, duration_minutes) = effective_enabled_duration(&s, &screen_id).await?;
-    let new_expires = (chrono::Utc::now() + chrono::Duration::minutes(duration_minutes))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (enabled, duration_minutes) = effective_enabled_duration(&s, &screen_id).await?;
+    if !enabled {
+        return Err(ApiError::unauthorized().because("guest_remote_disabled"));
+    }
+    // Extending never takes a link past its maximum lifetime.
+    let Some(end) = lifetime_end(&created_at) else {
+        return Err(ApiError::unauthorized());
+    };
+    let wanted = chrono::Utc::now() + chrono::Duration::minutes(duration_minutes);
+    let new_expires = wanted.min(end);
+    if new_expires <= chrono::Utc::now() {
+        return Err(ApiError::unauthorized().because("guest_link_too_old"));
+    }
+    let new_expires = new_expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query("UPDATE guest_links SET expires_at = ? WHERE id = ?")
         .bind(&new_expires)
         .bind(&link_id)
@@ -314,5 +486,6 @@ pub async fn revoke_self(State(s): State<AppState>, p: Principal) -> ApiResult<S
         )
         .await;
     }
+    end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }

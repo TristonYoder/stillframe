@@ -67,8 +67,7 @@ fn check_name(name: &str) -> ApiResult<String> {
     let name = clean_name(name)?;
     let len = name.chars().count();
     if !(1..=60).contains(&len) {
-        return Err(ApiError::bad_request("name must be 1 to 60 characters")
-            .because("name_length"));
+        return Err(ApiError::bad_request("name must be 1 to 60 characters").because("name_length"));
     }
     Ok(name)
 }
@@ -98,8 +97,7 @@ fn check_bitrate(v: i64) -> ApiResult<()> {
 fn check_codec(codec: &str) -> ApiResult<String> {
     let c = codec.trim().to_lowercase();
     if c != "hevc" && c != "h264" {
-        return Err(ApiError::bad_request("codec must be hevc or h264")
-            .because("codec_invalid"));
+        return Err(ApiError::bad_request("codec must be hevc or h264").because("codec_invalid"));
     }
     Ok(c)
 }
@@ -138,12 +136,15 @@ pub async fn create(
     let codec = check_codec(&input.codec)?;
     let id = new_id();
     let ts = now();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     if input.is_default {
-        sqlx::query("UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1")
-            .bind(&ts)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1",
+        )
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
     }
     let res = sqlx::query(
         "INSERT INTO quality_profiles (id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, created_at, updated_at)
@@ -163,8 +164,11 @@ pub async fn create(
     if let Err(e) = res {
         if let sqlx::Error::Database(db) = &e {
             if db.is_unique_violation() {
-                return Err(ApiError::conflict("name_taken", "a profile with this name already exists")
-                    .because("name_taken"));
+                return Err(ApiError::conflict(
+                    "name_taken",
+                    "a profile with this name already exists",
+                )
+                .because("name_taken"));
             }
         }
         return Err(e.into());
@@ -215,12 +219,15 @@ pub async fn patch(
         .unwrap_or(cur.reencode_within_limits != 0);
     let is_default = input.is_default.unwrap_or(cur.is_default != 0);
     let ts = now();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     if is_default && cur.is_default == 0 {
-        sqlx::query("UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1")
-            .bind(&ts)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1",
+        )
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
     }
     let res = sqlx::query(
         "UPDATE quality_profiles SET name = ?, max_long_edge = ?, video_bitrate_bps = ?, codec = ?,
@@ -239,8 +246,11 @@ pub async fn patch(
     if let Err(e) = res {
         if let sqlx::Error::Database(db) = &e {
             if db.is_unique_violation() {
-                return Err(ApiError::conflict("name_taken", "a profile with this name already exists")
-                    .because("name_taken"));
+                return Err(ApiError::conflict(
+                    "name_taken",
+                    "a profile with this name already exists",
+                )
+                .because("name_taken"));
             }
         }
         return Err(e.into());
@@ -252,12 +262,11 @@ pub async fn patch(
     Ok(Json(to_json(&row)))
 }
 
-async fn ensure_default_exists(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> ApiResult<()> {
-    let has: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE is_default = 1)")
-        .fetch_one(&mut **tx)
-        .await?;
+async fn ensure_default_exists(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> ApiResult<()> {
+    let has: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE is_default = 1)")
+            .fetch_one(&mut **tx)
+            .await?;
     if !has {
         return Err(ApiError::conflict(
             "default_required",
@@ -294,10 +303,13 @@ pub async fn delete(
         )
         .because("profile_in_use"));
     }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let res = sqlx::query("DELETE FROM quality_profiles WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }

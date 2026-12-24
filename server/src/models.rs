@@ -799,9 +799,10 @@ pub struct NodeRow {
     pub applied_assignments_version: i64,
     /// JSON `Capabilities`, or NULL for a device that has not reported any.
     pub capabilities: Option<String>,
+    pub max_screens: i64,
 }
 
-pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities";
+pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities, max_screens";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OutputStatus {
@@ -856,6 +857,7 @@ pub struct Node {
     pub applied_assignments_version: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
+    pub max_screens: i64,
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<NodeStatus>,

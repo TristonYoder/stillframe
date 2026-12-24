@@ -26,7 +26,7 @@ fn array_cap(key: Option<&str>) -> usize {
     match key {
         Some("items") => 2000,
         Some("pages") => 500,
-        Some("skip_dates") => 3660,
+        Some("skip_dates") => 500,
         Some("oidc_bindings") => 100,
         Some("assignments" | "outputs") => 64,
         Some("parts") => 10_000,
@@ -369,7 +369,7 @@ pub async fn heavy<'a>(s: &'a AppState, p: &Principal) -> ApiResult<HeavyGuard<'
     heavy_with(&s.heavy, &s.heavy_active, p).await
 }
 
-fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
+pub(crate) fn quota_exceeded(owner: &str, max: i64, what: &str) -> ApiError {
     ApiError::unprocessable(
         "quota_exceeded",
         format!("{owner} already holds the maximum number of {what}"),
@@ -407,6 +407,7 @@ pub const MAX_MEDIA: i64 = 200_000;
 // Finer caps; busy space/person can't fill global cap.
 pub const MAX_PLAYLISTS_PER_SPACE: i64 = 500;
 pub const MAX_PLAYLIST_FOLDERS_PER_SPACE: i64 = 200;
+pub const MAX_MEDIA_FOLDERS_PER_SPACE: i64 = 500;
 pub const MAX_SCHEDULE_ENTRIES_PER_SPACE: i64 = 500;
 pub const MAX_MEDIA_PER_PERSON: i64 = 20_000;
 pub const MAX_NODES_PER_PERSON: i64 = 200;
@@ -644,8 +645,10 @@ mod tests {
             node_id: None,
             monitor: false,
             token_exp: None,
+            token_iat: None,
             owner: owner.map(str::to_string),
             guest_screen_id: None,
+            service: false,
         }
     }
 

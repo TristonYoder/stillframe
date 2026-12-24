@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     let state = build_state(cfg.clone()).await?;
     tracing::info!("data dir {}", cfg.data_dir.display());
+    screen_server::auth::warn_unknown_creators(&state).await;
     tokio::spawn(screen_server::schedule::run(state.clone()));
     tokio::spawn(screen_server::routes::sweep_uploads(state.clone()));
     tokio::spawn(screen_server::limits::run(state.clone()));

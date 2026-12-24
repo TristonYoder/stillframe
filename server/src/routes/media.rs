@@ -26,6 +26,8 @@ pub struct ListQuery {
     kind: Option<String>,
     source_sha256: Option<String>,
     source_fingerprint: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 pub async fn list(
@@ -34,6 +36,7 @@ pub async fn list(
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> ApiResult<Json<Vec<Media>>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(h) = &q.source_sha256 {
         check_sha(h)?;
     }
@@ -48,17 +51,36 @@ pub async fn list(
         tree.get(f)?;
         access::require_folder(&p, &tree, f, Access::View)?;
     }
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let space_filter_json = space_filter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let limit = q.limit.unwrap_or(20_000).clamp(1, 20_000);
+    let offset = q.offset.unwrap_or(0).max(0);
     let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MEDIA_COLUMNS} FROM media WHERE (?1 IS NULL OR folder_id = ?1) AND (?2 IS NULL OR kind = ?2)
-           AND (?3 IS NULL OR source_sha256 = ?3) AND (?4 IS NULL OR space_id = ?4)
+        "SELECT {MEDIA_COLUMNS} FROM media
+         WHERE (?1 IS NULL OR folder_id = ?1)
+           AND (?2 IS NULL OR kind = ?2)
+           AND (?3 IS NULL OR source_sha256 = ?3)
+           AND (?4 IS NULL OR space_id = ?4)
            AND (?5 IS NULL OR source_fingerprint = ?5)
-         ORDER BY path COLLATE NOCASE"
+           AND (?6 IS NULL OR space_id IN (SELECT value FROM json_each(?6)))
+         ORDER BY path COLLATE NOCASE
+         LIMIT ?7 OFFSET ?8"
     )))
     .bind(&q.folder_id)
     .bind(&q.kind)
     .bind(&q.source_sha256)
     .bind(&q.space_id)
     .bind(&q.source_fingerprint)
+    .bind(&space_filter_json)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&s.db)
     .await?;
     Ok(Json(
@@ -155,6 +177,7 @@ struct TargetRow {
     object_key: String,
     sha256: String,
     size: i64,
+    sha_verified: bool,
 }
 
 /// This person's pending uploads of these bytes for `name`, or any name when replacing `replaces`.
@@ -167,7 +190,7 @@ async fn own_targets(
     sha: &str,
 ) -> ApiResult<Vec<TargetRow>> {
     Ok(sqlx::query_as(
-        "SELECT object_key, sha256, size FROM media_upload_targets
+        "SELECT object_key, sha256, size, sha_verified FROM media_upload_targets
          WHERE created_by = ?1 AND folder_id = ?2 AND (?3 IS NULL OR name = ?3) AND replaces IS ?4 AND sha256 = ?5
          ORDER BY created_at DESC, rowid DESC",
     )
@@ -178,37 +201,6 @@ async fn own_targets(
     .bind(sha)
     .fetch_all(&s.db)
     .await?)
-}
-
-struct NewTarget<'a> {
-    object_key: &'a str,
-    space_id: &'a str,
-    folder_id: &'a str,
-    name: &'a str,
-    replaces: Option<&'a str>,
-    sha256: &'a str,
-    size: i64,
-    by: &'a str,
-}
-
-async fn remember_target(s: &AppState, t: NewTarget<'_>) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
-    )
-    .bind(t.object_key)
-    .bind(t.space_id)
-    .bind(t.folder_id)
-    .bind(t.name)
-    .bind(t.replaces)
-    .bind(t.sha256)
-    .bind(t.size)
-    .bind(t.by)
-    .bind(now())
-    .execute(&s.db)
-    .await?;
-    Ok(())
 }
 
 async fn forget_target(s: &AppState, object_key: &str) -> ApiResult<()> {
@@ -238,12 +230,13 @@ async fn require_target(s: &AppState, object_key: &str) -> ApiResult<()> {
 }
 
 /// Finds an uploaded object among this person's targets matching what was signed.
-async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64)> {
+/// Returns its key, size, and whether S3 checked its SHA-256.
+async fn uploaded(b: &S3, targets: &[TargetRow]) -> ApiResult<(String, i64, bool)> {
     let mut found_wrong = false;
     for t in targets {
         match b.head_info(&t.object_key).await? {
             Some(info) if info.matches_single(&t.sha256, Some(t.size)) => {
-                return Ok((t.object_key.clone(), info.size))
+                return Ok((t.object_key.clone(), info.size, t.sha_verified))
             }
             Some(_) => found_wrong = true,
             None => {}
@@ -313,18 +306,32 @@ pub async fn upload(
         if present {
             return Ok(Json(json!({ "already_present": true })));
         }
-        library::ensure_space_for_upload(&s, &space, input.size, None).await?;
         // Each multipart upload needs a fresh key because parts have no checksum.
         let key = library::new_object_key(&space.id, &name);
-        let s3_upload_id = b.create_multipart(&key, &input.sha256).await?;
         let id = new_id();
+        // Reserve the bytes before the S3 call, so parallel uploads can't all pass the quota check.
+        let gate = s.media_gate.lock().await;
+        library::ensure_space_for_upload(&s, &space, input.size, None).await?;
+        library::ensure_person_room(&s, &p, &space, input.size, None).await?;
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+        crate::auth::require_fresh_space_role_conn(
+            &mut tx,
+            &s,
+            &p,
+            &space.id,
+            crate::auth::SpaceRole::Editor,
+        )
+        .await?;
+        if p.kind == crate::auth::Kind::User {
+            crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+        }
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
                 part_size, part_count, created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(&s3_upload_id)
         .bind(&space.id)
         .bind(&input.folder_id)
         .bind(&name)
@@ -336,31 +343,73 @@ pub async fn upload(
         .bind(part_count)
         .bind(&p.subject)
         .bind(now())
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        drop(gate);
+        let s3_upload_id = match b.create_multipart(&key, &input.sha256).await {
+            Ok(v) => v,
+            Err(e) => {
+                forget_upload(&s, &id).await?;
+                return Err(e);
+            }
+        };
+        let kept = sqlx::query("UPDATE media_uploads SET s3_upload_id = ? WHERE id = ?")
+            .bind(&s3_upload_id)
+            .bind(&id)
+            .execute(&s.db)
+            .await?;
+        if kept.rows_affected() == 0 {
+            // The reservation went with its space meanwhile.
+            let _ = b.abort_multipart(&key, &s3_upload_id).await;
+            return Err(ApiError::not_found());
+        }
         return Ok(Json(json!({
             "already_present": false,
             "multipart": { "upload_id": id, "part_size": part_size, "part_count": part_count },
         })));
     }
     let reissued = earlier.map(|t| t.object_key);
+    let key = reissued
+        .clone()
+        .unwrap_or_else(|| library::new_object_key(&space.id, &name));
+    // Check and reserve together, so parallel uploads can't all pass the quota check.
+    let gate = s.media_gate.lock().await;
     library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
-    let key = reissued.unwrap_or_else(|| library::new_object_key(&space.id, &name));
-    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
-    remember_target(
+    library::ensure_person_room(&s, &p, &space, input.size, reissued.as_deref()).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
         &s,
-        NewTarget {
-            object_key: &key,
-            space_id: &space.id,
-            folder_id: &input.folder_id,
-            name: &name,
-            replaces,
-            sha256: &input.sha256,
-            size: input.size,
-            by: &p.subject,
-        },
+        &p,
+        &space.id,
+        crate::auth::SpaceRole::Editor,
     )
     .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    sqlx::query(
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(&key)
+    .bind(&space.id)
+    .bind(&input.folder_id)
+    .bind(&name)
+    .bind(replaces)
+    .bind(&input.sha256)
+    .bind(input.size)
+    .bind(&p.subject)
+    .bind(now())
+    .bind(true)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    drop(gate);
+    let (url, headers) = b.put_url(&key, &input.sha256, input.size)?;
     Ok(Json(crate::util::presigned_put(url, headers, present)))
 }
 
@@ -402,12 +451,135 @@ async fn own_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadR
     Ok((row, s.storage()?))
 }
 
+/// An upload the caller may cancel: their own, or anyone's in a space they administer.
+async fn cancellable_upload(s: &AppState, p: &Principal, id: &str) -> ApiResult<(UploadRow, S3)> {
+    super::assignments::require_user(p)?;
+    let row = upload_row(s, id).await?.ok_or_else(ApiError::not_found)?;
+    if row.created_by == p.subject {
+        access::require_space(p, &row.space_id, SpaceRole::Editor)?;
+    } else {
+        access::require_space(p, &row.space_id, SpaceRole::Admin)?;
+    }
+    Ok((row, s.storage()?))
+}
+
 async fn forget_upload(s: &AppState, id: &str) -> ApiResult<()> {
     sqlx::query("DELETE FROM media_uploads WHERE id = ?")
         .bind(id)
         .execute(&s.db)
         .await?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct UploadInfo {
+    pub id: String,
+    pub space_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub size: i64,
+    pub created_by: String,
+    pub created_at: String,
+    pub part_count: i64,
+    pub parts_signed: i64,
+}
+
+#[derive(Deserialize)]
+pub struct UploadListQuery {
+    space_id: Option<String>,
+}
+
+/// Lists unfinished uploads. Space admins see uploads in spaces they administer; others see their own.
+pub async fn list_uploads(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiQuery(q): ApiQuery<UploadListQuery>,
+) -> ApiResult<Json<Vec<UploadInfo>>> {
+    super::assignments::require_user(&p)?;
+    let rows: Vec<(String, String, String, String, i64, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT u.id, u.space_id, u.folder_id, u.name, u.size, u.created_by, u.created_at, u.part_count,
+                (SELECT COUNT(*) FROM media_upload_parts p WHERE p.upload_id = u.id)
+           FROM media_uploads u ORDER BY u.created_at DESC, u.id",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut out = vec![];
+    for (id, space_id, folder_id, name, size, created_by, created_at, part_count, parts_signed) in
+        rows
+    {
+        if let Some(filter) = &q.space_id {
+            if &space_id != filter {
+                continue;
+            }
+        }
+        let own = created_by == p.subject;
+        let admin = p.is_org_admin() || p.role_in(&space_id) == Some(SpaceRole::Admin);
+        if !own && !admin {
+            continue;
+        }
+        out.push(UploadInfo {
+            id,
+            space_id,
+            folder_id,
+            name,
+            size,
+            created_by,
+            created_at,
+            part_count,
+            parts_signed,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Drops unfinished multipart uploads made by `subject`. When `space_id` is given, only that space.
+pub async fn drop_uploads_for_subject(
+    s: &AppState,
+    subject: &str,
+    space_id: Option<&str>,
+) -> ApiResult<u64> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM media_uploads WHERE created_by = ?1 AND (?2 IS NULL OR space_id = ?2)",
+    )
+    .bind(subject)
+    .bind(space_id)
+    .fetch_all(&s.db)
+    .await?;
+    let mut dropped = 0u64;
+    let Ok(b) = s.storage() else {
+        // No storage configured: just drop rows.
+        for (id,) in rows {
+            let _ = forget_upload(s, &id).await;
+            dropped += 1;
+        }
+        return Ok(dropped);
+    };
+    for (id,) in rows {
+        let Ok(Some(row)) = upload_row(s, &id).await else {
+            continue;
+        };
+        if !row.s3_upload_id.is_empty() {
+            let _ = b.abort_multipart(&row.object_key, &row.s3_upload_id).await;
+        }
+        let _ = delete_if_unowned(s, &row.object_key).await;
+        let _ = forget_upload(s, &id).await;
+        dropped += 1;
+    }
+    // Also drop idle signed PUT targets (no object arrived yet) for this subject.
+    let targets: Vec<(String,)> = sqlx::query_as(
+        "SELECT object_key FROM media_upload_targets WHERE created_by = ?1 AND (?2 IS NULL OR space_id = ?2)",
+    )
+    .bind(subject)
+    .bind(space_id)
+    .fetch_all(&s.db)
+    .await?;
+    for (key,) in targets {
+        // Forget the reservation first, so the object counts as unowned and is deleted (with a
+        // tombstone for whatever the still-live signed URL brings later).
+        let _ = forget_target(s, &key).await;
+        let _ = delete_if_unowned(s, &key).await;
+    }
+    Ok(dropped)
 }
 
 #[derive(Deserialize)]
@@ -488,6 +660,20 @@ pub async fn complete_upload(
     ApiJson(input): ApiJson<CompleteInput>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = own_upload(&s, &p, &id).await?;
+    // S3 joins the parts before a row records the result. Finish in a task of its own, so a
+    // client that disconnects can't stop it between the two.
+    tokio::spawn(finish_upload(s, p, row, b, input))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn finish_upload(
+    s: AppState,
+    p: Principal,
+    row: UploadRow,
+    b: S3,
+    input: CompleteInput,
+) -> ApiResult<StatusCode> {
     let signed: Vec<(i64,)> =
         sqlx::query_as("SELECT number FROM media_upload_parts WHERE upload_id = ?")
             .bind(&row.id)
@@ -517,7 +703,7 @@ pub async fn complete_upload(
             .because("not_joined")
     })?;
     if info.size != row.size {
-        b.delete(&row.object_key).await?;
+        library::delete_object(&s, &row.object_key).await?;
         forget_upload(&s, &row.id).await?;
         return Err(ApiError::unprocessable(
             "hash_mismatch",
@@ -525,21 +711,41 @@ pub async fn complete_upload(
         )
         .because("joined"));
     }
-    remember_target(
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
         &s,
-        NewTarget {
-            object_key: &row.object_key,
-            space_id: &row.space_id,
-            folder_id: &row.folder_id,
-            name: &row.name,
-            replaces: row.replaces.as_deref(),
-            sha256: &row.sha256,
-            size: row.size,
-            by: &row.created_by,
-        },
+        &p,
+        &row.space_id,
+        crate::auth::SpaceRole::Editor,
     )
     .await?;
-    forget_upload(&s, &row.id).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    sqlx::query(
+        "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (object_key) DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(&row.object_key)
+    .bind(&row.space_id)
+    .bind(&row.folder_id)
+    .bind(&row.name)
+    .bind(row.replaces.as_deref())
+    .bind(&row.sha256)
+    .bind(row.size)
+    .bind(&row.created_by)
+    .bind(now())
+    .bind(false)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -548,17 +754,67 @@ pub async fn abort_upload(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let (row, b) = own_upload(&s, &p, &id).await?;
-    b.abort_multipart(&row.object_key, &row.s3_upload_id)
+    let (row, b) = cancellable_upload(&s, &p, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    let min = if row.created_by == p.subject {
+        crate::auth::SpaceRole::Editor
+    } else {
+        crate::auth::SpaceRole::Admin
+    };
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &row.space_id, min).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
         .await?;
-    forget_upload(&s, &row.id).await?;
+    tx.commit().await?;
+    // After the commit: a slow bucket must not hold the organization's one write lock. Parts
+    // a failed abort leaves behind are the bucket's to expire.
+    if !row.s3_upload_id.is_empty() {
+        if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
+            tracing::warn!(upload = row.id, "aborting the multipart upload: {e:?}");
+        }
+    }
+    delete_if_unowned(&s, &row.object_key).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Deletes the object of a dropped multipart upload unless a file or a pending target owns it.
+/// S3 may have joined it already (a `complete` that never recorded it), and then nothing else
+/// would count or delete it. Aborting a joined upload only answers 404.
+async fn delete_if_unowned(s: &AppState, key: &str) -> ApiResult<()> {
+    let _gate = s.media_gate.lock().await;
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)",
+    )
+    .bind(key)
+    .fetch_one(&s.db)
+    .await?;
+    if !owned {
+        library::delete_object(s, key).await?;
+    }
+    Ok(())
+}
+
+/// How long a reservation may wait with nothing sent before it is dropped: a multipart upload
+/// with no part signed, or a signed PUT whose object never arrived.
+const IDLE_RESERVATION: chrono::Duration = chrono::Duration::hours(2);
+
 /// Aborts stale multipart uploads and removes abandoned objects, hourly.
 pub async fn sweep_uploads(s: AppState) {
+    let mut runs: u64 = 0;
     loop {
         sweep_uploads_once(&s).await;
+        // Once a day, an hour after start, compare the bucket with what the database owns, when
+        // `<SLUG>_RECONCILE_BUCKET` turns that on.
+        if s.cfg.reconcile_bucket && runs % 24 == 1 {
+            library::reconcile_bucket_once(&s, chrono::Utc::now()).await;
+        }
+        runs += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
 }
@@ -567,24 +823,94 @@ pub async fn sweep_uploads(s: AppState) {
 pub async fn sweep_uploads_once(s: &AppState) {
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let idle = (chrono::Utc::now() - IDLE_RESERVATION)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let stale: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media_uploads WHERE created_at < ?")
-            .bind(&cutoff)
-            .fetch_all(&s.db)
-            .await
-            .unwrap_or_default();
+    let stale: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_uploads u WHERE created_at < ?1
+            OR (created_at < ?2 AND NOT EXISTS (SELECT 1 FROM media_upload_parts p WHERE p.upload_id = u.id))",
+    )
+    .bind(&cutoff)
+    .bind(&idle)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
     for id in stale {
         let Ok(Some(row)) = upload_row(s, &id).await else {
             continue;
         };
-        if let Ok(b) = s.storage() {
+        let Ok(b) = s.storage() else { continue };
+        // An empty upload id is a reservation whose S3 call never finished.
+        if !row.s3_upload_id.is_empty() {
             if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
                 tracing::warn!("aborting stale upload {id}: {}", e.message);
                 continue;
             }
         }
+        if let Err(e) = delete_if_unowned(s, &row.object_key).await {
+            tracing::warn!("deleting stale upload {id}: {}", e.message);
+            continue;
+        }
         let _ = forget_upload(s, &id).await;
+    }
+
+    // A multipart upload whose parts were only signed (no bytes arrived) stops holding
+    // space after the idle window, even though signing parts used to keep it alive.
+    let signed_idle: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_uploads WHERE created_at < ?1 AND created_at >= ?2
+           AND EXISTS (SELECT 1 FROM media_upload_parts p WHERE p.upload_id = media_uploads.id)",
+    )
+    .bind(&idle)
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for id in signed_idle {
+        let Ok(Some(row)) = upload_row(s, &id).await else {
+            continue;
+        };
+        let Ok(b) = s.storage() else { continue };
+        if row.s3_upload_id.is_empty() {
+            continue;
+        }
+        match b.list_parts_count(&row.object_key, &row.s3_upload_id).await {
+            Ok(0) => {}
+            Ok(_) => continue, // bytes actually arrived; keep the 24-hour lifetime
+            Err(e) => {
+                tracing::warn!("listing parts for idle upload {id}: {}", e.message);
+                continue;
+            }
+        }
+        if let Err(e) = b.abort_multipart(&row.object_key, &row.s3_upload_id).await {
+            tracing::warn!("aborting idle upload {id}: {}", e.message);
+            continue;
+        }
+        if let Err(e) = delete_if_unowned(s, &row.object_key).await {
+            tracing::warn!("deleting idle upload {id}: {}", e.message);
+            continue;
+        }
+        let _ = forget_upload(s, &id).await;
+    }
+
+    // A signed PUT whose object never came stops holding its bytes after a while.
+    let idle_targets: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM media_upload_targets WHERE created_at < ? AND created_at >= ?",
+    )
+    .bind(&idle)
+    .bind(&cutoff)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for key in idle_targets {
+        let Ok(b) = s.storage() else { break };
+        if !matches!(b.head(&key).await, Ok(None)) {
+            continue;
+        }
+        let _gate = s.media_gate.lock().await;
+        // The tombstone deletes whatever a URL that is still live brings later.
+        if library::remember_deleted(s, &key).await.is_ok() {
+            let _ = forget_target(s, &key).await;
+        }
     }
 
     let stale: Vec<String> = match sqlx::query_scalar(
@@ -620,7 +946,39 @@ pub async fn sweep_uploads_once(s: &AppState) {
         let _ = forget_target(s, &key).await;
     }
 
+    // A bucket blob whose object never came stops holding room, like a signed PUT.
+    let idle_blobs: Vec<String> =
+        sqlx::query_scalar("SELECT sha256 FROM bucket_blobs WHERE pending = 1 AND created_at < ?")
+            .bind(&idle)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+    for sha in idle_blobs {
+        let Ok(b) = s.storage() else { break };
+        let key = library::bucket_blob_key(&sha);
+        match b.head(&key).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                let _ = sqlx::query("UPDATE bucket_blobs SET pending = 0 WHERE sha256 = ?")
+                    .bind(&sha)
+                    .execute(&s.db)
+                    .await;
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let _gate = s.media_gate.lock().await;
+        // The tombstone deletes whatever a URL that is still live brings later.
+        if library::remember_deleted(s, &key).await.is_ok() {
+            let _ = sqlx::query("DELETE FROM bucket_blobs WHERE sha256 = ? AND pending = 1")
+                .bind(&sha)
+                .execute(&s.db)
+                .await;
+        }
+    }
+
     library::sweep_bucket_blobs_once(s).await;
+    library::sweep_tombstones_once(s).await;
 }
 
 async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()> {
@@ -693,15 +1051,29 @@ pub async fn create(
         &input.sha256,
     )
     .await?;
-    let (key, size) = uploaded(&b, &targets).await?;
+    let (key, size, sha_verified) = uploaded(&b, &targets).await?;
     // Hold `media_gate`. An upload registers once and can't be swept. No bucket checks under it.
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &space.id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
+            sha_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&space.id)
@@ -726,9 +1098,11 @@ pub async fn create(
     // API-key media belongs to its person, so all that person's keys share one cap.
     .bind(p.person())
     .bind(now())
-    .execute(&s.db)
+    .bind(sha_verified)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
+    tx.commit().await?;
     forget_target(&s, &key).await?;
     drop(gate);
     library::notify_media_changed(&s, &space.id, Some(&input.folder_id));
@@ -811,15 +1185,39 @@ pub async fn patch(
         }
     }
     let path = format!("{}/{name}", tree.path(&folder));
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &m.space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if dest.space_id != m.space_id {
+        crate::auth::require_fresh_space_role_conn(
+            &mut tx,
+            &s,
+            &p,
+            &dest.space_id,
+            crate::auth::SpaceRole::Editor,
+        )
+        .await?;
+    }
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query("UPDATE media SET space_id = ?, folder_id = ?, name = ?, path = ? WHERE id = ?")
         .bind(&dest.space_id)
         .bind(&folder)
         .bind(&name)
         .bind(&path)
         .bind(&m.id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await
         .map_err(taken_or)?;
+    tx.commit().await?;
     library::notify_media_changed(&s, &m.space_id, Some(&old_folder));
     if folder != old_folder {
         library::notify_media_changed(&s, &dest.space_id, Some(&folder));
@@ -862,11 +1260,33 @@ pub(super) async fn copy_row(
 ) -> ApiResult<String> {
     let name = unused_name(s, folder_id, &source.name).await?;
     let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        s,
+        p,
+        &source.space_id,
+        crate::auth::SpaceRole::Operator,
+    )
+    .await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        s,
+        p,
+        space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    }
     let done = sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
-            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at)
+            codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
+            sha_verified)
          SELECT ?, ?, ?, ?, ?, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate,
-            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?
+            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?, sha_verified
          FROM media WHERE id = ? AND missing_at IS NULL",
     )
     .bind(&id)
@@ -877,12 +1297,13 @@ pub(super) async fn copy_row(
     .bind(p.person())
     .bind(now())
     .bind(&source.id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
     if done.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -993,7 +1414,7 @@ pub async fn replace(
                 // Uploaded content doesn't match what was claimed. Delete it.
                 if e.code == "hash_mismatch" {
                     for t in &targets {
-                        b.delete(&t.object_key).await?;
+                        library::delete_object(&s, &t.object_key).await?;
                         forget_target(&s, &t.object_key).await?;
                     }
                 }
@@ -1014,13 +1435,13 @@ pub async fn replace(
     let name = library::check_name(&input.name)?;
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     let path = format!("{}/{name}", tree.path(&folder));
-    let (key, size) = match incoming {
-        Some((key, size)) => {
+    let (key, size, sha_verified) = match incoming {
+        Some((key, size, verified)) => {
             require_target(&s, &key).await?;
-            (key, size)
+            (key, size, Some(verified))
         }
         // Same bytes. Only description fields change.
-        None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size),
+        None if input.sha256 == m.sha256 => (m.object_key.clone(), m.size, None),
         None => {
             return Err(ApiError::conflict(
                 "media_changed",
@@ -1028,10 +1449,23 @@ pub async fn replace(
             ))
         }
     };
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &m.space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
             duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,
-            source_fingerprint = ?, thumbnail_sha256 = ?, size = ? WHERE id = ?",
+            source_fingerprint = ?, thumbnail_sha256 = ?, size = ?, sha_verified = COALESCE(?, sha_verified) WHERE id = ?",
     )
     .bind(&name)
     .bind(&path)
@@ -1050,12 +1484,19 @@ pub async fn replace(
     .bind(&input.source_fingerprint)
     .bind(&input.thumbnail_sha256)
     .bind(size)
+    .bind(sha_verified)
     .bind(&m.id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
     if key != m.object_key {
-        forget_target(&s, &key).await?;
+        sqlx::query("DELETE FROM media_upload_targets WHERE object_key = ?")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if key != m.object_key {
         if let Err(e) = library::release_object(&s, &m.object_key, &m.id).await {
             tracing::warn!("deleting replaced object {}: {}", m.object_key, e.message);
         }

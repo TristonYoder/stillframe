@@ -77,6 +77,14 @@ pub async fn tombstone(
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
+    // Guest links the device made stop with it; they can't outlive its own access.
+    sqlx::query(
+        "UPDATE guest_links SET revoked_at = ? WHERE created_by = ? AND revoked_at IS NULL",
+    )
+    .bind(crate::util::now())
+    .bind(node_id)
+    .execute(&mut *tx)
+    .await?;
     // A device that never collected its token has nothing to be told.
     if let Some(h) = hash.filter(|h| !h.starts_with("pending:")) {
         sqlx::query("INSERT OR REPLACE INTO revoked_tokens (token_hash, reason, created_at) VALUES (?, ?, ?)")
@@ -122,6 +130,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         assignments_version: row.assignments_version,
         applied_assignments_version: row.applied_assignments_version,
         capabilities,
+        max_screens: row.max_screens,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
         paired_by,
@@ -158,28 +167,78 @@ pub async fn get(
 pub struct NodePatch {
     name: Option<String>,
     mode: Option<Mode>,
+    max_screens: Option<i64>,
 }
 
-/// Node edits that touch no screen are admin only.
+/// Node edits that touch no screen are admin only. `max_screens` is a device-wide cap,
+/// so it requires org admin or admin of every space the device is paired into, rechecked
+/// inside the write transaction.
 pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
     ApiJson(input): ApiJson<NodePatch>,
 ) -> ApiResult<Json<Node>> {
-    p.require_admin()?;
     let row = fetch_row(&s, &id).await?;
+    let wants_other = input.name.is_some() || input.mode.is_some();
+    if wants_other || input.max_screens.is_none() {
+        p.require_admin()?;
+    }
+    if let Some(max) = input.max_screens {
+        if !(0..=64).contains(&max) {
+            return Err(
+                ApiError::bad_request("max_screens must be between 0 and 64")
+                    .because("max_screens_invalid"),
+            );
+        }
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        let spaces = crate::reach::without_everyone(
+            &s,
+            &sqlx::query_scalar::<_, String>(
+                "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
+            )
+            .bind(&id)
+            .fetch_all(&mut *tx)
+            .await?,
+        )
+        .await?;
+        if spaces.is_empty() {
+            crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+        } else {
+            for sid in &spaces {
+                crate::auth::require_fresh_space_role_conn(
+                    &mut tx,
+                    &s,
+                    &p,
+                    sid,
+                    crate::auth::SpaceRole::Admin,
+                )
+                .await?;
+            }
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+            }
+        }
+        sqlx::query("UPDATE nodes SET max_screens = ? WHERE id = ?")
+            .bind(max)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
     if let Some(raw) = &input.name {
         let name = crate::util::clean_name(raw)?;
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
         sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
             .bind(name)
             .bind(&id)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
     }
     if let Some(mode) = input.mode.filter(|m| *m != Mode::parse(&row.mode)) {
-        let by = p.subject.clone();
-        crate::assignments::set_mode(&s, row, mode, &by, false).await?;
+        crate::assignments::set_mode(&s, row, mode, &p, false).await?;
     } else {
         super::screens::node_updated(&s, &id).await;
     }
@@ -249,6 +308,10 @@ pub async fn delete(
     .await?;
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
+    // Deleting screens needs what `DELETE /v1/screens/{id}` needs.
+    if !keep && !rows.is_empty() {
+        p.require_admin()?;
+    }
     let removed_by_helper = if keep {
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
         tombstone(&mut tx, &id, reason).await?;
@@ -454,6 +517,8 @@ pub async fn assign_output(
     Path((id, output_key)): Path<(String, String)>,
     ApiJson(input): ApiJson<AssignOutputInput>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
     let node = visible(&s, &p, &id).await?;
     let outputs = outputs_of(&node);
@@ -533,6 +598,12 @@ pub async fn assign_output(
             }
             // Permission check like `node_put`. Each changed output needs editor on affected screens.
             super::assignments::check_changes(&p, &w, &current, &set)?;
+            let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+            crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+            }
+            tx.commit().await?;
             let version = node.assignments_version;
             let body = crate::assignments::replace(
                 &s,
@@ -556,6 +627,33 @@ pub async fn assign_output(
                 .ok_or_else(|| ApiError::bad_request("name is required for a new screen"))?;
             if name.chars().count() > crate::models::MAX_DEVICE_TEXT {
                 return Err(ApiError::bad_request("name is too long").because("name_too_long"));
+            }
+            // Like deleting the device: an org admin, or an admin of every space it is in.
+            let audience = s.node_spaces(&id).await;
+            access::require_device_admin(
+                &p,
+                &crate::reach::without_everyone(&s, &audience).await?,
+            )?;
+            // The output's current job goes, so changing it needs what any assignment change needs.
+            let mut after = current.clone();
+            let placeholder = crate::assignments::Assignment {
+                output_key: output_key.clone(),
+                job: crate::assignments::Job::Program,
+                screen_id: None,
+                mirror_of: None,
+                settings: Default::default(),
+                updated_by: None,
+                updated_at: None,
+            };
+            match after.iter_mut().find(|a| a.output_key == output_key) {
+                Some(slot) => *slot = placeholder,
+                None => after.push(placeholder),
+            }
+            if existing
+                .as_ref()
+                .is_some_and(|a| a.job != crate::assignments::Job::Off)
+            {
+                super::assignments::check_changes(&p, &w, &current, &after)?;
             }
             let mut space_ids = input.space_ids.clone().unwrap_or_default();
             space_ids.sort();
@@ -608,6 +706,48 @@ pub async fn assign_output(
             let screen_id = crate::util::new_id();
             let stamp = crate::util::now();
             let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+            crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+            let audience_now = crate::reach::without_everyone(
+                &s,
+                &sqlx::query_scalar::<_, String>(
+                    "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
+                )
+                .bind(&id)
+                .fetch_all(&mut *tx)
+                .await?,
+            )
+            .await?;
+            if audience_now.is_empty() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+            } else {
+                for sid in &audience_now {
+                    crate::auth::require_fresh_space_role_conn(
+                        &mut tx,
+                        &s,
+                        &p,
+                        sid,
+                        crate::auth::SpaceRole::Admin,
+                    )
+                    .await?;
+                }
+            }
+            if space_ids.is_empty() {
+                crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+            } else {
+                for sp in &space_ids {
+                    crate::auth::require_fresh_space_role_conn(
+                        &mut tx,
+                        &s,
+                        &p,
+                        sp,
+                        crate::auth::SpaceRole::Admin,
+                    )
+                    .await?;
+                }
+            }
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+            }
             let made: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM screens WHERE created_by_node = ? OR node_id = ?",
             )
@@ -615,12 +755,34 @@ pub async fn assign_output(
             .bind(&id)
             .fetch_one(&mut *tx)
             .await?;
+            let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if made >= max_screens {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "screen_limit",
+                    "this device already has the maximum number of screens",
+                )
+                .because("screen_limit")
+                .with("max", max_screens));
+            }
             if made >= 64 {
                 return Err(ApiError::unprocessable(
                     "too_many_screens",
                     "this device already has the maximum number of screens",
                 )
                 .with("max", 64));
+            }
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
+                .fetch_one(&mut *tx)
+                .await?;
+            if total >= crate::limits::MAX_SCREENS {
+                return Err(ApiError::unprocessable(
+                    "too_many_screens",
+                    "this organization already has the maximum number of screens",
+                ));
             }
             let taken: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",

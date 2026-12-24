@@ -154,6 +154,19 @@ paths:
               schema: { $ref: '#/components/schemas/Me' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: deleteMe
+      tags: [auth]
+      description: |
+        Delete the caller's account: memberships, the account and the sign-in provider's user. Someone
+        who is the only admin of an organization must hand it over or delete it first (`409`
+        `sole_admin`). Hosted only: a self-hosted server answers `403` `not_supported`, because its
+        accounts belong to its own sign-in provider.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /v1/me/organizations:
     get:
@@ -207,6 +220,144 @@ paths:
               schema: { $ref: '#/components/schemas/Organization' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/organization/members:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listOrganizationMembers
+      tags: [organizations]
+      description: |
+        People in the organization and their org roles. Org admins only. Hosted only: a self-hosted
+        server answers `403` `not_supported`, because its org roles come from sign-in groups.
+      responses:
+        '200':
+          description: Members
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/organization/members/{memberId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/MemberId' }
+    put:
+      operationId: updateOrganizationMember
+      tags: [organizations]
+      description: |
+        Change a person's org role. Org admins only. The last admin can't be demoted (`409`
+        `last_admin`). Hosted only: a self-hosted server answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationMemberInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMember' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: removeOrganizationMember
+      tags: [organizations]
+      description: |
+        Remove a person from the organization and all its spaces, and close their connections.
+        Lists the API keys they made so an admin can revoke them. The last admin can't be removed
+        (`409` `last_admin`). Hosted only: a self-hosted server answers `403` `not_supported`.
+      responses:
+        '200':
+          description: Removed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationMemberRemoved' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/organization/invites:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: inviteToOrganization
+      tags: [organizations]
+      description: |
+        Invite someone by email as an org admin or editor. Org admins only. Hosted only: a
+        self-hosted server answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationInviteInput' }
+      responses:
+        '201':
+          description: Invited
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationInvite' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/organization/storage:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getOrganizationStorage
+      tags: [organizations]
+      description: |
+        Where the organization's files are kept: the host's storage or its own bucket. Never returns
+        the secret. Org admins only. Hosted only: a self-hosted server answers `403` `not_supported`,
+        because its storage is set in its own configuration.
+      responses:
+        '200':
+          description: Storage
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      operationId: setOrganizationStorage
+      tags: [organizations]
+      description: |
+        Check a bucket, then move the organization's files to it. A failed check answers `422`
+        `storage_check_failed` with the `step` that failed, and changes nothing. Hosted only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationStorageInput' }
+      responses:
+        '202':
+          description: Check passed; the move has started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+    delete:
+      operationId: resetOrganizationStorage
+      tags: [organizations]
+      description: |
+        Move the organization's files back to the host's storage, if its plan includes it. Hosted
+        only.
+      responses:
+        '202':
+          description: The move has started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationStorage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/settings:
     parameters:
@@ -453,8 +604,9 @@ paths:
       operationId: setSpaceMember
       tags: [spaces]
       description: |
-        Space admin. Adds someone who has signed in before, or changes their role (422 `unknown_user`). Their open
-        sockets are closed so the new role applies.
+        Space admin, signed in as a person: an API key gets 403 `person_required`, so a leaked key can't grant
+        access that outlives it. Adds someone who has signed in before, or changes their role (422 `unknown_user`).
+        Their open sockets are closed so the new role applies.
       requestBody:
         required: true
         content:
@@ -474,7 +626,8 @@ paths:
       operationId: removeSpaceMember
       tags: [spaces]
       description: |
-        Space admin. Removes the membership; sign-in groups still apply.
+        Space admin, signed in as a person (API keys get 403 `person_required`). Removes the membership; sign-in
+        groups still apply.
       responses:
         '204': { description: Removed }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -503,8 +656,11 @@ paths:
       operationId: createSpaceInvite
       tags: [spaces]
       description: |
-        Space admin. No mail is sent. The invitation becomes membership at the first sign-in whose token has this
+        Space admin, signed in as a person (API keys get 403 `person_required`). No mail is sent. The invitation becomes membership at the first sign-in whose token has this
         `email` (compared ignoring case) and `email_verified: true`. Inviting an address again changes its role.
+        An invitation is worth what its sender may still grant: removing them from the space or lowering them there
+        deletes the invitations they sent to it, and one whose sender no longer administers the space (as far as the
+        server last saw) is dropped when claimed.
       requestBody:
         required: true
         content:
@@ -543,9 +699,15 @@ paths:
       operationId: createBlobUpload
       tags: [blobs]
       description: |
-        Editor anywhere; with `folder_id`, editor in that folder's space. Says where to upload a thumbnail, floor
-        plan image, org picture or logo: a presigned S3 `PUT` to `.stillframe/blobs/<sha256>` under the configured
-        prefix. 422 `storage_not_configured`. The URL signs the declared `size` (at most 25 MiB) and SHA-256, so
+        With `folder_id` (a thumbnail), editor in that folder's space; without it (a floor plan image, org picture or
+        logo), an org admin or a space admin (403 `admin_required`). Says where to upload: a presigned S3 `PUT` to
+        `.stillframe/blobs/<sha256>` under the configured prefix. 422 `storage_not_configured`. A blob is at most
+        5 MiB, or 25 MiB for an org admin's blob without `folder_id` (413 `file_too_large`, `params.max_bytes`).
+        Blobs count against the organization's storage like files, signed or not (507 `insufficient_storage`,
+        reason `organization`). A blob with `folder_id` also counts against that space's quota (reason `space`).
+        Until its object arrives, a blob counts among the caller's unfinished uploads (507 reason
+        `unfinished_uploads`, see `createMediaUpload`), and one whose object hasn't arrived after 2 hours is
+        dropped. The URL signs the declared `size` and SHA-256, so
         it accepts only exactly those bytes; `Content-Length` is not in the returned headers because the client's
         HTTP stack sends it. Every `PUT` must carry the returned headers, including `x-amz-checksum-sha256` and
         `x-amz-meta-sha256`. `already_present` means the bytes are already in the bucket.
@@ -564,6 +726,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
 
   /v1/blobs/{sha256}:
     parameters:
@@ -799,8 +962,13 @@ paths:
         back with `multipart` instead of `url`: sign each part with `signMediaUploadParts`, `PUT` it, then call
         `completeMediaUpload`. `already_present` means the bytes are already there and no upload is needed. Then call
         `createMedia`. 409 `name_taken`; 413 `file_too_large` (S3 objects are limited to 5 TiB); 422
-        `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota, counting
-        uploads that were signed but not registered yet.
+        `storage_not_configured`; 507 `insufficient_storage` when the file won't fit the space's quota (reason
+        `space`) or the server's storage cap (reason `organization`), counting uploads that were signed but not
+        registered yet. Except for org admins, one person's unfinished uploads and blob reservations (theirs and
+        their API keys') may hold at most half of what is left in the space and under the cap (507 reason
+        `unfinished_uploads`, `free_bytes` is what they may still reserve), though someone holding none may always
+        start one upload that fits in what is left, and at most 20 uploads at a time (422 `quota_exceeded`). A signed `PUT` whose object
+        hasn't arrived after 2 hours, and a multipart upload with no part signed after 2 hours, are dropped.
       requestBody:
         required: true
         content:
@@ -1354,7 +1522,9 @@ paths:
       operationId: deleteFolder
       tags: [playlists]
       description: |
-        Editor in the space. Its media, playlists and subfolders move to its parent.
+        Editor in the space. Its media, playlists and subfolders move to its parent. Media has to be in a folder, so a
+        top-level folder's own files are deleted as `deleteMedia` does for each (kept as missing while a playlist uses
+        them); its playlists and subfolders move to the top level.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1492,7 +1662,8 @@ paths:
         An org admin, or someone who administers every space the node's screens are in (403 `admin_required` otherwise;
         editors and operators only read). `screens=keep` (the default) leaves the node's screens in place but unplaced
         (`node_id` null; their schedules and spaces are unchanged). `screens=delete` deletes those
-        screens exactly as `deleteScreen` does. In both cases the node's assignments are removed, its device
+        screens exactly as `deleteScreen` does, so it needs an org admin like `deleteScreen` (403 `admin_required`).
+        Guest links the device made are revoked. In both cases the node's assignments are removed, its device
         token revoked, its socket sent `unpaired` with `reason` (default `removed`) and closed, and cached statuses dropped.
         Studio receives `node_updated` and the affected screen events. The deletion is written to the audit log as
         `node.deleted`; with `reason=disconnected` (Studio's Disconnect) it is `node.disconnected`, and each kept screen
@@ -1589,6 +1760,9 @@ paths:
         authorisation; no extra code or auth), `mirror` (mirror another screen on this node), `confidence` (watch a
         screen), or `off`. For `new_screen`, `name` is required and `space_ids` defaults to the node's paired spaces.
         Permissions follow assignment edits: editor on affected screens; org admin when the change touches no screen.
+        `new_screen` also needs what deleting the node needs (an org admin, or an admin of every space the node is
+        in; 403 `admin_required`), admin of each chosen space, and editor on whatever the output showed before.
+        `confidence` needs a screen some output plays (422 `screen_not_played`).
       requestBody:
         required: true
         content:
@@ -1750,7 +1924,10 @@ paths:
     post:
       operationId: extendGuestLink
       tags: [device]
-      description: Guest token only. Extends the current guest link by the screen's effective duration.
+      description: |
+        Guest token only. Extends the current guest link by the screen's effective duration, but never past 30 days
+        after it was made. 401 when guest remote is now off for the screen (reason `guest_remote_disabled`) or the
+        link is already 30 days old (reason `guest_link_too_old`).
       responses:
         '200':
           description: Extended
@@ -2148,7 +2325,9 @@ paths:
       description: |
         Editor role. Quick toggles for control surfaces: `enabled`, and `skip_add` / `skip_remove` (YYYY-MM-DD dates of a
         weekly entry's `skip_dates`; 422 `skip_not_weekly` on a one-off). Enabling, or removing skip dates, checks for
-        clashes like an update (409 `schedule_conflict`, `resolution`).
+        clashes like an update (409 `schedule_conflict`, `resolution`). Every schedule date is in the years 2000 to
+        2200 (422 `invalid_schedule`, reason `date_invalid`), and an entry keeps at most 500 skip dates (reason
+        `too_many_skip_dates`).
       requestBody:
         required: true
         content:
@@ -2351,7 +2530,10 @@ paths:
       tags: [api-keys]
       description: |
         Org admins see every key, everyone else their own. Never includes the token. Not available to
-        devices or API keys (403).
+        devices or API keys (403). Keys that expired more than a day ago are left out unless
+        `include_expired=true` (expired keys are kept for 30 days, and at most 100 rows per person).
+      parameters:
+        - { name: include_expired, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
         '200':
           description: Keys
@@ -2371,7 +2553,15 @@ paths:
         (default: every space the caller holds that role in; an org admin's default is every space, including later
         ones) and never exceeds what the caller holds: 422 `space_not_held`, `invalid_space`, `no_spaces`. `admin`
         with no `space_ids` from an org admin is an org admin key; otherwise it is admin of the listed spaces.
-        `monitor` is for org admins (403). A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`). The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
+        `monitor` is for org admins (403). A key cannot mint keys. A person may hold at most 25 keys (422 `too_many_keys`);
+        past 100 rows, expired ones included, minting drops their oldest expired keys.
+        A key never holds more than its creator does now, as far as the server knows (their space memberships and
+        the sign-in groups of their latest request, or the latest the hosting gateway set through
+        `setUserAccess`): each request caps it at the creator's current role in each of its spaces, drops spaces
+        they no longer hold, and an org admin or monitor key stops being one once its creator is no longer an org
+        admin. Keys whose creator hasn't signed in since this was added keep their stored rights until they do,
+        unless the server runs with `STILLFRAME_UNKNOWN_GROUPS=empty`: then the creator has no org role, no monitor
+        role, and only the space roles of their own membership rows. The token (`sfk_` + 48 hex + 8 hex checksum) is returned once and
         only its SHA-256 is stored. Expires after a year unless `expires_at` or `never` says otherwise. Recorded
         in the audit log.
       requestBody:
@@ -2535,7 +2725,8 @@ paths:
       description: |
         Org admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
         `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`,
-        and `node.deleted` (with `screens` and the deleted `screen_ids`). Tokens are never recorded.
+        `user.access_set` (the hosting gateway set a person's groups), and `node.deleted` (with `screens` and the
+        deleted `screen_ids`). Tokens are never recorded.
         Rows are kept for 400 days.
       parameters:
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
@@ -2558,6 +2749,54 @@ paths:
                     action: { type: string }
                     target: { type: [string, 'null'] }
                     detail: { type: object }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/users/{subject}/access:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: subject, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 255 } }
+    put:
+      operationId: setUserAccess
+      tags: [organizations]
+      description: |
+        For the hosting gateway only: the caller's subject must be exactly `stillframe-gateway` and its token's
+        groups must include `org-admin`. Anyone else, API keys and the bootstrap token included, gets 403
+        `service_only`. Sets the sign-in groups this server keeps for `subject` (creating the person's row if
+        missing), the same group strings the gateway puts in tokens; `[]` means no org role. In one transaction it
+        then revokes every unexpired API key that person made whose rights exceed what those groups and their own
+        space membership rows give (with `[]` and no rows, all of them), deletes the space invitations they sent
+        to spaces they no longer administer, and deletes their approved device codes not yet collected whose
+        grant they no longer hold. Once committed it closes their keys' sockets and, when the groups changed,
+        their own. A token for that person issued before this call no longer overwrites the groups or acts with
+        its own. Idempotent; not held to any per-person write or key budget. Recorded in the audit log
+        (`user.access_set`, and `api_key.revoked` for each key) when anything changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [groups]
+              properties:
+                groups:
+                  type: array
+                  maxItems: 100
+                  items: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: What was revoked and dropped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked_api_keys, dropped_invites, dropped_grants]
+                properties:
+                  revoked_api_keys: { type: integer, minimum: 0 }
+                  dropped_invites: { type: integer, minimum: 0 }
+                  dropped_grants: { type: integer, minimum: 0 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/auth/device_authorization:
@@ -2599,7 +2838,9 @@ paths:
         RFC's `error`: `authorization_pending` (keep polling), `slow_down` (polled inside `interval`; add 5 s),
         `expired_token` (ask for a new code), `invalid_grant` (unknown, or the key was already collected),
         `unsupported_grant_type`, `invalid_request`, `access_denied` (the approver already holds the maximum number of
-        keys: keys are minted at collection, so the cap is enforced here too). Errors here use `error` and `error_description`, not `Error`.
+        keys, or no longer holds the approved role in every approved space: keys are minted at collection, so both
+        are checked here too; a code refused for lost rights is spent). An approval not yet collected is dropped when
+        its approver is removed from a space or lowered there, and the next poll gets `invalid_grant`. Errors here use `error` and `error_description`, not `Error`.
       requestBody:
         required: true
         content:
@@ -2679,8 +2920,8 @@ paths:
         `reason: replaced`; an offline device gets a 401 with reason `device_unpaired`), and the new node is bound with
         the screen's name, schedule, spaces, tags and floor plan spot unchanged. There is never a moment with two live
         devices, and there is no undo: going back means replacing again with the code the old device now shows. Allowed
-        for an org admin, or someone who administers every space the screen is in (403 `admin_required`); a screen
-        with no space is the org admins' alone. `name` then defaults to the device's own name. 404 `pairing_not_found`
+        for an org admin, or someone who administers every space the screen is in and every space the old device
+        serves (403 `admin_required`), since its other jobs go with it; a screen with no space is the org admins' alone. `name` then defaults to the device's own name. 404 `pairing_not_found`
         for a code that never existed or timed out (one wording); 409 `device_in_use` for a code whose device already
         has a screen; 422 `replace_needs_screen_device` for a node pairing; 422 `different_network` when the new
         device's public address differs from the old one's, unless `confirm_screen_name` equals the screen's name.
@@ -2749,15 +2990,18 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
-      - name: secret
-        in: query
-        required: true
+      - name: x-pairing-secret
+        in: header
+        required: false
+        description: The pairing secret. Send it here, so it stays out of URLs and logs.
         schema: { type: string }
     get:
       operationId: pollPairing
       tags: [pairing]
       security: []
       description: |
+        The pairing secret goes in the `x-pairing-secret` header (or a POST body); a secret in the URL is not
+        accepted. Answers are sent with `Cache-Control: no-store`.
         Device polls (~2 s). `device_token` is returned once, on the first poll after claim. A claimed answer also
         carries what the hand-off screen shows ("Screen added", the screen's name, the org's name) and the theme
         and logos, so the Player needs no manifest to draw it. The logo blobs are read with the new device token.
@@ -2794,7 +3038,8 @@ paths:
         The ETag changes when the active playlist, a scheduled boundary, or a referenced playlist version changes;
         honors `If-None-Match` with 304. `screen_id` selects the screen; it may be omitted when the node has exactly one
         screen (422 `screen_id_required` otherwise). A screen that is not the node's is 404, unless the node has a
-        control or confidence assignment for it.
+        control or confidence assignment for it. For a guest link, `media[].created_by`,
+        `media[].source_filename` and the playlists' and soundtracks' `updated_by` are left out (null or absent).
       parameters:
         - { $ref: '#/components/parameters/DeviceScreenIdQuery' }
         - name: If-None-Match
@@ -2866,7 +3111,9 @@ paths:
       description: |
         Device token only. Picks a playlist available on the screen (null = home menu; 422
         `playlist_unavailable` otherwise). If the screen has a schedule in the next 14 days this is an
-        override until the next scheduled change; otherwise it sets the screen's fallback. Logged to the
+        override until the next scheduled change; otherwise it sets the screen's fallback. A guest link never sets
+        the fallback: its choice is always an override that ends when the link does (its expiry or 30-day lifetime),
+        or at the next scheduled change if that comes first. Logged to the
         activity log with the node as the actor. The device gets `manifest_changed`; reaching users get
         `screen_updated`.
         This is the same whether chosen on a Control output or with a remote. `screen_id` in the body
@@ -3012,7 +3259,10 @@ paths:
         `off`), `screen_required` (control and confidence need `screen_id`), `audio_conflict` (one
         audio-enabled assignment per screen across the org), `invalid_assignments` (including reason
         `job_not_supported` with `params.job`, `params.output` and `params.platform` when a job is not in
-        the node's reported capabilities; unknown capabilities allow every job). A program job without
+        the node's reported capabilities; unknown capabilities allow every job), `screen_not_played` (a new
+        confidence job for a screen no output plays; one the node already had is kept). A device can't raise its
+        own job for a screen: control needs control or program there before, and program needs program (403
+        `job_not_allowed`, reason `job_raised`, `params.screen`). A program job without
         `screen_id` is stored as is and the screen is created with `createDeviceScreen`. Removing a
         screen's last program job unplaces the screen (it is never deleted).
       requestBody:
@@ -3108,11 +3358,15 @@ paths:
       operationId: mintGuestLink
       tags: [device]
       description: |
-        Device token only (the screen's own device). Mint a guest remote link for the screen: a screen-scoped
+        Device token only: the screen's own device, or one with a control job for it (a confidence-only device gets
+        403 reason `screen_not_controlled`). Mint a guest remote link for the screen: a screen-scoped
         expiring token the Remote app holds instead of a person (see `GuestLink`). The org default
         (`Settings.guest_remote_enabled`) or the space override (`Space.guest_remote_enabled`) decides whether
         links may be created at all (403 `guest_remote_disabled`). The token is returned once; only its hash is
-        stored. The guest holds everything the Remote app does for that one screen.
+        stored. The guest holds everything the Remote app does for that one screen. A link stops working when guest
+        remote is turned off for the screen, 30 days after it was made however often it is extended, when the
+        device that made it is unpaired or replaced, and while that device no longer plays the screen or holds a
+        control job for it (401 reason `screen_not_controlled`).
       responses:
         '201':
           description: Guest link created
@@ -3205,6 +3459,11 @@ components:
       description: |
         The org this request is for. Optional on a self-hosted server; if present it must match,
         else `404 organization_not_found`. A hosting gateway requires it and routes by it.
+      schema: { type: string }
+    MemberId:
+      name: memberId
+      in: path
+      required: true
       schema: { type: string }
     InviteId:
       name: inviteId
@@ -3333,7 +3592,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     InsufficientStorage:
-      description: 'Not enough space in the space''s quota (code `insufficient_storage`; `free_bytes` says how much is left)'
+      description: 'Not enough room (code `insufficient_storage`; reason `space` for the space''s quota, `organization` for the server''s storage cap, or `unfinished_uploads` when the caller''s own unfinished uploads already hold half of what is left; `free_bytes` says how much is left)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -3411,7 +3670,7 @@ components:
             - `storage_unreachable`: `s3`
             - `target_not_assigned`
             - `too_many_sockets`: the person and their API keys already hold the open-socket cap (429)
-            - `unauthorized`: reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why
+            - `unauthorized`: reason `screen_not_controlled` when a guest link's device no longer plays or controls its screen; reason `device_unpaired` (with `params.reason` of `disconnected`, `replaced` or `removed`) when a device's token was revoked, so a TV that was offline at the time can say why
             - `unknown_node`
             - `unknown_output`
             - `unknown_screen`
@@ -3519,6 +3778,87 @@ components:
           description: Pending invites (always empty self-hosted)
           items: { $ref: '#/components/schemas/Invite' }
 
+    OrganizationMember:
+      type: object
+      required: [id, role]
+      properties:
+        id: { type: string }
+        name: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        role: { type: string, enum: [admin, editor, member] }
+        joined_at: { type: string, format: date-time }
+
+    OrganizationMemberList:
+      type: object
+      required: [members]
+      properties:
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationMember' }
+
+    OrganizationMemberInput:
+      type: object
+      required: [role]
+      properties:
+        role: { type: string, enum: [admin, editor, member] }
+
+    OrganizationMemberRemoved:
+      type: object
+      required: [api_keys]
+      properties:
+        api_keys:
+          type: array
+          description: Keys the person made, still valid, for an admin to revoke
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+
+    OrganizationInviteInput:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string, format: email }
+        role: { type: string, enum: [admin, editor] }
+
+    OrganizationInvite:
+      type: object
+      required: [id, email, role, expires_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [admin, editor] }
+        expires_at: { type: string, format: date-time }
+
+    OrganizationStorage:
+      type: object
+      required: [kind, own_allowed]
+      properties:
+        kind: { type: string, enum: [ours, own], description: The host's storage or the organization's own bucket }
+        own_allowed: { type: boolean, description: Whether this organization may use its own bucket }
+        status: { type: string, enum: [ok, moving, unreachable], description: Own bucket only }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean }
+        access_key_hint: { type: string, description: Last 4 characters of the access key id }
+        checked_at: { type: string, format: date-time, nullable: true }
+
+    OrganizationStorageInput:
+      type: object
+      required: [endpoint, region, bucket, access_key_id, secret_access_key]
+      properties:
+        endpoint: { type: string, description: https URL of the S3-compatible service }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean, default: false }
+        access_key_id: { type: string }
+        secret_access_key: { type: string, writeOnly: true }
+
     OrganizationInput:
       type: object
       required: [name, timezone, first_space_name]
@@ -3575,6 +3915,15 @@ components:
           items: { $ref: '#/components/schemas/SettingName' }
         configured: { type: boolean, description: 'False until the org name has been set (by env var or PATCH): drives first-run setup' }
         storage_configured: { type: boolean, description: Whether the server configuration provides S3 storage }
+        storage:
+          type: object
+          properties:
+            limit_bytes:
+              type: [integer, 'null']
+              description: 'Server-wide storage cap in bytes (STILLFRAME_MAX_STORAGE_BYTES); null when there is none'
+            used_bytes:
+              type: integer
+              description: 'Bytes stored and signed for upload across every space; a file shared by spaces counts once'
         image_sha256: { type: string, description: The org picture, fetched with `getBlob` }
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }
@@ -3915,7 +4264,7 @@ components:
       required: [sha256, size]
       properties:
         sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
-        size: { type: integer, format: int64, description: 'Bytes; at most 25 MiB' }
+        size: { type: integer, format: int64, description: 'Bytes; at most 5 MiB, or 25 MiB for an org admin''s blob without folder_id' }
         folder_id:
           type: string
           format: uuid

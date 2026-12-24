@@ -97,10 +97,22 @@ pub async fn list(
     ApiQuery(q): ApiQuery<super::ListQuery>,
 ) -> ApiResult<Json<ScheduleList>> {
     super::assignments::require_user(&p)?;
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
-    let all = schedule::all_entries(&s).await?;
+    let space_filter = if q.space_id.is_some() {
+        None
+    } else {
+        access::visible_space_ids(&p)
+    };
+    let all = if let Some(space_id) = &q.space_id {
+        schedule::entries_for_spaces(&s, std::slice::from_ref(space_id)).await?
+    } else if let Some(spaces) = &space_filter {
+        schedule::entries_for_spaces(&s, spaces).await?
+    } else {
+        schedule::all_entries(&s).await?
+    };
     let w = World::load(&s).await?;
     let names = playlist_names(&s).await?;
     let in_space = |e: &Entry, space: &str| {
@@ -217,9 +229,10 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             let on = |v: &Option<String>| -> ApiResult<Option<chrono::NaiveDate>> {
                 match v {
                     None => Ok(None),
-                    Some(d) => schedule::parse_date(d)
-                        .map(Some)
-                        .ok_or_else(|| invalid("dates must be YYYY-MM-DD").because("date_invalid")),
+                    Some(d) => schedule::parse_date(d).map(Some).ok_or_else(|| {
+                        invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
+                            .because("date_invalid")
+                    }),
                 }
             };
             for d in &input.skip_dates {
@@ -227,6 +240,7 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             }
             input.skip_dates.sort();
             input.skip_dates.dedup();
+            check_skip_count(&input.skip_dates)?;
             if let (Some(a), Some(b)) = (on(&input.starts_on)?, on(&input.ends_on)?) {
                 if b < a {
                     return Err(
@@ -243,7 +257,7 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
                 input.ends_at.as_deref().and_then(schedule::parse_local),
             ) else {
                 return Err(invalid(
-                    "starts_at and ends_at must be YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS",
+                    "starts_at and ends_at must be YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, in the years 2000 to 2200",
                 )
                 .because("datetime_invalid"));
             };
@@ -259,6 +273,18 @@ fn validate(input: &mut EntryInput) -> ApiResult<()> {
             input.ends_on = None;
             input.skip_dates.clear();
         }
+    }
+    Ok(())
+}
+
+/// The most skip dates one weekly entry may keep.
+pub const MAX_SKIP_DATES: usize = 500;
+
+fn check_skip_count(dates: &[String]) -> ApiResult<()> {
+    if dates.len() > MAX_SKIP_DATES {
+        return Err(invalid("a weekly entry can skip at most 500 dates")
+            .because("too_many_skip_dates")
+            .with("max", MAX_SKIP_DATES));
     }
     Ok(())
 }
@@ -324,6 +350,7 @@ struct Replaced {
 /// Only conflicting screens change. Older entries' other screens stay.
 async fn resolve_conflicts(
     s: &AppState,
+    p: &Principal,
     w: &World,
     cand: &mut Entry,
     resolution: Option<Resolution>,
@@ -361,6 +388,11 @@ async fn resolve_conflicts(
                 else {
                     continue;
                 };
+                // Taking screens from another entry requires edit rights on the replaced entry;
+                // otherwise answer 409 (R4-20).
+                if !access::can_edit_entry(p, w, &entry.screen_ids, &entry.group_ids) {
+                    return Err(schedule::conflict_error(&[c]));
+                }
                 for screen in &c.screen_ids {
                     entry.screen_ids.retain(|id| id != screen);
                     if entry.group_ids.iter().any(|g| w.in_group(screen, g))
@@ -464,6 +496,57 @@ async fn check_caps(
     Ok(())
 }
 
+/// Fresh access checks for an entry's targets inside its write transaction.
+async fn require_fresh_targets(
+    tx: &mut sqlx::SqliteConnection,
+    s: &AppState,
+    p: &Principal,
+    w: &World,
+    screen_ids: &[String],
+    group_ids: &[String],
+) -> ApiResult<()> {
+    crate::auth::require_fresh_key_conn(tx, p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(tx, p).await?;
+    }
+    if p.kind == crate::auth::Kind::Bootstrap {
+        return Ok(());
+    }
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(tx, s, p).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason == Some("access_changed") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if screen_ids.is_empty() && group_ids.is_empty() {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
+    for screen in screen_ids {
+        let Some(spaces) = w.screen_spaces.get(screen) else {
+            return Err(ApiError::forbidden().because("access_changed"));
+        };
+        let mut spaces: Vec<String> = spaces.iter().cloned().collect();
+        spaces.sort();
+        crate::auth::require_fresh_any_space_role_conn(tx, s, p, &spaces, SpaceRole::Editor)
+            .await?;
+    }
+    for group in group_ids {
+        let Some(g) = w.groups.get(group) else {
+            return Err(ApiError::forbidden().because("access_changed"));
+        };
+        if group == crate::reach::ALL_GROUP {
+            crate::auth::require_fresh_org_editor_conn(tx, s, p).await?;
+            continue;
+        }
+        let mut spaces: Vec<String> = g.spaces.iter().cloned().collect();
+        spaces.sort();
+        crate::auth::require_fresh_any_space_role_conn(tx, s, p, &spaces, SpaceRole::Editor)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn editable(s: &AppState, p: &Principal, w: &World, id: &str) -> ApiResult<Entry> {
     super::assignments::require_user(p)?;
     let entry = fetch(s, id).await?;
@@ -486,8 +569,9 @@ pub async fn create(
     let id = new_id();
     let stamp = now();
     let mut cand = candidate(&input, &id, &stamp, Some(p.subject.clone()));
-    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
-    let mut tx = s.db.begin().await?;
+    let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &cand.screen_ids, &cand.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, group_ids, skip_screen_ids, kind, enabled, days, \
@@ -537,8 +621,10 @@ pub async fn update(
     check_targets(&p, &w, &mut input, current.playlist_id.as_deref())?;
     validate(&mut input)?;
     let mut cand = candidate(&input, &id, &current.created_at, current.created_by.clone());
-    let replaced = resolve_conflicts(&s, &w, &mut cand, input.resolution).await?;
-    let mut tx = s.db.begin().await?;
+    let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &current.screen_ids, &current.group_ids).await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &cand.screen_ids, &cand.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, group_ids = ?, skip_screen_ids = ?, \
@@ -606,20 +692,25 @@ pub async fn patch(
         }
         for d in input.skip_add.iter().chain(&input.skip_remove) {
             if schedule::parse_date(d).is_none() {
-                return Err(invalid("dates must be YYYY-MM-DD").because("date_invalid"));
+                return Err(
+                    invalid("dates must be YYYY-MM-DD, in the years 2000 to 2200")
+                        .because("date_invalid"),
+                );
             }
         }
         entry.skip_dates.retain(|d| !input.skip_remove.contains(d));
         entry.skip_dates.extend(input.skip_add.iter().cloned());
         entry.skip_dates.sort();
         entry.skip_dates.dedup();
+        check_skip_count(&entry.skip_dates)?;
     }
     let replaced = if widens {
-        resolve_conflicts(&s, &w, &mut entry, input.resolution).await?
+        resolve_conflicts(&s, &p, &w, &mut entry, input.resolution).await?
     } else {
         vec![]
     };
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &entry.screen_ids, &entry.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "UPDATE schedule_entries SET enabled = ?, skip_dates = ?, skip_screen_ids = ?, updated_at = ? WHERE id = ?",
@@ -644,11 +735,14 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let w = World::load(&s).await?;
-    editable(&s, &p, &w, &id).await?;
+    let entry = editable(&s, &p, &w, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &entry.screen_ids, &entry.group_ids).await?;
     sqlx::query("DELETE FROM schedule_entries WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     crate::notices::resolve_entry(&s, &id).await?;
     notify_schedule_changed(&s, &p).await?;
     Ok(StatusCode::NO_CONTENT)
