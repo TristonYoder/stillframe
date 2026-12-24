@@ -179,8 +179,7 @@ pub async fn create(
         "spaces",
     )
     .await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     let position = match input.position {
         Some(n) => n,
         None => {
@@ -443,9 +442,7 @@ pub async fn delete(
     .bind(&id)
     .fetch_all(&s.db)
     .await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     let mut emptied = vec![];
     for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);

@@ -612,13 +612,7 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let st = editable(&s, &p, &id).await?;
     in_use(&s, &id).await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &st.space_id, SpaceRole::Editor)
-        .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &st.space_id).await?;
     sqlx::query("DELETE FROM soundtracks WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)

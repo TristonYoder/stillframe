@@ -106,8 +106,7 @@ pub async fn create(
     validate(&mut input)?;
     check_blob(&s, &input).await?;
     let id = new_id();
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     let position = match input.position {
         Some(n) => n,
         None => {
@@ -145,8 +144,7 @@ pub async fn update(
     p.require_admin()?;
     validate(&mut input)?;
     check_blob(&s, &input).await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     sqlx::query("UPDATE floor_plans SET name = ?, image_sha256 = ?, image_width = ?, image_height = ?, position = ? WHERE id = ?")
         .bind(&input.name)
         .bind(&input.image_sha256)
@@ -175,8 +173,7 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
     let existing = fetch(&s, &id).await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     sqlx::query("UPDATE screens SET placement_plan_id = NULL, placement_x = NULL, placement_y = NULL, placement_width = NULL, placement_style = NULL WHERE placement_plan_id = ?")
         .bind(&id)
         .execute(&mut *tx)

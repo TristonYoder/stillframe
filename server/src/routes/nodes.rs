@@ -228,8 +228,7 @@ pub async fn patch(
     }
     if let Some(raw) = &input.name {
         let name = crate::util::clean_name(raw)?;
-        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+        let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
         sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
             .bind(name)
             .bind(&id)

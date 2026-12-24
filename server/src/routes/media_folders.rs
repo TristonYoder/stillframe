@@ -285,13 +285,7 @@ pub async fn create(
         }
     }
     let id = new_id();
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &input.space_id, SpaceRole::Editor)
-        .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &input.space_id).await?;
     let name = check_folder_write(
         &mut tx,
         &input.space_id,
@@ -373,19 +367,7 @@ pub async fn patch(
         None => name.clone(),
     };
     let sub = tree.subtree(&id);
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &folder.space_id,
-        SpaceRole::Editor,
-    )
-    .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &folder.space_id).await?;
     check_folder_write(
         &mut tx,
         &folder.space_id,
@@ -437,13 +419,7 @@ pub async fn delete(
     for file in &files {
         library::delete_media(&s, &p, file).await?;
     }
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &space_id, SpaceRole::Editor)
-        .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &space_id).await?;
     for f in sub.iter().rev() {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(f)

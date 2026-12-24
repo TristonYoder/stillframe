@@ -313,19 +313,7 @@ pub async fn upload(
         let gate = s.media_gate.lock().await;
         library::ensure_space_for_upload(&s, &space, input.size, None).await?;
         library::ensure_person_room(&s, &p, &space, input.size, None).await?;
-        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-        crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-        crate::auth::require_fresh_space_role_conn(
-            &mut tx,
-            &s,
-            &p,
-            &space.id,
-            crate::auth::SpaceRole::Editor,
-        )
-        .await?;
-        if p.kind == crate::auth::Kind::User {
-            crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-        }
+        let mut tx = crate::auth::begin_space_edit(&s, &p, &space.id).await?;
         sqlx::query(
             "INSERT INTO media_uploads (id, s3_upload_id, space_id, folder_id, name, replaces, object_key, sha256, size,
                 part_size, part_count, created_by, created_at)
@@ -377,19 +365,7 @@ pub async fn upload(
     let gate = s.media_gate.lock().await;
     library::ensure_space_for_upload(&s, &space, input.size, reissued.as_deref()).await?;
     library::ensure_person_room(&s, &p, &space, input.size, reissued.as_deref()).await?;
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &space.id,
-        crate::auth::SpaceRole::Editor,
-    )
-    .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &space.id).await?;
     sqlx::query(
         "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -711,19 +687,7 @@ async fn finish_upload(
         )
         .because("joined"));
     }
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &row.space_id,
-        crate::auth::SpaceRole::Editor,
-    )
-    .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &row.space_id).await?;
     sqlx::query(
         "INSERT INTO media_upload_targets (object_key, space_id, folder_id, name, replaces, sha256, size, created_by, created_at, sha_verified)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1056,19 +1020,7 @@ pub async fn create(
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &space.id,
-        crate::auth::SpaceRole::Editor,
-    )
-    .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &space.id).await?;
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
             codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
@@ -1185,16 +1137,7 @@ pub async fn patch(
         }
     }
     let path = format!("{}/{name}", tree.path(&folder));
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &m.space_id,
-        crate::auth::SpaceRole::Editor,
-    )
-    .await?;
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &m.space_id).await?;
     if dest.space_id != m.space_id {
         crate::auth::require_fresh_space_role_conn(
             &mut tx,
@@ -1449,19 +1392,7 @@ pub async fn replace(
             ))
         }
     };
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-    crate::auth::require_fresh_space_role_conn(
-        &mut tx,
-        &s,
-        &p,
-        &m.space_id,
-        crate::auth::SpaceRole::Editor,
-    )
-    .await?;
-    if p.kind == crate::auth::Kind::User {
-        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
-    }
+    let mut tx = crate::auth::begin_space_edit(&s, &p, &m.space_id).await?;
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
             duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,

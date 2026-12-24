@@ -1200,6 +1200,26 @@ pub async fn require_fresh_org_editor_conn(
     }
 }
 
+type WriteTx = sqlx::Transaction<'static, sqlx::Sqlite>;
+
+/// A write transaction for a caller who still edits `space_id`.
+pub async fn begin_space_edit(
+    state: &AppState,
+    p: &Principal,
+    space_id: &str,
+) -> ApiResult<WriteTx> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_space_role_conn(&mut tx, state, p, space_id, SpaceRole::Editor).await?;
+    Ok(tx)
+}
+
+/// A write transaction for a caller who is still an org admin.
+pub async fn begin_org_admin(state: &AppState, p: &Principal) -> ApiResult<WriteTx> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_org_admin_conn(&mut tx, state, p).await?;
+    Ok(tx)
+}
+
 /// Recomputes the caller's effective role in any of `spaces` inside a granting tx.
 /// An empty list only succeeds for an org admin. Returns `access_changed` when none hold `min`.
 pub async fn require_fresh_any_space_role_conn(

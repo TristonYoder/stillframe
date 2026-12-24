@@ -136,8 +136,7 @@ pub async fn create(
     let codec = check_codec(&input.codec)?;
     let id = new_id();
     let ts = now();
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     if input.is_default {
         sqlx::query(
             "UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1",
@@ -219,8 +218,7 @@ pub async fn patch(
         .unwrap_or(cur.reencode_within_limits != 0);
     let is_default = input.is_default.unwrap_or(cur.is_default != 0);
     let ts = now();
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     if is_default && cur.is_default == 0 {
         sqlx::query(
             "UPDATE quality_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1",
@@ -303,8 +301,7 @@ pub async fn delete(
         )
         .because("profile_in_use"));
     }
-    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
+    let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
     let res = sqlx::query("DELETE FROM quality_profiles WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
