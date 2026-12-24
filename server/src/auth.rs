@@ -1050,6 +1050,56 @@ async fn key_grant_row(
         .ok_or_else(|| ApiError::forbidden().because("access_changed"))
 }
 
+/// What a calling key may do now: its own role, capped by what its creator holds.
+struct KeyGrant {
+    role: SpaceRole,
+    wanted: Option<Vec<String>>,
+    creator: Option<Principal>,
+}
+
+impl KeyGrant {
+    async fn load(
+        conn: &mut sqlx::SqliteConnection,
+        state: &AppState,
+        role: SpaceRole,
+        space_ids: Option<String>,
+        created_by: &str,
+    ) -> ApiResult<Self> {
+        let creator = last_known_roles_conn(conn, state, created_by).await?;
+        let wanted = space_ids.map(|j| serde_json::from_str(&j).unwrap_or_default());
+        Ok(Self {
+            role,
+            wanted,
+            creator,
+        })
+    }
+
+    /// An admin key for every space, while its creator is an org admin.
+    fn everywhere(&self) -> bool {
+        self.role == SpaceRole::Admin
+            && self.wanted.is_none()
+            && self.creator.as_ref().is_none_or(|c| c.is_org_admin())
+    }
+
+    fn role_in(&self, space_id: &str) -> Option<SpaceRole> {
+        if self.everywhere() {
+            return Some(SpaceRole::Admin);
+        }
+        if self
+            .wanted
+            .as_ref()
+            .is_some_and(|w| !w.iter().any(|s| s == space_id))
+        {
+            return None;
+        }
+        let creator_role = match &self.creator {
+            Some(c) => c.role_in(space_id),
+            None => Some(self.role),
+        };
+        creator_role.map(|r| r.min(self.role))
+    }
+}
+
 /// Recompute the caller's effective role in `space` from the DB inside a granting tx.
 /// API keys must still exist. Users are checked against stored idp groups + space_members rows.
 pub async fn require_fresh_space_role_conn(
@@ -1069,25 +1119,8 @@ pub async fn require_fresh_space_role_conn(
             }
             let role = SpaceRole::parse(&role)
                 .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
-            let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
-            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
-            let wanted: Option<Vec<String>> = space_ids
-                .as_deref()
-                .map(|j| serde_json::from_str(j).unwrap_or_default());
-            let effective = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
-                Some(SpaceRole::Admin)
-            } else if wanted
-                .as_ref()
-                .is_some_and(|w| !w.iter().any(|s| s == space_id))
-            {
-                None
-            } else {
-                let creator_role = match &creator {
-                    Some(c) => c.role_in(space_id),
-                    None => Some(role),
-                };
-                creator_role.map(|r| r.min(role))
-            };
+            let grant = KeyGrant::load(conn, state, role, space_ids, &created_by).await?;
+            let effective = grant.role_in(space_id);
             if effective.is_some_and(|r| r >= min) {
                 Ok(())
             } else {
@@ -1210,60 +1243,22 @@ pub async fn require_fresh_pair_conn(
             }
             let role = SpaceRole::parse(&role)
                 .ok_or_else(|| ApiError::forbidden().because("access_changed"))?;
-            let creator = last_known_roles_conn(&mut *conn, state, &created_by).await?;
-            let creator_admin = creator.as_ref().is_none_or(|c| c.is_org_admin());
-            let wanted: Option<Vec<String>> = key_space_ids
-                .as_deref()
-                .map(|j| serde_json::from_str(j).unwrap_or_default());
-            let can_pair_some = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
+            let grant = KeyGrant::load(conn, state, role, key_space_ids, &created_by).await?;
+            let can_pair = |sid: &str| grant.role_in(sid).is_some_and(|r| r >= SpaceRole::Admin);
+            let can_pair_some = if grant.everywhere() {
                 true
             } else {
                 let spaces: Vec<(String,)> = sqlx::query_as("SELECT id FROM spaces")
                     .fetch_all(&mut *conn)
                     .await?;
-                let mut any = false;
-                for (sid,) in spaces {
-                    if wanted
-                        .as_ref()
-                        .is_some_and(|w| !w.iter().any(|s| s == &sid))
-                    {
-                        continue;
-                    }
-                    let creator_role = match &creator {
-                        Some(c) => c.role_in(&sid),
-                        None => Some(role),
-                    };
-                    if creator_role
-                        .map(|r| r.min(role))
-                        .is_some_and(|r| r >= SpaceRole::Admin)
-                    {
-                        any = true;
-                        break;
-                    }
-                }
-                any
+                spaces.iter().any(|(sid,)| can_pair(sid))
             };
             if !can_pair_some {
                 return Err(ApiError::forbidden().because("access_changed"));
             }
             if let Some(targets) = space_ids {
-                for sid in targets {
-                    let ok = if role == SpaceRole::Admin && wanted.is_none() && creator_admin {
-                        true
-                    } else if wanted.as_ref().is_some_and(|w| !w.iter().any(|s| s == sid)) {
-                        false
-                    } else {
-                        let creator_role = match &creator {
-                            Some(c) => c.role_in(sid),
-                            None => Some(role),
-                        };
-                        creator_role
-                            .map(|r| r.min(role))
-                            .is_some_and(|r| r >= SpaceRole::Admin)
-                    };
-                    if !ok {
-                        return Err(ApiError::forbidden().because("access_changed"));
-                    }
+                if !targets.iter().all(|sid| can_pair(sid)) {
+                    return Err(ApiError::forbidden().because("access_changed"));
                 }
             }
             Ok(())
