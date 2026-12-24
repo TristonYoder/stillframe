@@ -15,6 +15,7 @@ pub mod routes;
 pub mod schedule;
 pub mod state;
 pub mod storage;
+pub mod tls;
 pub mod util;
 
 pub const BRAND_NAME: &str = env!("BRAND_NAME");

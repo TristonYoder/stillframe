@@ -23,6 +23,9 @@ pub async fn info(State(s): State<AppState>) -> Json<Value> {
         "server_id": s.server_id,
         "oidc_enabled": s.oidc.is_some(),
     });
+    if let Some(t) = &s.tls {
+        v["tls_pin"] = json!(t.pin);
+    }
     if let Some(u) = &s.cfg.public_url {
         v["public_url"] = json!(u);
         v["public_claim_url"] = json!(format!("{u}/claim"));

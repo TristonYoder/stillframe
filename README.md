@@ -2,7 +2,7 @@
 
 Digital signage server for Apple TV players. This README covers deployment and troubleshooting only.
 
-Status: alpha. The server speaks plain HTTP; put it behind a TLS reverse proxy for anything beyond a trusted LAN. The Apple TV player and Studio editor apps live in a separate repository.
+Status: alpha. The server serves TLS with a self-signed certificate on the same port as plain HTTP (see [TLS](#tls)); for anything beyond a trusted LAN, put it behind a TLS reverse proxy. The Apple TV player and Studio editor apps live in a separate repository.
 
 ## Run
 
@@ -20,7 +20,10 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 |---|---|---|
 | `STILLFRAME_PORT` | 8420 | |
 | `STILLFRAME_BIND` | 0.0.0.0 | |
-| `STILLFRAME_DATA_DIR` | ./data | `db.sqlite`, `backups/`, `tmp/` |
+| `STILLFRAME_DATA_DIR` | ./data | `db.sqlite`, `backups/`, `tmp/`, `tls/` |
+| `STILLFRAME_TLS` | auto | `auto` or `off`; TCP listener only (see [TLS](#tls)) |
+| `STILLFRAME_TLS_CERT_FILE` | | your own PEM certificate chain; set together with the key file |
+| `STILLFRAME_TLS_KEY_FILE` | | your own PEM private key |
 | `STILLFRAME_BOOTSTRAP_TOKEN_FILE` | | static org-admin bearer token |
 | `STILLFRAME_OIDC_ISSUER` | | enables OIDC sign-in |
 | `STILLFRAME_OIDC_CLIENT_ID` | | set this or the audience: with OIDC on, the server refuses to start without one |
@@ -54,6 +57,14 @@ The server is one organization. Its name and timezone come from the env vars abo
 - Only objects last written more than a day ago, and before the newest row in the database, are considered. Keys are compared after percent-decoding and Unicode NFC.
 - If more than 50 objects, or more than 5% of those listed, look unowned, the run stops without touching anything.
 - Nothing is deleted outright: each object is copied to `.stillframe/trash/<its key>` and then removed, and trash older than 14 days is deleted by a later run. Objects over 5 GiB are left in place and logged.
+
+### TLS
+
+With `STILLFRAME_TLS=auto` the one TCP port answers both HTTPS and plain HTTP, so saved `http://` addresses keep working. On first start the server makes an ECDSA key, `<data dir>/tls/key.pem` (mode 0600, folder 0700), and a self-signed certificate, `cert.pem`. The certificate is re-issued from the same key at startup when it is missing, unreadable or within 30 days of expiry. The server refuses to start if `key.pem` is readable by others or damaged.
+
+Clients trust the **key pin**: the SHA-256 (lowercase hex) of the certificate's SubjectPublicKeyInfo. It is logged at startup, reported as `tls_pin` in `/v1/info` and advertised over Bonjour. It changes only if the key does: keep `tls/` when you move the server. With your own certificate files the pin follows your key.
+
+`STILLFRAME_TLS=off` serves plain HTTP only. A unix socket (`STILLFRAME_LISTEN`) never uses TLS.
 
 ### Pairing and the TV menus
 

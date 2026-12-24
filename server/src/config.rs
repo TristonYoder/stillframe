@@ -88,6 +88,11 @@ pub struct Config {
     /// `<SLUG>_RECONCILE_BUCKET`: the daily job that removes objects nothing in the database owns.
     /// Off by default.
     pub reconcile_bucket: bool,
+    /// `<SLUG>_TLS`: `auto` (true, the default) or `off`. TCP listener only.
+    pub tls: bool,
+    /// The operator's own PEM pair (`<SLUG>_TLS_CERT_FILE`, `<SLUG>_TLS_KEY_FILE`).
+    pub tls_cert_file: Option<PathBuf>,
+    pub tls_key_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -120,6 +125,9 @@ impl Config {
             trust_forwarded_for: false,
             unknown_groups: UnknownGroups::Trust,
             reconcile_bucket: false,
+            tls: true,
+            tls_cert_file: None,
+            tls_key_file: None,
             max_storage_bytes: None,
             default_timezone: iana_time_zone::get_timezone()
                 .ok()
@@ -304,6 +312,12 @@ impl Config {
         if let Some(v) = get("reconcile_bucket") {
             cfg.reconcile_bucket = truthy(&v);
         }
+        if let Some(v) = get("tls") {
+            cfg.tls = parse_tls(&v)
+                .ok_or_else(|| anyhow::anyhow!("{prefix}_TLS must be auto or off, not {v}"))?;
+        }
+        cfg.tls_cert_file = get("tls_cert_file").map(PathBuf::from);
+        cfg.tls_key_file = get("tls_key_file").map(PathBuf::from);
         if let Some(v) = get("max_storage_bytes") {
             let v: i64 = v.parse()?;
             anyhow::ensure!(v > 0, "max_storage_bytes must be positive if set");
@@ -313,9 +327,24 @@ impl Config {
     }
 }
 
+fn parse_tls(v: &str) -> Option<bool> {
+    match v.trim().to_lowercase().as_str() {
+        "auto" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::UnknownGroups;
+    use super::{parse_tls, UnknownGroups};
+
+    #[test]
+    fn tls_takes_auto_or_off_only() {
+        assert_eq!(parse_tls("auto"), Some(true));
+        assert_eq!(parse_tls(" OFF "), Some(false));
+        assert_eq!(parse_tls("false"), None);
+    }
 
     #[test]
     fn unknown_groups_takes_trust_or_empty_only() {

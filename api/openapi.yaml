@@ -43,6 +43,13 @@ info:
     - Media blobs are content-addressed by lowercase hex SHA-256 and immutable. Every file is in one S3 bucket set
       by the server configuration.
     - Errors always use the `Error` schema.
+
+    Trust model:
+    - Self-hosted servers serve a self-signed certificate. Clients pin the SHA-256 of its
+      SubjectPublicKeyInfo DER (lowercase hex, `ServerInfo.tls_pin`) on first use and never send a token to a
+      server whose key differs.
+    - The hosted service uses WebPKI certificates.
+    - The same port still answers plain HTTP, for older clients and loopback.
     - Auth: `Authorization: Bearer <token>`. Token is an OIDC JWT (users), the
       bootstrap token (server admin), a device token (paired screens), or an API key (`sfk_...`, for
       control surfaces such as Bitfocus Companion; see `/v1/api-keys`).
@@ -3930,6 +3937,7 @@ components:
         api_version: { type: integer, description: Major API version (1) }
         server_id: { type: string, format: uuid, description: Stable per-installation ID }
         oidc_enabled: { type: boolean }
+        tls_pin: { type: string, pattern: '^[0-9a-f]{64}$', description: 'SHA-256 of the server certificate''s SubjectPublicKeyInfo DER. Present only when the server itself serves TLS.' }
         hosted: { type: boolean, description: 'True on the hosted service, where the hosted-only routes work. Absent on a self-hosted server.' }
         public_url: { type: string, description: 'Externally reachable base URL, when configured (`<SLUG>_PUBLIC_URL`)' }
         public_claim_url: { type: string, format: uri, description: 'The public claim page (`<public_url>/claim`), for a QR code. Present only when the server has a public URL (`<SLUG>_PUBLIC_URL`); without it the TV and Mac show the code only.' }

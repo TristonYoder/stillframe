@@ -21,6 +21,7 @@ pub struct Inner {
     pub cfg: Config,
     pub db: SqlitePool,
     pub server_id: String,
+    pub tls: Option<crate::tls::Tls>,
     pub bootstrap: Option<String>,
     pub hub: Hub,
     pub oidc: Option<Oidc>,
@@ -295,11 +296,13 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         anyhow::bail!("bootstrap token file is empty");
     }
 
+    let tls = crate::tls::load(&cfg)?;
     let (shutdown, _) = watch::channel(false);
     Ok(AppState(Arc::new(Inner {
         cfg,
         db,
         server_id,
+        tls,
         bootstrap,
         hub: Hub::default(),
         oidc,

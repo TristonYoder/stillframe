@@ -1317,3 +1317,216 @@ async fn a_screen_in_one_space_wears_that_spaces_theme() {
     assert!(r.json().get("theme").is_none(), "{:?}", r.body);
     assert_eq!(theme(token).await, "gaff");
 }
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The pin as a client computes it from the certificate it was shown.
+fn spki_pin(der: &[u8]) -> String {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (_, cert) = X509Certificate::from_der(der).unwrap();
+    sha256_hex(cert.public_key().raw)
+}
+
+#[tokio::test]
+async fn the_tls_key_and_pin_survive_restarts_and_certificate_renewal() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    use std::os::unix::fs::PermissionsExt;
+
+    let app = App::new().await;
+    let pin = app.public("GET", "/v1/info").await.ok().json()["tls_pin"]
+        .as_str()
+        .expect("tls_pin in /v1/info")
+        .to_string();
+    let dir = app._dir.path().join("tls");
+    let (key_path, cert_path) = (dir.join("key.pem"), dir.join("cert.pem"));
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&key_path), 0o600);
+    assert_eq!(mode(&cert_path), 0o644);
+    let cert_pin = || spki_pin(&CertificateDer::from_pem_file(&cert_path).unwrap());
+    assert_eq!(cert_pin(), pin);
+
+    let key = std::fs::read_to_string(&key_path).unwrap();
+    let first = std::fs::read(&cert_path).unwrap();
+    let mut cfg = Config::defaults(app._dir.path().to_path_buf());
+    let load = |cfg: &Config| screen_server::tls::load(cfg).map(|t| t.unwrap().pin);
+    assert_eq!(load(&cfg).unwrap(), pin);
+    assert_eq!(std::fs::read(&cert_path).unwrap(), first, "cert reused");
+
+    // An expired and an unreadable certificate are both re-issued from the same key.
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let expired = params
+        .self_signed(&rcgen::KeyPair::from_pem(&key).unwrap())
+        .unwrap()
+        .pem();
+    for broken in [expired.as_str(), "garbage"] {
+        std::fs::write(&cert_path, broken).unwrap();
+        assert_eq!(load(&cfg).unwrap(), pin);
+        assert_ne!(std::fs::read_to_string(&cert_path).unwrap(), broken);
+        assert_eq!(cert_pin(), pin);
+    }
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key);
+
+    // An operator's own pair is used as is, and needs both halves.
+    cfg.tls_cert_file = Some(cert_path.clone());
+    assert!(load(&cfg).is_err());
+    cfg.tls_key_file = Some(key_path.clone());
+    assert_eq!(load(&cfg).unwrap(), pin);
+    cfg.tls_cert_file = None;
+    cfg.tls_key_file = None;
+
+    for loose in [0o640, 0o604, 0o700] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(loose)).unwrap();
+        let e = load(&cfg).unwrap_err().to_string();
+        assert!(e.contains("chmod 600"), "{e}");
+    }
+
+    // A damaged key is never replaced, since that would change the pin.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&key_path, "garbage").unwrap();
+    assert!(load(&cfg).is_err());
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "garbage");
+}
+
+#[tokio::test]
+async fn tls_is_off_when_set_off_or_on_a_unix_socket() {
+    let off: fn(&mut Config) = |c| c.tls = false;
+    let unix: fn(&mut Config) = |c| c.listen = Some("unix:/unused.sock".into());
+    for tweak in [off, unix] {
+        let app = App::with(tweak).await;
+        let v = app.public("GET", "/v1/info").await.ok().json();
+        assert!(v.get("tls_pin").is_none(), "{v}");
+        assert!(!app._dir.path().join("tls").exists());
+    }
+}
+
+/// Accepts exactly the server whose key matches the pin, as the apps do.
+#[derive(Debug)]
+struct PinVerifier(String, rustls::crypto::CryptoProvider);
+
+impl rustls::client::danger::ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if spki_pin(end_entity) == self.0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("pin mismatch".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn tls_connect(
+    addr: std::net::SocketAddr,
+    pin: &str,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(PinVerifier(pin.into(), provider)))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(addr.ip().into(), tcp)
+        .await
+}
+
+/// One HTTP/1.1 exchange; returns the status line and body.
+async fn exchange(
+    mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    request: &str,
+    body: &str,
+) -> (String, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let text = format!(
+        "{request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    io.write_all(text.as_bytes()).await.unwrap();
+    let mut out = vec![];
+    io.read_to_end(&mut out).await.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    let status = head.lines().next().unwrap().to_string();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+#[tokio::test]
+async fn one_port_serves_pinned_tls_and_plain_http() {
+    let app = App::new().await;
+    let pin = app.state.tls.as_ref().unwrap().pin.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (state, router) = (app.state.clone(), app.router.clone());
+    let server = tokio::spawn(async move {
+        screen_server::tls::serve_tcp(listener, state.tls.as_ref(), router, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+
+    // A connection that says nothing must not hold up the others.
+    let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    let start = "POST /v1/auth/device_authorization";
+    let tls = tls_connect(addr, &pin).await.unwrap();
+    let (status, secure) = exchange(tls, start, r#"{"client_name":"tls"}"#).await;
+    assert!(status.contains("200"), "{status}");
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (status, plain) = exchange(tcp, start, r#"{"client_name":"plain"}"#).await;
+    assert!(status.contains("200"), "{status}");
+    assert!(tls_connect(addr, &"0".repeat(64)).await.is_err());
+
+    // The handlers saw the peer's address on both.
+    for started in [secure, plain] {
+        let code = started["user_code"].as_str().unwrap();
+        let uri = format!("/v1/api-keys/claim/preview?user_code={code}");
+        let v = app.call("GET", &uri, None).await.ok().json();
+        assert_eq!(v["requester_ip"], "127.0.0.1", "{v}");
+    }
+
+    drop(silent);
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("graceful shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+}

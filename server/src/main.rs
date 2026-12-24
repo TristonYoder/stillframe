@@ -1,6 +1,6 @@
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-use screen_server::{bonjour, build_state, config::Config, router, BRAND_SLUG};
+use screen_server::{bonjour, build_state, config::Config, router, tls, BRAND_SLUG};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -52,15 +52,17 @@ async fn main() -> anyhow::Result<()> {
         cfg.bind
     );
     let daemon = if cfg.bonjour {
-        bonjour::advertise(port, &state.server_id)
+        let pin = state.tls.as_ref().map(|t| t.pin.as_str());
+        bonjour::advertise(port, &state.server_id, pin)
     } else {
         None
     };
-    axum::serve(
+    tls::serve_tcp(
         listener,
-        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        state.tls.as_ref(),
+        router(state.clone()),
+        shutdown,
     )
-    .with_graceful_shutdown(shutdown)
     .await?;
     if let Some(d) = daemon {
         let _ = d.shutdown();
