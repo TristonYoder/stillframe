@@ -662,6 +662,7 @@ mod tests {
             memberships: vec![],
             node_id: None,
             monitor: false,
+            monitor_metrics: false,
             token_exp: None,
             token_iat: None,
             owner: owner.map(str::to_string),

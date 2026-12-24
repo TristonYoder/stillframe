@@ -108,8 +108,10 @@ pub struct Principal {
     /// Roles held in particular spaces. An org role adds to these in every space: ask `role_in`.
     pub memberships: Vec<Membership>,
     pub node_id: Option<String>,
-    /// A key that may read metrics and nothing else (the `monitor` key role).
+    /// A `monitor` role key: it reaches the metrics routes and nothing else.
     pub monitor: bool,
+    /// A monitor key whose maker is still an org admin, so it may actually read metrics.
+    pub monitor_metrics: bool,
     /// Token expiry (unix seconds); OIDC sockets end then.
     pub token_exp: Option<i64>,
     /// Token issue time (unix seconds), used to refuse stale grants after access changes.
@@ -344,6 +346,7 @@ fn bootstrap_principal() -> Principal {
         memberships: vec![],
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: None,
         owner: None,
@@ -398,6 +401,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             memberships: vec![],
             node_id: Some(d.node_id),
             monitor: false,
+            monitor_metrics: false,
             token_exp: None,
             token_iat: None,
             owner: None,
@@ -462,7 +466,9 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
     // `UNKNOWN_GROUPS=trust`, a creator whose groups it has never seen is trusted.
     let creator = last_known_roles(state, &owner).await?;
     let creator_admin = creator.as_ref().is_none_or(Principal::is_org_admin);
-    let monitor = role == "monitor" && creator_admin;
+    // The route gate follows the key's role alone: a demotion must never widen what it reaches.
+    let monitor = role == "monitor";
+    let monitor_metrics = monitor && creator_admin;
     let role = SpaceRole::parse(&role);
     let subject = format!("apikey:{id}");
     // An admin key for every space is an org admin, while its creator is one.
@@ -511,6 +517,7 @@ async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiErr
         memberships,
         node_id: None,
         monitor,
+        monitor_metrics,
         token_exp: None,
         token_iat: None,
         owner: Some(owner),
@@ -576,6 +583,7 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         memberships: vec![],
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: None,
         owner: None,
@@ -593,6 +601,13 @@ async fn user_principal(
         .as_str()
         .ok_or_else(ApiError::unauthorized)?
         .to_string();
+    // The server names its own callers with these, so a sign-in may not claim one.
+    if subject == BOOTSTRAP_SUBJECT
+        || subject.starts_with("apikey:")
+        || subject.starts_with("guest:")
+    {
+        return Err(ApiError::unauthorized());
+    }
     let display_name = claims["name"]
         .as_str()
         .or_else(|| claims["preferred_username"].as_str())
@@ -690,6 +705,7 @@ async fn user_principal(
         memberships,
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         // RFC 7519 NumericDate may be fractional; floor for expiry.
         token_exp: claims["exp"]
             .as_i64()

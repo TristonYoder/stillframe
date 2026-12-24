@@ -2157,6 +2157,39 @@ async fn monitor_keys_read_metrics_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_monitor_key_gains_nothing_when_its_maker_stops_being_admin() {
+    let o = org().await;
+    let app = &o.app;
+    let boss = o.idp.token("u-boss", &["admins"]);
+    let key = make_key(app, &boss, json!({ "name": "Prom", "role": "monitor" })).await;
+    app.call_as(&key, "GET", "/v1/floor-plans", None)
+        .await
+        .forbidden();
+    app.call_as(&key, "GET", "/v1/metrics", None).await.ok();
+
+    let demoted = o.idp.token("u-boss", &["editors"]);
+    app.call_as(&demoted, "GET", "/v1/me", None).await.ok();
+    for path in ["/v1/floor-plans", "/v1/metrics", "/v1/screens", "/v1/ws"] {
+        let r = app.call_as(&key, "GET", path, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    app.call_as(&key, "GET", "/v1/me", None).await.ok();
+}
+
+/// The server uses these subjects for its own callers, so a sign-in may never claim one.
+#[tokio::test]
+async fn sign_ins_cannot_use_reserved_subjects() {
+    let o = org().await;
+    for sub in ["bootstrap", "apikey:abc", "guest:abc"] {
+        let token = o.idp.token(sub, &["admins"]);
+        let r = o.app.call_as(&token, "GET", "/v1/me", None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{sub}");
+    }
+    let token = o.idp.token("bootstrapper", &["admins"]);
+    o.app.call_as(&token, "GET", "/v1/me", None).await.ok();
+}
+
+#[tokio::test]
 async fn renewing_needs_the_rights_the_key_carries() {
     let o = org().await;
     let app = &o.app;
@@ -2999,6 +3032,7 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
         }],
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: Some(now + 50),
         owner: None,
@@ -3044,6 +3078,7 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
         memberships: vec![],
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: Some(now + 100),
         owner: None,

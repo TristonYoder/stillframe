@@ -424,7 +424,7 @@ pub fn require_admin(p: &Principal) -> ApiResult<()> {
 
 /// The caller is an org admin or a monitor key.
 pub fn require_monitor(p: &Principal) -> ApiResult<()> {
-    if p.is_org_admin() || p.monitor {
+    if p.is_org_admin() || p.monitor_metrics {
         Ok(())
     } else {
         Err(ApiError::forbidden().because("admin_required"))
@@ -477,6 +477,7 @@ mod tests {
             }],
             node_id: None,
             monitor: false,
+            monitor_metrics: false,
             token_exp: None,
             token_iat: None,
             owner: None,
@@ -766,6 +767,7 @@ mod tests {
         );
         let mut monitor = user("a", SpaceRole::Operator);
         monitor.monitor = true;
+        monitor.monitor_metrics = true;
         assert!(require_monitor(&monitor).is_ok());
         assert!(require_monitor(&user("a", SpaceRole::Admin)).is_err());
     }

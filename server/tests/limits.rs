@@ -1151,6 +1151,7 @@ async fn heavy_requests_are_capped_per_principal() {
         memberships: vec![],
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: None,
         owner: owner.map(str::to_string),

@@ -136,6 +136,7 @@ pub(super) async fn roles_for_groups_conn(
         memberships,
         node_id: None,
         monitor: false,
+        monitor_metrics: false,
         token_exp: None,
         token_iat: None,
         owner: None,
