@@ -402,7 +402,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 39",
+        "stillframe_db_schema_version 40",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -1023,10 +1023,9 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
 async fn space_logos_are_for_space_admins_and_the_devices_in_the_space() {
     let o = org().await;
     let app = &o.app;
-    let studio = app
-        .new_space(json!({ "name": "Studio", "oidc_bindings": [{ "claim_value": "studio-admin", "role": "admin" }] }))
-        .await;
-    let sa = o.idp.token("u-studio", &["studio-admin"]);
+    let studio = app.new_space(json!({ "name": "Studio" })).await;
+    join(app, &studio, "u-studio", "admin").await;
+    let sa = o.idp.token("u-studio", &[]);
     let (screen, studio_token) = pair_into(app, "Studio TV", json!([studio])).await;
     let (_lobby_screen, lobby_token) = pair_into(app, "Lobby TV", json!([o.lobby])).await;
     let (_x, bare) = pair_into(app, "Loose", json!([])).await;

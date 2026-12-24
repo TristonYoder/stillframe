@@ -86,7 +86,7 @@ A **space** holds folders of media and playlists. A new server has one, `Main`. 
 | Space editor | their spaces | add and edit media, playlists and schedules |
 | Space operator | their spaces | change what is playing (override, commands); no editing |
 
-Space roles come from a space's sign-in group bindings (the IdP groups claim), from people added by hand, and from email invitations; the highest wins. An invitation sends no mail: it becomes membership the first time someone signs in with that address and the provider says it is verified (`email_verified: true`), so the provider must send `email` and `email_verified`.
+Space roles come from people added by hand and from email invitations; the highest wins. An invitation sends no mail: it becomes membership the first time someone signs in with that address and the provider says it is verified (`email_verified: true`), so the provider must send `email` and `email_verified`.
 
 Upgrading a database from before spaces (schema version 21 or lower) replaces teams, libraries and content groups. It **drops all media, playlists, schedules, floor plan images, the organization picture and API keys**. Screens and devices stay paired, but play nothing until an org admin puts them in a space. Old files in the bucket are not deleted. A snapshot of the database is saved first (see below).
 
@@ -207,7 +207,7 @@ To build it yourself on a Linux builder: `nix build .#docker && docker load < re
 
 - **Clients cannot discover the server:** mDNS (UDP 5353) must be reachable; in Docker use host networking, or enter the URL manually. Check `STILLFRAME_BONJOUR` is not false. Advertisement failures only log a warning.
 - **401 with an OIDC token:** `iss` must equal the configured issuer exactly (including trailing slash), `aud` must match the audience or client id, and `STILLFRAME_OIDC_TOKEN_TYPE` must match the token the client sends.
-- **Signed in but no spaces visible:** the IdP groups claim must contain a value listed in a space's `oidc_bindings` (or the person must be a member); check `STILLFRAME_OIDC_GROUPS_CLAIM`.
+- **Signed in but no spaces visible:** an org admin must add the person to a space or invite their email address. Org admins and editors come from the IdP groups claim; check `STILLFRAME_OIDC_GROUPS_CLAIM`.
 - **404 `organization_not_found`:** the client sent an `X-Organization` header for a different server; sign in again.
 - **Lost bootstrap token:** read `<data dir>/bootstrap-token`, or set `STILLFRAME_BOOTSTRAP_TOKEN_FILE`.
 - **Uploads fail with 422 `hash_mismatch`:** the object in the bucket differs from the declared SHA-256; re-upload.

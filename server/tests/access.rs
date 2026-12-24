@@ -1,4 +1,4 @@
-//! Spaces, roles, members, API keys, sign-in groups and who may see what.
+//! Spaces, roles, members, API keys, org sign-in groups and who may see what.
 
 mod common;
 use common::*;
@@ -96,52 +96,18 @@ async fn spaces_are_made_changed_and_removed() {
 }
 
 #[tokio::test]
-async fn a_space_with_sign_in_groups() {
+async fn a_new_space_goes_last_and_holds_no_one() {
     let app = App::new().await;
-    let bindings = json!([
-        { "claim_value": "signage-admins", "role": "admin" },
-        { "claim_value": " signage-editors ", "role": "editor" },
-        { "claim_value": "staff", "role": "operator" },
-    ]);
     let space = app
-        .call(
-            "POST",
-            "/v1/spaces",
-            Some(json!({ "name": "Production", "oidc_bindings": bindings })),
-        )
+        .call("POST", "/v1/spaces", Some(json!({ "name": "Production" })))
         .await
         .created()
         .json();
     assert_eq!(space["name"], "Production");
     assert_eq!(space["position"], 1);
-    assert_eq!(space["oidc_bindings"].as_array().unwrap().len(), 3);
-    assert_eq!(space["oidc_bindings"][1]["claim_value"], "signage-editors");
-    assert_eq!(space["oidc_bindings"][0]["role"], "admin");
-
-    let r = app
-        .call(
-            "GET",
-            &format!("/v1/spaces/{}", space["id"].as_str().unwrap()),
-            None,
-        )
-        .await;
-    assert_eq!(r.json()["oidc_bindings"][2]["role"], "operator");
-
-    for bad in [
-        json!([{ "claim_value": "", "role": "editor" }]),
-        json!([{ "claim_value": "a", "role": "editor" }, { "claim_value": "a", "role": "operator" }]),
-        json!([{ "claim_value": "a", "role": "owner" }]),
-        json!([{ "claim_value": "a", "role": "viewer" }]),
-    ] {
-        let r = app
-            .call(
-                "POST",
-                "/v1/spaces",
-                Some(json!({ "name": "Kids", "oidc_bindings": bad })),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
-    }
+    let id = space["id"].as_str().unwrap();
+    let members = app.get(&format!("/v1/spaces/{id}/members")).await;
+    assert_eq!(members, json!([]));
     let r = app.call("GET", "/v1/spaces", None).await;
     assert_eq!(r.json().as_array().unwrap().len(), 2);
 }
@@ -847,12 +813,6 @@ async fn members_and_invites() {
         let r = app.call_as(&la, method, &path, body).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
     }
-    assert!(app
-        .call_as(&la, "GET", &format!("/v1/spaces/{}", o.lobby), None)
-        .await
-        .json()
-        .get("oidc_bindings")
-        .is_none());
     // No role above space's own. None over org.
     for role in ["org_admin", "owner"] {
         let r = app
@@ -925,10 +885,15 @@ async fn members_and_invites() {
     let plain = o.idp.token("u-new", &[]);
     assert_eq!(roles(&me(app, &plain).await)[&o.lobby], "operator");
     let list = app.call_as(&la, "GET", &members, None).await.json();
-    assert_eq!(list[0]["subject"], "u-new");
-    assert_eq!(list[0]["role"], "operator");
+    let added = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["subject"] == "u-new")
+        .unwrap();
+    assert_eq!(added["role"], "operator");
 
-    // Role change immediate. Highest sign-in or membership wins.
+    // Role change immediate.
     let principal = screen_server::auth::authenticate(&app.state, &plain)
         .await
         .unwrap();
@@ -944,8 +909,6 @@ async fn members_and_invites() {
         .ok();
     assert!(matches!(rx.recv().await, Some(Out::Close)));
     assert_eq!(roles(&me(app, &plain).await)[&o.lobby], "editor");
-    let grouped = o.idp.token("u-new", &["lobby-admin"]);
-    assert_eq!(roles(&me(app, &grouped).await)[&o.lobby], "admin");
     let r = app
         .call_as(
             &la,
@@ -2209,15 +2172,11 @@ async fn renewing_needs_the_rights_the_key_carries() {
             .status,
         StatusCode::OK
     );
-    // Lobby editors removed. Person lost key's role.
-    let _r = app
-        .call(
-            "PATCH",
-            &format!("/v1/spaces/{}", o.lobby),
-            Some(json!({ "oidc_bindings": [{ "claim_value": "lobby-op", "role": "operator" }] })),
-        )
+    // Lobby membership gone. Person lost key's role.
+    sqlx::query("DELETE FROM space_members WHERE subject = 'u-lobby'")
+        .execute(&app.state.db)
         .await
-        .ok();
+        .unwrap();
     let r = app
         .call_as(&o.le, "POST", &format!("/v1/api-keys/{id}/renew"), None)
         .await;
@@ -2449,10 +2408,13 @@ async fn an_approved_code_mints_nothing_once_its_approver_lost_the_role() {
         }
     };
 
-    // A Lobby editor approves their own code, then signs in without the Lobby group.
+    // A Lobby editor approves their own code, then loses their Lobby membership.
     let start = device_start(app).await;
     claim(&o.le, &start["user_code"], &o.lobby).await;
-    me(app, &o.idp.token("u-lobby", &[])).await;
+    sqlx::query("DELETE FROM space_members WHERE subject = 'u-lobby'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
     let code = start["device_code"].as_str().unwrap();
     let r = device_poll(app, code, true).await;
     assert_eq!(r.json()["error"], "access_denied", "{:?}", r.body);
@@ -2571,7 +2533,8 @@ async fn a_space_key_holds_no_more_than_its_creator_now() {
         .unwrap()
         .to_string();
     assert_eq!(me(app, &admin_key).await["org_role"], "admin");
-    me(app, &o.idp.token("u-boss", &["lobby-ed"])).await;
+    join(app, &o.lobby, "u-boss", "editor").await;
+    me(app, &o.idp.token("u-boss", &[])).await;
     let m = me(app, &admin_key).await;
     assert!(m.get("org_role").is_none(), "{m}");
     assert_eq!(
@@ -2620,12 +2583,15 @@ async fn space_invites_are_worth_what_their_sender_still_holds() {
         "their invitations went with them"
     );
 
-    // A Lobby admin through a sign-in group invites, then loses the group: the invitation
+    // A Lobby admin invites, then silently loses the membership: the invitation
     // grants nothing when claimed.
     let la = space_admin(&o).await;
     me(app, &la).await;
     invite(&la, &o.lobby, "alt2@example.com").await;
-    me(app, &o.idp.token("u-lobby-admin", &[])).await;
+    sqlx::query("DELETE FROM space_members WHERE subject = 'u-lobby-admin'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
     let r = roles(&me(app, &sign_in("u-alt2", "alt2@example.com")).await);
     assert!(!r.contains_key(&o.lobby), "{r:?}");
 
@@ -2737,7 +2703,7 @@ async fn only_the_gateway_may_set_a_person_s_groups() {
     plain.call("PUT", url, Some(body.clone())).await.forbidden();
     assert_eq!(
         stored_groups(app, "u-lobby").await.as_deref(),
-        Some(r#"["lobby-ed"]"#),
+        Some(r#"["staff"]"#),
         "only their own sign-in wrote their groups"
     );
 
@@ -2757,9 +2723,7 @@ async fn only_the_gateway_may_set_a_person_s_groups() {
         .bad_request();
     // Pushing every member at start isn't held to a person's write budget.
     for _ in 0..220 {
-        gateway_access(&o, "u-kitchen", json!(["kitchen-ed"]))
-            .await
-            .ok();
+        gateway_access(&o, "u-kitchen", json!(["staff"])).await.ok();
     }
 }
 
@@ -2865,14 +2829,6 @@ async fn space_rows_keep_their_keys_when_the_org_role_goes() {
     let app = &o.app;
     let la = space_admin(&o).await;
     me(app, &la).await;
-    // A space admin through an explicit membership row, not only a group.
-    app.call(
-        "PUT",
-        &format!("/v1/spaces/{}/members/u-lobby-admin", o.lobby),
-        Some(json!({ "role": "admin" })),
-    )
-    .await
-    .ok();
     let lobby_key = make_key(
         app,
         &la,

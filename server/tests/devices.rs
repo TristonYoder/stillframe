@@ -1719,7 +1719,9 @@ async fn placing_a_screen_needs_editor_on_the_target_device_s_space() {
     .ok();
 
     // Seeing the device as an operator is not enough to place a screen on it.
-    let op = o.idp.token("u-mix", &["lobby-ed", "kitchen-op"]);
+    let op = o.idp.token("u-mix", &[]);
+    join(app, &o.lobby, "u-mix", "editor").await;
+    join(app, &o.kitchen, "u-mix", "operator").await;
     let r = app
         .call_as(
             &op,
@@ -1758,7 +1760,9 @@ async fn placing_a_screen_needs_editor_on_the_target_device_s_space() {
     }
 
     // An editor of the device's space may.
-    let ed = o.idp.token("u-mix-ed", &["lobby-ed", "kitchen-ed"]);
+    let ed = o.idp.token("u-mix-ed", &[]);
+    join(app, &o.lobby, "u-mix-ed", "editor").await;
+    join(app, &o.kitchen, "u-mix-ed", "editor").await;
     app.call_as(
         &ed,
         "POST",

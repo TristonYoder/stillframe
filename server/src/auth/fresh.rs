@@ -67,20 +67,18 @@ pub async fn require_fresh_key_conn(
 pub(super) async fn memberships_of(
     state: &AppState,
     subject: &str,
-    idp_groups: &[String],
 ) -> Result<Vec<Membership>, ApiError> {
     let mut conn = state.db.acquire().await?;
-    memberships_of_conn(&mut conn, subject, idp_groups).await
+    memberships_of_conn(&mut conn, subject).await
 }
 
-/// Space roles: sign-in + membership (highest wins), then Everyone.
+/// Space roles: membership, then Everyone.
 async fn memberships_of_conn(
     conn: &mut sqlx::SqliteConnection,
     subject: &str,
-    idp_groups: &[String],
 ) -> Result<Vec<Membership>, ApiError> {
-    let spaces: Vec<(String, String, bool, String, Option<String>)> = sqlx::query_as(
-        "SELECT s.id, s.name, s.everyone, s.oidc_bindings, m.role FROM spaces s
+    let spaces: Vec<(String, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, s.name, s.everyone, m.role FROM spaces s
          LEFT JOIN space_members m ON m.space_id = s.id AND m.subject = ?
          ORDER BY s.position, s.name",
     )
@@ -89,14 +87,8 @@ async fn memberships_of_conn(
     .await?;
     let granted: Vec<(String, String, bool, Option<SpaceRole>)> = spaces
         .into_iter()
-        .map(|(id, name, everyone, bindings, member)| {
-            let bindings: Vec<OidcBinding> = serde_json::from_str(&bindings).unwrap_or_default();
-            let bound = bindings
-                .iter()
-                .filter(|b| idp_groups.contains(&b.claim_value))
-                .map(|b| b.role)
-                .max();
-            let role = bound.max(member.as_deref().and_then(SpaceRole::parse));
+        .map(|(id, name, everyone, member)| {
+            let role = member.as_deref().and_then(SpaceRole::parse);
             (id, name, everyone, role)
         })
         .collect();
@@ -126,7 +118,7 @@ pub(super) async fn roles_for_groups_conn(
     groups: &[String],
 ) -> ApiResult<Principal> {
     let org_role = state.oidc.as_ref().and_then(|o| o.org_role_for(groups));
-    let memberships = memberships_of_conn(conn, subject, groups).await?;
+    let memberships = memberships_of_conn(conn, subject).await?;
     Ok(Principal {
         kind: Kind::User,
         subject: subject.to_string(),

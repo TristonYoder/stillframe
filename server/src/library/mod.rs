@@ -22,8 +22,6 @@ pub struct SpaceRow {
     pub id: String,
     pub name: String,
     pub everyone: bool,
-    /// JSON list of sign-in group bindings.
-    pub oidc_bindings: String,
     pub quota_bytes: Option<i64>,
     pub position: i64,
     pub created_at: String,
@@ -39,7 +37,7 @@ pub struct SpaceRow {
     pub quality_profile_id: Option<String>,
 }
 
-pub const SPACE_COLUMNS: &str = "id, name, everyone, oidc_bindings, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes, theme, quality_profile_id";
+pub const SPACE_COLUMNS: &str = "id, name, everyone, quota_bytes, position, created_at, logo_light_sha256, logo_dark_sha256, guest_remote_enabled, guest_remote_duration_minutes, theme, quality_profile_id";
 
 pub fn storage_not_configured() -> ApiError {
     ApiError::unprocessable(

@@ -17,8 +17,8 @@ info:
     - A **space** holds folders of media and playlists. A screen is in one or more spaces. Screens, nodes and
       floor plans belong to the org.
     - Org roles come from sign-in only: `admin` (admin groups, bootstrap token) and `editor` (editor groups),
-      who acts as space editor everywhere. Space roles are `operator` < `editor` < `admin`, from a space's sign-in
-      group bindings, members added by hand and claimed invites; the highest wins. An `everyone` space holds every
+      who acts as space editor everywhere. Space roles are `operator` < `editor` < `admin`, from members added by
+      hand and claimed invites. An `everyone` space holds every
       screen, and each person with any space role holds their highest one there, up to `editor`.
     - See a space and its content: any role there. Add or change content: editor there. A playlist uses media of its
       own space only (items it already holds stay). A playlist is available on a screen when its space is one of
@@ -743,7 +743,7 @@ paths:
       operationId: updateSpace
       tags: [spaces]
       description: |
-        Name, `everyone`, sign-in bindings, quota, position and `quality_profile_id` are the org admin's. The logo
+        Name, `everyone`, quota, position and `quality_profile_id` are the org admin's. The logo
         (`logo_light_sha256`, `logo_dark_sha256`) may also be set by an admin of this space; a patch that touches
         anything else needs an org admin, and an empty patch too (403). `null` or an empty string removes a logo side
         and its blob is deleted once nothing refers to it. 422 `blob_missing` when a blob was not uploaded, 422
@@ -784,7 +784,7 @@ paths:
       operationId: listSpaceMembers
       tags: [spaces]
       description: |
-        Space admin. People added by hand or by a claimed invite (sign-in groups are not listed).
+        Space admin. People added by hand or by a claimed invite.
       responses:
         '200':
           description: Members
@@ -827,8 +827,7 @@ paths:
       operationId: removeSpaceMember
       tags: [spaces]
       description: |
-        Space admin, signed in as a person (API keys get 403 `person_required`). Removes the membership; sign-in
-        groups still apply.
+        Space admin, signed in as a person (API keys get 403 `person_required`). Removes the membership.
       responses:
         '204': { description: Removed }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -3820,7 +3819,7 @@ components:
             their own from `code`, `reason` and `params`. Codes, the reasons each can carry, and what to try:
             - `audio_conflict`: `one_output`, `other_device`. Try: turn audio off on the other output.
             - `automatic_group`: an automatic group can't be edited or deleted. Try: change the spaces instead.
-            - `bad_request`: `claim_value_empty`, `claim_value_repeated`, `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`. Try: correct the value named in the message, or update the app.
+            - `bad_request`: `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`. Try: correct the value named in the message, or update the app.
             - `blob_missing`: `file`, `image`, `logo`, `thumbnail`. Try: upload the file again.
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503). Try: wait a moment and retry.
             - `control_needs_input`. Try: pick an output that takes input.
@@ -3910,7 +3909,7 @@ components:
             Values the message refers to, by reason: `item`/`bed`/`track` (0-based index), `item_id`, `media`,
             `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `soundtrack`,
             `soundtrack_ids`, `screen`, `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
-            `claim_value`, `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
+            `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
             on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: 'Plain English, what happened and one thing to try. May change between versions.' }
         free_bytes: { type: integer, format: int64, description: 'Present on `insufficient_storage`.' }
@@ -4337,13 +4336,6 @@ components:
         space_name: { type: string }
         role: { $ref: '#/components/schemas/SpaceRole' }
 
-    OidcBinding:
-      type: object
-      required: [claim_value, role]
-      properties:
-        claim_value: { type: string, description: Value that must appear in the IdP groups claim }
-        role: { $ref: '#/components/schemas/SpaceRole' }
-
     Space:
       type: object
       required: [id, name, everyone, position, role, used_bytes, created_at, quality_profile_id, effective_quality_profile_id]
@@ -4374,10 +4366,6 @@ components:
           minimum: 5
           maximum: 43200
           description: 'Space override for guest remote link lifetime, in minutes; null means the org default applies. Present for org admins and space admins.'
-        oidc_bindings:
-          type: array
-          description: Org admins only
-          items: { $ref: '#/components/schemas/OidcBinding' }
         created_at: { type: string, format: date-time }
 
     SpaceInput:
@@ -4386,10 +4374,6 @@ components:
       properties:
         name: { type: string, minLength: 1 }
         everyone: { type: boolean, default: false }
-        oidc_bindings:
-          type: array
-          description: Each `claim_value` non-empty and listed once
-          items: { $ref: '#/components/schemas/OidcBinding' }
         quota_bytes: { type: [integer, 'null'], format: int64 }
         position: { type: integer, description: Defaults to last }
 
@@ -4398,9 +4382,6 @@ components:
       properties:
         name: { type: string, minLength: 1 }
         everyone: { type: boolean }
-        oidc_bindings:
-          type: array
-          items: { $ref: '#/components/schemas/OidcBinding' }
         quota_bytes: { type: [integer, 'null'], format: int64, description: null removes the quota }
         position: { type: integer }
         logo_light_sha256:

@@ -13,12 +13,6 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct OidcBinding {
-    pub claim_value: String,
-    pub role: SpaceRole,
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {

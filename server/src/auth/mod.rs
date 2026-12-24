@@ -13,7 +13,6 @@ use tokio::sync::Mutex;
 
 use crate::{
     error::{ApiError, ApiResult},
-    models::OidcBinding,
     reach::World,
     state::AppState,
     util::{now, sha256_hex},
@@ -659,7 +658,7 @@ async fn user_principal(
             claim_invites(state, &subject, email).await?;
         }
     }
-    let memberships = memberships_of(state, &subject, &idp_groups).await?;
+    let memberships = memberships_of(state, &subject).await?;
 
     // A change of groups is written at once; the rest of the row at most once a minute.
     let res = if write_groups {

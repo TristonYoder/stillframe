@@ -27,7 +27,6 @@ fn array_cap(key: Option<&str>) -> usize {
         Some("items") => 2000,
         Some("pages") => 500,
         Some("skip_dates") => 500,
-        Some("oidc_bindings") => 100,
         Some("assignments" | "outputs") => 64,
         Some("parts") => 10_000,
         Some("screen_ids") => 5_000,

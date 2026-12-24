@@ -781,7 +781,8 @@ async fn uploads_never_share_a_key() {
     let o = org().await;
     let app = &o.app;
     let folder = app.folder(&o.lobby).await;
-    let other = o.idp.token("u-second", &["lobby-ed"]);
+    join(app, &o.lobby, "u-second", "editor").await;
+    let other = o.idp.token("u-second", &[]);
     let sha = sha256_hex(b"same name");
     let input = json!({ "folder_id": folder, "name": "Same.png", "sha256": sha, "size": 9, "mime": "image/png" });
     let mut urls = vec![];
@@ -4262,7 +4263,8 @@ async fn one_person_cannot_hold_every_upload_reservation() {
     // Asking again for the same file reuses its reservation.
     target(&o.le, "a.png", 400).await.ok();
     // Someone else still has room, and an org admin isn't held to it.
-    target(&o.idp.token("u-lobby-2", &["lobby-ed"]), "c.png", 200)
+    join(app, &o.lobby, "u-lobby-2", "editor").await;
+    target(&o.idp.token("u-lobby-2", &[]), "c.png", 200)
         .await
         .ok();
     target(&app.token, "d.png", 350).await.ok();
@@ -4635,10 +4637,11 @@ async fn blob_reservations_count_as_the_person_s_and_lapse_when_nothing_arrives(
     let o = org().await;
     let app = &o.app;
     let space = app
-        .new_space(json!({ "name": "Q", "quota_bytes": 1000, "oidc_bindings": [{ "claim_value": "q-ed", "role": "editor" }] }))
+        .new_space(json!({ "name": "Q", "quota_bytes": 1000 }))
         .await;
     let folder = app.folder(&space).await;
-    let ed = o.idp.token("u-q", &["q-ed"]);
+    join(app, &space, "u-q", "editor").await;
+    let ed = o.idp.token("u-q", &[]);
     let reserve = |n: u8, size: i64| {
         let ed = ed.clone();
         let body = json!({ "sha256": sha256_hex(&[n]), "size": size, "folder_id": folder });
@@ -4725,7 +4728,8 @@ async fn one_upload_may_take_all_that_is_left_only_if_nobody_else_is_uploading()
         // One person holds a reservation.
         target(&o.le, "held.png", 100).await.ok();
         // Another may not take everything that is left while it is held.
-        let second = o.idp.token("u-lobby-2", &["lobby-ed"]);
+        join(app, &o.lobby, "u-lobby-2", "editor").await;
+        let second = o.idp.token("u-lobby-2", &[]);
         let r = target(&second, "all.png", 900)
             .await
             .expect(StatusCode::INSUFFICIENT_STORAGE);
@@ -4868,49 +4872,23 @@ async fn dropping_all_access_drops_open_uploads() {
             .await
             .unwrap()
     };
-    app.call_as(
-        &o.le,
-        "POST",
-        "/v1/media/uploads",
-        Some(json!({ "folder_id": &folder, "name": "open.png", "sha256": sha256_hex(b"open"), "size": 1, "mime": "image/png" })),
-    )
-    .await
-    .ok();
+    let org_editor = o.idp.token("u-org-editor", &["editors"]);
+    let open = |name: &str, token: String| {
+        let body = json!({ "folder_id": &folder, "name": format!("{name}.png"), "sha256": sha256_hex(name.as_bytes()), "size": 1, "mime": "image/png" });
+        async move {
+            app.call_as(&token, "POST", "/v1/media/uploads", Some(body))
+                .await
+                .ok();
+        }
+    };
+    open("open", org_editor).await;
     assert_eq!(targets().await, 1);
     // Groups going to none drops the person's open uploads.
-    gateway_access(&o, "u-lobby", json!([])).await.ok();
+    gateway_access(&o, "u-org-editor", json!([])).await.ok();
     assert_eq!(targets().await, 0);
 
     // Removing a member drops their uploads in that space.
-    app.call(
-        "PUT",
-        &format!("/v1/spaces/{}/members/u-lobby", o.lobby),
-        Some(json!({ "role": "editor" })),
-    )
-    .await
-    .ok();
-    // Access was changed above, so the old token is stale: restore access and use a new token.
-    gateway_access(&o, "u-lobby", json!(["lobby-ed"]))
-        .await
-        .ok();
-    // A token from the same second as the change counts as older: sign in once the clock passes it.
-    let changed: i64 =
-        sqlx::query_scalar("SELECT idp_groups_at FROM users WHERE subject = 'u-lobby'")
-            .fetch_one(&app.state.db)
-            .await
-            .unwrap();
-    while chrono::Utc::now().timestamp() < changed {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let le = o.idp.token("u-lobby", &["lobby-ed"]);
-    let r = app.call_as(
-        &le,
-        "POST",
-        "/v1/media/uploads",
-        Some(json!({ "folder_id": &folder, "name": "again.png", "sha256": sha256_hex(b"again"), "size": 1, "mime": "image/png" })),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    open("again", o.le.clone()).await;
     assert_eq!(targets().await, 1);
     app.call(
         "DELETE",

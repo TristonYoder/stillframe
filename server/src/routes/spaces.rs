@@ -1,7 +1,5 @@
 //! Spaces, and the people added to them by hand or invited by email.
 
-use std::collections::HashSet;
-
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -16,7 +14,7 @@ use crate::{
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     library::{self, SpaceRow, SPACE_COLUMNS},
-    models::{double_option, OidcBinding},
+    models::double_option,
     notices, schedule,
     state::AppState,
     util::{check_guest_remote_duration, clean_name, new_id, now},
@@ -59,10 +57,6 @@ async fn to_json(
     if p.is_org_admin() || p.role_in(&space.id) == Some(SpaceRole::Admin) {
         v["guest_remote_enabled"] = json!(space.guest_remote_enabled);
         v["guest_remote_duration_minutes"] = json!(space.guest_remote_duration_minutes);
-    }
-    // Only org admins see which sign-in groups lead here.
-    if p.is_org_admin() {
-        v["oidc_bindings"] = serde_json::from_str(&space.oidc_bindings).unwrap_or(json!([]));
     }
     Ok(v)
 }
@@ -109,28 +103,6 @@ pub async fn get(
     ))
 }
 
-fn check_bindings(bindings: &mut [OidcBinding]) -> ApiResult<()> {
-    let mut seen = HashSet::new();
-    for b in bindings {
-        b.claim_value = b.claim_value.trim().to_string();
-        if b.claim_value.is_empty() {
-            return Err(ApiError::bad_request(
-                "A sign-in group mapping is empty. Enter a group name.",
-            )
-            .because("claim_value_empty"));
-        }
-        if !seen.insert(b.claim_value.clone()) {
-            return Err(ApiError::bad_request(format!(
-                "The sign-in group {} is listed twice. Remove one.",
-                b.claim_value
-            ))
-            .because("claim_value_repeated")
-            .with("claim_value", &b.claim_value));
-        }
-    }
-    Ok(())
-}
-
 fn check_quota(quota: Option<i64>) -> ApiResult<()> {
     if quota.is_some_and(|q| q < 0) {
         return Err(
@@ -146,8 +118,6 @@ pub struct SpaceInput {
     name: String,
     #[serde(default)]
     everyone: bool,
-    #[serde(default)]
-    oidc_bindings: Vec<OidcBinding>,
     quota_bytes: Option<i64>,
     position: Option<i64>,
 }
@@ -167,11 +137,10 @@ fn broadcast_spaces_changed(s: &AppState) {
 pub async fn create(
     State(s): State<AppState>,
     p: Principal,
-    ApiJson(mut input): ApiJson<SpaceInput>,
+    ApiJson(input): ApiJson<SpaceInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     p.require_admin()?;
     let name = clean_name(&input.name)?;
-    check_bindings(&mut input.oidc_bindings)?;
     check_quota(input.quota_bytes)?;
     crate::limits::quota(
         &s,
@@ -192,12 +161,11 @@ pub async fn create(
     };
     let id = new_id();
     sqlx::query(
-        "INSERT INTO spaces (id, name, everyone, oidc_bindings, quota_bytes, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO spaces (id, name, everyone, quota_bytes, position, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
     .bind(input.everyone)
-    .bind(serde_json::to_string(&input.oidc_bindings)?)
     .bind(input.quota_bytes)
     .bind(position)
     .bind(now())
@@ -220,7 +188,6 @@ pub async fn create(
 pub struct SpacePatch {
     name: Option<String>,
     everyone: Option<bool>,
-    oidc_bindings: Option<Vec<OidcBinding>>,
     #[serde(default, deserialize_with = "double_option")]
     quota_bytes: Option<Option<i64>>,
     position: Option<i64>,
@@ -248,7 +215,7 @@ pub async fn patch(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-    ApiJson(mut input): ApiJson<SpacePatch>,
+    ApiJson(input): ApiJson<SpacePatch>,
 ) -> ApiResult<Json<Value>> {
     let current = held(&s, &p, &id, SpaceRole::Operator).await?;
     // Space admins change logo, theme, and guest remote. Org admins change other fields.
@@ -257,7 +224,6 @@ pub async fn patch(
         || input.theme.is_some();
     let other_touched = input.name.is_some()
         || input.everyone.is_some()
-        || input.oidc_bindings.is_some()
         || input.quota_bytes.is_some()
         || input.position.is_some()
         || input.quality_profile_id.is_some();
@@ -312,13 +278,6 @@ pub async fn patch(
         Some(n) => clean_name(n)?,
         None => current.name,
     };
-    let bindings = match &mut input.oidc_bindings {
-        Some(b) => {
-            check_bindings(b)?;
-            serde_json::to_string(b)?
-        }
-        None => current.oidc_bindings,
-    };
     let quota = input.quota_bytes.unwrap_or(current.quota_bytes);
     check_quota(quota)?;
     let everyone = input.everyone.unwrap_or(current.everyone);
@@ -340,13 +299,12 @@ pub async fn patch(
         crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &id, SpaceRole::Admin).await?;
     }
     sqlx::query(
-        "UPDATE spaces SET name = ?, everyone = ?, oidc_bindings = ?, quota_bytes = ?, position = ?,
+        "UPDATE spaces SET name = ?, everyone = ?, quota_bytes = ?, position = ?,
             logo_light_sha256 = ?, logo_dark_sha256 = ?, guest_remote_enabled = ?, guest_remote_duration_minutes = ?, theme = ?,
             quality_profile_id = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(everyone)
-    .bind(&bindings)
     .bind(quota)
     .bind(input.position.unwrap_or(current.position))
     .bind(&logo_light)
@@ -607,12 +565,12 @@ pub async fn delete_member(
             .fetch_optional(&mut *tx)
             .await?
             .flatten();
-    let has_groups = groups
+    let org_role = groups
         .as_deref()
         .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
-        .is_some_and(|v| !v.is_empty());
+        .and_then(|g| s.oidc.as_ref().and_then(|o| o.org_role_for(&g)));
     let mut revoked: Vec<(String, String)> = vec![];
-    if remaining == 0 && !has_groups {
+    if remaining == 0 && org_role.is_none() {
         let keys: Vec<(String, String)> =
             sqlx::query_as("SELECT id, name FROM api_keys WHERE created_by = ?")
                 .bind(&subject)

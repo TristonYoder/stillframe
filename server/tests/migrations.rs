@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v39-"));
+        .starts_with("pre-migrate-v10-to-v40-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 39);
+    assert_eq!(v, 40);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -817,7 +817,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 39);
+    assert_eq!(version(&fresh).await, 40);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
@@ -830,32 +830,56 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
 }
 
 #[tokio::test]
-async fn a_version_39_database_is_left_as_it_is() {
+async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_else() {
     let dir = tempfile::tempdir().unwrap();
     let db = database_at(dir.path(), 39).await;
     for sql in [
         "INSERT INTO settings (key, value) VALUES ('server_id', 'mine')",
         "INSERT INTO screens (id, name, created_at) VALUES ('s', 'Hall', 'now')",
+        r#"INSERT INTO spaces (id, name, everyone, oidc_bindings, quota_bytes, position, created_at) VALUES ('sp', 'S', 0, '[{"claim_value":"a","role":"admin"}]', 100, 1, 'now')"#,
+        "INSERT INTO space_members (space_id, subject, role, created_at) VALUES ('sp', 'u', 'editor', 'now')",
     ] {
         sqlx::query(sql).execute(&db).await.unwrap();
     }
-    let before = (schema(&db).await, rows(&db).await);
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 39);
-    assert_eq!((schema(&db).await, rows(&db).await), before);
-    assert!(!dir.path().join("backups").exists());
+    assert_eq!(version(&db).await, 40);
+    let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
+    assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
+    assert_eq!(
+        lines(
+            &db,
+            "SELECT id || ' ' || name || ' ' || quota_bytes || ' ' || position FROM spaces WHERE id = 'sp'"
+        )
+        .await,
+        ["sp S 100 1"]
+    );
+    assert_eq!(
+        lines(
+            &db,
+            "SELECT subject || ' ' || role FROM space_members WHERE space_id = 'sp'"
+        )
+        .await,
+        ["u editor"]
+    );
+    assert_eq!(
+        lines(&db, "SELECT name FROM screens WHERE id = 's'").await,
+        ["Hall"]
+    );
+    let new = tempfile::tempdir().unwrap();
+    assert_eq!(schema(&db).await, schema(&started(new.path()).await).await);
+    assert!(dir.path().join("backups").exists());
 }
 
 #[tokio::test]
-async fn every_old_version_upgrades_to_the_baseline_schema() {
+async fn every_old_version_upgrades_to_the_current_schema() {
     let new = tempfile::tempdir().unwrap();
     let want = schema(&started(new.path()).await).await;
-    for from in 1..39 {
+    for from in 1..40 {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 39, "from {from}");
+        assert_eq!(version(&db).await, 40, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
 }

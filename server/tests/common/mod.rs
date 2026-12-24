@@ -761,11 +761,11 @@ pub async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
         store,
         _dir: dir,
     };
-    let space = |name: &str, ed: &str, op: &str| json!({ "name": name, "oidc_bindings": [{ "claim_value": ed, "role": "editor" }, { "claim_value": op, "role": "operator" }] });
-    let lobby = app.new_space(space("Lobby", "lobby-ed", "lobby-op")).await;
-    let kitchen = app
-        .new_space(space("Kitchen", "kitchen-ed", "kitchen-op"))
-        .await;
+    let lobby = app.new_space(json!({ "name": "Lobby" })).await;
+    let kitchen = app.new_space(json!({ "name": "Kitchen" })).await;
+    join(&app, &lobby, "u-lobby", "editor").await;
+    join(&app, &lobby, "u-op", "operator").await;
+    join(&app, &kitchen, "u-kitchen", "editor").await;
     let _r = app
         .call("PATCH", "/v1/settings", Some(json!({ "timezone": "UTC" })))
         .await
@@ -773,9 +773,9 @@ pub async fn org_with(tweak: impl FnOnce(&mut Config)) -> Org {
     Org {
         lobby,
         kitchen,
-        le: idp.token("u-lobby", &["lobby-ed"]),
-        lo: idp.token("u-op", &["lobby-op"]),
-        ke: idp.token("u-kitchen", &["kitchen-ed"]),
+        le: idp.token("u-lobby", &["staff"]),
+        lo: idp.token("u-op", &["staff"]),
+        ke: idp.token("u-kitchen", &["staff"]),
         idp,
         app,
     }
@@ -813,22 +813,24 @@ pub fn ids(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Makes `lobby-admin` sign-ins admins of Lobby. Returns one.
+/// Adds `subject` to the space as `role`, whether or not they have signed in yet.
+pub async fn join(app: &App, space: &str, subject: &str, role: &str) {
+    sqlx::query(
+        "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?1, ?2, ?3, '2026-01-01T00:00:00.000Z')
+         ON CONFLICT (space_id, subject) DO UPDATE SET role = ?3",
+    )
+    .bind(space)
+    .bind(subject)
+    .bind(role)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+/// Makes `u-lobby-admin` an admin of Lobby. Returns their sign-in.
 pub async fn space_admin(o: &Org) -> String {
-    let _r = o
-        .app
-        .call(
-            "PATCH",
-            &format!("/v1/spaces/{}", o.lobby),
-            Some(json!({ "oidc_bindings": [
-                { "claim_value": "lobby-admin", "role": "admin" },
-                { "claim_value": "lobby-ed", "role": "editor" },
-                { "claim_value": "lobby-op", "role": "operator" },
-            ] })),
-        )
-        .await
-        .ok();
-    o.idp.token("u-lobby-admin", &["lobby-admin"])
+    join(&o.app, &o.lobby, "u-lobby-admin", "admin").await;
+    o.idp.token("u-lobby-admin", &[])
 }
 
 pub async fn me(app: &App, token: &str) -> Value {
