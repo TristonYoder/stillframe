@@ -266,6 +266,30 @@ impl App {
     }
 
     async fn public(&self, method: &str, uri: &str) -> Resp {
+        // Tests write a pairing poll as `/v1/pairing/{id}?secret=…` for brevity; the secret goes
+        // where the apps send it, in the x-pairing-secret header (the URL form is refused).
+        if let Some((path, secret)) = uri
+            .strip_prefix("/v1/pairing/")
+            .and_then(|rest| rest.split_once("?secret="))
+        {
+            let path = format!("/v1/pairing/{path}");
+            return self
+                .send(
+                    method,
+                    &path,
+                    None,
+                    &[("x-pairing-secret", secret)],
+                    Body::empty(),
+                    false,
+                )
+                .await;
+        }
+        self.send(method, uri, None, &[], Body::empty(), false)
+            .await
+    }
+
+    /// A pairing poll exactly as given, with nothing moved to a header.
+    async fn public_raw(&self, method: &str, uri: &str) -> Resp {
         self.send(method, uri, None, &[], Body::empty(), false)
             .await
     }
@@ -1432,6 +1456,20 @@ async fn playlist_preview_media_ids_sequences() {
             "list/get disagree for {id}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_pairing_secret_in_the_url_is_refused() {
+    let app = App::new().await;
+    let s = start_pairing(&app, None).await;
+    // In the URL: as if unknown, so the secret can't be checked from logs either.
+    assert_eq!(
+        app.public_raw("GET", &pairing_poll(&s)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // In the header: answered, and never cached.
+    let r = app.public("GET", &pairing_poll(&s)).await;
+    assert_eq!(r.status, StatusCode::OK);
 }
 
 fn pairing_poll(s: &Value) -> String {

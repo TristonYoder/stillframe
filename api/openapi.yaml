@@ -2995,19 +2995,13 @@ paths:
         required: false
         description: The pairing secret. Send it here, so it stays out of URLs and logs.
         schema: { type: string }
-      - name: secret
-        in: query
-        required: false
-        deprecated: true
-        description: The pairing secret, for older clients. Use the `x-pairing-secret` header instead.
-        schema: { type: string }
     get:
       operationId: pollPairing
       tags: [pairing]
       security: []
       description: |
-        The pairing secret goes in the `x-pairing-secret` header (the `secret` query and a POST body are still
-        accepted). Answers are sent with `Cache-Control: no-store`.
+        The pairing secret goes in the `x-pairing-secret` header (or a POST body); a secret in the URL is not
+        accepted. Answers are sent with `Cache-Control: no-store`.
         Device polls (~2 s). `device_token` is returned once, on the first poll after claim. A claimed answer also
         carries what the hand-off screen shows ("Screen added", the screen's name, the org's name) and the theme
         and logos, so the Player needs no manifest to draw it. The logo blobs are read with the new device token.

@@ -730,18 +730,14 @@ async fn claim_replace(
 }
 
 #[derive(Deserialize)]
-pub struct PollQuery {
-    secret: Option<String>,
-}
-
-#[derive(Deserialize)]
 pub struct PollBody {
     secret: String,
 }
 
-/// The pairing secret may travel in the query (old apps), a header, or a POST body.
-fn poll_secret(query: Option<String>, headers: &HeaderMap) -> Option<String> {
-    let header = headers
+/// The pairing secret travels in a header or a POST body, never the URL, where proxy and edge
+/// logs would keep it.
+fn poll_secret(headers: &HeaderMap) -> Option<String> {
+    headers
         .get("x-pairing-secret")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
@@ -751,8 +747,7 @@ fn poll_secret(query: Option<String>, headers: &HeaderMap) -> Option<String> {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .map(str::to_string)
-        });
-    query.or(header)
+        })
 }
 
 #[derive(sqlx::FromRow)]
@@ -769,10 +764,9 @@ struct PairingRow {
 pub async fn poll(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    ApiQuery(q): ApiQuery<PollQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let secret = poll_secret(q.secret, &headers).ok_or_else(ApiError::not_found)?;
+    let secret = poll_secret(&headers).ok_or_else(ApiError::not_found)?;
     poll_response(&s, &id, &secret).await
 }
 
