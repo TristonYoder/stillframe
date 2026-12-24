@@ -159,11 +159,11 @@ The database lives in `/var/lib/stillframe`. Back up `db.sqlite` and the bucket 
 
 ### Storage
 
-Media needs S3 storage that both the server and every device can reach. Point at your own (R2, Garage, Versity, AWS):
+Media needs S3 storage that both the server and every device can reach. Point at your own S3-compatible storage (AWS, Garage, Versity or another):
 
 ```nix
 services.stillframe.storage = {
-  endpoint = "https://<account>.r2.cloudflarestorage.com";
+  endpoint = "https://s3.example.com";
   bucket = "stillframe";
   accessKeyId = "...";
   secretAccessKeyFile = "/run/secrets/stillframe-s3";
