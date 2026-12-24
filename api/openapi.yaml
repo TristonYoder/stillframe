@@ -229,6 +229,30 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/joinable/{organizationId}/join:
+    parameters:
+      - { name: organizationId, in: path, required: true, description: 'The `id` from `joinable`', schema: { type: string } }
+    post:
+      operationId: joinOrganizationByDomain
+      tags: [organizations]
+      description: |
+        Join an organization listed in `joinable`, as a `member` with no org role who can operate the
+        screens of `everyone` spaces (hosted gateway only). Everything is checked again when joining;
+        anything not allowed answers `404`. A self-hosted server always answers `404`.
+      responses:
+        '200':
+          description: Joined (gateway only)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429':
+          description: Too many tries (code `too_many_requests`); wait `retry_after_secs`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /v1/organization/members:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -289,6 +313,54 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/organization/domain-join:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getOrganizationDomainJoin
+      tags: [organizations]
+      description: |
+        Whether people with a verified email at the listed domains may join, and the domains. Off
+        until an admin turns it on. Org admins only. Hosted only: a self-hosted server answers `403`
+        `not_supported`.
+      responses:
+        '200':
+          description: The setting
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationDomainJoin' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      operationId: setOrganizationDomainJoin
+      tags: [organizations]
+      description: |
+        Replace the setting. Domains are trimmed, lowercased, stripped of a leading `@` and deduped;
+        only exact matches count, not subdomains. Public mail providers are refused. Turning it off
+        or removing a domain stops new joins; people who joined stay. Org admins only. `402`
+        `payment_required` while the organization is read-only. Hosted only: a self-hosted server
+        answers `403` `not_supported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationDomainJoin' }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationDomainJoin' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402':
+          description: The organization is read-only until its subscription is paid (code `payment_required`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/organization/invites:
     parameters:
@@ -3829,6 +3901,7 @@ components:
             - `hash_mismatch`: `joined`, `object`. Try: upload the file again.
             - `insufficient_storage`. Try: delete files or finish uploads.
             - `internal`. Try: retry, then check the server logs.
+            - `invalid_domain`: `domain_malformed`, `domain_public` (both with `params.domain`), `too_many_domains` (over 20). Try: list up to 20 domains your organization owns.
             - `invalid_assignments`: `clock_invalid`, `idle_invalid`, `job_not_supported`, `output_key_empty`, `output_repeated`, `pixel_format_invalid`. Try: correct the job and save again.
             - `invalid_capabilities`: `capabilities_invalid` (reported jobs repeated or including `off`, or cap outside 0..16). Try: update the device app.
             - `invalid_floor_plan`: `image_too_large`. Try: pick another floor plan.
@@ -3909,7 +3982,7 @@ components:
           description: |
             Values the message refers to, by reason: `item`/`bed`/`track` (0-based index), `item_id`, `media`,
             `kind`/`expected` (media kinds), `space`, `folder`, `playlist`, `playlist_ids`, `soundtrack`,
-            `soundtrack_ids`, `screen`, `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
+            `soundtrack_ids`, `domain`, `screen`, `screen_space_ids`, `group`, `group_space_ids`, `role`, `output` (with `job` and `platform` on `job_not_supported`), `mode`,
             `part`, `part_count`, `free_bytes` (on `insufficient_storage`), `media`/`playlists` (counts
             on `space_not_empty`), `field`/`max` (on `invalid_capabilities`), `detail` (raw storage or S3 text).
         message: { type: string, description: 'Plain English, what happened and one thing to try. May change between versions.' }
@@ -4002,6 +4075,29 @@ components:
           type: array
           description: Pending invites (always empty self-hosted)
           items: { $ref: '#/components/schemas/Invite' }
+        joinable:
+          type: array
+          description: Organizations the caller's verified email domain lets them join. Absent self-hosted.
+          items: { $ref: '#/components/schemas/JoinableOrganization' }
+
+    JoinableOrganization:
+      type: object
+      required: [id, name, email, domain]
+      properties:
+        id: { type: string, description: 'Org id, for `POST /v1/joinable/{id}/join`' }
+        name: { type: string }
+        email: { type: string, description: The caller's verified email }
+        domain: { type: string }
+
+    OrganizationDomainJoin:
+      type: object
+      required: [enabled, domains]
+      properties:
+        enabled: { type: boolean }
+        domains:
+          type: array
+          items: { type: string }
+          description: At most 20
 
     OrganizationMember:
       type: object
@@ -4012,6 +4108,7 @@ components:
         email: { type: string, nullable: true }
         role: { type: string, enum: [admin, editor, member] }
         joined_at: { type: string, format: date-time }
+        joined_by_domain: { type: boolean, description: They joined by email domain; as `member` they can operate `everyone` spaces. }
 
     OrganizationMemberList:
       type: object

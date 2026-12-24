@@ -100,6 +100,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/me/organizations", get(org::mine))
         .route("/v1/organizations", post(org::create))
         .route("/v1/invites/{id}/accept", post(org::accept_invite))
+        .route("/v1/joinable/{id}/join", post(org::accept_invite))
+        .route(
+            "/v1/organization/domain-join",
+            get(org::hosted_only).put(org::hosted_only),
+        )
         .route("/v1/organization/members", get(org::hosted_only))
         .route(
             "/v1/organization/members/{id}",
