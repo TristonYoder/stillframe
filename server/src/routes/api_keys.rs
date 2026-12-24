@@ -412,10 +412,23 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let key = manageable(&s, &p, &id).await?;
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await {
+            Ok(()) => {}
+            Err(e) if e.reason == Some("access_changed") && key.created_by == p.subject => {}
+            Err(e) => return Err(e),
+        }
+    }
     sqlx::query("DELETE FROM api_keys WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     s.hub.close_subject(&format!("apikey:{id}"));
     s.touched.lock().remove(&format!("apikey:{id}"));
     audit::record(

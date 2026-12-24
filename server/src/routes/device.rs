@@ -649,6 +649,10 @@ pub async fn manifest(
     // Timeline playlists first, then other available playlists (capped). This keeps the
     // manifest small while still including playlists a screen can switch to.
     const MAX_MANIFEST_PLAYLISTS: usize = 200;
+    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+    // Items and pages make playlists the bulk of the manifest. Keep half the budget for
+    // media, assets, soundtracks, the timeline and the rest of the body.
+    const MANIFEST_PLAYLIST_BUDGET: usize = MAX_MANIFEST_BYTES / 2;
     let mut wanted: Vec<String> = vec![];
     let mut seen: HashSet<String> = HashSet::new();
     for seg in &timeline {
@@ -660,22 +664,47 @@ pub async fn manifest(
     }
     let mut rest_available = available.clone();
     rest_available.sort();
-    for id in rest_available {
-        if wanted.len() >= MAX_MANIFEST_PLAYLISTS {
-            break;
-        }
-        if seen.insert(id.clone()) {
-            wanted.push(id);
-        }
-    }
-
+    // Fetch while counting bytes, so optional playlists are trimmed as the manifest is
+    // built (the timeline is always kept). A guest remote only needs the timeline; the
+    // picker already lists what it can choose.
     let mut playlists: Vec<Playlist> = vec![];
+    let mut playlist_bytes = 0usize;
+    let manifest_too_large = || {
+        ApiError::bad_request("the manifest is too large for this screen")
+            .because("manifest_too_large")
+    };
     for id in &wanted {
         if let Ok(mut pl) = super::playlists::fetch(&s, id).await {
             if p.is_guest() {
                 // Who edited what isn't a guest's business.
                 pl.updated_by = None;
             }
+            playlist_bytes += serde_json::to_vec(&pl)?.len();
+            if playlist_bytes > MAX_MANIFEST_BYTES {
+                // The timeline alone is over the budget; there is nothing left to trim.
+                return Err(manifest_too_large());
+            }
+            playlists.push(pl);
+        }
+    }
+    if !p.is_guest() {
+        for id in rest_available {
+            if wanted.len() >= MAX_MANIFEST_PLAYLISTS {
+                break;
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            let Ok(pl) = super::playlists::fetch(&s, &id).await else {
+                continue;
+            };
+            let size = serde_json::to_vec(&pl)?.len();
+            if playlist_bytes + size > MANIFEST_PLAYLIST_BUDGET {
+                break;
+            }
+            playlist_bytes += size;
+            seen.insert(id.clone());
+            wanted.push(id);
             playlists.push(pl);
         }
     }
@@ -932,7 +961,6 @@ pub async fn manifest(
         body["playlist"] = serde_json::to_value(pl)?;
     }
     let bytes = serde_json::to_vec(&body)?;
-    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(
             ApiError::bad_request("the manifest is too large for this screen")

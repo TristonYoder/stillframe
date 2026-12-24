@@ -90,9 +90,8 @@ pub async fn device_mode(
     ApiJson(input): ApiJson<ModeInput>,
 ) -> ApiResult<Json<Value>> {
     let node = device_row(&s, &p).await?;
-    let by = node.id.clone();
     let id = node.id.clone();
-    assignments::set_mode(&s, node, input.mode, &by, true).await?;
+    assignments::set_mode(&s, node, input.mode, &p, true).await?;
     let fresh = nodes::fetch_row(&s, &id).await?;
     Ok(Json(assignments::snapshot(&s, &fresh).await?))
 }
@@ -283,13 +282,13 @@ pub async fn move_screen(
             super::screens::screen_from_row(&s, Some(&p), screen).await?,
         ));
     }
-    if let Some(displaced) = target_set
+    let displaced_id = target_set
         .iter()
         .find(|a| a.output_key == input.output_key && a.job != Job::Off)
-        .and_then(|a| a.screen_id.clone())
-    {
-        if displaced != id
-            && access::screen_role(&p, &w, &displaced).is_none_or(|r| r < SpaceRole::Editor)
+        .and_then(|a| a.screen_id.clone());
+    if let Some(displaced) = &displaced_id {
+        if displaced != &id
+            && access::screen_role(&p, &w, displaced).is_none_or(|r| r < SpaceRole::Editor)
         {
             return Err(ApiError::forbidden());
         }
@@ -356,6 +355,40 @@ pub async fn move_screen(
         .as_ref()
         .map(|(row, _)| (row.id.clone(), row.assignments_version));
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    let moved_spaces = w.spaces_of(&id);
+    crate::auth::require_fresh_any_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &moved_spaces,
+        SpaceRole::Editor,
+    )
+    .await?;
+    crate::auth::require_fresh_any_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &target_spaces,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if let Some(displaced) = &displaced_id {
+        if displaced != &id {
+            let spaces = w.spaces_of(displaced);
+            crate::auth::require_fresh_any_space_role_conn(
+                &mut tx,
+                &s,
+                &p,
+                &spaces,
+                SpaceRole::Editor,
+            )
+            .await?;
+        }
+    }
     let fresh: Option<Option<String>> =
         sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
             .bind(&id)

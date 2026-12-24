@@ -105,16 +105,18 @@ pub async fn create(
     p.require_admin()?;
     validate(&mut input)?;
     check_blob(&s, &input).await?;
+    let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     let position = match input.position {
         Some(n) => n,
         None => {
             let max: Option<i64> = sqlx::query_scalar("SELECT MAX(position) FROM floor_plans")
-                .fetch_one(&s.db)
+                .fetch_one(&mut *tx)
                 .await?;
             max.map_or(0, |m| m + 1)
         }
     };
-    let id = new_id();
     sqlx::query(
         "INSERT INTO floor_plans (id, name, image_sha256, image_width, image_height, position, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -126,8 +128,9 @@ pub async fn create(
     .bind(input.image_height)
     .bind(position)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     broadcast_floor_plans_changed(&s);
     Ok((StatusCode::CREATED, Json(fetch(&s, &id).await?)))
 }
@@ -142,6 +145,8 @@ pub async fn update(
     p.require_admin()?;
     validate(&mut input)?;
     check_blob(&s, &input).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     sqlx::query("UPDATE floor_plans SET name = ?, image_sha256 = ?, image_width = ?, image_height = ?, position = ? WHERE id = ?")
         .bind(&input.name)
         .bind(&input.image_sha256)
@@ -149,8 +154,9 @@ pub async fn update(
         .bind(input.image_height)
         .bind(input.position.unwrap_or(existing.position))
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     if let Some(old) = existing
         .image_sha256
         .as_deref()
@@ -169,7 +175,8 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
     let existing = fetch(&s, &id).await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     sqlx::query("UPDATE screens SET placement_plan_id = NULL, placement_x = NULL, placement_y = NULL, placement_width = NULL, placement_style = NULL WHERE placement_plan_id = ?")
         .bind(&id)
         .execute(&mut *tx)

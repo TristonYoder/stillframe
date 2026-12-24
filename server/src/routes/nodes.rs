@@ -228,15 +228,17 @@ pub async fn patch(
     }
     if let Some(raw) = &input.name {
         let name = crate::util::clean_name(raw)?;
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
         sqlx::query("UPDATE nodes SET name = ? WHERE id = ?")
             .bind(name)
             .bind(&id)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
     }
     if let Some(mode) = input.mode.filter(|m| *m != Mode::parse(&row.mode)) {
-        let by = p.subject.clone();
-        crate::assignments::set_mode(&s, row, mode, &by, false).await?;
+        crate::assignments::set_mode(&s, row, mode, &p, false).await?;
     } else {
         super::screens::node_updated(&s, &id).await;
     }
@@ -751,12 +753,34 @@ pub async fn assign_output(
             .bind(&id)
             .fetch_one(&mut *tx)
             .await?;
+            let max_screens: i64 = sqlx::query_scalar("SELECT max_screens FROM nodes WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if made >= max_screens {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "screen_limit",
+                    "this device already has the maximum number of screens",
+                )
+                .because("screen_limit")
+                .with("max", max_screens));
+            }
             if made >= 64 {
                 return Err(ApiError::unprocessable(
                     "too_many_screens",
                     "this device already has the maximum number of screens",
                 )
                 .with("max", 64));
+            }
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM screens")
+                .fetch_one(&mut *tx)
+                .await?;
+            if total >= crate::limits::MAX_SCREENS {
+                return Err(ApiError::unprocessable(
+                    "too_many_screens",
+                    "this organization already has the maximum number of screens",
+                ));
             }
             let taken: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM assignments WHERE node_id = ? AND output_key = ? AND job = 'program' AND screen_id IS NOT NULL",

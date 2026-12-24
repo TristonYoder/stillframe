@@ -28,31 +28,142 @@ fn path_depth(path: &str) -> usize {
     }
 }
 
-fn check_folder_limits(
-    parent_path: Option<&str>,
+fn folder_too_deep() -> ApiError {
+    ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
+        .because("folder_too_deep")
+        .with("max_depth", MAX_FOLDER_DEPTH as i64)
+}
+
+fn folder_path_too_long() -> ApiError {
+    ApiError::unprocessable("folder_path_too_long", "folder path is too long")
+        .because("folder_path_too_long")
+        .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64)
+}
+
+/// Validates a folder's place in the tree for a write (the name was checked by the caller,
+/// under its route's rules). Shared by `/v1/folders` and `/v1/media-folders`, and run inside
+/// the caller's write transaction.
+/// `moving` is the folder being moved: its subtree is measured against the caps too.
+pub(super) async fn check_folder_write(
+    conn: &mut sqlx::SqliteConnection,
+    space_id: &str,
+    parent: Option<&str>,
     name: &str,
-    subtree_max_extra_depth: usize,
-) -> ApiResult<()> {
-    let (depth, full_len) = match parent_path {
-        Some(p) => (path_depth(p) + 1, p.len() + 1 + name.len()),
-        None => (1, name.len()),
+    moving: Option<&str>,
+) -> ApiResult<String> {
+    let name = name.to_string();
+    // Walk up from the parent: it must exist in this space, with no loop.
+    let mut parts: Vec<String> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = parent.map(str::to_string);
+    while let Some(id) = cur {
+        if !seen.insert(id.clone()) {
+            return Err(
+                ApiError::unprocessable("invalid_folder", "the folder tree has a loop")
+                    .because("folder_cycle"),
+            );
+        }
+        if Some(id.as_str()) == moving {
+            return Err(ApiError::unprocessable(
+                "invalid_folder",
+                "a folder can't move into itself or a descendant",
+            )
+            .because("move_into_self"));
+        }
+        let row: Option<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT space_id, parent_id, name FROM media_folders WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((space, next, n)) = row else {
+            return Err(ApiError::unprocessable(
+                "invalid_folder",
+                "parent folder does not exist in the space",
+            )
+            .because("parent_unknown"));
+        };
+        if space != space_id {
+            return Err(ApiError::unprocessable(
+                "invalid_folder",
+                "the parent folder is in another space",
+            )
+            .because("parent_other_space"));
+        }
+        parts.push(n);
+        cur = next;
+    }
+    let parent_depth = parts.len();
+    let parent_len: usize =
+        parts.iter().map(|n| n.len()).sum::<usize>() + parent_depth.saturating_sub(1);
+    let new_depth = parent_depth + 1;
+    let new_len = if parts.is_empty() {
+        name.len()
+    } else {
+        parent_len + 1 + name.len()
     };
-    if depth + subtree_max_extra_depth > MAX_FOLDER_DEPTH {
-        return Err(
-            ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
-                .because("folder_too_deep")
-                .with("max_depth", MAX_FOLDER_DEPTH as i64),
-        );
+    if new_depth > MAX_FOLDER_DEPTH {
+        return Err(folder_too_deep());
     }
-    // conservative total path bound (name/parent bytes; descendants checked separately on move)
-    if full_len > MAX_FOLDER_PATH_BYTES {
-        return Err(
-            ApiError::unprocessable("folder_path_too_long", "folder path is too long")
-                .because("folder_path_too_long")
-                .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64),
-        );
+    if new_len > MAX_FOLDER_PATH_BYTES {
+        return Err(folder_path_too_long());
     }
-    Ok(())
+    if let Some(moving_id) = moving {
+        // Measure the moved subtree against its new place.
+        let rows: Vec<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT id, parent_id, name FROM media_folders WHERE space_id = ?")
+                .bind(space_id)
+                .fetch_all(&mut *conn)
+                .await?;
+        let map: std::collections::HashMap<String, (Option<String>, String)> = rows
+            .into_iter()
+            .map(|(id, parent, name)| (id, (parent, name)))
+            .collect();
+        let path = |id: &str| -> String {
+            let mut names: Vec<String> = vec![];
+            let mut cur = Some(id.to_string());
+            let mut seen = std::collections::HashSet::new();
+            while let Some(id) = cur {
+                if !seen.insert(id.clone()) {
+                    break;
+                }
+                let Some((parent, name)) = map.get(&id) else {
+                    break;
+                };
+                names.push(name.clone());
+                cur = parent.clone();
+            }
+            names.reverse();
+            names.join("/")
+        };
+        let old_path = path(moving_id);
+        let old_depth = path_depth(&old_path);
+        let mut sub = vec![moving_id.to_string()];
+        let mut in_sub: std::collections::HashSet<String> = sub.iter().cloned().collect();
+        let mut i = 0;
+        while i < sub.len() {
+            let cur = sub[i].clone();
+            for (id, (parent, _)) in &map {
+                if parent.as_deref() == Some(cur.as_str()) && in_sub.insert(id.clone()) {
+                    sub.push(id.clone());
+                }
+            }
+            i += 1;
+        }
+        let mut extra_depth = 0;
+        let mut max_old_len = old_path.len();
+        for id in &sub {
+            let path = path(id);
+            extra_depth = extra_depth.max(path_depth(&path).saturating_sub(old_depth));
+            max_old_len = max_old_len.max(path.len());
+        }
+        if new_depth + extra_depth > MAX_FOLDER_DEPTH {
+            return Err(folder_too_deep());
+        }
+        if new_len + max_old_len.saturating_sub(old_path.len()) > MAX_FOLDER_PATH_BYTES {
+            return Err(folder_path_too_long());
+        }
+    }
+    Ok(name)
 }
 
 fn folder_json(tree: &Tree, id: &str, access: Access) -> Value {
@@ -85,6 +196,8 @@ pub async fn list(
     if let Some(space) = &q.space_id {
         access::require_space(&p, space, SpaceRole::Operator)?;
     }
+    // Paths are walked and lowercased for every visible folder; don't let listings pile up.
+    let _heavy = crate::limits::heavy(&s, &p).await?;
     let tree = Tree::load(&s).await?;
     let mut out: Vec<(String, String, Value)> = tree
         .folders
@@ -170,10 +283,6 @@ pub async fn create(
             )
             .because("parent_other_space"));
         }
-        let parent_path = tree.path(pid);
-        check_folder_limits(Some(&parent_path), &name, 0)?;
-    } else {
-        check_folder_limits(None, &name, 0)?;
     }
     let id = new_id();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -183,6 +292,14 @@ pub async fn create(
     if p.kind == crate::auth::Kind::User {
         crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     }
+    let name = check_folder_write(
+        &mut tx,
+        &input.space_id,
+        input.parent_id.as_deref(),
+        &name,
+        None,
+    )
+    .await?;
     sqlx::query("INSERT INTO media_folders (id, space_id, parent_id, name, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&input.space_id)
@@ -256,34 +373,6 @@ pub async fn patch(
         None => name.clone(),
     };
     let sub = tree.subtree(&id);
-    // Depth and total path length caps (R5-05).
-    let base_depth = path_depth(&new_path);
-    let old_depth = path_depth(&old_path);
-    let extra_depth = sub
-        .iter()
-        .map(|fid| path_depth(&tree.path(fid)).saturating_sub(old_depth))
-        .max()
-        .unwrap_or(0);
-    if base_depth + extra_depth > MAX_FOLDER_DEPTH {
-        return Err(
-            ApiError::unprocessable("folder_too_deep", "folder nesting is too deep")
-                .because("folder_too_deep")
-                .with("max_depth", MAX_FOLDER_DEPTH as i64),
-        );
-    }
-    let max_old_len = sub
-        .iter()
-        .map(|fid| tree.path(fid).len())
-        .max()
-        .unwrap_or(old_path.len());
-    let max_new_len = new_path.len() + max_old_len.saturating_sub(old_path.len());
-    if max_new_len > MAX_FOLDER_PATH_BYTES {
-        return Err(
-            ApiError::unprocessable("folder_path_too_long", "folder path is too long")
-                .because("folder_path_too_long")
-                .with("max_bytes", MAX_FOLDER_PATH_BYTES as i64),
-        );
-    }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
     crate::auth::require_fresh_space_role_conn(
@@ -297,6 +386,14 @@ pub async fn patch(
     if p.kind == crate::auth::Kind::User {
         crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
     }
+    check_folder_write(
+        &mut tx,
+        &folder.space_id,
+        parent.as_deref(),
+        &name,
+        Some(&id),
+    )
+    .await?;
     sqlx::query("UPDATE media_folders SET name = ?, parent_id = ? WHERE id = ?")
         .bind(&name)
         .bind(&parent)
@@ -340,12 +437,20 @@ pub async fn delete(
     for file in &files {
         library::delete_media(&s, &p, file).await?;
     }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &space_id, SpaceRole::Editor)
+        .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     for f in sub.iter().rev() {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(f)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     library::notify_media_changed(&s, &space_id, None);
     Ok(StatusCode::NO_CONTENT)
 }

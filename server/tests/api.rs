@@ -20628,3 +20628,50 @@ async fn r5_05_media_folder_depth_quota_and_path_length() {
         "should hit path length cap, created={created}"
     );
 }
+
+#[tokio::test]
+async fn r7_01_the_folders_route_keeps_the_depth_cap() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let mut parent: Option<String> = None;
+    for i in 0..32 {
+        let body = json!({ "space_id": g, "parent_id": parent, "name": format!("d{i}") });
+        let r = app.call("POST", "/v1/folders", Some(body)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "depth {}: {:?}",
+            i + 1,
+            r.body
+        );
+        parent = Some(r.json()["id"].as_str().unwrap().to_string());
+    }
+    let r = app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "parent_id": parent, "name": "too-deep" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "folder_too_deep");
+
+    // Moving a top-level folder under the deepest one is refused the same way.
+    let top = app
+        .call(
+            "POST",
+            "/v1/folders",
+            Some(json!({ "space_id": g, "name": "top" })),
+        )
+        .await
+        .json();
+    let r = app
+        .call(
+            "PATCH",
+            &format!("/v1/folders/{}", top["id"].as_str().unwrap()),
+            Some(json!({ "parent_id": parent })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.json()["reason"], "folder_too_deep");
+}

@@ -755,12 +755,27 @@ pub async fn abort_upload(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let (row, b) = cancellable_upload(&s, &p, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    let min = if row.created_by == p.subject {
+        crate::auth::SpaceRole::Editor
+    } else {
+        crate::auth::SpaceRole::Admin
+    };
+    crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, &row.space_id, min).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     if !row.s3_upload_id.is_empty() {
         b.abort_multipart(&row.object_key, &row.s3_upload_id)
             .await?;
     }
+    sqlx::query("DELETE FROM media_uploads WHERE id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     delete_if_unowned(&s, &row.object_key).await?;
-    forget_upload(&s, &row.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1242,6 +1257,27 @@ pub(super) async fn copy_row(
 ) -> ApiResult<String> {
     let name = unused_name(s, folder_id, &source.name).await?;
     let id = new_id();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        s,
+        p,
+        &source.space_id,
+        crate::auth::SpaceRole::Operator,
+    )
+    .await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        s,
+        p,
+        space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, p).await?;
+    }
     let done = sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
             codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
@@ -1258,12 +1294,13 @@ pub(super) async fn copy_row(
     .bind(p.person())
     .bind(now())
     .bind(&source.id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
     if done.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -1409,6 +1446,19 @@ pub async fn replace(
             ))
         }
     };
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &m.space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,
             duration_ms = ?, codec = ?, hdr = ?, frame_rate = ?, source_filename = ?, source_sha256 = ?,
@@ -1433,11 +1483,17 @@ pub async fn replace(
     .bind(size)
     .bind(sha_verified)
     .bind(&m.id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
     if key != m.object_key {
-        forget_target(&s, &key).await?;
+        sqlx::query("DELETE FROM media_upload_targets WHERE object_key = ?")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if key != m.object_key {
         if let Err(e) = library::release_object(&s, &m.object_key, &m.id).await {
             tracing::warn!("deleting replaced object {}: {}", m.object_key, e.message);
         }

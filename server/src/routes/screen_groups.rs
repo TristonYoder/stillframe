@@ -481,7 +481,28 @@ pub async fn delete(
             .because("group_manage_required")
             .with("group", &id));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
+    let mut fresh_manage = false;
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await {
+            Ok(()) => fresh_manage = true,
+            Err(e) if e.reason == Some("access_changed") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if !fresh_manage {
+        if g.spaces.is_empty() {
+            return Err(ApiError::forbidden().because("access_changed"));
+        }
+        for sid in &g.spaces {
+            crate::auth::require_fresh_space_role_conn(&mut tx, &s, &p, sid, SpaceRole::Admin)
+                .await?;
+        }
+    }
     let emptied = drop_group(&mut tx, &id).await?;
     tx.commit().await?;
     drop(gate);

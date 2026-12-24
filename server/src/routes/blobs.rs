@@ -29,6 +29,59 @@ pub struct UploadInput {
     folder_id: Option<String>,
 }
 
+async fn require_fresh_blob_access(
+    tx: &mut sqlx::SqliteConnection,
+    s: &AppState,
+    p: &Principal,
+    folder_id: Option<&str>,
+    size: i64,
+) -> ApiResult<Option<String>> {
+    match folder_id {
+        Some(folder_id) => {
+            let space: Option<String> =
+                sqlx::query_scalar("SELECT space_id FROM media_folders WHERE id = ?")
+                    .bind(folder_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(space) = space else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            crate::auth::require_fresh_space_role_conn(&mut *tx, s, p, &space, SpaceRole::Editor)
+                .await?;
+            Ok(Some(space))
+        }
+        None => {
+            crate::auth::require_fresh_key_conn(&mut *tx, p).await?;
+            if p.kind == crate::auth::Kind::User {
+                crate::auth::require_fresh_user_conn(&mut *tx, p).await?;
+            }
+            let spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM spaces ORDER BY id")
+                .fetch_all(&mut *tx)
+                .await?;
+            crate::auth::require_fresh_any_space_role_conn(
+                &mut *tx,
+                s,
+                p,
+                &spaces,
+                SpaceRole::Editor,
+            )
+            .await?;
+            crate::auth::require_fresh_any_space_role_conn(
+                &mut *tx,
+                s,
+                p,
+                &spaces,
+                SpaceRole::Admin,
+            )
+            .await?;
+            if size > BLOB_MAX_BYTES {
+                crate::auth::require_fresh_org_admin_conn(&mut *tx, s, p).await?;
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub async fn upload(
     State(s): State<AppState>,
     p: Principal,
@@ -107,6 +160,10 @@ pub async fn upload(
         // of an unused blob, and the larger size, so a smaller claim can't hide bytes already
         // signed. An object already stored under its hash gives the true size. A blob whose object
         // isn't there yet is pending: it stops holding room after two hours if none arrives.
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        let space_id =
+            require_fresh_blob_access(&mut tx, &s, &p, input.folder_id.as_deref(), input.size)
+                .await?;
         sqlx::query(
             "INSERT INTO bucket_blobs (sha256, space_id, size, created_at, created_by, pending) VALUES (?1, ?2, ?3, ?4, ?6, ?7)
              ON CONFLICT (sha256) DO UPDATE SET size = COALESCE(?5, MAX(size, excluded.size)),
@@ -119,8 +176,9 @@ pub async fn upload(
         .bind(actual)
         .bind(&p.subject)
         .bind(!present)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
     }
     if present {
         return Ok(Json(json!({ "already_present": true })));

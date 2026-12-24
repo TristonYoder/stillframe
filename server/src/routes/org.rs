@@ -224,7 +224,8 @@ pub async fn patch_settings(
     let before_theme = s.org_theme();
     let before_tz = s.org_tz();
     let before_name = s.org_name();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_org_admin_conn(&mut tx, &s, &p).await?;
     for (key, value) in [
         ("org_name", &name),
         ("org_timezone", &timezone),

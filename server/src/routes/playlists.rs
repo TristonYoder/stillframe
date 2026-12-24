@@ -830,7 +830,19 @@ pub async fn update(
     )
     .await?;
 
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &current.space_id,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     let soundtrack = match &input.soundtrack {
         Some(c) => Some(serde_json::to_string(c)?),
         None => None,
@@ -880,19 +892,33 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    editable(&s, &p, &id).await?;
+    let current = editable(&s, &p, &id).await?;
     let affected = schedule::screens_playing(&s, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        &s,
+        &p,
+        &current.space_id,
+        SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
+    }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE screens SET {} WHERE override_playlist_id = ?",
         schedule::CLEAR_OVERRIDE
     )))
     .bind(&id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM playlists WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     library::sweep_missing(&s).await?;
     schedule::refresh_clashes(&s, Some(&p)).await?;
     schedule::notify_screens(&s).await;

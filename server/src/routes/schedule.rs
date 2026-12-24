@@ -496,6 +496,57 @@ async fn check_caps(
     Ok(())
 }
 
+/// Fresh access checks for an entry's targets inside its write transaction.
+async fn require_fresh_targets(
+    tx: &mut sqlx::SqliteConnection,
+    s: &AppState,
+    p: &Principal,
+    w: &World,
+    screen_ids: &[String],
+    group_ids: &[String],
+) -> ApiResult<()> {
+    crate::auth::require_fresh_key_conn(tx, p).await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(tx, p).await?;
+    }
+    if p.kind == crate::auth::Kind::Bootstrap {
+        return Ok(());
+    }
+    if p.is_org_admin() {
+        match crate::auth::require_fresh_org_admin_conn(tx, s, p).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason == Some("access_changed") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if screen_ids.is_empty() && group_ids.is_empty() {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
+    for screen in screen_ids {
+        let Some(spaces) = w.screen_spaces.get(screen) else {
+            return Err(ApiError::forbidden().because("access_changed"));
+        };
+        let mut spaces: Vec<String> = spaces.iter().cloned().collect();
+        spaces.sort();
+        crate::auth::require_fresh_any_space_role_conn(tx, s, p, &spaces, SpaceRole::Editor)
+            .await?;
+    }
+    for group in group_ids {
+        let Some(g) = w.groups.get(group) else {
+            return Err(ApiError::forbidden().because("access_changed"));
+        };
+        if group == crate::reach::ALL_GROUP {
+            crate::auth::require_fresh_org_editor_conn(tx, s, p).await?;
+            continue;
+        }
+        let mut spaces: Vec<String> = g.spaces.iter().cloned().collect();
+        spaces.sort();
+        crate::auth::require_fresh_any_space_role_conn(tx, s, p, &spaces, SpaceRole::Editor)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn editable(s: &AppState, p: &Principal, w: &World, id: &str) -> ApiResult<Entry> {
     super::assignments::require_user(p)?;
     let entry = fetch(s, id).await?;
@@ -519,7 +570,8 @@ pub async fn create(
     let stamp = now();
     let mut cand = candidate(&input, &id, &stamp, Some(p.subject.clone()));
     let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &cand.screen_ids, &cand.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, group_ids, skip_screen_ids, kind, enabled, days, \
@@ -570,7 +622,9 @@ pub async fn update(
     validate(&mut input)?;
     let mut cand = candidate(&input, &id, &current.created_at, current.created_by.clone());
     let replaced = resolve_conflicts(&s, &p, &w, &mut cand, input.resolution).await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &current.screen_ids, &current.group_ids).await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &cand.screen_ids, &cand.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "UPDATE schedule_entries SET playlist_id = ?, title = ?, screen_ids = ?, group_ids = ?, skip_screen_ids = ?, \
@@ -655,7 +709,8 @@ pub async fn patch(
     } else {
         vec![]
     };
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &entry.screen_ids, &entry.group_ids).await?;
     apply_replaced(&mut tx, &replaced).await?;
     sqlx::query(
         "UPDATE schedule_entries SET enabled = ?, skip_dates = ?, skip_screen_ids = ?, updated_at = ? WHERE id = ?",
@@ -680,11 +735,14 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let w = World::load(&s).await?;
-    editable(&s, &p, &w, &id).await?;
+    let entry = editable(&s, &p, &w, &id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_targets(&mut tx, &s, &p, &w, &entry.screen_ids, &entry.group_ids).await?;
     sqlx::query("DELETE FROM schedule_entries WHERE id = ?")
         .bind(&id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     crate::notices::resolve_entry(&s, &id).await?;
     notify_schedule_changed(&s, &p).await?;
     Ok(StatusCode::NO_CONTENT)

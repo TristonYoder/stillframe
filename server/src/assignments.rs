@@ -7,6 +7,7 @@ use serde_json::json;
 use sqlx::{FromRow, Sqlite, Transaction};
 
 use crate::{
+    auth::Principal,
     error::{ApiError, ApiResult},
     models::{NodeRow, Output, OutputKind, OutputRole},
     state::AppState,
@@ -935,9 +936,10 @@ pub async fn set_mode(
     s: &AppState,
     node: NodeRow,
     mode: Mode,
-    updated_by: &str,
+    p: &Principal,
     by_device: bool,
 ) -> ApiResult<()> {
+    let updated_by = &p.subject;
     let version = node.assignments_version;
     let mut set = load(s, &node.id).await?;
     if mode != Mode::Player {
@@ -946,6 +948,9 @@ pub async fn set_mode(
     // Mode change re-saves kept jobs; reject unsupported, don't drop.
     check_capabilities(&node, &set)?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if !by_device {
+        crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
+    }
     let current: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes WHERE id = ?")
         .bind(&node.id)
         .fetch_one(&mut *tx)

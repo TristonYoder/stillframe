@@ -1189,6 +1189,57 @@ pub async fn require_fresh_org_admin_conn(
     }
 }
 
+/// Recomputes whether the caller still has an organization role (editor or admin) inside a tx.
+pub async fn require_fresh_org_editor_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+) -> ApiResult<()> {
+    require_fresh_key_conn(conn, p).await?;
+    match p.kind {
+        Kind::Bootstrap => Ok(()),
+        Kind::ApiKey => require_fresh_org_admin_conn(conn, state, p).await,
+        Kind::User => {
+            require_fresh_user_conn(conn, p).await?;
+            let Some(current) = last_known_roles_conn(conn, state, &p.subject).await? else {
+                return Err(ApiError::forbidden().because("access_changed"));
+            };
+            if current.org_role.is_some() {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden().because("access_changed"))
+            }
+        }
+        Kind::Device | Kind::Guest => Err(ApiError::forbidden().because("access_changed")),
+    }
+}
+
+/// Recomputes the caller's effective role in any of `spaces` inside a granting tx.
+/// An empty list only succeeds for an org admin. Returns `access_changed` when none hold `min`.
+pub async fn require_fresh_any_space_role_conn(
+    conn: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    p: &Principal,
+    spaces: &[String],
+    min: SpaceRole,
+) -> ApiResult<()> {
+    require_fresh_key_conn(&mut *conn, p).await?;
+    if p.kind == Kind::User {
+        require_fresh_user_conn(&mut *conn, p).await?;
+    }
+    if spaces.is_empty() {
+        return require_fresh_org_admin_conn(&mut *conn, state, p).await;
+    }
+    for space_id in spaces {
+        match require_fresh_space_role_conn(&mut *conn, state, p, space_id, min).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason == Some("access_changed") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ApiError::forbidden().because("access_changed"))
+}
+
 pub async fn require_fresh_pair_conn(
     conn: &mut sqlx::SqliteConnection,
     state: &AppState,

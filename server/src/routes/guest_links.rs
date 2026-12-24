@@ -233,6 +233,24 @@ pub async fn list_for_screen(
     ))
 }
 
+async fn require_fresh_screen_editor(
+    tx: &mut sqlx::SqliteConnection,
+    s: &AppState,
+    p: &Principal,
+    w: &crate::reach::World,
+    screen_id: &str,
+) -> ApiResult<()> {
+    let spaces = w.spaces_of(screen_id);
+    crate::auth::require_fresh_any_space_role_conn(
+        tx,
+        s,
+        p,
+        &spaces,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await
+}
+
 pub async fn create_for_device_screen(
     State(s): State<AppState>,
     p: Principal,
@@ -271,6 +289,26 @@ pub async fn create_for_device_screen(
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let created_by = p.subject.clone();
     let created_by_name = screen.name.clone();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    // A device unpaired or a screen moved while the request was open loses the right to mint.
+    let node_alive: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?)")
+        .bind(node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !node_alive {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM screens WHERE id = ?1 AND node_id = ?2)
+             OR EXISTS (SELECT 1 FROM assignments WHERE screen_id = ?1 AND node_id = ?2 AND job = 'control')",
+    )
+    .bind(&screen_id)
+    .bind(node_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !allowed {
+        return Err(ApiError::forbidden().because("access_changed"));
+    }
     sqlx::query(
         "INSERT INTO guest_links (id, screen_id, token_hash, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
@@ -281,8 +319,9 @@ pub async fn create_for_device_screen(
     .bind(Some(format!("{} (device)", created_by_name)))
     .bind(&created_at)
     .bind(&expires_at)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let actor = crate::notices::Actor {
         sub: created_by.clone(),
@@ -315,24 +354,30 @@ pub async fn revoke_for_screen(
     Path((screen_id, link_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     super::screens::fetch_row(&s, &screen_id).await?;
-    require_screen_editor_for_screen(&s, &p, &screen_id).await?;
+    let w = crate::reach::World::load(&s).await?;
+    access::require_screen(&p, &w, &screen_id, crate::auth::SpaceRole::Editor)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_fresh_screen_editor(&mut tx, &s, &p, &w, &screen_id).await?;
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT id, revoked_at FROM guest_links WHERE id = ? AND screen_id = ?")
             .bind(&link_id)
             .bind(&screen_id)
-            .fetch_optional(&s.db)
+            .fetch_optional(&mut *tx)
             .await?;
     let Some((_id, revoked_at)) = row else {
         return Err(ApiError::not_found());
     };
-    if revoked_at.is_none() {
+    let newly_revoked = revoked_at.is_none();
+    if newly_revoked {
         sqlx::query("UPDATE guest_links SET revoked_at = ? WHERE id = ?")
             .bind(now())
             .bind(&link_id)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
-        let actor =
-            crate::notices::Actor::of(&p, &crate::reach::World::load(&s).await?, &screen_id);
+    }
+    tx.commit().await?;
+    if newly_revoked {
+        let actor = crate::notices::Actor::of(&p, &w, &screen_id);
         crate::notices::log(
             &s,
             &screen_id,

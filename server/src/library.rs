@@ -1105,37 +1105,61 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
 /// If playlists or soundtracks still use the file, the record is marked missing instead.
 pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
-    let m = fetch_media(s, id).await?;
-    if m.missing_at.is_none() {
-        release_object(s, &m.object_key, &m.id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let m: Option<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let m = m.ok_or_else(ApiError::not_found)?;
+    crate::auth::require_fresh_key_conn(&mut tx, p).await?;
+    crate::auth::require_fresh_space_role_conn(
+        &mut tx,
+        s,
+        p,
+        &m.space_id,
+        crate::auth::SpaceRole::Editor,
+    )
+    .await?;
+    if p.kind == crate::auth::Kind::User {
+        crate::auth::require_fresh_user_conn(&mut tx, p).await?;
     }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
     .bind(&m.id)
-    .fetch_all(&s.db)
+    .fetch_all(&mut *tx)
     .await?;
     let st_users: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT st.id, st.space_id, st.updated_by FROM soundtrack_media sm JOIN soundtracks st ON st.id = sm.soundtrack_id WHERE sm.media_id = ?",
     )
     .bind(&m.id)
-    .fetch_all(&s.db)
+    .fetch_all(&mut *tx)
     .await?;
-    if users.is_empty() && st_users.is_empty() {
+    let delete_row = users.is_empty() && st_users.is_empty();
+    if delete_row {
         sqlx::query("DELETE FROM media WHERE id = ?")
             .bind(&m.id)
-            .execute(&s.db)
+            .execute(&mut *tx)
             .await?;
+    } else if m.missing_at.is_none() {
+        sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?")
+            .bind(now())
+            .bind(&m.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if m.missing_at.is_none() {
+        release_object(s, &m.object_key, &m.id).await?;
+    }
+    if delete_row {
         drop(gate);
         if let Some(t) = &m.thumbnail_sha256 {
             remove_unreferenced_bucket_blob(s, t).await?;
         }
     } else if m.missing_at.is_none() {
-        sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?")
-            .bind(now())
-            .bind(&m.id)
-            .execute(&s.db)
-            .await?;
         drop(gate);
         let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
         let mut subs: Vec<&str> = users
