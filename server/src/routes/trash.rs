@@ -32,11 +32,10 @@ pub async fn restore(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<library::Restored>> {
     super::assignments::require_user(&p)?;
     let p = crate::auth::refreshed(&s, &p).await?;
-    library::restore_trash(&s, &p, &id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(library::restore_trash(&s, &p, &id).await?))
 }
 
 pub async fn delete(

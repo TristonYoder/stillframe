@@ -393,8 +393,6 @@ pub async fn delete(
             "You can't remove the only space. Add another first.",
         ));
     }
-    // What is left in Recently Deleted goes with the space.
-    library::purge_space_trash(&s, &p, &id).await?;
     drop_uploads(&s, &id).await?;
     // Delete the space's own group and any group left with no other space.
     let groups: Vec<String> = sqlx::query_scalar(
@@ -410,6 +408,8 @@ pub async fn delete(
     for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
     }
+    // What is left in Recently Deleted goes with the space, only if the space does.
+    let trash = library::drop_space_trash(&mut tx, &id).await?;
     for sql in [
         "DELETE FROM media_folders WHERE space_id = ?",
         "DELETE FROM spaces WHERE id = ?",
@@ -417,6 +417,7 @@ pub async fn delete(
         sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    library::release_dropped_trash(&s, &p, trash).await;
     for entry in &emptied {
         notices::resolve_entry(&s, entry).await?;
     }

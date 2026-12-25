@@ -1649,9 +1649,14 @@ paths:
       tags: [media]
       description: |
         Editor in the item's space. Puts it back. A file returns to its folder (made again if it is gone, renamed if
-        the name is taken). A playlist returns with its schedule entries and backgrounds for screens that still exist.
+        the name is taken). A playlist returns with its schedule entries and backgrounds. Screens and groups that have
+        left the playlist's space, or that the caller can't schedule, are left out and counted in the response.
       responses:
-        '204': { description: Restored }
+        '200':
+          description: Restored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Restored' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -5049,6 +5054,13 @@ components:
         playlist_count: { type: integer, description: Playlists that use the deleted files. }
         schedule_count: { type: integer, description: Schedule entries that come back with a playlist. }
         thumbnail_sha256: { type: string }
+
+    Restored:
+      type: object
+      required: [dropped_schedules, dropped_backgrounds]
+      properties:
+        dropped_schedules: { type: integer, description: Schedule entries that lost a screen or group, or did not come back. }
+        dropped_backgrounds: { type: integer, description: Screens and groups that did not get the playlist back as background. }
 
     MediaFolder:
       type: object

@@ -19,11 +19,12 @@ fn has(app: &App, key: &str) -> bool {
     app.store.lock().unwrap().keys().any(|k| k.ends_with(key))
 }
 
-async fn restore(app: &App, item: &Value) {
+async fn restore(app: &App, item: &Value) -> Value {
     let id = item["id"].as_str().unwrap();
     app.call("POST", &format!("/v1/trash/{id}/restore"), None)
         .await
-        .no_content();
+        .ok()
+        .json()
 }
 
 /// Ages everything in Recently Deleted and runs the hourly sweep.
@@ -188,7 +189,10 @@ async fn a_deleted_playlist_comes_back_with_its_schedule_and_background() {
     assert_eq!(list[0]["name"], "Welcome Loop");
     assert_eq!(list[0]["schedule_count"], 1);
 
-    restore(&app, &list[0]).await;
+    assert_eq!(
+        restore(&app, &list[0]).await,
+        json!({ "dropped_schedules": 0, "dropped_backgrounds": 0 })
+    );
     let pl = app.get(&format!("/v1/playlists/{pid}")).await;
     assert_eq!(pl["items"].as_array().unwrap().len(), 1);
     let schedule = app.get("/v1/schedule").await.to_string();
@@ -312,4 +316,122 @@ async fn an_emptied_space_can_be_removed_with_items_still_in_recently_deleted() 
         .no_content();
     assert!(items(&app).await.is_empty());
     assert!(!has(&app, &key));
+}
+
+#[tokio::test]
+async fn a_restore_leaves_out_screens_that_left_the_space() {
+    let o = org().await;
+    let app = &o.app;
+    let pid = app.playlist(&app.token, &o.lobby, "P", json!([])).await;
+    let (screen, _) = pair(app, &o.lobby, "Door", Some(&pid)).await;
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(
+            json!({ "playlist_id": pid, "screen_ids": [screen], "kind": "weekly",
+            "days": [1], "start_time": "09:00", "end_time": "10:00" }),
+        ),
+    )
+    .await
+    .created();
+    app.call("DELETE", &format!("/v1/playlists/{pid}"), None)
+        .await
+        .no_content();
+    app.put_screen(&screen, &[&o.kitchen]).await.ok();
+
+    let list = items(app).await;
+    assert_eq!(
+        restore(app, &list[0]).await,
+        json!({ "dropped_schedules": 1, "dropped_backgrounds": 1 })
+    );
+    assert_eq!(app.get("/v1/schedule").await["entries"], json!([]));
+    let screen = app.get(&format!("/v1/screens/{screen}")).await;
+    assert_eq!(screen["fallback_playlist_id"], Value::Null, "{screen}");
+}
+
+#[tokio::test]
+async fn a_file_a_deleted_playlist_uses_stays_in_its_space() {
+    let o = org().await;
+    let app = &o.app;
+    let (media, _) = app.media(&o.lobby, "image", "image/png", b"held").await;
+    let pid = app
+        .playlist(
+            &app.token,
+            &o.lobby,
+            "P",
+            json!([{ "kind": "image", "media_id": media }]),
+        )
+        .await;
+    app.call("DELETE", &format!("/v1/playlists/{pid}"), None)
+        .await
+        .no_content();
+    let elsewhere = app.folder(&o.kitchen).await;
+    let refused = app
+        .call(
+            "PATCH",
+            &format!("/v1/media/{media}"),
+            Some(json!({ "folder_id": elsewhere })),
+        )
+        .await
+        .conflict();
+    assert_eq!(refused.error_code(), "media_in_use");
+}
+
+#[tokio::test]
+async fn deleting_a_top_folder_brings_back_only_what_it_removed() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    let sub = app
+        .call(
+            "POST",
+            "/v1/media-folders",
+            Some(json!({ "space_id": g, "parent_id": folder, "name": "Spring" })),
+        )
+        .await
+        .created()
+        .id();
+    for (f, name, data) in [(&folder, "a.png", "aa"), (&sub, "b.png", "bbb")] {
+        let sha = app.put_file(f, name, data.as_bytes()).await;
+        app.call(
+            "POST",
+            "/v1/media",
+            Some(json!({ "folder_id": f, "name": name, "kind": "image", "sha256": sha, "mime": "image/png" })),
+        )
+        .await
+        .created();
+    }
+    // The subfolder moves up and stays.
+    app.call("DELETE", &format!("/v1/folders/{folder}"), None)
+        .await
+        .no_content();
+    let list = items(&app).await;
+    assert_eq!(list[0]["file_count"], 1);
+    restore(&app, &list[0]).await;
+    let folders = app.get("/v1/media-folders").await;
+    let mut paths: Vec<&str> = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["Spring".to_owned(), format!("f-{g}")]);
+}
+
+#[tokio::test]
+async fn deleting_an_empty_folder_is_still_audited() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let folder = app.folder(&g).await;
+    app.call("DELETE", &format!("/v1/media-folders/{folder}"), None)
+        .await
+        .no_content();
+    assert!(items(&app).await.is_empty());
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'content.deleted'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
 }

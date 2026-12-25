@@ -5,7 +5,12 @@ use serde_json::{json, Value};
 use sqlx::{FromRow, SqliteConnection};
 
 use super::*;
-use crate::{audit, auth::SpaceRole, models::PlaylistRow, models::PLAYLIST_COLUMNS};
+use crate::{
+    access, audit,
+    auth::SpaceRole,
+    models::{PlaylistRow, PLAYLIST_COLUMNS},
+    reach::World,
+};
 
 /// How long a deleted item can be put back.
 pub const RECENTLY_DELETED_DAYS: i64 = 30;
@@ -107,38 +112,88 @@ pub(super) async fn audit_content(
     audit::record(s, p, action, Some(id), detail).await;
 }
 
-/// Moves a folder's files to Recently Deleted as one item. The caller removes the folders.
-pub async fn trash_folder(
+/// What a folder delete moved to Recently Deleted.
+#[derive(Default)]
+pub struct TrashedFolder {
+    /// The Recently Deleted item; none when the folder held no files.
+    entry: Option<String>,
+    files: Vec<Trashed>,
+    /// Some files were already missing, so there was nothing to keep for them.
+    missing: bool,
+}
+
+/// Moves the files directly in `folders` to Recently Deleted as one item. Runs in the
+/// transaction that removes the folders, under `media_gate`.
+pub async fn trash_folder_files(
+    conn: &mut SqliteConnection,
+    p: &Principal,
+    space_id: &str,
+    name: &str,
+    folders: &[String],
+) -> ApiResult<TrashedFolder> {
+    let files: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {MEDIA_COLUMNS} FROM media
+         WHERE trash_id IS NULL AND folder_id IN (SELECT value FROM json_each(?))"
+    )))
+    .bind(serde_json::to_string(folders)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = TrashedFolder::default();
+    for file in files {
+        if file.missing_at.is_some() {
+            out.missing = true;
+            continue;
+        }
+        let entry = match &out.entry {
+            Some(e) => e.clone(),
+            None => add_entry(conn, p, space_id, TrashKind::Folder, name).await?,
+        };
+        out.files.push(trash_file(conn, file, &entry).await?);
+        out.entry = Some(entry);
+    }
+    Ok(out)
+}
+
+/// Records the folders that were removed, so a restore makes those again and no others.
+pub async fn record_removed_folders(
+    conn: &mut SqliteConnection,
+    trashed: &TrashedFolder,
+    paths: &[String],
+) -> ApiResult<()> {
+    if let Some(entry) = &trashed.entry {
+        sqlx::query("UPDATE trash SET data = ? WHERE id = ?")
+            .bind(json!({ "folders": paths }).to_string())
+            .bind(entry)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Tells everyone about a committed folder delete.
+pub async fn folder_trashed(
     s: &AppState,
     p: &Principal,
-    tree: &Tree,
+    trashed: TrashedFolder,
     folder: &str,
-    files: &[String],
+    name: &str,
+    space_id: &str,
 ) -> ApiResult<()> {
-    if files.is_empty() {
-        return Ok(());
+    for file in &trashed.files {
+        announce_trashed(s, p, file).await?;
     }
-    let row = tree.get(folder)?.clone();
-    let mut tx = crate::auth::begin_space_edit(s, p, &row.space_id).await?;
-    let entry = add_entry(&mut tx, p, &row.space_id, TrashKind::Folder, &row.name).await?;
-    let paths: Vec<String> = tree.subtree(folder).iter().map(|f| tree.path(f)).collect();
-    sqlx::query("UPDATE trash SET data = ? WHERE id = ?")
-        .bind(json!({ "folders": paths }).to_string())
-        .bind(&entry)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    for file in files {
-        delete_media(s, p, file, Some(&entry)).await?;
+    if trashed.missing {
+        sweep_missing(s).await?;
     }
+    let id = trashed.entry.as_deref().unwrap_or(folder);
     audit_content(
         s,
         Some(p),
         "content.deleted",
-        &entry,
+        id,
         TrashKind::Folder,
-        &row.name,
-        &row.space_id,
+        name,
+        space_id,
     )
     .await;
     Ok(())
@@ -272,14 +327,26 @@ fn purge_at(deleted_at: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Links a playlist restore left out because they no longer fit.
+#[derive(Serialize, Default)]
+pub struct Restored {
+    /// Schedule entries that lost a screen or group, or came back not at all.
+    pub dropped_schedules: i64,
+    /// Screens and groups that no longer get the playlist as background.
+    pub dropped_backgrounds: i64,
+}
+
 /// Puts an item back.
-pub async fn restore_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
+pub async fn restore_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<Restored> {
     let row = editable_entry(s, p, id).await?;
     let kind = TrashKind::parse(&row.kind);
-    match kind {
+    let restored = match kind {
         TrashKind::Playlist => restore_playlist(s, p, &row).await?,
-        TrashKind::File | TrashKind::Folder => restore_files(s, p, &row).await?,
-    }
+        TrashKind::File | TrashKind::Folder => {
+            restore_files(s, p, &row).await?;
+            Restored::default()
+        }
+    };
     audit_content(
         s,
         Some(p),
@@ -290,7 +357,7 @@ pub async fn restore_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<(
         &row.space_id,
     )
     .await;
-    Ok(())
+    Ok(restored)
 }
 
 /// The folder at `path` in the space, made again where it is gone.
@@ -434,7 +501,34 @@ async fn remove_entry(conn: &mut SqliteConnection, id: &str) -> ApiResult<()> {
     (gone == 1).then_some(()).ok_or_else(not_in_trash)
 }
 
-async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiResult<()> {
+/// The screens and groups a restore may link to again: still in the playlist's space, and ones
+/// the caller may schedule.
+fn linkable(p: &Principal, w: &World, space: &str) -> (Vec<String>, Vec<String>) {
+    let screens = w
+        .screen_spaces
+        .keys()
+        .filter(|id| {
+            w.screen_in(id, space) && access::require_screen(p, w, id, SpaceRole::Editor).is_ok()
+        })
+        .cloned()
+        .collect();
+    let groups = w
+        .groups
+        .iter()
+        .filter(|(id, g)| {
+            g.spaces.contains(space) && access::require_group(p, w, id, SpaceRole::Editor).is_ok()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    (screens, groups)
+}
+
+async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiResult<Restored> {
+    // Holds screen, group and space membership still between the check and the write.
+    let schedule_gate = s.schedule_gate.lock().await;
+    let (screens, groups) = linkable(p, &World::load(s).await?, &row.space_id);
+    let screens = serde_json::to_string(&screens)?;
+    let groups = serde_json::to_string(&groups)?;
     let gate = s.media_gate.lock().await;
     let mut tx = crate::auth::begin_space_edit(s, p, &row.space_id).await?;
     let data: Value = serde_json::from_str(&row.data)?;
@@ -464,15 +558,36 @@ async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiRes
     .execute(&mut *tx)
     .await?;
     drop_dead_cues(&mut tx, &playlist).await?;
-    // Schedule entries, for the screens and groups that still exist.
+    let dropped_schedules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trash t, json_each(t.data, '$.entries') e WHERE t.id = ?1
+           AND (EXISTS (SELECT 1 FROM json_each(e.value ->> '$.screen_ids')
+                   WHERE value NOT IN (SELECT value FROM json_each(?2)))
+             OR EXISTS (SELECT 1 FROM json_each(e.value ->> '$.group_ids')
+                   WHERE value NOT IN (SELECT value FROM json_each(?3))))",
+    )
+    .bind(&row.id)
+    .bind(&screens)
+    .bind(&groups)
+    .fetch_one(&mut *tx)
+    .await?;
+    let dropped_backgrounds: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM trash t, json_each(t.data, '$.screens') j
+                   WHERE t.id = ?1 AND j.value NOT IN (SELECT value FROM json_each(?2)))
+              + (SELECT COUNT(*) FROM trash t, json_each(t.data, '$.groups') j
+                   WHERE t.id = ?1 AND j.value ->> '$.id' NOT IN (SELECT value FROM json_each(?3)))",
+    )
+    .bind(&row.id)
+    .bind(&screens)
+    .bind(&groups)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query(
         "WITH e AS (SELECT j.value AS v FROM trash t, json_each(t.data, '$.entries') j WHERE t.id = ?2),
          kept AS (SELECT v,
              (SELECT json_group_array(value) FROM json_each(v ->> '$.screen_ids')
-                WHERE value IN (SELECT id FROM screens)) AS screen_ids,
+                WHERE value IN (SELECT value FROM json_each(?3))) AS screen_ids,
              (SELECT json_group_array(value) FROM json_each(v ->> '$.group_ids')
-                WHERE value = 'all' OR value IN (SELECT id FROM screen_groups)
-                   OR value IN (SELECT 'space:' || id FROM spaces)) AS group_ids
+                WHERE value IN (SELECT value FROM json_each(?4))) AS group_ids
              FROM e)
          INSERT INTO schedule_entries (id, playlist_id, title, screen_ids, group_ids, skip_screen_ids,
              kind, enabled, days, start_time, end_time, starts_on, ends_on, skip_dates, starts_at,
@@ -486,34 +601,44 @@ async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiRes
     )
     .bind(&playlist)
     .bind(&row.id)
+    .bind(&screens)
+    .bind(&groups)
     .execute(&mut *tx)
     .await?;
     // Backgrounds, where nothing else took its place.
     sqlx::query(
         "UPDATE screens SET fallback_playlist_id = ?1 WHERE fallback_playlist_id IS NULL
-           AND id IN (SELECT j.value FROM trash t, json_each(t.data, '$.screens') j WHERE t.id = ?2)",
+           AND id IN (SELECT j.value FROM trash t, json_each(t.data, '$.screens') j WHERE t.id = ?2)
+           AND id IN (SELECT value FROM json_each(?3))",
     )
     .bind(&playlist)
     .bind(&row.id)
+    .bind(&screens)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "UPDATE screen_groups SET fallback_playlist_id = ?1,
              fallback_skip_screen_ids = g.value ->> '$.skip', fallback_set_at = g.value ->> '$.set_at'
          FROM (SELECT j.value FROM trash t, json_each(t.data, '$.groups') j WHERE t.id = ?2) AS g
-         WHERE screen_groups.id = g.value ->> '$.id' AND screen_groups.fallback_playlist_id IS NULL",
+         WHERE screen_groups.id = g.value ->> '$.id' AND screen_groups.fallback_playlist_id IS NULL
+           AND screen_groups.id IN (SELECT value FROM json_each(?3))",
     )
     .bind(&playlist)
     .bind(&row.id)
+    .bind(&groups)
     .execute(&mut *tx)
     .await?;
     remove_entry(&mut tx, &row.id).await?;
     tx.commit().await?;
     drop(gate);
+    drop(schedule_gate);
     crate::schedule::refresh_clashes(s, Some(p)).await?;
     crate::schedule::notify_screens(s).await;
     crate::schedule::broadcast_changed(s);
-    Ok(())
+    Ok(Restored {
+        dropped_schedules,
+        dropped_backgrounds,
+    })
 }
 
 /// Removes cues for soundtracks deleted since, and records the ones left.
@@ -611,9 +736,13 @@ pub async fn purge_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<()>
     Ok(())
 }
 
-async fn purge_rows(s: &AppState, p: Option<&Principal>, rows: Vec<TrashRow>) -> ApiResult<()> {
+/// Removes each item; one that fails is logged and left for the next try.
+async fn purge_rows(s: &AppState, p: Option<&Principal>, rows: Vec<TrashRow>) {
     for row in rows {
-        purge_entry(s, &row).await?;
+        if let Err(e) = purge_entry(s, &row).await {
+            tracing::warn!("purging Recently Deleted item {}: {}", row.id, e.message);
+            continue;
+        }
         let kind = TrashKind::parse(&row.kind);
         audit_content(
             s,
@@ -626,18 +755,71 @@ async fn purge_rows(s: &AppState, p: Option<&Principal>, rows: Vec<TrashRow>) ->
         )
         .await;
     }
-    Ok(())
 }
 
-/// Removes everything a space still has in Recently Deleted, playlists first so their files go.
-pub async fn purge_space_trash(s: &AppState, p: &Principal, space_id: &str) -> ApiResult<()> {
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {TRASH_COLUMNS} FROM trash WHERE space_id = ? ORDER BY kind != 'playlist'"
+/// A space's Recently Deleted, removed with the space; release it after the commit.
+pub struct DroppedTrash {
+    rows: Vec<TrashRow>,
+    /// Object key, file id and thumbnail of each file whose record went.
+    files: Vec<(String, String, Option<String>)>,
+}
+
+/// Runs in the transaction that removes the space, so a delete that fails keeps everything.
+/// The space holds no playlists or soundtracks by then.
+pub async fn drop_space_trash(
+    conn: &mut SqliteConnection,
+    space_id: &str,
+) -> ApiResult<DroppedTrash> {
+    let rows: Vec<TrashRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TRASH_COLUMNS} FROM trash WHERE space_id = ?"
     )))
     .bind(space_id)
-    .fetch_all(&s.db)
+    .fetch_all(&mut *conn)
     .await?;
-    purge_rows(s, Some(p), rows).await
+    let files = sqlx::query_as(
+        "DELETE FROM media WHERE space_id = ? AND (trash_id IS NOT NULL OR missing_at IS NOT NULL)
+           AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT media_id FROM soundtrack_media)
+         RETURNING object_key, id, thumbnail_sha256",
+    )
+    .bind(space_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM trash WHERE space_id = ?")
+        .bind(space_id)
+        .execute(conn)
+        .await?;
+    Ok(DroppedTrash { rows, files })
+}
+
+/// Deletes the bytes and records the purge.
+pub async fn release_dropped_trash(s: &AppState, p: &Principal, dropped: DroppedTrash) {
+    {
+        let _gate = s.media_gate.lock().await;
+        for (key, id, _) in &dropped.files {
+            if let Err(e) = release_object(s, key, id).await {
+                tracing::warn!("deleting purged object {key}: {}", e.message);
+            }
+        }
+    }
+    for thumb in dropped.files.iter().filter_map(|f| f.2.as_deref()) {
+        if let Err(e) = remove_unreferenced_bucket_blob(s, thumb).await {
+            tracing::warn!("deleting purged thumbnail: {}", e.message);
+        }
+    }
+    for row in dropped.rows {
+        let kind = TrashKind::parse(&row.kind);
+        audit_content(
+            s,
+            Some(p),
+            "content.purged",
+            &row.id,
+            kind,
+            &row.name,
+            &row.space_id,
+        )
+        .await;
+    }
 }
 
 /// Removes what has been in Recently Deleted for `RECENTLY_DELETED_DAYS`.
@@ -651,11 +833,7 @@ pub async fn purge_expired_trash(s: &AppState, at: chrono::DateTime<chrono::Utc>
     .fetch_all(&s.db)
     .await;
     match rows {
-        Ok(rows) => {
-            if let Err(e) = purge_rows(s, None, rows).await {
-                tracing::warn!("purging Recently Deleted: {}", e.message);
-            }
-        }
+        Ok(rows) => purge_rows(s, None, rows).await,
         Err(e) => tracing::warn!("purging Recently Deleted: {e}"),
     }
 }

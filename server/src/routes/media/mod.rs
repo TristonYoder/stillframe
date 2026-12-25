@@ -193,7 +193,7 @@ fn taken_or(e: sqlx::Error) -> ApiError {
 async fn check_media_caps(s: &AppState, p: &Principal) -> ApiResult<()> {
     crate::limits::quota(
         s,
-        "SELECT COUNT(*) FROM media",
+        "SELECT COUNT(*) FROM media WHERE trash_id IS NULL",
         crate::limits::MAX_MEDIA,
         "media files",
     )
@@ -201,7 +201,7 @@ async fn check_media_caps(s: &AppState, p: &Principal) -> ApiResult<()> {
     crate::limits::quota_for_person(
         s,
         p,
-        "SELECT COUNT(*) FROM media WHERE created_by = ?",
+        "SELECT COUNT(*) FROM media WHERE created_by = ? AND trash_id IS NULL",
         s.cfg.max_media_per_person,
         "media files",
     )
@@ -334,7 +334,9 @@ pub async fn patch(
     if dest.space_id != m.space_id {
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT pl.id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
-             WHERE pm.media_id = ? AND pl.space_id = ? ORDER BY pl.id",
+             WHERE pm.media_id = ?1 AND pl.space_id = ?2
+             UNION SELECT t.data ->> '$.playlist.id' FROM trash t, json_each(t.data, '$.media') j
+             WHERE j.value = ?1 AND t.space_id = ?2 AND t.kind = 'playlist' ORDER BY 1",
         )
         .bind(&m.id)
         .bind(&m.space_id)
@@ -351,7 +353,7 @@ pub async fn patch(
         if !users.is_empty() || !st_users.is_empty() {
             return Err(ApiError::conflict(
                 "media_in_use",
-                "Playlists or soundtracks use this file. Copy it instead of moving it.",
+                "Playlists or soundtracks use this file, or a playlist in Recently Deleted does. Copy it instead of moving it.",
             )
             .with("playlist_ids", users)
             .with("soundtrack_ids", st_users));
@@ -626,7 +628,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let (m, _) = editable(&s, &p, &id).await?;
-    library::delete_media(&s, &p, &m.id, None).await?;
+    library::delete_media(&s, &p, &m.id).await?;
     library::notify_media_changed(&s, &m.space_id, m.folder_id.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }

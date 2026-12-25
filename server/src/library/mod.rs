@@ -756,14 +756,9 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
     Ok(())
 }
 
-/// Moves a media file to Recently Deleted, in `entry` when a folder delete made one. Its bytes
-/// stay until it is purged; playlists and soundtracks that use it show it as missing.
-pub async fn delete_media(
-    s: &AppState,
-    p: &Principal,
-    id: &str,
-    entry: Option<&str>,
-) -> ApiResult<()> {
+/// Moves a media file to Recently Deleted. Its bytes stay until it is purged; playlists and
+/// soundtracks that use it show it as missing.
+pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let m: Option<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -789,39 +784,77 @@ pub async fn delete_media(
     if m.missing_at.is_some() {
         tx.commit().await?;
         drop(gate);
-        sweep_missing(s).await?;
-        return Ok(());
+        return sweep_missing(s).await;
     }
-    let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let entry = add_entry(&mut tx, p, &m.space_id, TrashKind::File, &m.name).await?;
+    let gone = trash_file(&mut tx, m, &entry).await?;
+    tx.commit().await?;
+    drop(gate);
+    announce_trashed(s, p, &gone).await?;
+    let m = &gone.media;
+    audit_content(
+        s,
+        Some(p),
+        "content.deleted",
+        &entry,
+        TrashKind::File,
+        &m.name,
+        &m.space_id,
+    )
+    .await;
+    Ok(())
+}
+
+/// Id, space and last editor of a playlist or soundtrack.
+type User = (String, String, Option<String>);
+
+/// A file just moved to Recently Deleted, and who has to hear about it once that commits.
+pub(crate) struct Trashed {
+    media: Media,
+    playlists: Vec<User>,
+    soundtracks: Vec<User>,
+}
+
+pub(crate) async fn trash_file(
+    conn: &mut sqlx::SqliteConnection,
+    media: Media,
+    entry: &str,
+) -> ApiResult<Trashed> {
+    let playlists: Vec<User> = sqlx::query_as(
         "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
-    .bind(&m.id)
-    .fetch_all(&mut *tx)
+    .bind(&media.id)
+    .fetch_all(&mut *conn)
     .await?;
-    let st_users: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let soundtracks: Vec<User> = sqlx::query_as(
         "SELECT st.id, st.space_id, st.updated_by FROM soundtrack_media sm JOIN soundtracks st ON st.id = sm.soundtrack_id WHERE sm.media_id = ?",
     )
-    .bind(&m.id)
-    .fetch_all(&mut *tx)
+    .bind(&media.id)
+    .fetch_all(&mut *conn)
     .await?;
-    let own = match entry {
-        Some(e) => e.to_owned(),
-        None => add_entry(&mut tx, p, &m.space_id, TrashKind::File, &m.name).await?,
-    };
     sqlx::query(
         "UPDATE media SET missing_at = ?, trash_id = ?, trash_folder_id = folder_id, folder_id = NULL WHERE id = ?",
     )
     .bind(now())
-    .bind(&own)
-    .bind(&m.id)
-    .execute(&mut *tx)
+    .bind(entry)
+    .bind(&media.id)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
-    drop(gate);
-    let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
-    let mut subs: Vec<&str> = users
+    Ok(Trashed {
+        media,
+        playlists,
+        soundtracks,
+    })
+}
+
+/// Notices, version bumps and pushes for a trashed file.
+pub(crate) async fn announce_trashed(s: &AppState, p: &Principal, t: &Trashed) -> ApiResult<()> {
+    let m = &t.media;
+    let playlist_ids: Vec<&String> = t.playlists.iter().map(|u| &u.0).collect();
+    let mut subs: Vec<&str> = t
+        .playlists
         .iter()
-        .chain(st_users.iter())
+        .chain(t.soundtracks.iter())
         .filter_map(|u| u.2.as_deref())
         .filter(|u| *u != p.subject)
         .collect();
@@ -839,23 +872,11 @@ pub async fn delete_media(
         )
         .await?;
     }
-    for (pl, space, _) in &users {
+    for (pl, space, _) in &t.playlists {
         bump_playlist(s, pl, space).await?;
     }
-    for (st, _, _) in &st_users {
+    for (st, _, _) in &t.soundtracks {
         bump_soundtrack(s, st).await?;
-    }
-    if entry.is_none() {
-        audit_content(
-            s,
-            Some(p),
-            "content.deleted",
-            &own,
-            TrashKind::File,
-            &m.name,
-            &m.space_id,
-        )
-        .await;
     }
     Ok(())
 }

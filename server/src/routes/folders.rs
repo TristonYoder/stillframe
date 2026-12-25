@@ -86,7 +86,7 @@ pub struct FolderInput {
 }
 
 /// Fresh access checks for a folder write inside its transaction.
-async fn require_fresh_editor(
+pub(super) async fn require_fresh_editor(
     tx: &mut sqlx::SqliteConnection,
     s: &AppState,
     p: &Principal,
@@ -226,16 +226,6 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let _gate = s.folder_gate.lock().await;
     let current = editable(&s, &p, &id).await?;
-    // Media lives in folders, so a top-level folder's own files have nowhere to move up to:
-    // they are deleted as `DELETE /v1/media/{id}` would (kept as missing if a playlist uses them).
-    if current.parent_id.is_none() {
-        let files: Vec<String> = sqlx::query_scalar("SELECT id FROM media WHERE folder_id = ?")
-            .bind(&id)
-            .fetch_all(&s.db)
-            .await?;
-        let tree = Tree::load(&s).await?;
-        crate::library::trash_folder(&s, &p, &tree, &id, &files).await?;
-    }
     let tree = Tree::load(&s).await?;
     let sub = tree.subtree(&id);
     let old_path = tree.path(&id);
@@ -244,8 +234,19 @@ pub async fn delete(
         None => (String::new(), old_path.chars().count() as i64 + 2),
     };
     let sub_json = serde_json::to_string(&sub)?;
+    let _media = s.media_gate.lock().await;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     require_fresh_editor(&mut tx, &s, &p, &current.space_id).await?;
+    // Media lives in folders, so a top-level folder's own files have nowhere to move up to:
+    // they go to Recently Deleted.
+    let trashed = match current.parent_id {
+        None => {
+            let own = std::slice::from_ref(&id);
+            crate::library::trash_folder_files(&mut tx, &p, &current.space_id, &current.name, own)
+                .await?
+        }
+        Some(_) => Default::default(),
+    };
     sqlx::query(
         "UPDATE media SET path = ? || substr(path, ?) WHERE folder_id IN (SELECT value FROM json_each(?))",
     )
@@ -279,7 +280,14 @@ pub async fn delete(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    crate::library::record_removed_folders(&mut tx, &trashed, std::slice::from_ref(&old_path))
+        .await?;
     tx.commit().await?;
+    drop(_media);
+    if current.parent_id.is_none() {
+        let space = &current.space_id;
+        crate::library::folder_trashed(&s, &p, trashed, &id, &current.name, space).await?;
+    }
     crate::library::notify_media_changed(&s, &current.space_id, None);
     notify_folders_changed(&s).await;
     Ok(StatusCode::NO_CONTENT)
