@@ -105,6 +105,7 @@ async fn one_alert_after_the_wait_and_one_when_it_is_back() {
     assert_eq!(offline_notices(&app).await, 1);
     let v = app.get("/v1/screen-alerts").await;
     assert_eq!(v["open"][0]["screen_name"], "Lobby TV");
+    assert_eq!(v["open"][0]["playlist"], "Welcome Loop");
     assert!(v["open"][0]["alerted_at"].is_string());
 
     let back = start() + mins(400);

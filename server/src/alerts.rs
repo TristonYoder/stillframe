@@ -383,7 +383,7 @@ async fn is_admin(s: &AppState, subject: &str) -> ApiResult<bool> {
     Ok(groups.iter().any(|g| s.cfg.oidc_admin_groups.contains(g)))
 }
 
-async fn playlist_name(s: &AppState, id: Option<&str>) -> ApiResult<Option<String>> {
+pub(crate) async fn playlist_name(s: &AppState, id: Option<&str>) -> ApiResult<Option<String>> {
     Ok(
         sqlx::query_scalar("SELECT name FROM playlists WHERE id = ?")
             .bind(id)

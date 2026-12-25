@@ -6390,6 +6390,7 @@ components:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
         since: { type: string, format: date-time }
+        playlist: { type: [string, 'null'], description: Open outages only. What should be playing now. }
         started_at: { type: string, format: date-time }
         ended_at: { type: string, format: date-time }
         alerted_at: { type: [string, 'null'], format: date-time }

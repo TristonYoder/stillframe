@@ -50,14 +50,20 @@ pub async fn get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Valu
             .fetch_all(&s.db)
             .await?;
     let see = |id: &str| access::can_see_screen(&p, &w, id);
-    let open: Vec<Value> = open
-        .into_iter()
-        .filter(|r| see(&r.0))
-        .map(|(id, name, since, alerted, emailed)| {
-            json!({ "screen_id": id, "screen_name": name, "since": since,
-                    "alerted_at": alerted, "emailed_to": names(&emailed) })
-        })
-        .collect();
+    let entries = schedule::all_entries(&s).await?;
+    let mut offline = Vec::new();
+    for (id, name, since, alerted, emailed) in open.into_iter().filter(|r| see(&r.0)) {
+        let row = super::screens::fetch_row(&s, &id).await?;
+        let playing = alerts::should_play(&w, &row, &entries, &s.org_tz(), Utc::now());
+        let playlist = match playing {
+            Some(on) => alerts::playlist_name(&s, on.playlist_id.as_deref()).await?,
+            None => None,
+        };
+        offline.push(
+            json!({ "screen_id": id, "screen_name": name, "since": since, "playlist": playlist,
+                    "alerted_at": alerted, "emailed_to": names(&emailed) }),
+        );
+    }
     let history: Vec<Value> = ended
         .into_iter()
         .filter(|r| see(&r.0))
@@ -74,7 +80,7 @@ pub async fn get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Valu
     Ok(Json(json!({
         "settings": alerts::settings(&s).await?,
         "email_available": alerts::email_available(&s),
-        "open": open,
+        "open": offline,
         "history": history,
         "muted": muted,
     })))
