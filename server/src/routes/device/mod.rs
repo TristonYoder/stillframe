@@ -352,17 +352,8 @@ pub async fn select_playlist(
         || base
             .first()
             .is_some_and(|g| g.source != schedule::Source::Default);
-    // A guest's choice is a passing override that ends with their link at the latest; only
-    // people and devices change the screen's lasting default.
-    let guest_until = match p.is_guest() {
-        true => Some(super::guest_links::link_end(&s, &p).await?),
-        false => None,
-    };
-    if scheduled || guest_until.is_some() {
-        let until = match (schedule::next_change(&base), guest_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+    if scheduled {
+        let until = schedule::next_change(&base);
         super::screens::set_override_row(
             &s,
             &w,

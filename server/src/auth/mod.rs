@@ -192,7 +192,6 @@ fn guest_path_allowed(method: &axum::http::Method, path: &str) -> bool {
     match (method.as_str(), path) {
         ("GET", "/v1/device/manifest") => true,
         ("GET", "/v1/device/playlists") => true,
-        ("PUT", "/v1/device/playlist") => true,
         ("POST", "/v1/guest-link/extend") => true,
         ("DELETE", "/v1/guest-link") => true,
         ("GET", "/v1/guest-link") => true,

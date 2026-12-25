@@ -735,6 +735,9 @@ pub struct ScreenCommand {
     /// With `blackout`, desired state; send only if reported differs; not forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
+    /// With `jump`, the target plays its time and moves on instead of holding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

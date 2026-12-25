@@ -380,6 +380,7 @@ pub async fn revoke_for_screen(
     }
     tx.commit().await?;
     if newly_revoked {
+        s.hub.close_subject(&format!("guest:{link_id}"));
         let actor = crate::notices::Actor::of(&p, &w, &screen_id);
         crate::notices::log(
             &s,
@@ -526,6 +527,7 @@ pub async fn revoke_self(State(s): State<AppState>, p: Principal) -> ApiResult<S
             .bind(&link_id)
             .execute(&s.db)
             .await?;
+        s.hub.close_subject(&format!("guest:{link_id}"));
         let actor = crate::notices::Actor {
             sub: p.subject.clone(),
             name: p.display_name.clone(),

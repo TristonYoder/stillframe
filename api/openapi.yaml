@@ -3408,9 +3408,8 @@ paths:
       description: |
         Device token only. Picks a playlist available on the screen (null = home menu; 422
         `playlist_unavailable` otherwise). If the screen has a schedule in the next 14 days this is an
-        override until the next scheduled change; otherwise it sets the screen's fallback. A guest link never sets
-        the fallback: its choice is always an override that ends when the link does (its expiry or 30-day lifetime),
-        or at the next scheduled change if that comes first. Logged to the
+        override until the next scheduled change; otherwise it sets the screen's fallback. Guest links are refused
+        (403 `guest_not_allowed`): a share link controls playback and never chooses what plays. Logged to the
         activity log with the node as the actor. The device gets `manifest_changed`; reaching users get
         `screen_updated`.
         This is the same whether chosen on a Control output or with a remote. `screen_id` in the body
@@ -5993,6 +5992,10 @@ components:
           description: |
             With name=blackout only (400 otherwise): the wanted state. Players only toggle, so the server compares
             with the screen's reported `status.blackout` and delivers the command only when it differs. Absent = toggle.
+            When nothing is delivered, the screen's last status is sent again on `/v1/ws`.
+        release:
+          type: boolean
+          description: With name=jump only (400 otherwise). The target shows for its time and moves on instead of holding.
 
     ApiKeyInput:
       type: object

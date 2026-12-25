@@ -451,6 +451,7 @@ pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
 /// Bucket key of `sha` if `p` may read it; hot path, plain queries.
 pub async fn blob_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<Option<String>> {
     if let Some(screen) = p.guest_screen_id.as_deref() {
+        crate::limits::admit_guest_read(s, p)?;
         return guest_blob_readable(s, screen, sha).await;
     }
     // Which media rows the caller may read; ?2 is the device's node id or the person's space ids.
