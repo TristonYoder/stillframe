@@ -372,7 +372,7 @@ pub async fn delete(
     p.require_admin()?;
     library::sweep_missing(&s).await?;
     let (media, playlists, soundtracks, spaces): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
+        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1 AND trash_id IS NULL), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
                 (SELECT COUNT(*) FROM soundtracks WHERE space_id = ?1), (SELECT COUNT(*) FROM spaces)",
     )
     .bind(&id)
@@ -408,6 +408,8 @@ pub async fn delete(
     for group in &groups {
         emptied.extend(super::screen_groups::drop_group(&mut tx, group).await?);
     }
+    // What is left in Recently Deleted goes with the space, only if the space does.
+    let trash = library::drop_space_trash(&mut tx, &id).await?;
     for sql in [
         "DELETE FROM media_folders WHERE space_id = ?",
         "DELETE FROM spaces WHERE id = ?",
@@ -415,6 +417,7 @@ pub async fn delete(
         sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    library::release_dropped_trash(&s, &p, trash).await;
     for entry in &emptied {
         notices::resolve_entry(&s, entry).await?;
     }

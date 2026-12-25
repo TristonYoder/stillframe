@@ -91,6 +91,7 @@ async fn media_lifecycle_and_delete_conflict() {
         .call("DELETE", &format!("/v1/media/{media_id}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     let r = app
         .call("GET", &format!("/v1/media/{media_id}"), None)
         .await;
@@ -108,6 +109,7 @@ async fn media_lifecycle_and_delete_conflict() {
     // Once no playlist uses it, the record goes too.
     app.call("DELETE", &format!("/v1/playlists/{pid}"), None)
         .await;
+    app.empty_trash().await;
     let _r = app
         .call("GET", &format!("/v1/media/{media_id}"), None)
         .await
@@ -665,6 +667,7 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
         )
         .await
         .no_content();
+    app.empty_trash().await;
     assert_eq!(
         app.call_as(&o.le, "GET", &format!("/v1/media/{media}"), None)
             .await
@@ -688,9 +691,11 @@ async fn media_stays_in_its_space_until_copied_or_moved() {
     assert_eq!(lv["items"].as_array().unwrap().len(), 1);
     app.call("DELETE", &format!("/v1/media/{copied}"), None)
         .await;
+    app.empty_trash().await;
     assert!(stored(app, &key).is_some(), "one row still holds it");
     app.call("DELETE", &format!("/v1/media/{again}"), None)
         .await;
+    app.empty_trash().await;
     assert!(stored(app, &key).is_none(), "the last row took it");
 
     // Nothing in Lobby uses new file. Can move to Kitchen.
@@ -868,6 +873,7 @@ async fn replacing_one_copy_leaves_the_other_its_bytes() {
         .call("DELETE", &format!("/v1/media/{copy}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     assert!(stored(&app, &shared).is_none());
 }
 
@@ -1639,6 +1645,7 @@ async fn uploads_redirect_to_storage_and_deletes_reach_it() {
     );
     app.call_as(&o.le, "DELETE", &format!("/v1/media-folders/{top}"), None)
         .await;
+    app.empty_trash().await;
     assert!(app.store.lock().unwrap().is_empty());
 }
 
@@ -3589,6 +3596,7 @@ async fn soundtrack_media_use_and_sweeping() {
         .call("DELETE", &format!("/v1/media/{audio}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     let missing = app.get(&format!("/v1/media/{audio}")).await;
     assert_eq!(missing["missing"], true);
     let bumped = app.get(&format!("/v1/soundtracks/{id}")).await;
@@ -3824,6 +3832,7 @@ async fn deleted_objects_are_deleted_again_after_signed_urls_expire() {
     app.call("DELETE", &format!("/v1/media/{media}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     assert!(stored(&app, &key).is_none());
     assert!(s3_put(&up, data).await.status().is_success());
     assert!(stored(&app, &key).is_some());
@@ -3866,6 +3875,7 @@ async fn deleted_objects_are_deleted_again_after_signed_urls_expire() {
     app.call("DELETE", &format!("/v1/media/{media}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     assert!(s3_put(&up, data).await.status().is_success());
     expire(&app).await;
     screen_server::routes::sweep_uploads_once(&app.state).await;
@@ -4623,6 +4633,7 @@ async fn tombstones_outlast_a_signed_url_by_an_hour() {
     app.call("DELETE", &format!("/v1/media/{media}"), None)
         .await
         .no_content();
+    app.empty_trash().await;
     let expires: String = sqlx::query_scalar("SELECT expires_at FROM object_tombstones")
         .fetch_one(&app.state.db)
         .await

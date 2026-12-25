@@ -1126,7 +1126,8 @@ paths:
       operationId: deleteMediaFolder
       tags: [media]
       description: |
-        Editor in the space. Deletes the folder, its subfolders and their files, as `deleteMedia` does for each.
+        Editor in the space. Deletes the folder and its subfolders. Their files move to Recently Deleted as one item
+        of kind `folder`.
         `getMediaFolderUsage` shows what would be affected.
       responses:
         '204': { description: Deleted }
@@ -1374,9 +1375,10 @@ paths:
       operationId: deleteMedia
       tags: [media]
       description: |
-        Editor in the file's space. The bucket object is deleted unless a copy still uses it. If playlists or
-        soundtracks use the file, the record stays with `missing: true`: players skip those items, manifests leave
-        them out, and the last editor of each gets a `media_missing` notice. `getMediaUsage` shows what uses it.
+        Editor in the file's space. The file moves to Recently Deleted for 30 days (`listTrash`); its bytes stay and
+        still count toward storage. It is no longer listed or readable. Playlists and soundtracks that use it show it
+        as `missing`: players skip those items, manifests leave them out, and the last editor of each gets a
+        `media_missing` notice. `getMediaUsage` shows what uses it.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1561,8 +1563,9 @@ paths:
       operationId: deletePlaylist
       tags: [playlists]
       description: |
-        Editor in the space. Screens that used it as background fall back to the home menu; overrides showing it are
-        cleared; schedule entries for it are removed.
+        Editor in the space. The playlist moves to Recently Deleted for 30 days (`listTrash`). Screens that used it as
+        background fall back to the home menu; overrides showing it are cleared; schedule entries for it are removed.
+        A restore brings the entries and backgrounds back, not the overrides.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1598,6 +1601,64 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
+
+  /v1/trash:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listTrash
+      tags: [media]
+      description: |
+        Recently Deleted: playlists, files and folders of the spaces the caller can edit, newest first; `space_id`
+        narrows to one (403 for operators). Items are removed for good 30 days after `deleted_at`.
+      parameters:
+        - name: space_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Deleted items
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/TrashItem' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/trash/{trashId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: trashId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteTrashItem
+      tags: [media]
+      description: Delete Now. Editor in the item's space. Removes it for good.
+      responses:
+        '204': { description: Removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/trash/{trashId}/restore:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: trashId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restoreTrashItem
+      tags: [media]
+      description: |
+        Editor in the item's space. Puts it back. A file returns to its folder (made again if it is gone, renamed if
+        the name is taken). A playlist returns with its schedule entries and backgrounds. Screens and groups that have
+        left the playlist's space, or that the caller can't schedule, are left out and counted in the response.
+      responses:
+        '200':
+          description: Restored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Restored' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/soundtracks:
     parameters:
@@ -1800,8 +1861,7 @@ paths:
       tags: [playlists]
       description: |
         Editor in the space. Its media, playlists and subfolders move to its parent. Media has to be in a folder, so a
-        top-level folder's own files are deleted as `deleteMedia` does for each (kept as missing while a playlist uses
-        them); its playlists and subfolders move to the top level.
+        top-level folder's own files move to Recently Deleted as one item of kind `folder`; its playlists and subfolders move to the top level.
       responses:
         '204': { description: Deleted }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -5086,6 +5146,30 @@ components:
       type: string
       description: '`edit`: editor in the space. `view`: operator.'
       enum: [edit, view]
+
+    TrashItem:
+      type: object
+      required: [id, space_id, kind, name, deleted_at, purge_at, size, file_count, playlist_count, schedule_count]
+      properties:
+        id: { type: string }
+        space_id: { type: string }
+        kind: { type: string, enum: [playlist, file, folder] }
+        name: { type: string }
+        deleted_at: { type: string, format: date-time }
+        deleted_by_name: { type: string }
+        purge_at: { type: string, format: date-time, description: When it is removed for good. }
+        size: { type: integer, format: int64, description: Storage the deleted files still take. }
+        file_count: { type: integer }
+        playlist_count: { type: integer, description: Playlists that use the deleted files. }
+        schedule_count: { type: integer, description: Schedule entries that come back with a playlist. }
+        thumbnail_sha256: { type: string }
+
+    Restored:
+      type: object
+      required: [dropped_schedules, dropped_backgrounds]
+      properties:
+        dropped_schedules: { type: integer, description: Schedule entries that lost a screen or group, or did not come back. }
+        dropped_backgrounds: { type: integer, description: Screens and groups that did not get the playlist back as background. }
 
     MediaFolder:
       type: object

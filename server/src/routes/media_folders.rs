@@ -417,25 +417,28 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     let _gate = s.folder_gate.lock().await;
     let tree = held(&s, &p, &id, Access::Edit).await?;
-    let space_id = tree.get(&id)?.space_id.clone();
+    let folder = tree.get(&id)?;
+    let (space_id, name) = (folder.space_id.clone(), folder.name.clone());
     let sub = tree.subtree(&id);
-    let files: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM media WHERE folder_id IN (SELECT value FROM json_each(?))",
-    )
-    .bind(serde_json::to_string(&sub)?)
-    .fetch_all(&s.db)
-    .await?;
-    for file in &files {
-        library::delete_media(&s, &p, file).await?;
-    }
-    let mut tx = crate::auth::begin_space_edit(&s, &p, &space_id).await?;
+    let media = s.media_gate.lock().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    super::folders::require_fresh_editor(&mut tx, &s, &p, &space_id).await?;
+    let trashed = library::trash_folder_files(&mut tx, &p, &space_id, &name, &sub).await?;
+    let mut removed = vec![];
     for f in sub.iter().rev() {
-        sqlx::query("DELETE FROM media_folders WHERE id = ?")
+        let gone = sqlx::query("DELETE FROM media_folders WHERE id = ?")
             .bind(f)
             .execute(&mut *tx)
             .await?;
+        if gone.rows_affected() == 1 {
+            removed.push(tree.path(f));
+        }
     }
+    removed.reverse();
+    library::record_removed_folders(&mut tx, &trashed, &removed).await?;
     tx.commit().await?;
+    drop(media);
+    library::folder_trashed(&s, &p, trashed, &id, &name, &space_id).await?;
     library::notify_media_changed(&s, &space_id, None);
     Ok(StatusCode::NO_CONTENT)
 }

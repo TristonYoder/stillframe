@@ -22,6 +22,7 @@ pub(crate) mod screens;
 mod soundtracks;
 mod spaces;
 mod system;
+mod trash;
 mod users;
 mod ws;
 
@@ -176,6 +177,9 @@ pub fn router(state: AppState) -> Router {
                 .delete(soundtracks::delete),
         )
         .route("/v1/soundtracks/{id}/copy", post(soundtracks::copy))
+        .route("/v1/trash", get(trash::list))
+        .route("/v1/trash/{id}", axum::routing::delete(trash::delete))
+        .route("/v1/trash/{id}/restore", post(trash::restore))
         .route("/v1/folders", get(folders::list).post(folders::create))
         .route("/v1/folders/{id}", patch(folders::patch).delete(folders::delete))
         .route("/v1/playlist-folders", get(folders::list).post(folders::create))

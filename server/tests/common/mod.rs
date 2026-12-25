@@ -276,6 +276,16 @@ impl App {
         }
     }
 
+    /// Delete Now for everything in Recently Deleted.
+    pub async fn empty_trash(&self) {
+        for item in self.get("/v1/trash").await.as_array().unwrap() {
+            let id = item["id"].as_str().unwrap();
+            self.call("DELETE", &format!("/v1/trash/{id}"), None)
+                .await
+                .no_content();
+        }
+    }
+
     /// The body of a GET that must answer 200.
     pub async fn get(&self, uri: &str) -> Value {
         self.get_as(&self.token, uri).await
