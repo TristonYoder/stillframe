@@ -37,6 +37,14 @@ pub async fn get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Valu
     )
     .fetch_all(&s.db)
     .await?;
+    // Back online, but not yet long enough to close the outage.
+    let back: Vec<EndedRow> = sqlx::query_as(
+        "SELECT o.screen_id, s.name, o.started_at, o.back_since, o.alerted_at, o.emailed_to
+         FROM screen_outages o JOIN screens s ON s.id = o.screen_id
+         WHERE o.ended_at IS NULL AND o.back_since IS NOT NULL ORDER BY o.back_since DESC",
+    )
+    .fetch_all(&s.db)
+    .await?;
     let ended: Vec<EndedRow> = sqlx::query_as(
         "SELECT o.screen_id, s.name, o.started_at, o.ended_at, o.alerted_at, o.emailed_to
          FROM screen_outages o JOIN screens s ON s.id = o.screen_id
@@ -72,6 +80,14 @@ pub async fn get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Valu
                     "ended_at": ended, "alerted_at": alerted, "emailed_to": names(&emailed) })
         })
         .collect();
+    let confirming: Vec<Value> = back
+        .into_iter()
+        .filter(|r| see(&r.0))
+        .map(|(id, name, started, back, alerted, emailed)| {
+            json!({ "screen_id": id, "screen_name": name, "started_at": started,
+                    "back_since": back, "alerted_at": alerted, "emailed_to": names(&emailed) })
+        })
+        .collect();
     let muted: Vec<Value> = muted
         .into_iter()
         .filter(|r| see(&r.0))
@@ -81,6 +97,7 @@ pub async fn get(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Valu
         "settings": alerts::settings(&s).await?,
         "email_available": alerts::email_available(&s),
         "open": offline,
+        "confirming": confirming,
         "history": history,
         "muted": muted,
     })))

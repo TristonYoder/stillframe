@@ -6376,11 +6376,15 @@ components:
 
     ScreenAlerts:
       type: object
-      required: [settings, email_available, open, history, muted]
+      required: [settings, email_available, open, history, muted, confirming]
       properties:
         settings: { $ref: '#/components/schemas/ScreenAlertSettings' }
         email_available: { type: boolean }
         open: { type: array, items: { $ref: '#/components/schemas/ScreenOutage' } }
+        confirming:
+          type: array
+          description: Back online for under 2 minutes; the outage is not closed yet.
+          items: { $ref: '#/components/schemas/ScreenOutage' }
         history: { type: array, items: { $ref: '#/components/schemas/ScreenOutage' } }
         muted:
           type: array
@@ -6394,7 +6398,9 @@ components:
     ScreenOutage:
       type: object
       required: [screen_id, screen_name, emailed_to]
-      description: Open outages carry `since`; past ones `started_at` and `ended_at`.
+      description: |
+        Open outages carry `since`; confirming ones `started_at` and `back_since`; past ones
+        `started_at` and `ended_at`.
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
@@ -6402,6 +6408,7 @@ components:
         playlist: { type: [string, 'null'], description: Open outages only. What should be playing now. }
         started_at: { type: string, format: date-time }
         ended_at: { type: string, format: date-time }
+        back_since: { type: string, format: date-time }
         alerted_at: { type: [string, 'null'], format: date-time }
         emailed_to: { type: array, items: { type: string } }
 

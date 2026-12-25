@@ -18,7 +18,7 @@ mod playlists;
 pub mod quality_profiles;
 mod schedule;
 mod screen_groups;
-mod screens;
+pub(crate) mod screens;
 mod soundtracks;
 mod spaces;
 mod system;

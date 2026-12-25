@@ -113,10 +113,10 @@ async fn one_alert_after_the_wait_and_one_when_it_is_back() {
     run(&app, back).await;
     assert_eq!(mail(&app).await.len(), 1, "it has to stay back first");
     assert_eq!(offline_notices(&app).await, 0, "resolved at once");
-    run(&app, back + mins(9)).await;
+    run(&app, back + mins(1)).await;
     assert_eq!(mail(&app).await.len(), 1);
-    run(&app, back + mins(10)).await;
-    run(&app, back + mins(11)).await;
+    run(&app, back + mins(2)).await;
+    run(&app, back + mins(3)).await;
     assert_eq!(mail(&app).await[1], one("back", &["Lobby TV"]));
     assert_eq!(mail(&app).await.len(), 2);
     assert_eq!(offline_notices(&app).await, 0, "resolved");
@@ -180,6 +180,26 @@ async fn flapping_after_an_alert_is_still_one_outage() {
     run(&app, start() + mins(60)).await;
     assert_eq!(mail(&app).await[1], one("back", &["Cafe"]));
     assert_eq!(mail(&app).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_screen_is_back_after_two_steady_minutes() {
+    let (app, space, pl) = hosted().await;
+    let (_, node) = screen(&app, &space, "Cafe", Some(&pl), start()).await;
+    run(&app, start()).await;
+    run(&app, start() + mins(10)).await;
+    let (_c, _rx) = app.state.hub.register_node(&node);
+    run(&app, start() + mins(20)).await;
+    run(&app, start() + mins(21)).await;
+    let v = app.get("/v1/screen-alerts").await;
+    assert_eq!(v["open"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["confirming"][0]["screen_name"], "Cafe", "{v}");
+    assert_eq!(mail(&app).await.len(), 1);
+    run(&app, start() + mins(22)).await;
+    let v = app.get("/v1/screen-alerts").await;
+    assert_eq!(v["confirming"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["history"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(mail(&app).await[1], one("back", &["Cafe"]));
 }
 
 #[tokio::test]

@@ -21,6 +21,8 @@ use crate::{
 const EVERY: Duration = Duration::from_secs(15);
 /// After a start, devices get this long to reconnect before anything counts as offline.
 const START_GRACE: Duration = Duration::from_secs(90);
+/// A screen back this long has really returned, and its outage closes.
+const STEADY_SECS: i64 = 120;
 /// A screen back for less than this before dropping again keeps the wait it had.
 const BLIP_SECS: i64 = 60;
 /// Screens in one queued mail; more are split so the outbox pages stay small.
@@ -272,6 +274,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
     let wait = Span::minutes(cfg.wait_minutes);
     let mut waiting: Vec<(&ScreenRow, Outage, DateTime<Utc>, Playing)> = vec![];
     let mut returned = vec![];
+    let mut closed = vec![];
     for row in &screens {
         let outage = open.remove(&row.id);
         let tz = schedule::screen_tz(row, &org);
@@ -295,8 +298,8 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
                     resolve_notices(&mut tx, &row.id, now).await?;
                     tx.commit().await?;
                 }
-                // Drops closer together than the wait are one outage.
-                Some(since) if now - since >= wait => {
+                // A drop before this is the same outage.
+                Some(since) if now - since >= Span::seconds(STEADY_SECS) => {
                     let mut line = None;
                     if o.alerted_at.is_some() && !muted.contains_key(&row.id) {
                         let started = parse(&o.started_at).unwrap_or(since);
@@ -309,6 +312,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
                             "minutes": (since - started).num_minutes(),
                         }));
                     }
+                    closed.push(row.id.clone());
                     returned.push((o, since, line));
                 }
                 Some(_) => {}
@@ -415,6 +419,9 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
             queue(s, &mut tx, "back", &cfg, &lines, now).await?;
         }
         tx.commit().await?;
+        for id in closed {
+            crate::routes::screens::broadcast_screen_updated(s, &id).await;
+        }
     }
     if cfg.morning_summary {
         summary(s, &cfg, &screens, now).await?;
