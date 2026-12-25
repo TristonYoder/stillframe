@@ -112,8 +112,11 @@ async fn one_alert_after_the_wait_and_one_when_it_is_back() {
     let (_c, _rx) = app.state.hub.register_node(&node);
     run(&app, back).await;
     assert_eq!(mail(&app).await.len(), 1, "it has to stay back first");
-    run(&app, back + mins(2)).await;
-    run(&app, back + mins(3)).await;
+    assert_eq!(offline_notices(&app).await, 0, "resolved at once");
+    run(&app, back + mins(9)).await;
+    assert_eq!(mail(&app).await.len(), 1);
+    run(&app, back + mins(10)).await;
+    run(&app, back + mins(11)).await;
     assert_eq!(mail(&app).await[1], one("back", &["Lobby TV"]));
     assert_eq!(mail(&app).await.len(), 2);
     assert_eq!(offline_notices(&app).await, 0, "resolved");
@@ -142,18 +145,41 @@ async fn short_drops_and_flapping_stay_quiet() {
     let (app, space, pl) = hosted().await;
     let (_, node) = screen(&app, &space, "Cafe", Some(&pl), start()).await;
     run(&app, start()).await;
-    // Back for half a minute is the same outage.
+    // Back for less than the wait is the same outage.
     let (conn, _rx) = app.state.hub.register_node(&node);
     run(&app, start() + mins(3)).await;
     app.state.hub.unregister_node(&node, conn);
     run(&app, start() + mins(3) + Duration::seconds(30)).await;
     let (_c, _rx2) = app.state.hub.register_node(&node);
-    run(&app, start() + mins(6)).await;
-    run(&app, start() + mins(8)).await;
+    for m in [6, 8, 16, 17] {
+        run(&app, start() + mins(m)).await;
+    }
     assert!(mail(&app).await.is_empty());
     let v = app.get("/v1/screen-alerts").await;
-    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+    assert_eq!(v["history"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["history"][0]["alerted_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn flapping_after_an_alert_is_still_one_outage() {
+    let (app, space, pl) = hosted().await;
+    let (_, node) = screen(&app, &space, "Cafe", Some(&pl), start()).await;
+    run(&app, start()).await;
+    run(&app, start() + mins(10)).await;
+    for up in [20, 30, 40] {
+        let (conn, _rx) = app.state.hub.register_node(&node);
+        run(&app, start() + mins(up)).await;
+        assert_eq!(offline_notices(&app).await, 0);
+        app.state.hub.unregister_node(&node, conn);
+        run(&app, start() + mins(up + 5)).await;
+        assert_eq!(offline_notices(&app).await, 1, "the same notice again");
+    }
+    assert_eq!(mail(&app).await, [one("offline", &["Cafe"])]);
+    let (_c, _rx) = app.state.hub.register_node(&node);
+    run(&app, start() + mins(50)).await;
+    run(&app, start() + mins(60)).await;
+    assert_eq!(mail(&app).await[1], one("back", &["Cafe"]));
+    assert_eq!(mail(&app).await.len(), 2);
 }
 
 #[tokio::test]
@@ -226,6 +252,7 @@ async fn only_while_something_is_scheduled() {
     .await
     .ok();
     run(&app, start() + mins(80)).await;
+    run(&app, start() + mins(90)).await;
     assert_eq!(mail(&app).await[1], one("offline", &["Spare"]));
 }
 
@@ -285,6 +312,9 @@ async fn the_morning_summary_goes_once_a_day() {
     let night = start() - mins(540);
     run(&app, night).await;
     run(&app, night + mins(10)).await;
+    // Quiet hours end at 6:00; the alert follows the wait.
+    run(&app, start() - mins(120)).await;
+    run(&app, start() - mins(110)).await;
     run(&app, start()).await;
     run(&app, start() + mins(1)).await;
     let kinds = |m: Vec<(String, Vec<String>)>| m.into_iter().filter(|m| m.0 == "summary").count();
@@ -296,7 +326,7 @@ async fn the_morning_summary_goes_once_a_day() {
 
 #[tokio::test]
 async fn self_hosted_servers_notify_in_the_app_only() {
-    let app = App::new().await;
+    let app = App::with(|c| c.org_timezone = Some("UTC".into())).await;
     let space = app.space().await;
     let token = app.token.clone();
     let pl = app.playlist(&token, &space, "Loop", json!([])).await;
@@ -320,7 +350,8 @@ async fn settings_have_defaults_and_only_offered_waits() {
     assert_eq!(
         v["settings"],
         json!({ "email": true, "wait_minutes": 10, "only_scheduled": true,
-                "send_to": "admins", "morning_summary": false })
+                "send_to": "admins", "morning_summary": false,
+                "quiet_hours": true, "quiet_from": "23:00", "quiet_to": "06:00" })
     );
     app.call(
         "PATCH",
@@ -341,4 +372,179 @@ async fn settings_have_defaults_and_only_offered_waits() {
     assert_eq!(v["settings"]["wait_minutes"], 30);
     assert_eq!(v["settings"]["send_to"], "space_admins");
     assert_eq!(v["settings"]["email"], true);
+}
+
+#[tokio::test]
+async fn an_ended_one_off_does_not_count_as_a_schedule() {
+    let (app, space, pl) = hosted().await;
+    let (id, _) = screen(&app, &space, "Lobby TV", Some(&pl), start()).await;
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(
+            json!({ "screen_ids": [id], "playlist_id": pl, "kind": "once",
+                     "starts_at": "2030-03-01T09:00", "ends_at": "2030-03-01T10:00" }),
+        ),
+    )
+    .await
+    .created();
+    run(&app, start()).await;
+    run(&app, start() + mins(10)).await;
+    assert_eq!(mail(&app).await, [one("offline", &["Lobby TV"])]);
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_screens_without_a_schedule() {
+    let (app, space, pl) = hosted().await;
+    let night = start() + mins(15 * 60); // 23:00
+    screen(&app, &space, "Hall", Some(&pl), night).await;
+    let (id, _) = screen(&app, &space, "Cafe", Some(&pl), night).await;
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(
+            json!({ "screen_ids": [id], "playlist_id": pl, "kind": "once",
+                     "starts_at": "2030-03-04T23:00", "ends_at": "2030-03-05T12:00" }),
+        ),
+    )
+    .await
+    .created();
+    run(&app, night).await;
+    run(&app, night + mins(10)).await;
+    assert_eq!(
+        mail(&app).await,
+        [one("offline", &["Cafe"])],
+        "scheduled screens follow the schedule"
+    );
+    // The wait starts when the quiet ends.
+    run(&app, night + mins(7 * 60)).await;
+    run(&app, night + mins(7 * 60 + 9)).await;
+    assert_eq!(mail(&app).await.len(), 1);
+    run(&app, night + mins(7 * 60 + 10)).await;
+    assert_eq!(mail(&app).await[1], one("offline", &["Hall"]));
+
+    for bad in [
+        json!({ "quiet_from": "25:00" }),
+        json!({ "quiet_to": "23:00" }),
+    ] {
+        app.call("PATCH", "/v1/screen-alerts", Some(bad))
+            .await
+            .unprocessable();
+    }
+}
+
+#[tokio::test]
+async fn an_alert_lands_whole_or_not_at_all() {
+    let (app, space, pl) = hosted().await;
+    screen(&app, &space, "Lobby TV", Some(&pl), start()).await;
+    run(&app, start()).await;
+    sqlx::query("ALTER TABLE alert_outbox RENAME TO away")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert!(tick(&app.state, start() + mins(10), start() - mins(600))
+        .await
+        .is_err());
+    assert_eq!(offline_notices(&app).await, 0);
+    sqlx::query("ALTER TABLE away RENAME TO alert_outbox")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    run(&app, start() + mins(11)).await;
+    assert_eq!(mail(&app).await, [one("offline", &["Lobby TV"])]);
+    assert_eq!(offline_notices(&app).await, 1);
+}
+
+#[tokio::test]
+async fn deleting_or_unpairing_a_screen_closes_its_notices() {
+    let (app, space, pl) = hosted().await;
+    let (deleted, _) = screen(&app, &space, "A", Some(&pl), start()).await;
+    let (unpaired, _) = screen(&app, &space, "B", Some(&pl), start()).await;
+    run(&app, start()).await;
+    run(&app, start() + mins(10)).await;
+    assert_eq!(offline_notices(&app).await, 2);
+    app.call("DELETE", &format!("/v1/screens/{deleted}"), None)
+        .await
+        .no_content();
+    sqlx::query("UPDATE screens SET node_id = NULL WHERE id = ?")
+        .bind(&unpaired)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    run(&app, start() + mins(11)).await;
+    assert_eq!(offline_notices(&app).await, 0);
+}
+
+#[tokio::test]
+async fn a_silent_device_is_dropped_and_dated_from_its_last_frame() {
+    let app = App::with(|c| c.device_idle = std::time::Duration::from_secs(1)).await;
+    let space = app.space().await;
+    let token = app.token.clone();
+    let pl = app.playlist(&token, &space, "Loop", json!([])).await;
+    let (id, device) = pair(&app, &space, "Lobby TV", Some(&pl)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // Never read, so the server hears nothing back, like a TV that lost power.
+    let (_socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={device}"))
+            .await
+            .unwrap();
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let connected = Utc::now();
+    assert!(app.state.hub.is_online(&node));
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    assert!(!app.state.hub.is_online(&node));
+    let (heard, seen): (String, String) =
+        sqlx::query_as("SELECT last_heard_at, last_seen_at FROM screens WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    let at = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().to_utc();
+    assert!(at(&heard) <= connected, "{heard}");
+    assert!(at(&seen) > at(&heard), "the disconnect didn't move it");
+    tick(&app.state, Utc::now(), start() - mins(60 * 24 * 3650))
+        .await
+        .unwrap();
+    let since: String = sqlx::query_scalar("SELECT started_at FROM screen_outages")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(at(&since), at(&heard));
+}
+
+#[tokio::test]
+async fn the_outbox_is_read_in_pages() {
+    let org = org_with(|c| c.domain_members = true).await;
+    let app = &org.app;
+    let payload = json!({ "screens": [], "filler": "x".repeat(200 * 1024) }).to_string();
+    for id in ["a", "b", "c"] {
+        sqlx::query("INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, 'offline', ?, '2030-01-01T00:00:00.000Z')")
+            .bind(id)
+            .bind(&payload)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+    }
+    let gateway = org.idp.token("stillframe-gateway", &["org-admin"]);
+    let mut seen = vec![];
+    let mut path = "/v1/screen-alerts/outbox".to_string();
+    loop {
+        let v = app.get_as(&gateway, &path).await;
+        for m in v["mails"].as_array().unwrap() {
+            seen.push(m["id"].as_str().unwrap().to_string());
+        }
+        let Some(next) = v["next"].as_str() else {
+            break;
+        };
+        path = format!("/v1/screen-alerts/outbox?after={next}");
+    }
+    assert_eq!(seen, ["a", "b", "c"]);
 }

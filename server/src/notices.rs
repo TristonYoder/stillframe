@@ -49,6 +49,22 @@ pub async fn create(
     entry_id: Option<&str>,
     detail: Value,
 ) -> ApiResult<()> {
+    let mut conn = s.db.acquire().await?;
+    let id = insert(&mut conn, user_sub, kind, screen_id, entry_id, detail).await?;
+    drop(conn);
+    emit(s, user_sub, &id).await?;
+    Ok(())
+}
+
+/// `create` inside a transaction; `emit` the ID once it has committed.
+pub(crate) async fn insert(
+    conn: &mut sqlx::SqliteConnection,
+    user_sub: Option<&str>,
+    kind: &str,
+    screen_id: Option<&str>,
+    entry_id: Option<&str>,
+    detail: Value,
+) -> Result<String, sqlx::Error> {
     let id = new_id();
     sqlx::query("INSERT INTO notices (id, user_sub, kind, screen_id, entry_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
@@ -58,14 +74,17 @@ pub async fn create(
         .bind(entry_id)
         .bind(detail.to_string())
         .bind(now())
-        .execute(&s.db)
+        .execute(conn)
         .await?;
-    emit(s, user_sub, &id).await?;
-    Ok(())
+    Ok(id)
 }
 
 /// Fetch a new notice and send it to `user_sub`.
-async fn emit(s: &AppState, user_sub: Option<&str>, id: &str) -> Result<(), sqlx::Error> {
+pub(crate) async fn emit(
+    s: &AppState,
+    user_sub: Option<&str>,
+    id: &str,
+) -> Result<(), sqlx::Error> {
     let n: Notice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTICE_COLUMNS} FROM notices WHERE id = ?"
     )))

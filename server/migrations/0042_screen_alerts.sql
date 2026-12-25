@@ -27,3 +27,6 @@ CREATE TABLE alert_outbox (
   payload TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- When a frame last arrived from the screen's device; a disconnect doesn't move it.
+ALTER TABLE screens ADD COLUMN last_heard_at TEXT;

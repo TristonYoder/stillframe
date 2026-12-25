@@ -1,7 +1,7 @@
 //! Screen alert settings, state and mutes, and the mail the hosting gateway collects.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -94,6 +94,9 @@ pub struct Patch {
     only_scheduled: Option<bool>,
     send_to: Option<SendTo>,
     morning_summary: Option<bool>,
+    quiet_hours: Option<bool>,
+    quiet_from: Option<String>,
+    quiet_to: Option<String>,
 }
 
 pub async fn patch(
@@ -118,8 +121,28 @@ pub async fn patch(
     v.only_scheduled = input.only_scheduled.unwrap_or(v.only_scheduled);
     v.send_to = input.send_to.unwrap_or(v.send_to);
     v.morning_summary = input.morning_summary.unwrap_or(v.morning_summary);
+    v.quiet_hours = input.quiet_hours.unwrap_or(v.quiet_hours);
+    for (new, kept) in [
+        (input.quiet_from, &mut v.quiet_from),
+        (input.quiet_to, &mut v.quiet_to),
+    ] {
+        let Some(new) = new else { continue };
+        let Some(time) = schedule::parse_time(&new) else {
+            return Err(ApiError::unprocessable(
+                "invalid_quiet_hours",
+                "Pick a time for quiet hours.",
+            ));
+        };
+        *kept = schedule::format_time(time);
+    }
+    if v.quiet_from == v.quiet_to {
+        return Err(ApiError::unprocessable(
+            "invalid_quiet_hours",
+            "Quiet hours need two different times.",
+        ));
+    }
     let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
-    alerts::save_settings(&mut tx, v).await?;
+    alerts::save_settings(&mut tx, &v).await?;
     tx.commit().await?;
     audit::record(&s, Some(&p), "screen_alerts.updated", None, json!(v)).await;
     Ok(Json(json!({
@@ -181,24 +204,50 @@ fn require_gateway(p: &Principal) -> ApiResult<()> {
     }
 }
 
-pub async fn outbox(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
+/// A page of mail stops growing past this, so a large queue stays readable.
+const PAGE_BYTES: usize = 256 * 1024;
+const PAGE_MAILS: usize = 50;
+
+#[derive(Deserialize)]
+pub struct Page {
+    after: Option<String>,
+}
+
+pub async fn outbox(
+    State(s): State<AppState>,
+    p: Principal,
+    Query(page): Query<Page>,
+) -> ApiResult<Json<Value>> {
     require_gateway(&p)?;
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT id, kind, payload, created_at FROM alert_outbox ORDER BY created_at, id LIMIT 50",
+        "SELECT id, kind, payload, created_at FROM alert_outbox
+         WHERE ?1 IS NULL
+            OR (created_at, id) > (SELECT created_at, id FROM alert_outbox WHERE id = ?1)
+         ORDER BY created_at, id LIMIT ?2",
     )
+    .bind(&page.after)
+    .bind(PAGE_MAILS as i64 + 1)
     .fetch_all(&s.db)
     .await?;
-    let mails: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, kind, payload, created_at)| {
-            let mut v: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-            v["id"] = json!(id);
-            v["kind"] = json!(kind);
-            v["created_at"] = json!(created_at);
-            v
-        })
-        .collect();
-    Ok(Json(json!({ "mails": mails })))
+    let found = rows.len();
+    let mut mails: Vec<Value> = vec![];
+    let mut bytes = 0;
+    for (id, kind, payload, created_at) in rows.into_iter().take(PAGE_MAILS) {
+        bytes += payload.len();
+        if bytes > PAGE_BYTES && !mails.is_empty() {
+            break;
+        }
+        let mut v: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        v["id"] = json!(id);
+        v["kind"] = json!(kind);
+        v["created_at"] = json!(created_at);
+        mails.push(v);
+    }
+    let mut out = json!({ "mails": mails });
+    if let Some(last) = mails.last().filter(|_| mails.len() < found) {
+        out["next"] = last["id"].clone();
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]

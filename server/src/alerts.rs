@@ -21,8 +21,10 @@ use crate::{
 const EVERY: Duration = Duration::from_secs(15);
 /// After a start, devices get this long to reconnect before anything counts as offline.
 const START_GRACE: Duration = Duration::from_secs(90);
-/// A screen must stay back this long before its outage ends.
-const SETTLE_SECS: i64 = 60;
+/// A screen back for less than this before dropping again keeps the wait it had.
+const BLIP_SECS: i64 = 60;
+/// Screens in one queued mail; more are split so the outbox pages stay small.
+const LINES_PER_MAIL: usize = 200;
 /// Shorter outages that alerted nobody are not kept.
 const HISTORY_FLOOR_SECS: i64 = 120;
 const HISTORY_DAYS: i64 = 30;
@@ -43,7 +45,7 @@ pub enum SendTo {
     SpaceAdmins,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
     pub email: bool,
@@ -51,6 +53,10 @@ pub struct Settings {
     pub only_scheduled: bool,
     pub send_to: SendTo,
     pub morning_summary: bool,
+    /// No alerts for screens without a schedule between these organization times.
+    pub quiet_hours: bool,
+    pub quiet_from: String,
+    pub quiet_to: String,
 }
 
 impl Default for Settings {
@@ -61,6 +67,9 @@ impl Default for Settings {
             only_scheduled: true,
             send_to: SendTo::Admins,
             morning_summary: false,
+            quiet_hours: true,
+            quiet_from: "23:00".into(),
+            quiet_to: "06:00".into(),
         }
     }
 }
@@ -75,8 +84,8 @@ pub async fn settings(s: &AppState) -> Result<Settings, sqlx::Error> {
         .unwrap_or_default())
 }
 
-pub async fn save_settings(conn: &mut sqlx::SqliteConnection, v: Settings) -> ApiResult<()> {
-    set(conn, SETTINGS_KEY, &serde_json::to_string(&v)?).await?;
+pub async fn save_settings(conn: &mut sqlx::SqliteConnection, v: &Settings) -> ApiResult<()> {
+    set(conn, SETTINGS_KEY, &serde_json::to_string(v)?).await?;
     Ok(())
 }
 
@@ -144,10 +153,8 @@ pub fn should_play(
     if current.display != Display::Playlist || current.playlist_id.is_none() {
         return None;
     }
-    let scheduled = entries
-        .iter()
-        .any(|e| e.enabled && w.applies(e, &row.id).is_some());
-    if scheduled && current.source == Source::Default {
+    let tz = schedule::screen_tz(row, org);
+    if current.source == Source::Default && has_schedule(w, row, entries, &tz, at) {
         return None;
     }
     Some(Playing {
@@ -155,6 +162,51 @@ pub fn should_play(
         until: (current.source != Source::Default && current.ends_at < horizon)
             .then_some(current.ends_at),
     })
+}
+
+/// Whether an item for this screen is running or still to come.
+fn has_schedule(w: &World, row: &ScreenRow, entries: &[Entry], tz: &Tz, at: DateTime<Utc>) -> bool {
+    entries
+        .iter()
+        .any(|e| w.applies(e, &row.id).is_some() && schedule::has_future(e, tz, at))
+}
+
+fn is_quiet(cfg: &Settings, at: DateTime<Utc>, tz: Tz) -> bool {
+    let (Some(from), Some(to)) = (
+        schedule::parse_time(&cfg.quiet_from),
+        schedule::parse_time(&cfg.quiet_to),
+    ) else {
+        return false;
+    };
+    let t = at.with_timezone(&tz).time();
+    if from <= to {
+        from <= t && t < to
+    } else {
+        t >= from || t < to
+    }
+}
+
+/// Set when an outage at `at` is worth an alert, with what the screen is missing. A scheduled
+/// screen follows its schedule; the rest are left alone in quiet hours.
+fn alertable(
+    cfg: &Settings,
+    w: &World,
+    row: &ScreenRow,
+    entries: &[Entry],
+    org: &Tz,
+    at: DateTime<Utc>,
+) -> Option<Playing> {
+    let tz = schedule::screen_tz(row, org);
+    let by_schedule = cfg.only_scheduled && has_schedule(w, row, entries, &tz, at);
+    if !by_schedule && cfg.quiet_hours && is_quiet(cfg, at, *org) {
+        return None;
+    }
+    let playing = should_play(w, row, entries, org, at);
+    if cfg.only_scheduled {
+        playing
+    } else {
+        Some(playing.unwrap_or_default())
+    }
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -210,16 +262,23 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         .into_iter()
         .collect();
 
+    let heard: HashMap<String, String> =
+        sqlx::query_as("SELECT id, last_heard_at FROM screens WHERE last_heard_at IS NOT NULL")
+            .fetch_all(&s.db)
+            .await?
+            .into_iter()
+            .collect();
+
     let wait = Span::minutes(cfg.wait_minutes);
     let mut waiting: Vec<(&ScreenRow, Outage, DateTime<Utc>, Playing)> = vec![];
-    let mut back = vec![];
+    let mut returned = vec![];
     for row in &screens {
         let outage = open.remove(&row.id);
         let tz = schedule::screen_tz(row, &org);
         let Some(node) = row.node_id.as_deref() else {
             // Unpaired on purpose: nothing to report back.
             if let Some(o) = outage {
-                close(s, &o, now).await?;
+                close(&mut *s.db.acquire().await?, &o, now).await?;
             }
             continue;
         };
@@ -227,17 +286,21 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
             let Some(o) = outage else { continue };
             match o.back_since.as_deref().and_then(parse) {
                 None => {
+                    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
                     sqlx::query("UPDATE screen_outages SET back_since = ? WHERE id = ?")
                         .bind(stamp(now))
                         .bind(&o.id)
-                        .execute(&s.db)
+                        .execute(&mut *tx)
                         .await?;
+                    resolve_notices(&mut tx, &row.id, now).await?;
+                    tx.commit().await?;
                 }
-                Some(since) if now - since >= Span::seconds(SETTLE_SECS) => {
-                    close(s, &o, since).await?;
+                // Drops closer together than the wait are one outage.
+                Some(since) if now - since >= wait => {
+                    let mut line = None;
                     if o.alerted_at.is_some() && !muted.contains_key(&row.id) {
                         let started = parse(&o.started_at).unwrap_or(since);
-                        back.push(json!({
+                        line = Some(json!({
                             "outage_id": o.id,
                             "screen_id": row.id,
                             "name": row.name,
@@ -246,6 +309,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
                             "minutes": (since - started).num_minutes(),
                         }));
                     }
+                    returned.push((o, since, line));
                 }
                 Some(_) => {}
             }
@@ -253,23 +317,42 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         }
         let mut o = match outage {
             Some(mut o) => {
-                if o.back_since.take().is_some() {
-                    sqlx::query("UPDATE screen_outages SET back_since = NULL WHERE id = ?")
-                        .bind(&o.id)
-                        .execute(&s.db)
-                        .await?;
+                if let Some(back) = o.back_since.take() {
+                    let since = parse(&back).unwrap_or(now);
+                    if now - since >= Span::seconds(BLIP_SECS) {
+                        o.due_from = None;
+                    }
+                    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+                    sqlx::query(
+                        "UPDATE screen_outages SET back_since = NULL, due_from = ? WHERE id = ?",
+                    )
+                    .bind(&o.due_from)
+                    .bind(&o.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    // The same outage again, so its notices come back.
+                    sqlx::query(
+                        "UPDATE notices SET resolved_at = NULL
+                         WHERE kind = 'screen_offline' AND screen_id = ? AND resolved_at = ?",
+                    )
+                    .bind(&row.id)
+                    .bind(&back)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
                 }
                 o
             }
             None => {
                 // Never connected is not an outage.
-                let Some(seen) = row.last_seen_at.as_deref().and_then(parse) else {
+                let seen = heard.get(&row.id).or(row.last_seen_at.as_ref());
+                let Some(seen) = seen.and_then(|t| parse(t)) else {
                     continue;
                 };
                 let started = seen.max(boot).min(now);
-                let due = (!cfg.only_scheduled
-                    || should_play(&w, row, &entries, &org, started).is_some())
-                .then(|| stamp(started));
+                let due = alertable(&cfg, &w, row, &entries, &org, started)
+                    .is_some()
+                    .then(|| stamp(started));
                 let o = Outage {
                     id: new_id(),
                     screen_id: row.id.clone(),
@@ -291,10 +374,9 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         if o.alerted_at.is_some() {
             continue;
         }
-        let playing = should_play(&w, row, &entries, &org, now);
-        // The wait runs from when it was first both offline and meant to be playing.
+        let playing = alertable(&cfg, &w, row, &entries, &org, now);
+        // The wait runs from when it was first both offline and worth an alert.
         let due = match (&o.due_from, &playing) {
-            (_, _) if !cfg.only_scheduled => Some(o.started_at.clone()),
             (Some(d), Some(_)) => Some(d.clone()),
             (None, Some(_)) => Some(stamp(now)),
             (_, None) => None,
@@ -321,12 +403,31 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         waiting.retain(|x| now - x.2 >= wait / 2);
         alert(s, &cfg, &w, waiting, now).await?;
     }
-    if !back.is_empty() && cfg.email {
-        queue(s, "back", &cfg, back, now).await?;
+    // Closed and reported together, so a failure here is tried again whole.
+    if !returned.is_empty() {
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut lines = vec![];
+        for (o, since, line) in returned {
+            close(&mut tx, &o, since).await?;
+            lines.extend(line);
+        }
+        if cfg.email {
+            queue(s, &mut tx, "back", &cfg, &lines, now).await?;
+        }
+        tx.commit().await?;
     }
     if cfg.morning_summary {
         summary(s, &cfg, &screens, now).await?;
     }
+    // A deleted or unpaired screen has no open outage, so its notices are done.
+    sqlx::query(
+        "UPDATE notices SET resolved_at = ? WHERE kind = 'screen_offline' AND resolved_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM screen_outages o
+                           WHERE o.screen_id = notices.screen_id AND o.ended_at IS NULL)",
+    )
+    .bind(stamp(now))
+    .execute(&s.db)
+    .await?;
     sqlx::query("DELETE FROM screen_outages WHERE ended_at < ?")
         .bind(stamp(now - Span::days(HISTORY_DAYS)))
         .execute(&s.db)
@@ -338,7 +439,24 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
     Ok(())
 }
 
-async fn close(s: &AppState, o: &Outage, at: DateTime<Utc>) -> ApiResult<()> {
+async fn resolve_notices(
+    conn: &mut sqlx::SqliteConnection,
+    screen_id: &str,
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'screen_offline' AND screen_id = ? AND resolved_at IS NULL")
+        .bind(stamp(at))
+        .bind(screen_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn close(
+    conn: &mut sqlx::SqliteConnection,
+    o: &Outage,
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     let short = parse(&o.started_at).is_some_and(|t| (at - t).num_seconds() < HISTORY_FLOOR_SECS);
     let sql = if short && o.alerted_at.is_none() {
         "DELETE FROM screen_outages WHERE id = ?2 AND ?1 != ''"
@@ -348,14 +466,9 @@ async fn close(s: &AppState, o: &Outage, at: DateTime<Utc>) -> ApiResult<()> {
     sqlx::query(sql)
         .bind(stamp(at))
         .bind(&o.id)
-        .execute(&s.db)
+        .execute(&mut *conn)
         .await?;
-    sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'screen_offline' AND screen_id = ? AND resolved_at IS NULL")
-        .bind(stamp(at))
-        .bind(&o.screen_id)
-        .execute(&s.db)
-        .await?;
-    Ok(())
+    resolve_notices(conn, &o.screen_id, at).await
 }
 
 async fn space_admins(s: &AppState, screen: &str) -> ApiResult<Vec<String>> {
@@ -401,12 +514,8 @@ async fn alert(
 ) -> ApiResult<()> {
     let org = s.org_tz();
     let mut lines = vec![];
+    let mut alerted = vec![];
     for (row, o, _, playing) in waiting {
-        sqlx::query("UPDATE screen_outages SET alerted_at = ? WHERE id = ?")
-            .bind(stamp(now))
-            .bind(&o.id)
-            .execute(&s.db)
-            .await?;
         let tz = schedule::screen_tz(row, &org);
         let started = parse(&o.started_at).unwrap_or(now);
         let playlist = playlist_name(s, playing.playlist_id.as_deref()).await?;
@@ -423,27 +532,12 @@ async fn alert(
             "since": o.started_at,
             "playlist_name": playlist,
         });
-        notices::create(
-            s,
-            None,
-            "screen_offline",
-            Some(&row.id),
-            None,
-            detail.clone(),
-        )
-        .await?;
+        // `None` is every organization admin.
+        let mut to: Vec<Option<String>> = vec![None];
         if cfg.send_to != SendTo::Admins {
             for sub in &admins {
                 if !is_admin(s, sub).await? {
-                    notices::create(
-                        s,
-                        Some(sub),
-                        "screen_offline",
-                        Some(&row.id),
-                        None,
-                        detail.clone(),
-                    )
-                    .await?;
+                    to.push(Some(sub.clone()));
                 }
             }
         }
@@ -458,31 +552,62 @@ async fn alert(
             "playlist": playlist,
             "until": playing.until.map(|t| clock(t, now, tz)),
         }));
+        alerted.push((o.id, row.id.clone(), to, detail));
     }
-    if cfg.email && !lines.is_empty() {
-        queue(s, "offline", cfg, lines, now).await?;
+
+    // The alert, its notices and its mail land together or not at all.
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut posted = vec![];
+    for (outage, screen, to, detail) in alerted {
+        sqlx::query("UPDATE screen_outages SET alerted_at = ? WHERE id = ?")
+            .bind(stamp(now))
+            .bind(&outage)
+            .execute(&mut *tx)
+            .await?;
+        for sub in to {
+            let id = notices::insert(
+                &mut tx,
+                sub.as_deref(),
+                "screen_offline",
+                Some(&screen),
+                None,
+                detail.clone(),
+            )
+            .await?;
+            posted.push((sub, id));
+        }
+    }
+    if cfg.email {
+        queue(s, &mut tx, "offline", cfg, &lines, now).await?;
+    }
+    tx.commit().await?;
+    for (sub, id) in posted {
+        notices::emit(s, sub.as_deref(), &id).await?;
     }
     Ok(())
 }
 
 async fn queue(
     s: &AppState,
+    conn: &mut sqlx::SqliteConnection,
     kind: &str,
     cfg: &Settings,
-    screens: Vec<Value>,
+    screens: &[Value],
     now: DateTime<Utc>,
 ) -> ApiResult<()> {
     if !email_available(s) {
         return Ok(());
     }
-    let payload = json!({ "send_to": cfg.send_to, "screens": screens });
-    sqlx::query("INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, ?, ?, ?)")
-        .bind(new_id())
-        .bind(kind)
-        .bind(payload.to_string())
-        .bind(stamp(now))
-        .execute(&s.db)
-        .await?;
+    for part in screens.chunks(LINES_PER_MAIL) {
+        let payload = json!({ "send_to": cfg.send_to, "screens": part });
+        sqlx::query("INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, ?, ?, ?)")
+            .bind(new_id())
+            .bind(kind)
+            .bind(payload.to_string())
+            .bind(stamp(now))
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
@@ -506,7 +631,6 @@ async fn summary(
     if last.as_deref() == Some(day.as_str()) {
         return Ok(());
     }
-    set(&mut *s.db.acquire().await?, SUMMARY_KEY, &day).await?;
     let open: Vec<Outage> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {OUTAGE_COLUMNS} FROM screen_outages o WHERE ended_at IS NULL AND back_since IS NULL
            AND alerted_at IS NOT NULL
@@ -528,8 +652,9 @@ async fn summary(
             "since": clock(parse(&o.started_at).unwrap_or(now), now, tz),
         }));
     }
-    if !lines.is_empty() {
-        queue(s, "summary", cfg, lines, now).await?;
-    }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    set(&mut tx, SUMMARY_KEY, &day).await?;
+    queue(s, &mut tx, "summary", cfg, &lines, now).await?;
+    tx.commit().await?;
     Ok(())
 }

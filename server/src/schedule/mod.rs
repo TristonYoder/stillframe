@@ -571,7 +571,7 @@ pub fn screen_segments(
 }
 
 /// Whether an entry still has an occurrence to come.
-fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
+pub(crate) fn has_future(e: &Entry, tz: &Tz, now: DateTime<Utc>) -> bool {
     if !e.enabled {
         return false;
     }

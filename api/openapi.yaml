@@ -3722,7 +3722,9 @@ paths:
     get:
       operationId: getScreenAlertOutbox
       tags: [notices]
-      description: The hosting gateway only. Alert emails waiting to be sent.
+      description: The hosting gateway only. Alert emails waiting to be sent, a page at a time.
+      parameters:
+        - { name: after, in: query, required: false, schema: { type: string }, description: '`next` of the page before' }
       responses:
         '200':
           description: Waiting mail
@@ -3735,6 +3737,7 @@ paths:
                   mails:
                     type: array
                     items: { type: object, additionalProperties: true }
+                  next: { type: string, description: 'Present when there is more' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /v1/screen-alerts/outbox/{mailId}:
@@ -6347,13 +6350,16 @@ components:
 
     ScreenAlertSettings:
       type: object
-      required: [email, wait_minutes, only_scheduled, send_to, morning_summary]
+      required: [email, wait_minutes, only_scheduled, send_to, morning_summary, quiet_hours, quiet_from, quiet_to]
       properties:
         email: { type: boolean, default: true }
         wait_minutes: { type: integer, enum: [5, 10, 30, 60], default: 10 }
         only_scheduled: { type: boolean, default: true }
         send_to: { type: string, enum: [admins, admins_and_space_admins, space_admins], default: admins }
         morning_summary: { type: boolean, default: false }
+        quiet_hours: { type: boolean, default: true, description: 'No alerts in this window for screens without a schedule (every screen when only_scheduled is off)' }
+        quiet_from: { type: string, default: '23:00', description: 'HH:MM, organization time' }
+        quiet_to: { type: string, default: '06:00', description: 'HH:MM, organization time; differs from quiet_from' }
 
     ScreenAlertSettingsPatch:
       type: object
@@ -6364,6 +6370,9 @@ components:
         only_scheduled: { type: boolean }
         send_to: { type: string, enum: [admins, admins_and_space_admins, space_admins] }
         morning_summary: { type: boolean }
+        quiet_hours: { type: boolean }
+        quiet_from: { type: string }
+        quiet_to: { type: string }
 
     ScreenAlerts:
       type: object
@@ -6413,7 +6422,7 @@ components:
         no playlist uses the file any more.
         `screen_offline`: `screen_id` has been offline past the alert wait (`detail.screen_name`, `detail.since`,
         `detail.playlist_name`); addressed to org admins, and to space admins when the settings say so. It
-        resolves when the screen is back.
+        resolves when the screen is back, or is deleted or unpaired.
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: '#/components/schemas/NoticeKind' }
