@@ -87,6 +87,8 @@ pub struct Config {
     pub unknown_groups: UnknownGroups,
     /// Honour the gateway's domain-joiner group. Off unless a hosting gateway signs the tokens.
     pub domain_members: bool,
+    /// A device socket silent this long is dropped. Devices answer a ping every 20 seconds.
+    pub device_idle: std::time::Duration,
     /// `<SLUG>_RECONCILE_BUCKET`: the daily job that removes objects nothing in the database owns.
     /// Off by default.
     pub reconcile_bucket: bool,
@@ -127,6 +129,7 @@ impl Config {
             trust_forwarded_for: false,
             unknown_groups: UnknownGroups::Trust,
             domain_members: false,
+            device_idle: std::time::Duration::from_secs(45),
             reconcile_bucket: false,
             tls: true,
             tls_cert_file: None,

@@ -142,6 +142,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     };
     let (conn, mut rx) = s.hub.register_node(&node_id);
     touch_last_seen(&s, &node_id).await;
+    note_heard(&s, &node_id, &now()).await;
     let mut screens = node_screens(&s, &node_id).await.unwrap_or_default();
     crate::assignments::refresh_subscriptions(&s, &node_id).await;
     s.broadcast_node(
@@ -169,6 +170,8 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         Duration::from_secs(20),
     );
     let mut last_write = std::time::Instant::now();
+    // The last frame of any kind, pongs included: when, and when that was saved.
+    let (mut heard, mut heard_at, mut saved) = (Instant::now(), now(), Instant::now());
     let mut reported_info = (None, None, None);
     let mut applied_version = -1;
     let mut limiter = RateLimiter::default();
@@ -181,7 +184,9 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                     alive = false;
                 }
             },
-            msg = sock.recv() => match msg {
+            msg = sock.recv() => match msg.inspect(|m| if m.is_ok() {
+                (heard, heard_at) = (Instant::now(), now());
+            }) {
                 Some(Ok(Message::Text(text))) => {
                     // Too-frequent reports are dropped. Sustained flooding closes the socket.
                     match limiter.admit() {
@@ -251,7 +256,15 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
                 Some(Ok(_)) => {}
             },
-            _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await,
+            _ = tick.tick() => {
+                alive = send(&mut sock, Message::Ping(Default::default())).await;
+                if saved.elapsed() >= Duration::from_secs(15) {
+                    saved = Instant::now();
+                    note_heard(&s, &node_id, &heard_at).await;
+                }
+            }
+            // A TV that lost power closes nothing; silence is the only sign.
+            _ = tokio::time::sleep_until(heard + s.cfg.device_idle) => alive = false,
             _ = shutdown.changed() => {
                 let _ = send(&mut sock, Message::Close(None)).await;
                 alive = false;
@@ -259,6 +272,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
     }
 
+    note_heard(&s, &node_id, &heard_at).await;
     if s.hub.unregister_node(&node_id, conn) {
         s.node_statuses.lock().remove(&node_id);
         touch_last_seen(&s, &node_id).await;
@@ -326,6 +340,18 @@ async fn touch_last_seen(s: &AppState, node_id: &str) {
         .bind(node_id)
         .execute(&s.db)
         .await;
+}
+
+/// Never moves backwards, so a replaced socket can't undo a newer one.
+async fn note_heard(s: &AppState, node_id: &str, at: &str) {
+    let _ = sqlx::query(
+        "UPDATE screens SET last_heard_at = ?1
+         WHERE node_id = ?2 AND (last_heard_at IS NULL OR last_heard_at < ?1)",
+    )
+    .bind(at)
+    .bind(node_id)
+    .execute(&s.db)
+    .await;
 }
 
 async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {

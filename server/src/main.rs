@@ -18,6 +18,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(screen_server::schedule::run(state.clone()));
     tokio::spawn(screen_server::routes::sweep_uploads(state.clone()));
     tokio::spawn(screen_server::limits::run(state.clone()));
+    tokio::spawn(screen_server::alerts::run(state.clone()));
 
     let shutdown_tx = state.shutdown.clone();
     let shutdown = async move {
