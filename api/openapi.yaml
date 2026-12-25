@@ -5547,14 +5547,14 @@ components:
     AssignmentSettings:
       type: object
       properties:
-        audio: { $ref: '#/components/schemas/AudioSettings' }
+        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
         enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
         pixel_format: { type: string, enum: [v210, 2vuy, BGRA], description: 'DeckLink pixel format: 10-bit, 8-bit or BGRA. Absent means the node''s default.' }
         idle: { type: string, enum: [black, hold, off], description: 'DeckLink: what the output shows when no job plays. Absent means black.' }
-        show_as: { type: string, enum: [full_screen, window], description: 'A Mac''s own display (kind `display`): take over the whole display, or run in an ordinary window. Absent means full screen. Other output kinds ignore it.' }
+        show_as: { type: string, enum: [full_screen, window], description: 'A Mac''s own display (kind `display`): take over the whole display, or run in an ordinary window. Absent or unknown means a window. Other output kinds ignore it.' }
 
     Assignment:
       type: object
