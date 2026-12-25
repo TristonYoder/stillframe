@@ -1,3 +1,4 @@
+mod alerts;
 mod api_keys;
 mod assignments;
 mod blobs;
@@ -208,6 +209,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/schedule", get(schedule::list).post(schedule::create))
         .route("/v1/schedule/timeline", get(schedule::timeline))
         .route("/v1/schedule/preview", post(schedule::preview))
+        .route("/v1/screen-alerts", get(alerts::get).patch(alerts::patch))
+        .route("/v1/screen-alerts/outbox", get(alerts::outbox))
+        .route("/v1/screen-alerts/outbox/{id}", post(alerts::sent))
+        .route("/v1/screens/{id}/alert-mute", put(alerts::mute).delete(alerts::unmute))
         .route("/v1/notices", get(notices::list))
         .route("/v1/notices/{id}/dismiss", post(notices::dismiss))
         .route("/v1/schedule/{id}", put(schedule::update).patch(schedule::patch).delete(schedule::delete))

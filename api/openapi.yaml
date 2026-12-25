@@ -3680,6 +3680,112 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/screen-alerts:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getScreenAlerts
+      tags: [notices]
+      description: |
+        Offline alert settings, screens offline now, past outages (30 days) and mutes, for the
+        screens the caller can see. `email_available` is false on a self-hosted server: alerts are
+        notices in the app there.
+      responses:
+        '200':
+          description: Screen alerts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScreenAlerts' }
+    patch:
+      operationId: patchScreenAlerts
+      tags: [notices]
+      description: Org admins. Fields left out stay as they are. 422 `invalid_wait`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScreenAlertSettingsPatch' }
+      responses:
+        '200':
+          description: The settings now
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [settings, email_available]
+                properties:
+                  settings: { $ref: '#/components/schemas/ScreenAlertSettings' }
+                  email_available: { type: boolean }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/screen-alerts/outbox:
+    get:
+      operationId: getScreenAlertOutbox
+      tags: [notices]
+      description: The hosting gateway only. Alert emails waiting to be sent.
+      responses:
+        '200':
+          description: Waiting mail
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mails]
+                properties:
+                  mails:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/screen-alerts/outbox/{mailId}:
+    parameters:
+      - { name: mailId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: markScreenAlertSent
+      tags: [notices]
+      description: The hosting gateway only. Removes the mail and records who it went to.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                emailed_to: { type: array, items: { type: string } }
+      responses:
+        '204': { description: Done }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/screens/{screenId}/alert-mute:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/ScreenId' }
+    put:
+      operationId: muteScreenAlerts
+      tags: [notices]
+      description: No alerts for this screen until 7:00 tomorrow (its time zone). Anyone who may operate it.
+      responses:
+        '200':
+          description: Muted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [screen_id, screen_name, until]
+                properties:
+                  screen_id: { type: string, format: uuid }
+                  screen_name: { type: string }
+                  until: { type: string, format: date-time }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: unmuteScreenAlerts
+      tags: [notices]
+      responses:
+        '204': { description: Alerts are on again }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/notices:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -6239,9 +6345,59 @@ components:
         event: { $ref: '#/components/schemas/ScreenEvent' }
         notice: { $ref: '#/components/schemas/Notice' }
 
+    ScreenAlertSettings:
+      type: object
+      required: [email, wait_minutes, only_scheduled, send_to, morning_summary]
+      properties:
+        email: { type: boolean, default: true }
+        wait_minutes: { type: integer, enum: [5, 10, 30, 60], default: 10 }
+        only_scheduled: { type: boolean, default: true }
+        send_to: { type: string, enum: [admins, admins_and_space_admins, space_admins], default: admins }
+        morning_summary: { type: boolean, default: false }
+
+    ScreenAlertSettingsPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        email: { type: boolean }
+        wait_minutes: { type: integer, enum: [5, 10, 30, 60] }
+        only_scheduled: { type: boolean }
+        send_to: { type: string, enum: [admins, admins_and_space_admins, space_admins] }
+        morning_summary: { type: boolean }
+
+    ScreenAlerts:
+      type: object
+      required: [settings, email_available, open, history, muted]
+      properties:
+        settings: { $ref: '#/components/schemas/ScreenAlertSettings' }
+        email_available: { type: boolean }
+        open: { type: array, items: { $ref: '#/components/schemas/ScreenOutage' } }
+        history: { type: array, items: { $ref: '#/components/schemas/ScreenOutage' } }
+        muted:
+          type: array
+          items:
+            type: object
+            required: [screen_id, until]
+            properties:
+              screen_id: { type: string, format: uuid }
+              until: { type: string, format: date-time }
+
+    ScreenOutage:
+      type: object
+      required: [screen_id, screen_name, emailed_to]
+      description: Open outages carry `since`; past ones `started_at` and `ended_at`.
+      properties:
+        screen_id: { type: string, format: uuid }
+        screen_name: { type: string }
+        since: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+        alerted_at: { type: [string, 'null'], format: date-time }
+        emailed_to: { type: array, items: { type: string } }
+
     NoticeKind:
       type: string
-      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing]
+      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing, screen_offline]
 
     Notice:
       type: object
@@ -6254,6 +6410,9 @@ components:
         `media_missing`: a file a playlist uses was deleted (`detail.media_id`, `detail.name`,
         `detail.path`, `detail.playlist_ids`); addressed to each playlist's last editor. It resolves when
         no playlist uses the file any more.
+        `screen_offline`: `screen_id` has been offline past the alert wait (`detail.screen_name`, `detail.since`,
+        `detail.playlist_name`); addressed to org admins, and to space admins when the settings say so. It
+        resolves when the screen is back.
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: '#/components/schemas/NoticeKind' }
