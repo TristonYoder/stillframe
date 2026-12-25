@@ -48,7 +48,7 @@ pub async fn sweep_tombstones_once(s: &AppState) {
             .unwrap_or_default()
             .to_string();
         let owned: bool = match sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND missing_at IS NULL)
+            "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND (missing_at IS NULL OR trash_id IS NOT NULL))
                  OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
                  OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
                  OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
@@ -164,7 +164,7 @@ fn marker_bytes(s: &AppState, epoch: i64) -> Vec<u8> {
 async fn owned_keys(s: &AppState) -> ApiResult<HashSet<String>> {
     let missing_since = crate::limits::days_ago(MISSING_OWNS_DAYS);
     let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT object_key FROM media WHERE missing_at IS NULL OR missing_at > ?1
+        "SELECT object_key FROM media WHERE missing_at IS NULL OR missing_at > ?1 OR trash_id IS NOT NULL
          UNION SELECT object_key FROM media_upload_targets WHERE object_key IS NOT NULL
          UNION SELECT object_key FROM media_uploads
          UNION SELECT object_key FROM object_tombstones
@@ -183,7 +183,7 @@ async fn owns_exactly(s: &AppState, key: &str) -> ApiResult<bool> {
         .unwrap_or_default()
         .to_string();
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND (missing_at IS NULL OR missing_at > ?3))
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ?1 AND (missing_at IS NULL OR missing_at > ?3 OR trash_id IS NOT NULL))
              OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
              OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
              OR EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?1)

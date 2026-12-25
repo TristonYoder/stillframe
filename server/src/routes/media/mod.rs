@@ -69,7 +69,8 @@ pub async fn list(
     let offset = q.offset.unwrap_or(0).max(0);
     let rows: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {MEDIA_COLUMNS} FROM media
-         WHERE (?1 IS NULL OR folder_id = ?1)
+         WHERE trash_id IS NULL
+           AND (?1 IS NULL OR folder_id = ?1)
            AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR source_sha256 = ?3)
            AND (?4 IS NULL OR space_id = ?4)
@@ -625,7 +626,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let (m, _) = editable(&s, &p, &id).await?;
-    library::delete_media(&s, &p, &m.id).await?;
+    library::delete_media(&s, &p, &m.id, None).await?;
     library::notify_media_changed(&s, &m.space_id, m.folder_id.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }

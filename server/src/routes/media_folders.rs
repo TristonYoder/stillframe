@@ -425,9 +425,7 @@ pub async fn delete(
     .bind(serde_json::to_string(&sub)?)
     .fetch_all(&s.db)
     .await?;
-    for file in &files {
-        library::delete_media(&s, &p, file).await?;
-    }
+    library::trash_folder(&s, &p, &tree, &id, &files).await?;
     let mut tx = crate::auth::begin_space_edit(&s, &p, &space_id).await?;
     for f in sub.iter().rev() {
         sqlx::query("DELETE FROM media_folders WHERE id = ?")

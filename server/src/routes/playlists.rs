@@ -490,7 +490,7 @@ async fn sync_soundtrack_refs(
 async fn check_caps(s: &AppState, p: &Principal, space_id: &str) -> ApiResult<()> {
     crate::limits::quota(
         s,
-        "SELECT COUNT(*) FROM playlists",
+        "SELECT (SELECT COUNT(*) FROM playlists) + (SELECT COUNT(*) FROM trash WHERE kind = 'playlist')",
         crate::limits::MAX_PLAYLISTS,
         "playlists",
     )
@@ -804,6 +804,7 @@ pub async fn delete(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
+    let entry = library::trash_playlist(&mut tx, &p, &current.space_id, &id, &current.name).await?;
     sqlx::query("DELETE FROM playlists WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -816,5 +817,7 @@ pub async fn delete(
     for (screen, _) in affected {
         super::screens::broadcast_screen_updated(&s, &screen).await;
     }
+    let detail = serde_json::json!({ "kind": "playlist", "name": current.name, "space_id": current.space_id });
+    crate::audit::record(&s, Some(&p), "content.deleted", Some(&entry), detail).await;
     Ok(StatusCode::NO_CONTENT)
 }

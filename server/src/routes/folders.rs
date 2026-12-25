@@ -233,9 +233,8 @@ pub async fn delete(
             .bind(&id)
             .fetch_all(&s.db)
             .await?;
-        for file in &files {
-            crate::library::delete_media(&s, &p, file).await?;
-        }
+        let tree = Tree::load(&s).await?;
+        crate::library::trash_folder(&s, &p, &tree, &id, &files).await?;
     }
     let tree = Tree::load(&s).await?;
     let sub = tree.subtree(&id);

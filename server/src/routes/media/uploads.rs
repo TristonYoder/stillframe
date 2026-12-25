@@ -657,6 +657,7 @@ pub async fn sweep_uploads(s: AppState) {
 
 /// One cleanup pass, also used by tests.
 pub async fn sweep_uploads_once(s: &AppState) {
+    library::purge_expired_trash(s, chrono::Utc::now()).await;
     let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let idle = (chrono::Utc::now() - IDLE_RESERVATION)

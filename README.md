@@ -110,6 +110,8 @@ What a screen plays, strongest first: manual override, one-off, weekly, backgrou
 
 Files are in one S3 bucket (AWS or any S3-compatible store), set by the `STILLFRAME_S3_*` variables; nothing about storage is kept in the database, so the endpoint, bucket, credentials and prefix can be changed in configuration. Media bytes go directly between the apps and the bucket, not through the server. Without storage, uploads are refused (`storage_not_configured`).
 
+Deleted playlists and files stay in Recently Deleted for 30 days, then are removed for good. Until then their files stay in the bucket and count toward storage limits.
+
 Each upload gets a key of its own (`spaces/<space>/<random>/<name>`) that never changes: renaming and moving are database changes only, and copying a file or playlist shares the object, which is deleted when the last file using it goes. Each space can have a storage limit.
 
 Players download from the bucket directly, so they need access to it. Studio uploads straight to the bucket, in parts for files over 64 MiB (up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the prefix.

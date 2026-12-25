@@ -372,7 +372,7 @@ pub async fn delete(
     p.require_admin()?;
     library::sweep_missing(&s).await?;
     let (media, playlists, soundtracks, spaces): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
+        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1 AND trash_id IS NULL), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
                 (SELECT COUNT(*) FROM soundtracks WHERE space_id = ?1), (SELECT COUNT(*) FROM spaces)",
     )
     .bind(&id)
@@ -393,6 +393,8 @@ pub async fn delete(
             "You can't remove the only space. Add another first.",
         ));
     }
+    // What is left in Recently Deleted goes with the space.
+    library::purge_space_trash(&s, &p, &id).await?;
     drop_uploads(&s, &id).await?;
     // Delete the space's own group and any group left with no other space.
     let groups: Vec<String> = sqlx::query_scalar(

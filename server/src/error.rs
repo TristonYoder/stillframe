@@ -207,6 +207,7 @@ pub mod missing {
         "That soundtrack doesn't exist or was deleted. Refresh and pick another.";
     pub const FOLDER: &str = "That folder doesn't exist or was deleted. Refresh and pick another.";
     pub const FILE: &str = "That file doesn't exist or was deleted. Refresh and pick another.";
+    pub const DELETED: &str = "That item isn't in Recently Deleted any more. Refresh the list.";
     pub const UPLOAD: &str = "That upload was cancelled or has expired. Upload the file again.";
     pub const ENTRY: &str =
         "That schedule entry doesn't exist or was deleted. Refresh the schedule.";

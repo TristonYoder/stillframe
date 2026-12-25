@@ -16,6 +16,8 @@ use crate::{
 
 mod reconcile;
 pub use reconcile::*;
+mod trash;
+pub use trash::*;
 
 #[derive(FromRow, Clone)]
 pub struct SpaceRow {
@@ -66,7 +68,7 @@ pub fn new_object_key(space_id: &str, name: &str) -> String {
 pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
-                WHERE space_id = ?1 AND missing_at IS NULL GROUP BY object_key)), 0)
+                WHERE space_id = ?1 AND (missing_at IS NULL OR trash_id IS NOT NULL) GROUP BY object_key)), 0)
               + COALESCE((SELECT SUM(size) FROM bucket_blobs WHERE space_id = ?1), 0)",
     )
     .bind(space_id)
@@ -79,7 +81,7 @@ pub async fn used_bytes(s: &AppState, space_id: &str) -> ApiResult<i64> {
 pub async fn server_used_bytes(s: &AppState, exclude_key: Option<&str>) -> ApiResult<i64> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
-                WHERE missing_at IS NULL GROUP BY object_key)), 0)
+                WHERE missing_at IS NULL OR trash_id IS NOT NULL GROUP BY object_key)), 0)
               + COALESCE((SELECT SUM(size) FROM media_upload_targets
                 WHERE object_key IS NOT NULL AND object_key IS NOT ?1), 0)
               + COALESCE((SELECT SUM(size) FROM media_uploads), 0)
@@ -95,7 +97,7 @@ pub async fn server_used_bytes(s: &AppState, exclude_key: Option<&str>) -> ApiRe
 async fn server_stored_bytes(s: &AppState) -> ApiResult<i64> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT SUM(size) FROM (SELECT MAX(size) AS size FROM media
-                WHERE missing_at IS NULL GROUP BY object_key)), 0)
+                WHERE missing_at IS NULL OR trash_id IS NOT NULL GROUP BY object_key)), 0)
               + COALESCE((SELECT SUM(size) FROM bucket_blobs), 0)",
     )
     .fetch_one(&s.db)
@@ -114,7 +116,7 @@ pub async fn ensure_server_room(
         if free < size {
             let mut e = insufficient(free).because("organization");
             e.message =
-                "Your organization is out of storage. Delete some files and try again.".into();
+                "Your organization is out of storage. Delete some files, then remove them from Recently Deleted.".into();
             return Err(e);
         }
     }
@@ -145,7 +147,7 @@ pub fn insufficient(free: i64) -> ApiError {
     let mut e = ApiError::new(
         axum::http::StatusCode::INSUFFICIENT_STORAGE,
         "insufficient_storage",
-        "This space is out of storage. Delete some files or raise its storage limit.",
+        "This space is out of storage. Empty Recently Deleted or raise its storage limit.",
     )
     .with("free_bytes", free);
     e.details.extra = Some(json!({ "free_bytes": free }));
@@ -440,7 +442,7 @@ impl Tree {
 
 pub async fn fetch_media(s: &AppState, id: &str) -> ApiResult<Media> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?"
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ? AND trash_id IS NULL"
     )))
     .bind(id)
     .fetch_optional(&s.db)
@@ -742,7 +744,7 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
 /// The caller must hold `media_gate`.
 pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {
     let shared: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND missing_at IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM media WHERE object_key = ? AND id != ? AND (missing_at IS NULL OR trash_id IS NOT NULL))",
     )
     .bind(object_key)
     .bind(except)
@@ -754,13 +756,18 @@ pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> Api
     Ok(())
 }
 
-/// Deletes a media file's bytes and record when possible.
-/// If playlists or soundtracks still use the file, the record is marked missing instead.
-pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
+/// Moves a media file to Recently Deleted, in `entry` when a folder delete made one. Its bytes
+/// stay until it is purged; playlists and soundtracks that use it show it as missing.
+pub async fn delete_media(
+    s: &AppState,
+    p: &Principal,
+    id: &str,
+    entry: Option<&str>,
+) -> ApiResult<()> {
     let gate = s.media_gate.lock().await;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let m: Option<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?"
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id = ? AND trash_id IS NULL"
     )))
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -778,6 +785,13 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
     if p.kind == crate::auth::Kind::User {
         crate::auth::require_fresh_user_conn(&mut tx, p).await?;
     }
+    // Already missing: there are no bytes to keep.
+    if m.missing_at.is_some() {
+        tx.commit().await?;
+        drop(gate);
+        sweep_missing(s).await?;
+        return Ok(());
+    }
     let users: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
@@ -790,57 +804,58 @@ pub async fn delete_media(s: &AppState, p: &Principal, id: &str) -> ApiResult<()
     .bind(&m.id)
     .fetch_all(&mut *tx)
     .await?;
-    let delete_row = users.is_empty() && st_users.is_empty();
-    if delete_row {
-        sqlx::query("DELETE FROM media WHERE id = ?")
-            .bind(&m.id)
-            .execute(&mut *tx)
-            .await?;
-    } else if m.missing_at.is_none() {
-        sqlx::query("UPDATE media SET missing_at = ?, folder_id = NULL WHERE id = ?")
-            .bind(now())
-            .bind(&m.id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    let own = match entry {
+        Some(e) => e.to_owned(),
+        None => add_entry(&mut tx, p, &m.space_id, TrashKind::File, &m.name).await?,
+    };
+    sqlx::query(
+        "UPDATE media SET missing_at = ?, trash_id = ?, trash_folder_id = folder_id, folder_id = NULL WHERE id = ?",
+    )
+    .bind(now())
+    .bind(&own)
+    .bind(&m.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    if m.missing_at.is_none() {
-        release_object(s, &m.object_key, &m.id).await?;
+    drop(gate);
+    let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
+    let mut subs: Vec<&str> = users
+        .iter()
+        .chain(st_users.iter())
+        .filter_map(|u| u.2.as_deref())
+        .filter(|u| *u != p.subject)
+        .collect();
+    subs.sort();
+    subs.dedup();
+    for sub in subs {
+        notices::create_media(
+            s,
+            sub,
+            &m.id,
+            json!({
+                "media_id": m.id, "name": m.name, "path": m.path, "playlist_ids": playlist_ids,
+                "deleted_by": p.display_name.clone().unwrap_or_else(|| p.subject.clone()),
+            }),
+        )
+        .await?;
     }
-    if delete_row {
-        drop(gate);
-        if let Some(t) = &m.thumbnail_sha256 {
-            remove_unreferenced_bucket_blob(s, t).await?;
-        }
-    } else if m.missing_at.is_none() {
-        drop(gate);
-        let playlist_ids: Vec<&String> = users.iter().map(|u| &u.0).collect();
-        let mut subs: Vec<&str> = users
-            .iter()
-            .chain(st_users.iter())
-            .filter_map(|u| u.2.as_deref())
-            .filter(|u| *u != p.subject)
-            .collect();
-        subs.sort();
-        subs.dedup();
-        for sub in subs {
-            notices::create_media(
-                s,
-                sub,
-                &m.id,
-                json!({
-                    "media_id": m.id, "name": m.name, "path": m.path, "playlist_ids": playlist_ids,
-                    "deleted_by": p.display_name.clone().unwrap_or_else(|| p.subject.clone()),
-                }),
-            )
-            .await?;
-        }
-        for (pl, space, _) in &users {
-            bump_playlist(s, pl, space).await?;
-        }
-        for (st, _, _) in &st_users {
-            bump_soundtrack(s, st).await?;
-        }
+    for (pl, space, _) in &users {
+        bump_playlist(s, pl, space).await?;
+    }
+    for (st, _, _) in &st_users {
+        bump_soundtrack(s, st).await?;
+    }
+    if entry.is_none() {
+        audit_content(
+            s,
+            Some(p),
+            "content.deleted",
+            &own,
+            TrashKind::File,
+            &m.name,
+            &m.space_id,
+        )
+        .await;
     }
     Ok(())
 }
@@ -907,8 +922,9 @@ async fn bump_soundtrack(s: &AppState, soundtrack: &str) -> Result<(), sqlx::Err
 /// Drops missing files no playlist or soundtrack uses any more, and resolves their notices.
 pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     let gone: Vec<(String, Option<String>)> = sqlx::query_as(
-        "DELETE FROM media WHERE missing_at IS NOT NULL
+        "DELETE FROM media WHERE missing_at IS NOT NULL AND trash_id IS NULL
            AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT j.value FROM trash t, json_each(t.data, '$.media') j WHERE t.kind = 'playlist')
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
          RETURNING id, thumbnail_sha256",
     )
