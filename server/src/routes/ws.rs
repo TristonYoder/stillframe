@@ -79,6 +79,11 @@ impl RateLimiter {
     }
 }
 
+/// Open sockets one guest link may hold: a phone, a second tab and a reconnect.
+const MAX_GUEST_SOCKETS: usize = 3;
+/// How long a guest socket trusts its last look at the link. Revoking closes it at once.
+const LINK_CHECK_FOR: Duration = Duration::from_secs(2);
+
 /// Outputs a node may report.
 const MAX_OUTPUTS: usize = 64;
 
@@ -91,18 +96,16 @@ fn too_many_sockets() -> ApiError {
 }
 
 pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
-    // Guest remote links can't use the live socket. They are scoped to HTTP screen actions.
-    if p.is_guest() {
-        return ApiError::forbidden()
-            .because("guest_not_allowed")
-            .into_response();
-    }
     // Connecting costs a broadcast to every viewer, so it has a budget too.
     if let Err(e) = crate::limits::admit_connect(&s, &p) {
         return e.into_response();
     }
     // Key sockets count toward the key creator's limit, like that person's own sessions.
-    if !p.is_device() && s.hub.user_sockets(p.person()) >= s.cfg.max_user_sockets {
+    let cap = match p.is_guest() {
+        true => s.cfg.max_user_sockets.min(MAX_GUEST_SOCKETS),
+        false => s.cfg.max_user_sockets,
+    };
+    if !p.is_device() && s.hub.user_sockets(p.person()) >= cap {
         return too_many_sockets().into_response();
     }
     up.max_message_size(MAX_MESSAGE)
@@ -110,6 +113,8 @@ pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgra
         .on_upgrade(move |sock| async move {
             if p.is_device() {
                 device_socket(s, p, sock).await;
+            } else if p.is_guest() {
+                guest_socket(s, p, sock).await;
             } else {
                 user_socket(s, p, sock).await;
             }
@@ -389,6 +394,87 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
         }
     }
     s.hub.unregister_user(conn);
+}
+
+/// Sends a screen's last reported status again to everyone who follows it.
+pub(crate) async fn repeat_status(s: &AppState, screen_id: &str, node_id: Option<&str>) {
+    let Some(status) = s.statuses.lock().get(screen_id).cloned() else {
+        return;
+    };
+    let msg = json!({ "type": "screen_status", "screen_id": screen_id, "status": status });
+    s.broadcast_screen(screen_id, &msg).await;
+    s.hub.send_subscribers(screen_id, node_id, &msg);
+}
+
+/// A guest link's socket: its one screen only, closed within moments of the link ending.
+async fn guest_socket(s: AppState, p: Principal, mut sock: WebSocket) {
+    let Some(screen_id) = p.guest_screen_id.clone() else {
+        return;
+    };
+    let link_id = p.subject.trim_start_matches("guest:").to_string();
+    let Some((conn, mut rx)) = s
+        .hub
+        .try_register_user(p.clone(), s.cfg.max_user_sockets.min(MAX_GUEST_SOCKETS))
+    else {
+        let _ = send(&mut sock, Message::Close(None)).await;
+        return;
+    };
+    let hello = json!({ "type": "hello", "server_id": s.server_id }).to_string();
+    let mut alive = send(&mut sock, Message::Text(hello.into())).await;
+    for node_id in s.hub.online_nodes() {
+        let screens = node_screens(&s, &node_id).await.unwrap_or_default();
+        if !screens.contains(&screen_id) {
+            continue;
+        }
+        let mut msgs = vec![json!({ "type": "screen_online", "screen_id": screen_id })];
+        let status = s.statuses.lock().get(&screen_id).cloned();
+        if let Some(status) = status {
+            msgs.push(json!({ "type": "screen_status", "screen_id": screen_id, "status": status }));
+        }
+        for m in msgs {
+            alive = alive && send(&mut sock, Message::Text(m.to_string().into())).await;
+        }
+    }
+
+    let mut checked: Option<(Instant, bool)> = None;
+    let mut shutdown = s.shutdown.subscribe();
+    let mut tick = interval_at(
+        Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    while alive {
+        tokio::select! {
+            out = rx.recv() => match out {
+                // Checked per message, so a link that ended hears nothing more.
+                Some(Out::Msg(text)) => alive = link_still_live(&s, &link_id, &mut checked).await
+                    && send(&mut sock, Message::Text(text.into())).await,
+                Some(Out::Close) | None => alive = false,
+            },
+            msg = sock.recv() => match msg {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => alive = false,
+                Some(Ok(_)) => {}
+            },
+            _ = tick.tick() => alive = link_still_live(&s, &link_id, &mut checked).await
+                && send(&mut sock, Message::Ping(Default::default())).await,
+            _ = shutdown.changed() => alive = false,
+        }
+    }
+    let _ = send(&mut sock, Message::Close(None)).await;
+    s.hub.unregister_user(conn);
+}
+
+/// `link_live`, asked at most once per `LINK_CHECK_FOR`.
+async fn link_still_live(s: &AppState, id: &str, checked: &mut Option<(Instant, bool)>) -> bool {
+    if let Some((at, live)) = *checked {
+        if at.elapsed() < LINK_CHECK_FOR {
+            return live;
+        }
+    }
+    let live = crate::routes::guest_links::link_live(s, id)
+        .await
+        .unwrap_or(false);
+    *checked = Some((Instant::now(), live));
+    live
 }
 
 #[cfg(test)]

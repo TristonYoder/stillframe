@@ -175,6 +175,13 @@ impl AppState {
             Ok(spaces) => self.hub.broadcast_spaces(&spaces, msg),
             Err(_) => self.hub.broadcast_spaces(&[], msg),
         }
+        // An allow list: activity entries name people, so guests never get them.
+        if matches!(
+            msg["type"].as_str(),
+            Some("screen_status" | "screen_online" | "screen_offline" | "screen_updated")
+        ) {
+            self.hub.send_guests(screen_id, msg);
+        }
     }
 
     /// Spaces through which people see device: paired + screens played/controlled/watched.
@@ -206,6 +213,7 @@ impl AppState {
             self.hub.send_node(node_id, &msg);
         }
         self.hub.send_subscribers(screen_id, node_id, &msg);
+        self.hub.send_guests(screen_id, &msg);
     }
 }
 

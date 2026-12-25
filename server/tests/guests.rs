@@ -234,7 +234,7 @@ async fn guest_link_lifecycle_and_scope() {
         .conflict();
     assert_eq!(r.json()["code"], "screen_offline");
 
-    // Select playlist on own screen.
+    // A guest never chooses what plays, not even on its own screen: no playlist, no blank.
     let pl = app
         .call(
             "POST",
@@ -244,22 +244,21 @@ async fn guest_link_lifecycle_and_scope() {
         .await
         .created()
         .id();
-    let _r = app
-        .call_as(
-            &guest_token,
-            "PUT",
-            "/v1/device/playlist",
-            Some(json!({ "screen_id": screen_a, "playlist_id": pl })),
-        )
-        .await
-        .no_content();
-    // Even on a screen with no schedule, a guest's choice is an override that ends with the
-    // link, never the screen's lasting default.
+    for choice in [json!(pl), Value::Null] {
+        let r = app
+            .call_as(
+                &guest_token,
+                "PUT",
+                "/v1/device/playlist",
+                Some(json!({ "screen_id": screen_a, "playlist_id": choice })),
+            )
+            .await
+            .forbidden();
+        assert_eq!(r.json()["reason"], "guest_not_allowed");
+    }
     let screen = app.get(&format!("/v1/screens/{screen_a}")).await;
     assert_eq!(screen["fallback_playlist_id"], Value::Null, "{screen}");
-    assert_eq!(screen["override"]["playlist_id"], pl);
-    let until = screen["override"]["until"].as_str().unwrap();
-    assert!(until <= created["expires_at"].as_str().unwrap(), "{screen}");
+    assert_eq!(screen["override"], Value::Null, "{screen}");
 
     // Guest extends own link.
     let extended = app
@@ -343,7 +342,7 @@ async fn guest_link_lifecycle_and_scope() {
             Some(json!({"screen_id": screen_b, "playlist_id": pl})),
         )
         .await
-        .not_found();
+        .forbidden();
 
     // MARK: Refused non-guest endpoints
     // Device endpoints can't use guest scope.
@@ -544,39 +543,19 @@ async fn guest_link_lifecycle_and_scope() {
         assert_eq!(r.json()["reason"], "guest_not_allowed", "{method} {path}");
     }
 
-    // Websocket rejects guest. Only HTTP screen actions.
+    // The socket upgrade passes the guest check; what it carries is tested below.
     let upgrade = [
         ("connection", "Upgrade"),
         ("upgrade", "websocket"),
         ("sec-websocket-version", "13"),
         ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
     ];
-    let r = app
-        .send(
-            "GET",
-            "/v1/ws",
-            Some(&guest_token),
-            &upgrade,
-            Body::empty(),
-            false,
-        )
-        .await
-        .forbidden();
-    assert_eq!(r.json()["code"], "forbidden");
-    assert_eq!(r.json()["reason"], "guest_not_allowed");
-    // User token passes guest check. No real upgrade.
-    // Test stops at 426 instead of 403.
-    let _r = app
-        .send(
-            "GET",
-            "/v1/ws",
-            Some(&app.token),
-            &upgrade,
-            Body::empty(),
-            false,
-        )
-        .await
-        .expect(StatusCode::UPGRADE_REQUIRED);
+    for token in [&guest_token, &app.token] {
+        let _r = app
+            .send("GET", "/v1/ws", Some(token), &upgrade, Body::empty(), false)
+            .await
+            .expect(StatusCode::UPGRADE_REQUIRED);
+    }
 
     // Guest revokes own link.
     let _r = app
@@ -1310,18 +1289,19 @@ async fn a_guest_s_choice_ends_with_their_link() {
             v["token"].as_str().unwrap().to_string(),
         )
     };
-    let blank = |token: String| {
+    // Guests can no longer set one; a choice made before an upgrade is written directly.
+    let blank = |id: String| {
         let screen = screen.clone();
         let app = &app;
         async move {
-            app.call_as(
-                &token,
-                "PUT",
-                "/v1/device/playlist",
-                Some(json!({ "screen_id": screen, "playlist_id": null })),
+            sqlx::query(
+                "UPDATE screens SET override_set = 1, override_playlist_id = NULL, override_set_by = ? WHERE id = ?",
             )
+            .bind(format!("guest:{id}"))
+            .bind(&screen)
+            .execute(&app.state.db)
             .await
-            .no_content();
+            .unwrap();
         }
     };
     let override_by = || async {
@@ -1333,8 +1313,8 @@ async fn a_guest_s_choice_ends_with_their_link() {
     };
 
     // Revoked by staff.
-    let (id, token) = link().await;
-    blank(token).await;
+    let (id, _) = link().await;
+    blank(id.clone()).await;
     assert_eq!(override_by().await, Some(format!("guest:{id}")));
     app.call(
         "DELETE",
@@ -1346,16 +1326,16 @@ async fn a_guest_s_choice_ends_with_their_link() {
     assert_eq!(override_by().await, None);
 
     // Ended by the guest's host.
-    let (_, token) = link().await;
-    blank(token.clone()).await;
+    let (id, token) = link().await;
+    blank(id).await;
     app.call_as(&token, "DELETE", "/v1/guest-link", None)
         .await
         .no_content();
     assert_eq!(override_by().await, None);
 
     // Guest remote turned off: the next schedule pass clears it.
-    let (_, token) = link().await;
-    blank(token).await;
+    let (id, _) = link().await;
+    blank(id).await;
     app.call(
         "PATCH",
         "/v1/settings",
@@ -1428,4 +1408,277 @@ async fn a_guest_link_has_no_bigger_write_budget_than_a_screen() {
         matches!(limited, Some(n) if (15..=30).contains(&n)),
         "got {limited:?}"
     );
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(addr: std::net::SocketAddr, token: &str) -> Socket {
+    tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={token}"))
+        .await
+        .unwrap()
+        .0
+}
+
+/// Every message until the socket is quiet, and whether the server closed it.
+async fn drain(sock: &mut Socket) -> (Vec<Value>, bool) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut out = vec![];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(400), sock.next()).await {
+            Err(_) => return (out, false),
+            Ok(Some(Ok(Message::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Ok(_) => return (out, true),
+        }
+    }
+}
+
+async fn report(sock: &mut Socket, index: i64) {
+    use futures_util::SinkExt;
+    let msg = json!({ "type": "status", "status": { "state": "playing", "item_index": index } });
+    sock.send(tokio_tungstenite::tungstenite::Message::Text(
+        msg.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn guest_link(app: &App, device: &str, screen: &str) -> String {
+    app.call_as(
+        device,
+        "POST",
+        &format!("/v1/device/screens/{screen}/guest-link"),
+        Some(json!({})),
+    )
+    .await
+    .created()
+    .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_guest_socket_hears_only_its_own_screen() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
+    let (screen_b, device_b) = pair(&app, &g, "Lobby", None).await;
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": true })),
+        )
+        .await
+        .ok();
+    let guest = guest_link(&app, &device_a, &screen_a).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Screen B is already playing when the guest connects.
+    let mut tv_b = connect(addr, &device_b).await;
+    report(&mut tv_b, 7).await;
+    let mut tv_a = connect(addr, &device_a).await;
+    report(&mut tv_a, 1).await;
+    drain(&mut tv_a).await;
+    let mut remote = connect(addr, &guest).await;
+    let (hello, closed) = drain(&mut remote).await;
+    assert!(!closed);
+    assert!(hello
+        .iter()
+        .any(|m| m["type"] == "screen_status" && m["status"]["item_index"] == 1));
+    let mut seen = hello;
+
+    // Live traffic for both screens, activity, and organization-wide broadcasts.
+    report(&mut tv_b, 8).await;
+    report(&mut tv_a, 2).await;
+    for screen in [&screen_b, &screen_a] {
+        let _r = app
+            .call(
+                "POST",
+                &format!("/v1/screens/{screen}/command"),
+                Some(json!({ "name": "go" })),
+            )
+            .await;
+        let _r = app
+            .call(
+                "PATCH",
+                &format!("/v1/screens/{screen}"),
+                Some(json!({ "name": format!("Renamed {screen}") })),
+            )
+            .await
+            .ok();
+    }
+    app.new_space(json!({ "name": "Elsewhere" })).await;
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "theme": "daylight-sun" })),
+        )
+        .await
+        .ok();
+    let (more, closed) = drain(&mut remote).await;
+    assert!(!closed);
+    assert!(more
+        .iter()
+        .any(|m| m["type"] == "screen_status" && m["status"]["item_index"] == 2));
+    assert!(more.iter().any(|m| m["type"] == "manifest_changed"));
+    seen.extend(more);
+
+    let allowed = [
+        "screen_status",
+        "screen_online",
+        "screen_offline",
+        "screen_updated",
+        "manifest_changed",
+    ];
+    for m in &seen {
+        if m["type"] == "hello" {
+            continue;
+        }
+        assert_eq!(m["screen_id"], screen_a.as_str(), "{m}");
+        assert!(allowed.contains(&m["type"].as_str().unwrap()), "{m}");
+    }
+
+    // Stopping the share closes the socket.
+    let _r = app
+        .call_as(&guest, "DELETE", "/v1/guest-link", None)
+        .await
+        .no_content();
+    let (after, closed) = drain(&mut remote).await;
+    assert!(closed, "{after:?}");
+
+    // A command the server has nothing to send for still answers with the screen's status.
+    let guest = guest_link(&app, &device_a, &screen_a).await;
+    let mut remote = connect(addr, &guest).await;
+    drain(&mut remote).await;
+    let _r = app
+        .call_as(
+            &guest,
+            "POST",
+            &format!("/v1/device/screens/{screen_a}/command"),
+            Some(json!({ "name": "blackout", "on": false })),
+        )
+        .await;
+    let (again, _) = drain(&mut remote).await;
+    assert!(
+        again.iter().any(|m| m["type"] == "screen_status"),
+        "{again:?}"
+    );
+    drop(remote);
+
+    // One link holds only a few sockets.
+    let guest = guest_link(&app, &device_a, &screen_a).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut socket = connect(addr, &guest).await;
+        drain(&mut socket).await;
+        held.push(socket);
+    }
+    let fourth = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={guest}")).await;
+    assert!(fourth.is_err(), "a fourth socket on one link is refused");
+    drop(held);
+
+    // Turning guest remote off silences a link within moments.
+    let guest = guest_link(&app, &device_a, &screen_a).await;
+    let mut remote = connect(addr, &guest).await;
+    drain(&mut remote).await;
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": false })),
+        )
+        .await
+        .ok();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    report(&mut tv_a, 3).await;
+    let (after, closed) = drain(&mut remote).await;
+    assert!(closed);
+    assert!(
+        after.iter().all(|m| m["status"]["item_index"] != 3),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_guest_reads_its_link_and_thumbnails_only() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (screen_a, device_a) = pair(&app, &g, "Hall", None).await;
+    let other = app.new_space(json!({ "name": "Other" })).await;
+    let _r = app
+        .call(
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "guest_remote_enabled": true, "theme": "daylight-sun" })),
+        )
+        .await
+        .ok();
+    let (media, file, thumb) = image_with_thumbnail(&app, &g, "mine").await;
+    let (_, _, other_thumb) = image_with_thumbnail(&app, &other, "theirs").await;
+    let token = app.token.clone();
+    let playlist = app
+        .playlist(
+            &token,
+            &g,
+            "Loop",
+            json!([{ "kind": "image", "media_id": media }]),
+        )
+        .await;
+    let guest = guest_link(&app, &device_a, &screen_a).await;
+
+    let link = app.get_as(&guest, "/v1/guest-link").await;
+    assert_eq!(link["screen_id"], screen_a.as_str());
+    assert_eq!(link["screen_name"], "Hall");
+    assert_eq!(link["theme"], "daylight-sun");
+    assert!(link["organization_name"].is_string() && link["expires_at"].is_string());
+    assert!(link.get("created_by").is_none() && link.get("created_by_name").is_none());
+    // Reading does not extend the link.
+    assert_eq!(app.get_as(&guest, "/v1/guest-link").await, link);
+    let _r = app.call("GET", "/v1/guest-link", None).await.forbidden();
+
+    // The theme follows the space of what is playing.
+    let _r = app
+        .call(
+            "PATCH",
+            &format!("/v1/spaces/{g}"),
+            Some(json!({ "theme": "paper-light" })),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        app.get_as(&guest, "/v1/guest-link").await["theme"],
+        "daylight-sun"
+    );
+    let _r = app
+        .call(
+            "PATCH",
+            &format!("/v1/screens/{screen_a}"),
+            Some(json!({ "fallback_playlist_id": playlist })),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        app.get_as(&guest, "/v1/guest-link").await["theme"],
+        "paper-light"
+    );
+
+    let _r = app
+        .call_as(&guest, "GET", &format!("/v1/blobs/{thumb}"), None)
+        .await
+        .found();
+    for sha in [&file, &other_thumb] {
+        let _r = app
+            .call_as(&guest, "GET", &format!("/v1/blobs/{sha}"), None)
+            .await
+            .not_found();
+    }
 }

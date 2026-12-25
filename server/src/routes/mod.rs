@@ -199,7 +199,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/screens/{id}/guest-links", get(guest_links::list_for_screen))
         .route("/v1/screens/{id}/guest-links/{link_id}", axum::routing::delete(guest_links::revoke_for_screen))
         .route("/v1/guest-link/extend", post(guest_links::extend_self))
-        .route("/v1/guest-link", axum::routing::delete(guest_links::revoke_self))
+        .route(
+            "/v1/guest-link",
+            get(guest_links::get_self).delete(guest_links::revoke_self),
+        )
         .route("/v1/screens/{id}/command", post(screens::command))
         .route("/v1/screens/{id}/override", put(screens::set_override).delete(screens::clear_override))
         .route("/v1/schedule", get(schedule::list).post(schedule::create))

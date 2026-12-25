@@ -1190,6 +1190,12 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
         )
         .because("on_invalid"));
     }
+    if cmd.release.is_some() && !matches!(cmd.name, CommandName::Jump) {
+        return Err(ApiError::bad_request(
+            "Only jump takes a release value. Remove it and try again.",
+        )
+        .because("release_invalid"));
+    }
     let offline = || {
         ApiError::conflict(
             "screen_offline",
@@ -1209,6 +1215,10 @@ pub fn send_command(s: &AppState, row: &ScreenRow, cmd: &ScreenCommand) -> ApiRe
             .and_then(|st| st.blackout)
             .unwrap_or(false);
         if now_on == want {
+            // Nothing to send, so repeat the status: the sender sees the screen already there.
+            let (s, id) = (s.clone(), row.id.clone());
+            let node = row.node_id.clone();
+            tokio::spawn(async move { super::ws::repeat_status(&s, &id, node.as_deref()).await });
             return Ok(StatusCode::ACCEPTED);
         }
     }

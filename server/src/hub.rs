@@ -206,7 +206,19 @@ impl Hub {
         let text = msg.to_string();
         let mut users = self.users.lock();
         // Dropping the entry drops its sender, which ends a user socket that stopped reading.
-        users.retain(|_, u| !to(&u.principal) || push(&u.tx, Out::Msg(text.clone())));
+        // Guest links never get broadcasts; `send_guests` is their only way in.
+        users.retain(|_, u| {
+            u.principal.is_guest() || !to(&u.principal) || push(&u.tx, Out::Msg(text.clone()))
+        });
+    }
+
+    /// Guest sockets whose link is for `screen_id`.
+    pub fn send_guests(&self, screen_id: &str, msg: &Value) {
+        let text = msg.to_string();
+        self.users.lock().retain(|_, u| {
+            u.principal.guest_screen_id.as_deref() != Some(screen_id)
+                || push(&u.tx, Out::Msg(text.clone()))
+        });
     }
 
     /// Everyone with a role in the space.

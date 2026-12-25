@@ -60,6 +60,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 x509-parser = "0.18"
 
 [dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 bytes = "1"

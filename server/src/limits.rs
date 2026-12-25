@@ -292,6 +292,20 @@ pub fn admit_connect(s: &AppState, p: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
+/// A guest link's thumbnail reads: enough for a long playlist at once, then a steady trickle.
+pub fn admit_guest_read(s: &AppState, p: &Principal) -> ApiResult<()> {
+    s.budgets
+        .admit(&format!("r\u{1f}{}", p.subject), 5.0, 300.0)
+        .map_err(|wait| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many pictures asked for at once. Wait a few seconds and try again.",
+            )
+            .with("retry_after_secs", wait)
+        })
+}
+
 /// Returns how many heavy requests may run at once.
 /// This leaves one core free when possible.
 pub fn heavy_permits() -> usize {

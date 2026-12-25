@@ -380,6 +380,7 @@ pub async fn revoke_for_screen(
     }
     tx.commit().await?;
     if newly_revoked {
+        s.hub.close_subject(&format!("guest:{link_id}"));
         let actor = crate::notices::Actor::of(&p, &w, &screen_id);
         crate::notices::log(
             &s,
@@ -391,8 +392,59 @@ pub async fn revoke_for_screen(
         .await;
     }
     // What the guest chose ends with their link.
+    s.hub.close_subject(&format!("guest:{link_id}"));
     end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a guest remote shows about its link: never anything about who made it.
+pub async fn get_self(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
+    let Some(screen_id) = p.guest_screen_id.clone() else {
+        return Err(ApiError::forbidden());
+    };
+    let link_id = p.subject.strip_prefix("guest:").unwrap_or(&p.subject);
+    let screen = super::screens::fetch_row(&s, &screen_id).await?;
+    let ends = link_end(&s, &p).await?;
+    Ok(Json(json!({
+        "id": link_id,
+        "screen_id": screen_id,
+        "screen_name": screen.name,
+        "expires_at": ends.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "organization_name": s.org_name(),
+        "theme": playing_theme(&s, &screen).await?,
+    })))
+}
+
+/// The theme of the space holding what the screen plays now, else the organization's.
+async fn playing_theme(s: &AppState, screen: &crate::models::ScreenRow) -> ApiResult<String> {
+    let w = crate::reach::World::load(s).await?;
+    let groups: Vec<String> = w
+        .groups
+        .iter()
+        .filter(|(_, g)| g.screens.contains(&screen.id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let entries = crate::schedule::entries_for_screen(s, &screen.id, &groups).await?;
+    let now = chrono::Utc::now();
+    let timeline = crate::schedule::screen_segments(
+        &w,
+        screen,
+        &entries,
+        &s.org_tz(),
+        true,
+        now,
+        now + chrono::Duration::minutes(1),
+    );
+    let Some(playlist) = timeline.first().and_then(|g| g.playlist_id.clone()) else {
+        return Ok(s.org_theme());
+    };
+    let own: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT sp.theme FROM playlists pl JOIN spaces sp ON sp.id = pl.space_id WHERE pl.id = ?",
+    )
+    .bind(playlist)
+    .fetch_optional(&s.db)
+    .await?;
+    Ok(own.flatten().unwrap_or_else(|| s.org_theme()))
 }
 
 pub async fn extend_self(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Value>> {
@@ -475,6 +527,7 @@ pub async fn revoke_self(State(s): State<AppState>, p: Principal) -> ApiResult<S
             .bind(&link_id)
             .execute(&s.db)
             .await?;
+        s.hub.close_subject(&format!("guest:{link_id}"));
         let actor = crate::notices::Actor {
             sub: p.subject.clone(),
             name: p.display_name.clone(),
@@ -489,6 +542,7 @@ pub async fn revoke_self(State(s): State<AppState>, p: Principal) -> ApiResult<S
         )
         .await;
     }
+    s.hub.close_subject(&p.subject);
     end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
