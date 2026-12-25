@@ -311,11 +311,24 @@ async fn an_emptied_space_can_be_removed_with_items_still_in_recently_deleted() 
     app.call("DELETE", &format!("/v1/media/{media}"), None)
         .await
         .no_content();
+    sqlx::query(
+        "INSERT INTO notices (id, kind, media_id, created_at)
+         VALUES ('n1', 'media_missing', ?, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(&media)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
     app.call("DELETE", &format!("/v1/spaces/{g}"), None)
         .await
         .no_content();
     assert!(items(&app).await.is_empty());
     assert!(!has(&app, &key));
+    let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notices WHERE resolved_at IS NULL")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
 }
 
 #[tokio::test]

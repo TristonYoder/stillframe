@@ -785,6 +785,17 @@ pub async fn drop_space_trash(
     .bind(space_id)
     .fetch_all(&mut *conn)
     .await?;
+    let at = crate::util::now();
+    for (_, id, _) in &files {
+        sqlx::query(
+            "UPDATE notices SET resolved_at = ?
+             WHERE kind = 'media_missing' AND media_id = ? AND resolved_at IS NULL",
+        )
+        .bind(&at)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query("DELETE FROM trash WHERE space_id = ?")
         .bind(space_id)
         .execute(conn)
