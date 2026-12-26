@@ -872,3 +872,51 @@ async fn an_item_sent_without_an_id_keeps_its_slide_only_in_place_with_the_same_
     let got = put(&app, &app.token, &id, sent, None).await.ok().json();
     assert!(got["items"][2].get("slide").is_none());
 }
+
+#[tokio::test]
+async fn a_picture_a_deleted_playlist_shows_is_still_in_use() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let shared = image(&app, &space, &png(2, 1)).await;
+    let other = image(&app, &space, &png(2, 2)).await;
+    let item = |m: &str| json!([{ "kind": "image", "media_id": m }]);
+    let make = |name: &'static str| {
+        let (app, space) = (&app, &space);
+        async move {
+            app.call(
+                "POST",
+                "/v1/playlists",
+                Some(json!({ "space_id": space, "name": name })),
+            )
+            .await
+            .created()
+            .id()
+        }
+    };
+    let (a, b) = (make("A").await, make("B").await);
+    put(&app, &app.token, &a, item(&shared), None).await.ok();
+    put(&app, &app.token, &b, item(&shared), None).await.ok();
+    app.call("DELETE", &format!("/v1/playlists/{b}"), None)
+        .await
+        .no_content();
+    put(&app, &app.token, &a, item(&other), None).await.ok();
+
+    let usage = app.get(&format!("/v1/media/{shared}/usage")).await;
+    assert_eq!(usage["playlists"].as_array().unwrap().len(), 1);
+    assert_eq!(usage["playlists"][0]["id"], b.as_str());
+    assert_eq!(usage["playlists"][0]["deleted"], true);
+    assert_eq!(usage["playlists"][0]["items"], 1);
+
+    let entry = app.get("/v1/trash").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call("POST", &format!("/v1/trash/{entry}/restore"), None)
+        .await
+        .ok();
+    let restored = app.get(&format!("/v1/playlists/{b}")).await;
+    assert_eq!(restored["items"][0]["media_id"], shared.as_str());
+    assert!(app.get(&format!("/v1/media/{shared}")).await["missing_at"].is_null());
+    let usage = app.get(&format!("/v1/media/{shared}/usage")).await;
+    assert_eq!(usage["playlists"][0]["deleted"], false);
+}

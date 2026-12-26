@@ -1611,7 +1611,8 @@ paths:
       operationId: getMediaUsage
       tags: [media]
       description: |
-        Same access as `getMedia`. Every playlist using the file, for the delete confirmation.
+        Same access as `getMedia`. Every playlist using the file, for the delete confirmation,
+        those in Recently Deleted included.
       responses:
         '200':
           description: Usage
@@ -5437,6 +5438,7 @@ components:
         space_name: { type: string }
         items: { type: integer, description: How many of its items and bed tracks use the file(s) }
         member: { type: boolean, description: The caller has a role in the playlist's space }
+        deleted: { type: boolean, description: The playlist is in Recently Deleted and still holds the file }
 
     MediaUsage:
       type: object

@@ -1049,6 +1049,17 @@ pub async fn usage(
     .bind(&wanted)
     .fetch_all(&s.db)
     .await?;
+    // A playlist in Recently Deleted still holds its files: putting it back needs them.
+    let deleted_rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.data ->> '$.playlist.id', t.name, t.space_id, sp.name,
+                t.data ->> '$.playlist.items', COALESCE(t.data ->> '$.playlist.sections', '[]')
+         FROM trash t JOIN spaces sp ON sp.id = t.space_id
+         WHERE t.kind = 'playlist' AND EXISTS (SELECT 1 FROM json_each(t.data, '$.media') j
+             WHERE j.value IN (SELECT value FROM json_each(?)))",
+    )
+    .bind(&wanted)
+    .fetch_all(&s.db)
+    .await?;
     let ids: HashSet<String> = media_ids.iter().cloned().collect();
     let st_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT st.id, st.name, st.space_id, sp.name, sm.media_id FROM soundtrack_media sm
@@ -1077,20 +1088,23 @@ pub async fn usage(
     };
     let soundtracks = named(st_rows);
     let templates = named(template_rows);
-    let rows: Vec<(Row, bool)> = rows
+    let rows: Vec<(Row, bool, bool)> = rows
         .into_iter()
-        .map(|r| {
+        .map(|r| (r, false))
+        .chain(deleted_rows.into_iter().map(|r| (r, true)))
+        .map(|(r, deleted)| {
             let member = p.role_in(&r.2).is_some();
-            (r, member)
+            (r, member, deleted)
         })
         .collect();
     // CPU-bound parsing on owned rows; run on blocking thread.
     tokio::task::spawn_blocking(move || {
         let mut list: Vec<serde_json::Value> = rows
             .into_iter()
-            .map(|((id, name, space, space_name, items, sections), member)| {
+            .map(|((id, name, space, space_name, items, sections), member, deleted)| {
                 let items = uses(&items, &sections, &ids);
-                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": member })
+                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": member,
+                        "deleted": deleted })
             })
             .collect();
         list.sort_by(|a, b| {
