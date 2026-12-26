@@ -138,3 +138,65 @@ async fn dismissal_is_kept_and_only_admins_see_it() {
     .await
     .forbidden();
 }
+
+#[tokio::test]
+async fn a_screen_whose_device_was_removed_does_not_count() {
+    let app = App::new().await;
+    let space = app.space().await;
+    pair(&app, &space, "Lobby TV", None).await;
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    app.call("DELETE", &format!("/v1/nodes/{node}?screens=keep"), None)
+        .await
+        .no_content();
+    assert!(!done(&app, "screen").await);
+}
+
+#[tokio::test]
+async fn a_computer_without_screens_asks_for_its_outputs() {
+    let app = App::new().await;
+    pair_node(&app, "", "Booth Mac").await;
+    let v = app.get("/v1/getting-started").await;
+    assert_eq!(v["steps"][1]["done"], false);
+    assert_eq!(v["steps"][1]["needs_outputs"], "Booth Mac");
+}
+
+#[tokio::test]
+async fn only_entries_that_can_still_play_count_as_scheduled() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let (screen, _) = pair(&app, &space, "Lobby TV", None).await;
+    let token = app.token.clone();
+    let playlist = app.playlist(&token, &space, "Welcome", json!([])).await;
+    let entry = |kind: &str, days: &str, ends_on: Option<&str>, ends_at: Option<&str>| {
+        let mut e = json!({ "playlist_id": playlist, "screen_ids": [screen], "kind": kind });
+        if kind == "once" {
+            e["starts_at"] = json!("2020-01-05T09:00");
+            e["ends_at"] = json!(ends_at);
+        } else {
+            e["days"] = serde_json::from_str(days).unwrap();
+            e["start_time"] = json!("09:00");
+            e["end_time"] = json!("10:00");
+            e["starts_on"] = json!("2020-01-01");
+            e["ends_on"] = json!(ends_on);
+        }
+        e
+    };
+    for past in [
+        entry("once", "[]", None, Some("2020-01-05T10:00")),
+        entry("weekly", "[7]", Some("2020-03-01"), None),
+    ] {
+        app.call("POST", "/v1/schedule", Some(past)).await.created();
+        assert!(!done(&app, "schedule").await);
+    }
+    app.call(
+        "POST",
+        "/v1/schedule",
+        Some(entry("weekly", "[1]", None, None)),
+    )
+    .await
+    .created();
+    assert!(done(&app, "schedule").await);
+}

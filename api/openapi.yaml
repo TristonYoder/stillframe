@@ -6513,6 +6513,9 @@ components:
                 description: '`team` is left out where nobody can be invited'
               done: { type: boolean }
               name: { type: string, description: '`screen`: the first paired screen' }
+              needs_outputs:
+                type: string
+                description: '`screen`, not done: a paired computer whose outputs need screens'
 
     ScreenAlerts:
       type: object
