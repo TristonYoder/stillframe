@@ -27,11 +27,13 @@ The item's `media_id` is the flat picture: what older players show, and what any
 when it can't play the video.
 
 - `overlay` files are PNGs with alpha (checked from the file's header). Upload them as PNG,
-  not converted.
+  not converted. A file used as an overlay can only be replaced by another such PNG.
 - `video` is the slide's own video. Leave it out inside a section with a backdrop.
 - `source` is the editor's: an object of up to 256 KB, with `layers[]` objects that each have a
-  `type`. The server keeps it as sent. Any string in it that is a file id counts as a use of
-  that file, and is remapped when the playlist is copied to another space.
+  `type`. The server keeps it as sent. Strings in it may be 20,000
+  characters. Any string that is a file id counts as a use of that file, and is remapped when the
+  playlist is copied to another space. A file only `source` names is kept, but isn't in the
+  playlist's size or sent to players.
 
 A playlist's items and sections are at most 12 MB together.
 
@@ -50,6 +52,11 @@ settings.
 
 - In `PUT /v1/playlists/{id}`, a canvas field that is left out keeps the stored value, and
   `null` clears it. `sections` left out keeps them.
+- Items are matched by `id`, so send it back. An item sent without one is taken to be the stored
+  item at the same position only if `kind`, `media_id` and `pages` match; otherwise it is new and
+  has none of the old item's fields.
+- A client that rebuilds items from the fields it knows, such as a duplicate under a new id, gets
+  no `slide` or trim on the copy.
 - `slide`, `trim_in_ms`, `trim_out_ms` and `poster_ms` belong to the picture: left out, they are
   kept only while the item's `kind` and `media_id` stay the same. A client that changes
   `media_id` and sends the old `slide` keeps it, so editors clear both together.

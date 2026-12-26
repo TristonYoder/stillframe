@@ -303,8 +303,10 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
 
     let mut tables = vec![];
     for table in data::TABLES.iter().filter(|t| t.imported) {
-        // Format 1 is from before templates.
-        if format < 2 && table.name.starts_with("template") {
+        // Format 1 is from before templates and slides.
+        if format < 2
+            && (table.name.starts_with("template") || table.name == "playlist_source_media")
+        {
             continue;
         }
         let mut rows = read_rows(&dir, table.file)?;

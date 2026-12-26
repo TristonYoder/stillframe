@@ -5,6 +5,10 @@ use common::*;
 
 use std::io::{Cursor, Read};
 
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+};
 use screen_server::export;
 
 /// A PNG header of this colour type (6 has alpha, 2 hasn't). `n` makes each file different.
@@ -629,4 +633,161 @@ async fn a_copy_of_the_organization_brings_slides_templates_and_brand() {
     assert_eq!(new.blob(&logo).await.unwrap(), b"a logo");
     let usage = new.get(&format!("/v1/media/{}/usage", f.backdrop)).await;
     assert_eq!(usage["playlists"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn a_large_save_from_a_viewer_is_refused_unread() {
+    let o = org().await;
+    let app = &o.app;
+    let id = app.playlist(&o.le, &o.lobby, "P", json!([])).await;
+    // Not even JSON: an answer about rights, not about the body, shows it was never parsed.
+    let body = "x".repeat(10 * 1024 * 1024);
+    for (method, url) in [
+        ("PUT", format!("/v1/playlists/{id}")),
+        ("POST", "/v1/playlists".to_string()),
+    ] {
+        let send = |token: String| {
+            let (url, body) = (url.clone(), body.clone());
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.router.clone().oneshot(request).await.unwrap().status()
+            }
+        };
+        assert_eq!(send(o.lo.clone()).await, StatusCode::FORBIDDEN, "{method}");
+        assert_eq!(
+            send(o.le.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_overlay_is_only_replaced_by_one_that_is_see_through() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let f = files(&app, &space).await;
+    let id = make(&app, &space, &f).await;
+    let replace = |media: String, mime: &'static str, data: Vec<u8>| {
+        let app = &app;
+        async move {
+            let now = app.get(&format!("/v1/media/{media}")).await;
+            let folder = now["folder_id"].as_str().unwrap();
+            let sha = sha256_hex(&data);
+            let up = app
+                .call(
+                    "POST",
+                    "/v1/media/uploads",
+                    Some(json!({ "folder_id": folder, "name": "next", "sha256": sha,
+                        "size": data.len(), "mime": mime, "replaces": media })),
+                )
+                .await;
+            assert!(s3_put(&up.json(), &data).await.status().is_success());
+            app.call(
+                "POST",
+                &format!("/v1/media/{media}/replace"),
+                Some(json!({ "name": now["name"], "kind": "image", "sha256": sha, "mime": mime })),
+            )
+            .await
+        }
+    };
+    for (mime, data) in [("image/png", png(2, 20)), ("image/jpeg", png(6, 21))] {
+        let r = replace(f.uhd.clone(), mime, data).await.unprocessable();
+        assert_eq!(r.error_code(), "overlay_not_png");
+    }
+    replace(f.uhd.clone(), "image/png", png(6, 22)).await.ok();
+    // A picture no slide uses as an overlay is free to change.
+    replace(f.composite.clone(), "image/jpeg", b"jpeg".to_vec())
+        .await
+        .ok();
+    // Still held to it from Recently Deleted.
+    app.call("DELETE", &format!("/v1/playlists/{id}"), None)
+        .await
+        .no_content();
+    replace(f.hd.clone(), "image/png", png(2, 23))
+        .await
+        .unprocessable();
+}
+
+#[tokio::test]
+async fn files_only_a_design_names_are_held_but_not_played() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let f = files(&app, &space).await;
+    let id = make(&app, &space, &f).await;
+    let size = |m: String| {
+        let app = &app;
+        async move {
+            app.get(&format!("/v1/media/{m}")).await["size"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let mut played = 0;
+    for m in [&f.composite, &f.uhd, &f.hd, &f.video, &f.backdrop] {
+        played += size(m.clone()).await;
+    }
+    assert_eq!(app.get("/v1/playlists").await[0]["total_bytes"], played);
+    let (_, token) = pair(&app, &space, "Lobby", Some(&id)).await;
+    let sha = app.get(&format!("/v1/media/{}", f.layer)).await["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call_as(&token, "GET", &format!("/v1/blobs/{sha}"), None)
+        .await
+        .not_found();
+
+    // Deleted, its record stays while the design names it, here and after a restore.
+    app.call("DELETE", &format!("/v1/media/{}", f.layer), None)
+        .await
+        .no_content();
+    app.empty_trash().await;
+    app.call("DELETE", &format!("/v1/playlists/{id}"), None)
+        .await
+        .no_content();
+    let entry = app.get("/v1/trash").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call("POST", &format!("/v1/trash/{entry}/restore"), None)
+        .await
+        .ok();
+    let usage = app.get(&format!("/v1/media/{}/usage", f.layer)).await;
+    assert_eq!(usage["playlists"][0]["id"], id);
+    let designed: Vec<String> =
+        sqlx::query_scalar("SELECT media_id FROM playlist_source_media WHERE playlist_id = ?")
+            .bind(&id)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(designed, std::slice::from_ref(&f.layer));
+}
+
+#[tokio::test]
+async fn an_item_sent_without_an_id_keeps_its_slide_only_in_place_with_the_same_picture() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let f = files(&app, &space).await;
+    let id = make(&app, &space, &f).await;
+    let mut sent = old_app(&app.get(&format!("/v1/playlists/{id}")).await["items"]);
+    for item in sent.as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("id");
+    }
+    let got = put(&app, &app.token, &id, sent.clone(), None)
+        .await
+        .ok()
+        .json();
+    assert_same(&got, &items(&f), &sections(&f));
+    assert_eq!(got["items"][0]["id"], SLIDE);
+
+    // Moved to another place: a new item.
+    sent.as_array_mut().unwrap().rotate_left(1);
+    let got = put(&app, &app.token, &id, sent, None).await.ok().json();
+    assert!(got["items"][2].get("slide").is_none());
 }

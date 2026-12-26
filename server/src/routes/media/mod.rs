@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::{
     access,
     auth::{Principal, SpaceRole},
+    canvas,
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Access, SpaceRow, Tree},
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
@@ -333,7 +334,7 @@ pub async fn patch(
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     if dest.space_id != m.space_id {
         let users: Vec<String> = sqlx::query_scalar(
-            "SELECT pl.id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
+            "SELECT pl.id FROM playlist_uses pm JOIN playlists pl ON pl.id = pm.playlist_id
              WHERE pm.media_id = ?1 AND pl.space_id = ?2
              UNION SELECT t.data ->> '$.playlist.id' FROM trash t, json_each(t.data, '$.media') j
              WHERE j.value = ?1 AND t.space_id = ?2 AND t.kind = 'playlist' ORDER BY 1",
@@ -733,6 +734,11 @@ pub async fn replace(
             ))
         }
     };
+    // A slide's overlay has to stay see-through.
+    if canvas::used_as_overlay(&s, &m.id).await? {
+        let changed = key != m.object_key;
+        canvas::check_overlay_replacement(&s, input.mime.trim(), changed.then_some(&*key)).await?;
+    }
     let mut tx = crate::auth::begin_space_edit(&s, &p, &m.space_id).await?;
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,

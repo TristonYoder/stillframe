@@ -145,14 +145,36 @@ pub fn strip_for_player(pl: &mut Playlist) {
     pl.sections.retain(|s| used.contains(&s.id));
 }
 
+/// An item sent without an id is the stored one at its place, if that one shows the same files
+/// and no other item claims it.
+fn adopt_ids(
+    items: &mut [PlaylistItem],
+    stored: &HashMap<Uuid, &PlaylistItem>,
+    by_position: &[PlaylistItem],
+) {
+    let mut claimed: HashSet<Uuid> = items.iter().filter_map(|i| i.id).collect();
+    for (item, old) in items.iter_mut().zip(by_position) {
+        let same =
+            item.kind == old.kind && item.media_id == old.media_id && item.pages == old.pages;
+        let Some(id) = old.id.filter(|id| same && stored.contains_key(id)) else {
+            continue;
+        };
+        if item.id.is_none() && claimed.insert(id) {
+            item.id = Some(id);
+        }
+    }
+}
+
 /// Older apps don't send the canvas fields: an item keeps the ones it has unless the update
 /// names them. What belongs to the picture is kept only while the item shows the same one.
 pub fn keep_fields(items: &mut [PlaylistItem], sections: &[Section], stored: &[PlaylistItem]) {
+    let by_position = stored;
     let stored: HashMap<Uuid, &PlaylistItem> = stored
         .iter()
         .filter_map(|item| Some((item.id?, item)))
         .collect();
     let known: HashSet<Uuid> = sections.iter().map(|s| s.id).collect();
+    adopt_ids(items, &stored, by_position);
     for item in items {
         let Some(old) = item.id.and_then(|id| stored.get(&id)) else {
             continue;
@@ -400,7 +422,23 @@ fn png_has_alpha(head: &[u8]) -> bool {
     false
 }
 
-/// Reads enough of a stored file to see whether it is a PNG with alpha.
+/// Whether the stored file at `key` is a PNG with alpha; `None` if nothing is there yet.
+async fn object_has_alpha(s: &AppState, key: &str) -> ApiResult<Option<bool>> {
+    let Some(mut response) = s.storage()?.open(key, 0).await? else {
+        return Ok(None);
+    };
+    // The header and `tRNS` come before the picture data.
+    let mut head = Vec::new();
+    while head.len() < 64 * 1024 {
+        match response.chunk().await.map_err(ApiError::internal)? {
+            Some(chunk) => head.extend_from_slice(&chunk),
+            None => break,
+        }
+    }
+    Ok(Some(png_has_alpha(&head)))
+}
+
+/// Reads enough of an overlay to see that it is a PNG with alpha.
 pub async fn check_overlay(s: &AppState, file: &FileInfo) -> ApiResult<()> {
     let refuse = || {
         invalid(
@@ -412,26 +450,51 @@ pub async fn check_overlay(s: &AppState, file: &FileInfo) -> ApiResult<()> {
     if file.mime != "image/png" {
         return Err(refuse());
     }
-    let mut response = s
-        .storage()?
-        .open(&file.object_key, 0)
-        .await?
-        .ok_or_else(|| {
-            invalid(
-                "overlay_not_uploaded",
-                "An overlay hasn't finished uploading. Upload it again, then save.",
-            )
-            .with("media", file.id.clone())
-        })?;
-    // The header and `tRNS` come before the picture data.
-    let mut head = Vec::new();
-    while head.len() < 64 * 1024 {
-        match response.chunk().await.map_err(ApiError::internal)? {
-            Some(chunk) => head.extend_from_slice(&chunk),
-            None => break,
-        }
+    match object_has_alpha(s, &file.object_key).await? {
+        Some(true) => Ok(()),
+        Some(false) => Err(refuse()),
+        None => Err(invalid(
+            "overlay_not_uploaded",
+            "An overlay hasn't finished uploading. Upload it again, then save.",
+        )
+        .with("media", file.id.clone())),
     }
-    png_has_alpha(&head).then_some(()).ok_or_else(refuse)
+}
+
+/// Whether a slide shows this file as an overlay, in a playlist or one in Recently Deleted.
+pub async fn used_as_overlay(s: &AppState, media_id: &str) -> ApiResult<bool> {
+    let (used,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (
+           SELECT 1 FROM (
+               SELECT items FROM playlists
+               UNION ALL SELECT data ->> '$.playlist.items' FROM trash WHERE kind = 'playlist') pl,
+             json_each(pl.items) i
+           WHERE i.value ->> '$.slide.overlay.\"2160\"' = ?1
+              OR i.value ->> '$.slide.overlay.\"1080\"' = ?1)",
+    )
+    .bind(media_id)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(used)
+}
+
+/// Checks a new version of an overlay file. `key` is its upload, when the bytes change.
+pub async fn check_overlay_replacement(
+    s: &AppState,
+    mime: &str,
+    key: Option<&str>,
+) -> ApiResult<()> {
+    let see_through = match key {
+        _ if mime != "image/png" => false,
+        Some(key) => object_has_alpha(s, key).await? == Some(true),
+        None => true,
+    };
+    see_through.then_some(()).ok_or_else(|| {
+        ApiError::unprocessable(
+            "overlay_not_png",
+            "A slide uses this file as an overlay. Replace it with a PNG that has a see-through background.",
+        )
+    })
 }
 
 #[cfg(test)]

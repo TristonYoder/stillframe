@@ -38,7 +38,7 @@ const fn table(name: &'static str, file: &'static str, columns: &'static [&'stat
 /// Files that are part of the organization: not deleted, or still named by a playlist or
 /// soundtrack. The latter travel without their bytes.
 pub const MEDIA_KEPT: &str = "(trash_id IS NULL
-    OR EXISTS (SELECT 1 FROM playlist_media pm WHERE pm.media_id = media.id)
+    OR EXISTS (SELECT 1 FROM playlist_uses pm WHERE pm.media_id = media.id)
     OR EXISTS (SELECT 1 FROM soundtrack_media sm WHERE sm.media_id = media.id)
     OR EXISTS (SELECT 1 FROM template_media tm WHERE tm.media_id = media.id))";
 
@@ -194,6 +194,11 @@ pub const TABLES: &[Table] = &[
     table(
         "playlist_media",
         "playlist-media",
+        &["playlist_id", "media_id"],
+    ),
+    table(
+        "playlist_source_media",
+        "playlist-source-media",
         &["playlist_id", "media_id"],
     ),
     Table {

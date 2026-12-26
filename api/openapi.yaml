@@ -1529,7 +1529,8 @@ paths:
         Editor in the file's space. Swaps in new bytes uploaded with `createMediaUpload` (`replaces` set to this file)
         and keeps the id, so every playlist that uses it gets the new version: their versions bump and their screens get
         `manifest_changed`. The old object is deleted unless a copy still uses it; copies keep the old bytes. 409
-        `name_taken`; 422 `blob_missing`, `hash_mismatch`, `media_missing`, or `kind_mismatch`; 507
+        `name_taken`; 422 `blob_missing`, `hash_mismatch`, `media_missing`, `kind_mismatch`, or `overlay_not_png` (a slide
+        uses the file as an overlay, and the new one isn't a PNG with alpha); 507
         `insufficient_storage`.
       requestBody:
         required: true

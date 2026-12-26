@@ -37,6 +37,9 @@ fn array_cap(key: Option<&str>) -> usize {
     }
 }
 
+/// Text in a slide's or template's design may run longer than a name or a setting.
+const SOURCE_STRING_CAP: usize = 20_000;
+
 const MAX_DEPTH: usize = 24;
 // Slide layers make playlists the largest bodies; the byte limit bounds every other route.
 const MAX_JSON_NODES: usize = 1_000_000;
@@ -51,6 +54,8 @@ fn too_big(code: &'static str, msg: String, field: Option<&str>, max: usize) -> 
 /// Streaming JSON checks; no tree; rejects first violation + duplicate keys.
 struct Check<'a> {
     key: Option<String>,
+    /// Inside a `source`.
+    design: bool,
     depth: usize,
     nodes: &'a std::cell::Cell<usize>,
     fail: &'a std::cell::RefCell<Option<ApiError>>,
@@ -63,6 +68,7 @@ impl<'a> Check<'a> {
     }
     fn child(&self, key: Option<String>) -> Check<'a> {
         Check {
+            design: self.design || key.as_deref() == Some("source"),
             key,
             depth: self.depth + 1,
             nodes: self.nodes,
@@ -115,7 +121,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for Check<'a> {
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
         self.tick()?;
-        let cap = string_cap(self.key.as_deref());
+        let mut cap = string_cap(self.key.as_deref());
+        if self.design {
+            cap = cap.max(SOURCE_STRING_CAP);
+        }
         // Byte length bound; only count chars when byte len could exceed cap.
         if v.len() > cap && v.chars().count() > cap {
             let k = self.key.as_deref();
@@ -188,6 +197,7 @@ pub fn check_json(bytes: &[u8]) -> ApiResult<()> {
     let r = serde::de::DeserializeSeed::deserialize(
         Check {
             key: None,
+            design: false,
             depth: 0,
             nodes: &nodes,
             fail: &fail,
@@ -648,6 +658,16 @@ mod tests {
             Some("too_complex")
         );
         assert_eq!(reason(b"{not json").as_deref(), Some("invalid_body"));
+        let text = |key: &str, n: usize| {
+            format!(
+                r#"{{"{key}":{{"layers":[{{"text":"{}"}}]}}}}"#,
+                "x".repeat(n)
+            )
+        };
+        assert!(check_json(text("source", 20_000).as_bytes()).is_ok());
+        for long in [text("source", 20_001), text("other", 2049)] {
+            assert_eq!(reason(long.as_bytes()).as_deref(), Some("field_too_long"));
+        }
     }
 
     #[test]

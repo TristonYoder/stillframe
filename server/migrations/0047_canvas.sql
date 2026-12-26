@@ -19,3 +19,16 @@ CREATE TABLE template_media (
   PRIMARY KEY (template_id, media_id)
 );
 CREATE INDEX template_media_media ON template_media(media_id);
+
+-- Files only a slide's design names: kept, but not part of what players fetch or the playlist's size.
+CREATE TABLE playlist_source_media (
+  playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  media_id TEXT NOT NULL REFERENCES media(id),
+  PRIMARY KEY (playlist_id, media_id)
+);
+CREATE INDEX playlist_source_media_media ON playlist_source_media(media_id);
+
+-- Every file a playlist holds on to. The two tables never share a row.
+CREATE VIEW playlist_uses AS
+  SELECT playlist_id, media_id FROM playlist_media
+  UNION ALL SELECT playlist_id, media_id FROM playlist_source_media;

@@ -823,7 +823,7 @@ pub(crate) async fn trash_file(
     entry: &str,
 ) -> ApiResult<Trashed> {
     let playlists: Vec<User> = sqlx::query_as(
-        "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
+        "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_uses pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
     .bind(&media.id)
     .fetch_all(&mut *conn)
@@ -946,7 +946,7 @@ async fn bump_soundtrack(s: &AppState, soundtrack: &str) -> Result<(), sqlx::Err
 pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     let gone: Vec<(String, Option<String>)> = sqlx::query_as(
         "DELETE FROM media WHERE missing_at IS NOT NULL AND trash_id IS NULL
-           AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT media_id FROM playlist_uses)
            AND id NOT IN (SELECT j.value FROM trash t, json_each(t.data, '$.media') j WHERE t.kind = 'playlist')
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
            AND id NOT IN (SELECT media_id FROM template_media)
@@ -1003,7 +1003,7 @@ pub async fn usage(
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT pl.id, pl.name, pl.space_id, sp.name, pl.items, pl.sections FROM playlists pl
          JOIN spaces sp ON sp.id = pl.space_id
-         WHERE pl.id IN (SELECT playlist_id FROM playlist_media
+         WHERE pl.id IN (SELECT playlist_id FROM playlist_uses
                          WHERE media_id IN (SELECT value FROM json_each(?)))",
     )
     .bind(&wanted)
