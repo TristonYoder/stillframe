@@ -1444,3 +1444,39 @@ pub async fn make_key(app: &App, token: &str, body: Value) -> String {
         .unwrap()
         .to_string()
 }
+
+/// Serves the app on a real port, for sockets.
+pub async fn serve(app: &App) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
+}
+
+/// Restores a Recently Deleted entry; gives what had to be left out.
+pub async fn restore(app: &App, item: &Value) -> Value {
+    let id = item["id"].as_str().unwrap();
+    app.call("POST", &format!("/v1/trash/{id}/restore"), None)
+        .await
+        .ok()
+        .json()
+}
+
+pub type Zip = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
+
+/// Downloads the copy of the organization behind a download link.
+pub async fn open_zip(link: &Value) -> Zip {
+    let url = link["url"].as_str().unwrap();
+    let bytes = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+    zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap()
+}
+
+pub fn unzip(zip: &mut Zip, to: &std::path::Path) {
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        let path = to.join(entry.enclosed_name().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::io::copy(&mut entry, &mut std::fs::File::create(path).unwrap()).unwrap();
+    }
+}

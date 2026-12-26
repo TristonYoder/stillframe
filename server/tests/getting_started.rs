@@ -30,6 +30,11 @@ async fn done(app: &App, id: &str) -> bool {
 #[tokio::test]
 async fn steps_tick_from_what_exists() {
     let app = App::new().await;
+    // A computer with no screens yet is named, not ticked.
+    pair_node(&app, "", "Booth Mac").await;
+    let v = app.get("/v1/getting-started").await;
+    assert_eq!(v["steps"][1]["done"], false);
+    assert_eq!(v["steps"][1]["needs_outputs"], "Booth Mac");
     // Without a sign-in provider nobody can be invited, so there is no team step.
     let ids: Vec<String> = steps(&app).await.into_iter().map(|s| s.0).collect();
     assert_eq!(ids, ["studio", "screen", "content", "schedule"]);
@@ -65,86 +70,10 @@ async fn steps_tick_from_what_exists() {
         .await
         .no_content();
     assert!(!done(&app, "screen").await);
-}
 
-#[tokio::test]
-async fn a_background_playlist_counts_as_scheduled() {
-    let app = App::new().await;
-    let space = app.space().await;
-    let token = app.token.clone();
-    let playlist = app.playlist(&token, &space, "Welcome", json!([])).await;
-    pair(&app, &space, "Lobby TV", Some(&playlist)).await;
-    assert!(done(&app, "schedule").await);
-}
-
-#[tokio::test]
-async fn teammates_and_invites_tick_the_team_step() {
-    let o = org().await;
-    let app = &o.app;
-    // Only the admin has signed in.
-    assert!(!done(app, "team").await);
-    app.get_as(&o.le, "/v1/me").await;
-    assert!(done(app, "team").await);
-
-    // An invitation counts before anyone accepts it.
-    sqlx::query("DELETE FROM users")
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    assert!(!done(app, "team").await);
-    app.call(
-        "POST",
-        &format!("/v1/spaces/{}/invites", o.lobby),
-        Some(json!({ "email": "sam@example.org", "role": "editor" })),
-    )
-    .await
-    .created();
-    assert!(done(app, "team").await);
-}
-
-#[tokio::test]
-async fn dismissal_is_kept_and_only_admins_see_it() {
-    let o = org().await;
-    let app = &o.app;
-    assert_eq!(app.get("/v1/getting-started").await["dismissed"], false);
-    let r = app
-        .call(
-            "PUT",
-            "/v1/getting-started",
-            Some(json!({ "dismissed": true })),
-        )
-        .await
-        .ok();
-    assert_eq!(r.json()["dismissed"], true);
-    assert_eq!(app.get("/v1/getting-started").await["dismissed"], true);
-    app.call(
-        "PUT",
-        "/v1/getting-started",
-        Some(json!({ "dismissed": false })),
-    )
-    .await
-    .ok();
-    assert_eq!(app.get("/v1/getting-started").await["dismissed"], false);
-
-    app.call_as(&o.le, "GET", "/v1/getting-started", None)
-        .await
-        .forbidden();
-    app.call_as(
-        &o.le,
-        "PUT",
-        "/v1/getting-started",
-        Some(json!({ "dismissed": true })),
-    )
-    .await
-    .forbidden();
-}
-
-#[tokio::test]
-async fn a_screen_whose_device_was_removed_does_not_count() {
-    let app = App::new().await;
-    let space = app.space().await;
-    pair(&app, &space, "Lobby TV", None).await;
-    let node: String = sqlx::query_scalar("SELECT node_id FROM screens")
+    // Nor does a screen whose computer was removed.
+    pair(&app, &space, "Foyer TV", None).await;
+    let node: String = sqlx::query_scalar("SELECT node_id FROM screens WHERE name = 'Foyer TV'")
         .fetch_one(&app.state.db)
         .await
         .unwrap();
@@ -152,15 +81,6 @@ async fn a_screen_whose_device_was_removed_does_not_count() {
         .await
         .no_content();
     assert!(!done(&app, "screen").await);
-}
-
-#[tokio::test]
-async fn a_computer_without_screens_asks_for_its_outputs() {
-    let app = App::new().await;
-    pair_node(&app, "", "Booth Mac").await;
-    let v = app.get("/v1/getting-started").await;
-    assert_eq!(v["steps"][1]["done"], false);
-    assert_eq!(v["steps"][1]["needs_outputs"], "Booth Mac");
 }
 
 #[tokio::test]
@@ -199,4 +119,70 @@ async fn only_entries_that_can_still_play_count_as_scheduled() {
     .await
     .created();
     assert!(done(&app, "schedule").await);
+
+    // So does a background playlist on its own.
+    sqlx::query("DELETE FROM schedule_entries")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert!(!done(&app, "schedule").await);
+    pair(&app, &space, "Foyer TV", Some(&playlist)).await;
+    assert!(done(&app, "schedule").await);
+}
+
+#[tokio::test]
+async fn the_team_step_and_dismissal_are_for_organizations_with_sign_in() {
+    let o = org().await;
+    let app = &o.app;
+    // Only the admin has signed in.
+    assert!(!done(app, "team").await);
+    app.get_as(&o.le, "/v1/me").await;
+    assert!(done(app, "team").await);
+
+    // An invitation counts before anyone accepts it.
+    sqlx::query("DELETE FROM users")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert!(!done(app, "team").await);
+    app.call(
+        "POST",
+        &format!("/v1/spaces/{}/invites", o.lobby),
+        Some(json!({ "email": "sam@example.org", "role": "editor" })),
+    )
+    .await
+    .created();
+    assert!(done(app, "team").await);
+
+    assert_eq!(app.get("/v1/getting-started").await["dismissed"], false);
+    let r = app
+        .call(
+            "PUT",
+            "/v1/getting-started",
+            Some(json!({ "dismissed": true })),
+        )
+        .await
+        .ok();
+    assert_eq!(r.json()["dismissed"], true);
+    assert_eq!(app.get("/v1/getting-started").await["dismissed"], true);
+    app.call(
+        "PUT",
+        "/v1/getting-started",
+        Some(json!({ "dismissed": false })),
+    )
+    .await
+    .ok();
+    assert_eq!(app.get("/v1/getting-started").await["dismissed"], false);
+
+    app.call_as(&o.le, "GET", "/v1/getting-started", None)
+        .await
+        .forbidden();
+    app.call_as(
+        &o.le,
+        "PUT",
+        "/v1/getting-started",
+        Some(json!({ "dismissed": true })),
+    )
+    .await
+    .forbidden();
 }

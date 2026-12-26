@@ -9,14 +9,6 @@ use futures_util::SinkExt;
 use screen_server::{metrics, telemetry};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
-async fn serve(app: &App) -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = app.router.clone();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    addr
-}
-
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -132,31 +124,11 @@ async fn names_and_labels_stay_as_dashboards_expect() {
 }
 
 #[tokio::test]
-async fn the_metrics_listener_serves_nothing_else() {
-    let app = App::new().await;
-    let only = metrics::router(app.state.clone());
-    let get = |path: &str| {
-        only.clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-    };
-    assert_eq!(get("/metrics").await.unwrap().status(), StatusCode::OK);
-    assert_eq!(
-        get("/v1/screens").await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
-    // And the public router has no open `/metrics`.
-    assert_eq!(
-        app.public("GET", "/metrics").await.status,
-        StatusCode::NOT_FOUND
-    );
-}
-
-#[tokio::test]
 async fn a_screen_report_is_cleaned_kept_and_only_from_its_own_device() {
     let app = App::new().await;
     let space = app.space().await;
     let (screen, device) = pair(&app, &space, "Lobby TV", None).await;
-    let (other, _) = pair(&app, &space, "Kitchen TV", None).await;
+    let (other, other_device) = pair(&app, &space, "Kitchen TV", None).await;
     let addr = serve(&app).await;
     let mut socket = connect(addr, &device, "Player/7").await;
     say(
@@ -187,6 +159,21 @@ async fn a_screen_report_is_cleaned_kept_and_only_from_its_own_device() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+
+    // Odd versions share one metrics label.
+    let mut second = connect(addr, &other_device, "Player/7").await;
+    say(
+        &mut second,
+        json!({ "type": "screen_report", "screen_id": other,
+                "report": { "app_version": "1.0 (beta)", "os_version": "x".repeat(50) } }),
+    )
+    .await;
+    reports(&app, &other).await;
+    let text = metrics::render(&app.state).await;
+    assert!(
+        text.contains("stillframe_screens_by_version{version=\"other\",os=\"other\"} 1"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -215,15 +202,11 @@ async fn counts_grow_by_what_is_new() {
 }
 
 #[tokio::test]
-async fn telemetry_is_off_unless_turned_on() {
+async fn telemetry_is_opt_in_and_sends_one_clean_report_a_day() {
     assert!(!Config::defaults("x".into()).telemetry);
-    let app = App::new().await;
-    telemetry::send_if_due(&app.state, &telemetry::Errors::default()).await;
-    assert!(!app.state.cfg.data_dir.join("telemetry.json").exists());
-}
-
-#[tokio::test]
-async fn telemetry_sends_one_clean_report_a_day() {
+    let off = App::new().await;
+    telemetry::send_if_due(&off.state, &telemetry::Errors::default()).await;
+    assert!(!off.state.cfg.data_dir.join("telemetry.json").exists());
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/report", listener.local_addr().unwrap());
@@ -339,28 +322,7 @@ fn a_report_with_anything_unexpected_is_refused() {
 }
 
 #[tokio::test]
-async fn odd_versions_share_one_label() {
-    let app = App::new().await;
-    let space = app.space().await;
-    let (screen, device) = pair(&app, &space, "Lobby TV", None).await;
-    let addr = serve(&app).await;
-    let mut socket = connect(addr, &device, "Player/7 CFNetwork/1").await;
-    say(
-        &mut socket,
-        json!({ "type": "screen_report", "screen_id": screen,
-                "report": { "app_version": "1.0 (beta)", "os_version": "x".repeat(50) } }),
-    )
-    .await;
-    reports(&app, &screen).await;
-    let text = metrics::render(&app.state).await;
-    assert!(
-        text.contains("stillframe_screens_by_version{version=\"other\",os=\"other\"} 1"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
-async fn the_listener_waits_for_its_address() {
+async fn the_metrics_listener_waits_for_its_address_and_serves_nothing_else() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
     let app = App::new().await;
@@ -371,6 +333,11 @@ async fn the_listener_waits_for_its_address() {
     for _ in 0..100 {
         if let Ok(r) = reqwest::get(format!("http://{addr}/metrics")).await {
             assert_eq!(r.status(), 200);
+            let api = reqwest::get(format!("http://{addr}/v1/screens")).await;
+            assert_eq!(api.unwrap().status(), 404);
+            // And the public router has no open `/metrics`.
+            let open = app.public("GET", "/metrics").await;
+            assert_eq!(open.status, StatusCode::NOT_FOUND);
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

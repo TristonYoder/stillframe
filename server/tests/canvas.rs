@@ -3,8 +3,6 @@
 mod common;
 use common::*;
 
-use std::io::{Cursor, Read};
-
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
@@ -169,6 +167,18 @@ async fn an_older_app_and_an_api_key_keep_what_they_do_not_send() {
         assert_same(&kept, &items(&f), &sections(&f));
     }
 
+    // Sent without ids, an item is the one in its place with the same picture.
+    let mut bare = old_app(&app.get(&format!("/v1/playlists/{id}")).await["items"]);
+    for item in bare.as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("id");
+    }
+    let got = put(&app, &app.token, &id, bare.clone(), None)
+        .await
+        .ok()
+        .json();
+    assert_same(&got, &items(&f), &sections(&f));
+    assert_eq!(got["items"][0]["id"], SLIDE);
+
     // Reordering and moving to a folder lose nothing.
     let now = app.get(&format!("/v1/playlists/{id}")).await;
     let mut reversed = old_app(&now["items"]).as_array().unwrap().clone();
@@ -213,6 +223,16 @@ async fn an_older_app_and_an_api_key_keep_what_they_do_not_send() {
     assert!(got["items"][2].get("section_id").is_none());
     assert!(got["items"][2].get("notes").is_none());
     assert!(got["items"][0].get("trim_in_ms").is_none());
+
+    // Moved and without an id, it is a new item.
+    let id = make(&app, &space, &f).await;
+    let mut bare = old_app(&app.get(&format!("/v1/playlists/{id}")).await["items"]);
+    for item in bare.as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("id");
+    }
+    bare.as_array_mut().unwrap().rotate_left(1);
+    let got = put(&app, &app.token, &id, bare, None).await.ok().json();
+    assert!(got["items"][2].get("slide").is_none());
 }
 
 #[tokio::test]
@@ -248,16 +268,24 @@ async fn copies_and_recently_deleted_keep_slides() {
     assert_eq!(copy["items"][0]["section_id"], SECTION);
     assert_eq!(copy["items"][2]["trim_out_ms"], 20_000);
 
+    // A deleted file only the design names keeps its record through a restore.
+    app.call("DELETE", &format!("/v1/media/{}", f.layer), None)
+        .await
+        .no_content();
+    app.empty_trash().await;
     app.call("DELETE", &format!("/v1/playlists/{id}"), None)
         .await
         .no_content();
-    let entry = app.get("/v1/trash").await[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    app.call("POST", &format!("/v1/trash/{entry}/restore"), None)
-        .await
-        .ok();
+    restore(&app, &app.get("/v1/trash").await[0]).await;
+    let usage = app.get(&format!("/v1/media/{}/usage", f.layer)).await;
+    assert_eq!(usage["playlists"][0]["id"], id);
+    let designed: Vec<String> =
+        sqlx::query_scalar("SELECT media_id FROM playlist_source_media WHERE playlist_id = ?")
+            .bind(&id)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(designed, std::slice::from_ref(&f.layer));
     let back = app.get(&format!("/v1/playlists/{id}")).await;
     assert_same(&back, &items(&f), &sections(&f));
 }
@@ -396,6 +424,22 @@ async fn players_get_what_they_play_and_no_design() {
         let path = asset["path"].as_str().unwrap();
         app.call_as(&token, "GET", path, None).await.found();
     }
+
+    // Studio's total counts what plays; a file only the design names isn't served.
+    let mut played = 0;
+    for m in [&f.composite, &f.uhd, &f.hd, &f.video, &f.backdrop] {
+        played += app.get(&format!("/v1/media/{m}")).await["size"]
+            .as_i64()
+            .unwrap();
+    }
+    assert_eq!(app.get("/v1/playlists").await[0]["total_bytes"], played);
+    let sha = app.get(&format!("/v1/media/{}", f.layer)).await["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call_as(&token, "GET", &format!("/v1/blobs/{sha}"), None)
+        .await
+        .not_found();
 
     // The files count as used, and one that goes is reported and left out.
     let usage = app.get(&format!("/v1/media/{}/usage", f.backdrop)).await;
@@ -687,21 +731,9 @@ async fn a_copy_of_the_organization_brings_slides_templates_and_brand() {
         .created()
         .id();
     while export::run_once(&app.state).await {}
-    let url = app.get(&format!("/v1/exports/{made}/download")).await["url"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let bytes = reqwest::get(url).await.unwrap().bytes().await.unwrap();
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let mut zip = open_zip(&app.get(&format!("/v1/exports/{made}/download")).await).await;
     let dir = tempfile::tempdir().unwrap();
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).unwrap();
-        let path = dir.path().join(entry.enclosed_name().unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut data = vec![];
-        entry.read_to_end(&mut data).unwrap();
-        std::fs::write(path, data).unwrap();
-    }
+    unzip(&mut zip, dir.path());
 
     let new = App::new().await;
     let done = export::import(&new.state, dir.path()).await.unwrap();
@@ -797,83 +829,6 @@ async fn an_overlay_is_only_replaced_by_one_that_is_see_through() {
 }
 
 #[tokio::test]
-async fn files_only_a_design_names_are_held_but_not_played() {
-    let app = App::new().await;
-    let space = app.space().await;
-    let f = files(&app, &space).await;
-    let id = make(&app, &space, &f).await;
-    let size = |m: String| {
-        let app = &app;
-        async move {
-            app.get(&format!("/v1/media/{m}")).await["size"]
-                .as_i64()
-                .unwrap()
-        }
-    };
-    let mut played = 0;
-    for m in [&f.composite, &f.uhd, &f.hd, &f.video, &f.backdrop] {
-        played += size(m.clone()).await;
-    }
-    assert_eq!(app.get("/v1/playlists").await[0]["total_bytes"], played);
-    let (_, token) = pair(&app, &space, "Lobby", Some(&id)).await;
-    let sha = app.get(&format!("/v1/media/{}", f.layer)).await["sha256"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    app.call_as(&token, "GET", &format!("/v1/blobs/{sha}"), None)
-        .await
-        .not_found();
-
-    // Deleted, its record stays while the design names it, here and after a restore.
-    app.call("DELETE", &format!("/v1/media/{}", f.layer), None)
-        .await
-        .no_content();
-    app.empty_trash().await;
-    app.call("DELETE", &format!("/v1/playlists/{id}"), None)
-        .await
-        .no_content();
-    let entry = app.get("/v1/trash").await[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    app.call("POST", &format!("/v1/trash/{entry}/restore"), None)
-        .await
-        .ok();
-    let usage = app.get(&format!("/v1/media/{}/usage", f.layer)).await;
-    assert_eq!(usage["playlists"][0]["id"], id);
-    let designed: Vec<String> =
-        sqlx::query_scalar("SELECT media_id FROM playlist_source_media WHERE playlist_id = ?")
-            .bind(&id)
-            .fetch_all(&app.state.db)
-            .await
-            .unwrap();
-    assert_eq!(designed, std::slice::from_ref(&f.layer));
-}
-
-#[tokio::test]
-async fn an_item_sent_without_an_id_keeps_its_slide_only_in_place_with_the_same_picture() {
-    let app = App::new().await;
-    let space = app.space().await;
-    let f = files(&app, &space).await;
-    let id = make(&app, &space, &f).await;
-    let mut sent = old_app(&app.get(&format!("/v1/playlists/{id}")).await["items"]);
-    for item in sent.as_array_mut().unwrap() {
-        item.as_object_mut().unwrap().remove("id");
-    }
-    let got = put(&app, &app.token, &id, sent.clone(), None)
-        .await
-        .ok()
-        .json();
-    assert_same(&got, &items(&f), &sections(&f));
-    assert_eq!(got["items"][0]["id"], SLIDE);
-
-    // Moved to another place: a new item.
-    sent.as_array_mut().unwrap().rotate_left(1);
-    let got = put(&app, &app.token, &id, sent, None).await.ok().json();
-    assert!(got["items"][2].get("slide").is_none());
-}
-
-#[tokio::test]
 async fn a_picture_a_deleted_playlist_shows_is_still_in_use() {
     let app = App::new().await;
     let space = app.space().await;
@@ -907,13 +862,7 @@ async fn a_picture_a_deleted_playlist_shows_is_still_in_use() {
     assert_eq!(usage["playlists"][0]["deleted"], true);
     assert_eq!(usage["playlists"][0]["items"], 1);
 
-    let entry = app.get("/v1/trash").await[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    app.call("POST", &format!("/v1/trash/{entry}/restore"), None)
-        .await
-        .ok();
+    restore(&app, &app.get("/v1/trash").await[0]).await;
     let restored = app.get(&format!("/v1/playlists/{b}")).await;
     assert_eq!(restored["items"][0]["media_id"], shared.as_str());
     assert!(app.get(&format!("/v1/media/{shared}")).await["missing_at"].is_null());

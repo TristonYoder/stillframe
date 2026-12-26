@@ -39,7 +39,7 @@ async fn screen(
 ) -> (String, String) {
     let (id, _) = pair(app, space, name, playlist).await;
     sqlx::query("UPDATE screens SET last_seen_at = ? WHERE id = ?")
-        .bind(seen.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .bind(screen_server::util::stamp(seen))
         .bind(&id)
         .execute(&app.state.db)
         .await
@@ -115,6 +115,9 @@ async fn one_alert_after_the_wait_and_one_when_it_is_back() {
     assert_eq!(offline_notices(&app).await, 0, "resolved at once");
     run(&app, back + mins(1)).await;
     assert_eq!(mail(&app).await.len(), 1);
+    let v = app.get("/v1/screen-alerts").await;
+    assert_eq!(v["open"], json!([]), "{v}");
+    assert_eq!(v["confirming"][0]["screen_name"], "Lobby TV", "{v}");
     run(&app, back + mins(2)).await;
     run(&app, back + mins(3)).await;
     assert_eq!(mail(&app).await[1], one("back", &["Lobby TV"]));
@@ -122,6 +125,8 @@ async fn one_alert_after_the_wait_and_one_when_it_is_back() {
     assert_eq!(offline_notices(&app).await, 0, "resolved");
     let v = app.get("/v1/screen-alerts").await;
     assert_eq!(v["open"], json!([]));
+    assert_eq!(v["confirming"], json!([]));
+    assert_eq!(v["history"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["history"][0]["screen_name"], "Lobby TV");
 }
 
@@ -180,26 +185,6 @@ async fn flapping_after_an_alert_is_still_one_outage() {
     run(&app, start() + mins(60)).await;
     assert_eq!(mail(&app).await[1], one("back", &["Cafe"]));
     assert_eq!(mail(&app).await.len(), 2);
-}
-
-#[tokio::test]
-async fn a_screen_is_back_after_two_steady_minutes() {
-    let (app, space, pl) = hosted().await;
-    let (_, node) = screen(&app, &space, "Cafe", Some(&pl), start()).await;
-    run(&app, start()).await;
-    run(&app, start() + mins(10)).await;
-    let (_c, _rx) = app.state.hub.register_node(&node);
-    run(&app, start() + mins(20)).await;
-    run(&app, start() + mins(21)).await;
-    let v = app.get("/v1/screen-alerts").await;
-    assert_eq!(v["open"].as_array().unwrap().len(), 0, "{v}");
-    assert_eq!(v["confirming"][0]["screen_name"], "Cafe", "{v}");
-    assert_eq!(mail(&app).await.len(), 1);
-    run(&app, start() + mins(22)).await;
-    let v = app.get("/v1/screen-alerts").await;
-    assert_eq!(v["confirming"].as_array().unwrap().len(), 0, "{v}");
-    assert_eq!(v["history"].as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(mail(&app).await[1], one("back", &["Cafe"]));
 }
 
 #[tokio::test]
@@ -392,6 +377,15 @@ async fn settings_have_defaults_and_only_offered_waits() {
     assert_eq!(v["settings"]["wait_minutes"], 30);
     assert_eq!(v["settings"]["send_to"], "space_admins");
     assert_eq!(v["settings"]["email"], true);
+
+    for bad in [
+        json!({ "quiet_from": "25:00" }),
+        json!({ "quiet_to": "23:00" }),
+    ] {
+        app.call("PATCH", "/v1/screen-alerts", Some(bad))
+            .await
+            .unprocessable();
+    }
 }
 
 #[tokio::test]
@@ -442,15 +436,6 @@ async fn quiet_hours_hold_screens_without_a_schedule() {
     assert_eq!(mail(&app).await.len(), 1);
     run(&app, night + mins(7 * 60 + 10)).await;
     assert_eq!(mail(&app).await[1], one("offline", &["Hall"]));
-
-    for bad in [
-        json!({ "quiet_from": "25:00" }),
-        json!({ "quiet_to": "23:00" }),
-    ] {
-        app.call("PATCH", "/v1/screen-alerts", Some(bad))
-            .await
-            .unprocessable();
-    }
 }
 
 #[tokio::test]
@@ -502,10 +487,7 @@ async fn a_silent_device_is_dropped_and_dated_from_its_last_frame() {
     let token = app.token.clone();
     let pl = app.playlist(&token, &space, "Loop", json!([])).await;
     let (id, device) = pair(&app, &space, "Lobby TV", Some(&pl)).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = app.router.clone();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let addr = serve(&app).await;
     // Never read, so the server hears nothing back, like a TV that lost power.
     let (_socket, _) =
         tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={device}"))

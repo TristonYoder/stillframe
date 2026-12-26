@@ -1476,10 +1476,7 @@ async fn a_guest_socket_hears_only_its_own_screen() {
         .ok();
     let guest = guest_link(&app, &device_a, &screen_a).await;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = app.router.clone();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let addr = serve(&app).await;
 
     // Screen B is already playing when the guest connects.
     let mut tv_b = connect(addr, &device_b).await;

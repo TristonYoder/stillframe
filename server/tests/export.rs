@@ -3,11 +3,9 @@
 mod common;
 use common::*;
 
-use std::io::{Cursor, Read};
+use std::io::Read;
 
 use screen_server::export;
-
-type Zip = zip::ZipArchive<Cursor<Vec<u8>>>;
 
 fn small_parts(c: &mut Config) {
     c.export_min_part = 1024;
@@ -47,12 +45,10 @@ async fn make(app: &App, body: Value) -> (Value, Zip) {
         url.contains("response-content-disposition=attachment"),
         "{url}"
     );
-    let bytes = reqwest::get(url).await.unwrap().bytes().await.unwrap();
-    assert_eq!(row["size_bytes"].as_u64().unwrap(), bytes.len() as u64);
-    (
-        row,
-        zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap(),
-    )
+    let zip = open_zip(&link).await;
+    let size = zip.into_inner().into_inner();
+    assert_eq!(row["size_bytes"].as_u64().unwrap(), size.len() as u64);
+    (row, open_zip(&link).await)
 }
 
 fn names(zip: &Zip) -> Vec<String> {
@@ -314,7 +310,15 @@ async fn only_signed_in_organization_admins_and_one_at_a_time() {
     app.call("GET", &format!("/v1/exports/{first}/download"), None)
         .await
         .not_found();
+    // Cut short by a restart, the build starts again.
+    sqlx::query("UPDATE exports SET status = 'building', attempts = 1, object_key = '.stillframe/exports/x.zip', upload_id = 'u'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    export::recover(&app.state).await;
+    assert_eq!(exports(app).await[0]["status"], "queued");
     build(app).await;
+    assert_eq!(exports(app).await[0]["status"], "ready");
     for token in [&s.org.le, &s.api_key] {
         app.call_as(token, "GET", &format!("/v1/exports/{first}/download"), None)
             .await
@@ -371,6 +375,21 @@ async fn copies_are_replaced_deleted_and_expired() {
     .await
     .no_content();
     assert_eq!(count(), 0);
+
+    // Cancelling one still building takes its file too.
+    let (fourth, _) = make(app, json!({})).await;
+    sqlx::query("UPDATE exports SET status = 'building'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    app.call(
+        "DELETE",
+        &format!("/v1/exports/{}", fourth["id"].as_str().unwrap()),
+        None,
+    )
+    .await
+    .no_content();
+    assert_eq!(count(), 0);
 }
 
 #[tokio::test]
@@ -408,23 +427,6 @@ async fn a_file_storage_lost_is_named_and_a_broken_build_says_so() {
     assert_eq!(error, "File storage couldn't be reached. Try again.");
 }
 
-#[tokio::test]
-async fn a_build_cut_short_by_a_restart_starts_again() {
-    let s = sample().await;
-    let app = &s.org.app;
-    app.call("POST", "/v1/exports", Some(json!({})))
-        .await
-        .created();
-    sqlx::query("UPDATE exports SET status = 'building', attempts = 1, object_key = '.stillframe/exports/x.zip', upload_id = 'u'")
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    export::recover(&app.state).await;
-    assert_eq!(exports(app).await[0]["status"], "queued");
-    build(app).await;
-    assert_eq!(exports(app).await[0]["status"], "ready");
-}
-
 /// Mail is queued only where a hosting gateway collects it.
 #[tokio::test]
 async fn hosted_queues_an_email_and_self_hosted_does_not() {
@@ -444,15 +446,6 @@ async fn hosted_queues_an_email_and_self_hosted_does_not() {
         if hosted {
             assert!(mail[0].contains("u-admin"), "{}", mail[0]);
         }
-    }
-}
-
-fn unzip(zip: &mut Zip, to: &std::path::Path) {
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).unwrap();
-        let path = to.join(entry.enclosed_name().unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::io::copy(&mut entry, &mut std::fs::File::create(path).unwrap()).unwrap();
     }
 }
 
@@ -533,30 +526,12 @@ async fn a_new_server_takes_the_copy() {
 }
 
 #[tokio::test]
-async fn an_import_reads_nothing_outside_its_folder() {
+async fn an_import_refuses_bad_data_and_anything_outside_its_folder() {
     let s = sample().await;
     let (_, mut zip) = make(&s.org.app, json!({})).await;
-    let dir = tempfile::tempdir().unwrap();
-    let inside = dir.path().join("export");
+    let outer = tempfile::tempdir().unwrap();
+    let inside = outer.path().join("export");
     unzip(&mut zip, &inside);
-    std::fs::write(dir.path().join("outside"), b"private").unwrap();
-    let path = inside.join("data/media.json");
-    let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for r in rows.iter_mut().filter(|r| r.get("file").is_some()) {
-        r["file"] = json!("../outside");
-    }
-    std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let new = App::new().await;
-    let err = export::import(&new.state, &inside).await.unwrap_err();
-    assert!(err.to_string().contains("outside itself"), "{err}");
-}
-
-#[tokio::test]
-async fn bad_data_stops_an_import_before_anything_is_uploaded() {
-    let s = sample().await;
-    let (_, mut zip) = make(&s.org.app, json!({})).await;
-    let dir = tempfile::tempdir().unwrap();
-    unzip(&mut zip, dir.path());
     let new = App::new().await;
     let broken = [
         // A column that may not be empty.
@@ -570,18 +545,29 @@ async fn bad_data_stops_an_import_before_anything_is_uploaded() {
         ),
     ];
     for (file, column, value, says) in broken {
-        let path = dir.path().join(format!("data/{file}.json"));
+        let path = inside.join(format!("data/{file}.json"));
         let good = std::fs::read(&path).unwrap();
         let mut rows: Vec<Value> = serde_json::from_slice(&good).unwrap();
         rows[0][column] = value;
         std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
-        let err = export::import(&new.state, dir.path()).await.unwrap_err();
+        let err = export::import(&new.state, &inside).await.unwrap_err();
         assert!(format!("{err:#}").contains(says), "{err:#}");
         assert!(new.store.lock().unwrap().is_empty());
         std::fs::write(&path, good).unwrap();
     }
+    let path = inside.join("data/media.json");
+    let good = std::fs::read(&path).unwrap();
+    let mut rows: Vec<Value> = serde_json::from_slice(&good).unwrap();
+    for r in rows.iter_mut().filter(|r| r.get("file").is_some()) {
+        r["file"] = json!("../outside");
+    }
+    std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    std::fs::write(outer.path().join("outside"), b"private").unwrap();
+    let err = export::import(&new.state, &inside).await.unwrap_err();
+    assert!(err.to_string().contains("outside itself"), "{err}");
+    std::fs::write(&path, good).unwrap();
     // The server is still new, so the mended export loads.
-    export::import(&new.state, dir.path()).await.unwrap();
+    export::import(&new.state, &inside).await.unwrap();
 }
 
 #[tokio::test]
@@ -657,31 +643,6 @@ async fn a_file_storage_will_not_delete_is_tried_again() {
     S3_REFUSE_DELETE.lock().unwrap().remove(&endpoint);
     export::sweep(&app.state, at(60)).await;
     assert_eq!((held(), noted().await), (0, vec![]));
-}
-
-#[tokio::test]
-async fn cancelling_a_build_takes_its_file_with_it() {
-    let s = sample().await;
-    let app = &s.org.app;
-    let (row, _) = make(app, json!({})).await;
-    sqlx::query("UPDATE exports SET status = 'building'")
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-    app.call(
-        "DELETE",
-        &format!("/v1/exports/{}", row["id"].as_str().unwrap()),
-        None,
-    )
-    .await
-    .no_content();
-    let held = app
-        .store
-        .lock()
-        .unwrap()
-        .keys()
-        .any(|k| k.contains("/exports/"));
-    assert!(!held);
 }
 
 #[test]
