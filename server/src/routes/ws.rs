@@ -224,6 +224,8 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                                 None => continue,
                             };
                             status.updated_at = Some(now());
+                            let previous = s.statuses.lock().get(&screen_id).cloned();
+                            status.stamp_progress(previous.as_ref(), now());
                             let info = (status.model.clone(), status.os_version.clone(), status.app_version.clone());
                             s.statuses.lock().insert(screen_id.clone(), status.clone());
                             let msg = json!({ "type": "screen_status", "screen_id": screen_id, "status": status });

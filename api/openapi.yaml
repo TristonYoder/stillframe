@@ -5546,6 +5546,15 @@ components:
         total: { type: integer }
         bytes_ready: { type: integer, format: int64 }
         bytes_total: { type: integer, format: int64 }
+        missing:
+          type: array
+          maxItems: 200
+          items: { type: string }
+          description: Hashes of files not saved yet, cut off at 200.
+        progressed_at:
+          type: string
+          format: date-time
+          description: When an unfinished download last moved. Set by the server.
 
     ScreenStatus:
       type: object

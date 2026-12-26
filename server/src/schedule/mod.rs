@@ -861,6 +861,61 @@ mod tests {
             .collect()
     }
 
+    /// Studio and the Remote compute these too; `weeklyTimesAcrossDaylightSaving` has the same table.
+    #[test]
+    fn weekly_times_across_dst() {
+        let tz: Tz = "America/Chicago".parse().unwrap();
+        for (start, end, day, after, from, to) in [
+            (
+                "09:00",
+                "10:00",
+                7,
+                "2027-03-01",
+                "2027-03-07T15:00:00Z",
+                "2027-03-07T16:00:00Z",
+            ),
+            (
+                "09:00",
+                "10:00",
+                7,
+                "2027-03-08",
+                "2027-03-14T14:00:00Z",
+                "2027-03-14T15:00:00Z",
+            ),
+            (
+                "02:30",
+                "04:00",
+                7,
+                "2027-03-08",
+                "2027-03-14T08:30:00Z",
+                "2027-03-14T09:00:00Z",
+            ),
+            (
+                "23:00",
+                "02:30",
+                6,
+                "2027-03-08",
+                "2027-03-14T05:00:00Z",
+                "2027-03-14T08:30:00Z",
+            ),
+            (
+                "01:30",
+                "02:30",
+                7,
+                "2027-11-01",
+                "2027-11-07T06:30:00Z",
+                "2027-11-07T08:30:00Z",
+            ),
+        ] {
+            let e = weekly("1", "p", &[day], start, end);
+            let after = utc(&format!("{after}T00:00:00Z"));
+            let first = occurrences(&e, &tz, after, after + Duration::days(7))
+                .into_iter()
+                .find(|(s, _)| *s >= after);
+            assert_eq!(first, Some((utc(from), utc(to))), "{start}-{end}");
+        }
+    }
+
     #[test]
     fn weekly_with_default_and_event() {
         // 2026-11-20 is a Friday.
