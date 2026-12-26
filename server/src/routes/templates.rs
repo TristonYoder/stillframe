@@ -82,6 +82,14 @@ async fn visible(s: &AppState, p: &Principal, id: &str) -> ApiResult<Template> {
     Ok(t)
 }
 
+/// A template the caller may change, with their access as it is now.
+async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Principal, Template)> {
+    let p = crate::auth::refreshed(s, p).await?;
+    let t = visible(s, &p, id).await?;
+    access::require_space(&p, &t.space_id, SpaceRole::Editor)?;
+    Ok((p, t))
+}
+
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
@@ -205,9 +213,7 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<TemplateUpdate>,
 ) -> ApiResult<Json<Template>> {
-    let p = crate::auth::refreshed(&s, &p).await?;
-    let current = visible(&s, &p, &id).await?;
-    access::require_space(&p, &current.space_id, SpaceRole::Editor)?;
+    let (p, current) = editable(&s, &p, &id).await?;
     let name = clean_name(&input.name)?;
     check_source(&input.source)?;
     let gate = s.media_gate.lock().await;
@@ -226,13 +232,11 @@ pub async fn update(
     .await?;
     if res.rows_affected() == 0 {
         drop(tx);
-        let mut e = ApiError::conflict(
-            "version_conflict",
+        return Err(ApiError::version_conflict(
             "Someone else changed this template. Reload and make your change again.",
-        )
-        .because("template");
-        e.details.current = serde_json::to_value(visible(&s, &p, &id).await?).ok();
-        return Err(e);
+            "template",
+            &visible(&s, &p, &id).await?,
+        ));
     }
     record_files(&mut tx, &id, &current.space_id, &input.source).await?;
     tx.commit().await?;
@@ -247,9 +251,7 @@ pub async fn delete(
     p: Principal,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let p = crate::auth::refreshed(&s, &p).await?;
-    let current = visible(&s, &p, &id).await?;
-    access::require_space(&p, &current.space_id, SpaceRole::Editor)?;
+    let (p, current) = editable(&s, &p, &id).await?;
     let mut tx = crate::auth::begin_space_edit(&s, &p, &current.space_id).await?;
     sqlx::query("DELETE FROM templates WHERE id = ?")
         .bind(&id)

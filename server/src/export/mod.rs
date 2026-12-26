@@ -9,7 +9,7 @@ mod zip;
 
 use std::{collections::HashSet, path::Path, time::Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use spool::Spool;
@@ -24,7 +24,7 @@ use crate::{
     notices,
     state::AppState,
     storage::S3,
-    util::{new_id, now},
+    util::{new_id, now, stamp},
 };
 
 pub const KEEP_DAYS: i64 = 7;
@@ -122,10 +122,6 @@ pub struct Estimate {
 pub struct Download {
     pub url: String,
     pub filename: String,
-}
-
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn gone() -> ApiError {
@@ -507,6 +503,14 @@ impl From<&'static str> for Stop {
     }
 }
 
+/// A notice to whoever asked for the copy.
+async fn tell(s: &AppState, row: &Row, kind: &str, detail: Value) {
+    let to = Some(row.requested_by.as_str());
+    if let Err(e) = notices::create(s, to, kind, None, None, detail).await {
+        tracing::warn!("export notice: {}", e.message);
+    }
+}
+
 /// Replaces the older copy and tells whoever asked.
 async fn announce(s: &AppState, row: &Row, size: u64, expires: &str) {
     // One copy is kept: the newest.
@@ -522,31 +526,17 @@ async fn announce(s: &AppState, row: &Row, size: u64, expires: &str) {
         }
     }
     let detail = json!({ "export_id": row.id, "expires_at": expires });
-    if let Err(e) = notices::create(
-        s,
-        Some(&row.requested_by),
-        "export_ready",
-        None,
-        None,
-        detail,
-    )
-    .await
-    {
-        tracing::warn!("export notice: {}", e.message);
-    }
+    tell(s, row, "export_ready", detail).await;
     // Only a hosting gateway collects mail.
     if crate::alerts::email_available(s) {
         let payload = json!({
             "export_id": row.id, "requested_by": row.requested_by,
             "size_bytes": size, "expires_at": expires,
         });
-        let queued = sqlx::query(
-            "INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, 'export_ready', ?, ?)",
-        )
-        .bind(new_id())
-        .bind(payload.to_string())
-        .bind(now())
-        .execute(&s.db)
+        let queued = async {
+            let mut conn = s.db.acquire().await?;
+            crate::alerts::enqueue_mail(&mut conn, "export_ready", &payload, Utc::now()).await
+        }
         .await;
         if let Err(e) = queued {
             tracing::warn!("queueing the export email: {e}");
@@ -568,18 +558,7 @@ async fn fail(s: &AppState, row: &Row, message: &str) {
         return;
     }
     let detail = json!({ "export_id": row.id, "error": message });
-    if let Err(e) = notices::create(
-        s,
-        Some(&row.requested_by),
-        "export_failed",
-        None,
-        None,
-        detail,
-    )
-    .await
-    {
-        tracing::warn!("export notice: {}", e.message);
-    }
+    tell(s, row, "export_failed", detail).await;
 }
 
 /// Everything read from the database, as of one moment, parked in temporary files.

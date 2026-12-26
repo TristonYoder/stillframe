@@ -16,7 +16,7 @@ use crate::{
     error::{ApiError, ApiJson, ApiResult},
     library,
     models::{
-        CueMode, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem,
+        CueMode, ItemKind, Media, Overlay, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem,
         PlaylistRow, PlaylistUpdate, Section, SoundtrackCue, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
     schedule, show_dates,
@@ -505,8 +505,8 @@ async fn validate(s: &AppState, draft: Draft<'_>) -> ApiResult<Held> {
     }
     check_size(items, sections)?;
     check_overlays(s, items, stored, &media).await?;
-    let played = used_files(items, sections);
-    let designed = source_files(items)
+    let played = canvas::files_of(items, sections);
+    let designed = canvas::source_files(items)
         .into_iter()
         .filter(|id| media.contains_key(id) && !played.contains(id))
         .collect();
@@ -517,7 +517,7 @@ fn overlays(items: &[PlaylistItem]) -> impl Iterator<Item = Uuid> + '_ {
     items
         .iter()
         .filter_map(|i| i.slide()?.overlay.as_ref())
-        .flat_map(super::super::models::Overlay::ids)
+        .flat_map(Overlay::ids)
 }
 
 /// Reads each overlay the playlist didn't have before: a file that was fine stays fine.
@@ -546,29 +546,6 @@ fn check_size(items: &[PlaylistItem], sections: &[Section]) -> ApiResult<()> {
         );
     }
     Ok(())
-}
-
-/// The files items and backdrops show.
-fn used_files(items: &[PlaylistItem], sections: &[Section]) -> HashSet<String> {
-    let backdrops = sections
-        .iter()
-        .filter_map(|s| s.backdrop.as_ref())
-        .map(|b| b.media_id);
-    items
-        .iter()
-        .flat_map(canvas::item_files)
-        .chain(backdrops)
-        .map(|id| id.to_string())
-        .collect()
-}
-
-/// Ids the editor's sources name; those that are files count as used.
-fn source_files(items: &[PlaylistItem]) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for source in items.iter().filter_map(|i| i.slide()?.source.as_ref()) {
-        canvas::ids_in(source, &mut out);
-    }
-    out
 }
 
 /// Show dates are well formed and leave some time to show.
@@ -864,13 +841,13 @@ pub async fn copy(
         }
     }
     renumber(&mut source);
-    let played = used_files(&source.items, &source.sections);
+    let played = canvas::files_of(&source.items, &source.sections);
     let named: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM media WHERE space_id = ? AND missing_at IS NULL
            AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(&space.id)
-    .bind(serde_json::to_string(&source_files(&source.items))?)
+    .bind(serde_json::to_string(&canvas::source_files(&source.items))?)
     .fetch_all(&s.db)
     .await?;
     let held = Held {
@@ -911,14 +888,12 @@ pub async fn update(
     ApiJson(mut input): ApiJson<PlaylistUpdate>,
 ) -> ApiResult<Json<Playlist>> {
     let current = editable(&s, &p, &id).await?;
-    let conflict = |cur: &Playlist| -> ApiError {
-        let mut e = ApiError::conflict(
-            "version_conflict",
+    let conflict = |cur: &Playlist| {
+        ApiError::version_conflict(
             "Someone else changed this playlist. Reload and make your change again.",
+            "playlist",
+            cur,
         )
-        .because("playlist");
-        e.details.current = serde_json::to_value(cur).ok();
-        e
     };
     if input.base_version != current.version {
         return Err(conflict(&current));

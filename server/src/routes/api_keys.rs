@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Duration as Days, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as Days, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
@@ -101,7 +101,7 @@ fn require_person(p: &Principal) -> ApiResult<()> {
 }
 
 fn iso(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+    crate::util::stamp(t)
 }
 
 /// Returns expiry within caller limits, or default. `capped` applies two-year limit to all.
@@ -389,8 +389,7 @@ pub async fn list(
     crate::error::ApiQuery(q): crate::error::ApiQuery<ListQuery>,
 ) -> ApiResult<Json<Vec<ApiKey>>> {
     require_person(&p)?;
-    let since = (Utc::now() - Days::hours(LISTED_EXPIRED_HOURS))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let since = crate::util::stamp(Utc::now() - Days::hours(LISTED_EXPIRED_HOURS));
     let rows: Vec<ApiKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM api_keys WHERE (?1 OR created_by = ?2)
            AND (?3 OR expires_at IS NULL OR expires_at > ?4)

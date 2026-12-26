@@ -323,14 +323,12 @@ pub async fn update(
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
     let current = editable(&s, &p, &id).await?;
-    let conflict = |cur: &Soundtrack| -> ApiError {
-        let mut e = ApiError::conflict(
-            "version_conflict",
+    let conflict = |cur: &Soundtrack| {
+        ApiError::version_conflict(
             "Someone else changed this soundtrack. Reload and make your change again.",
+            "soundtrack",
+            cur,
         )
-        .because("soundtrack");
-        e.details.current = serde_json::to_value(cur).ok();
-        e
     };
     if input.base_version != current.version {
         return Err(conflict(&current));

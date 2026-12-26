@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::Principal,
+    canvas,
     error::{ApiError, ApiJson, ApiResult},
-    library,
+    library, settings,
     state::AppState,
 };
 
+const KEY: &str = "org_brand";
 const MAX_COLORS: usize = 24;
 const MAX_FONTS: usize = 16;
 const MAX_LOGOS: usize = 16;
@@ -61,10 +63,7 @@ pub struct BrandInput {
 }
 
 async fn load(s: &AppState) -> ApiResult<Brand> {
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'org_brand'")
-            .fetch_optional(&s.db)
-            .await?;
+    let stored = settings::get(&s.db, KEY).await?;
     Ok(match stored {
         Some(v) => serde_json::from_str(&v)?,
         None => Brand::default(),
@@ -162,13 +161,7 @@ pub async fn put(
     }
     check(&s, &brand).await?;
     let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES ('org_brand', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
-    )
-    .bind(serde_json::to_string(&brand)?)
-    .execute(&mut *tx)
-    .await?;
+    settings::set(&mut tx, KEY, &serde_json::to_string(&brand)?).await?;
     tx.commit().await?;
     for old in before {
         library::remove_unreferenced_bucket_blob(&s, &old).await?;
@@ -199,7 +192,7 @@ pub async fn upload_logo(
             .with("max_bytes", library::LOGO_MAX_BYTES)
         })?;
     // The bytes decide the type; SVG and anything else that can carry script is refused.
-    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    let kind = if bytes.starts_with(canvas::PNG_SIGNATURE) {
         Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")

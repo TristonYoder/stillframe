@@ -511,19 +511,8 @@ async fn guest_blob_readable(
         return Ok(None);
     }
     let w = crate::reach::World::load(s).await?;
-    let screen: crate::models::ScreenRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {} FROM screens WHERE id = ?",
-        crate::models::SCREEN_COLUMNS
-    )))
-    .bind(screen_id)
-    .fetch_one(&s.db)
-    .await?;
-    let groups: Vec<String> = w
-        .groups
-        .iter()
-        .filter(|(_, g)| g.screens.contains(&screen.id))
-        .map(|(id, _)| id.clone())
-        .collect();
+    let screen = crate::routes::screens::fetch_row(s, screen_id).await?;
+    let groups = w.groups_of(&screen.id);
     let entries = crate::schedule::entries_for_screen(s, &screen.id, &groups).await?;
     let playlists =
         crate::schedule::playable(&w, &screen, &entries, &s.org_tz(), chrono::Utc::now());
@@ -995,11 +984,7 @@ pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     .fetch_all(&s.db)
     .await?;
     for (id, thumb) in gone {
-        sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'media_missing' AND media_id = ? AND resolved_at IS NULL")
-            .bind(now())
-            .bind(&id)
-            .execute(&s.db)
-            .await?;
+        notices::resolve_media_missing(&mut *s.db.acquire().await?, &id).await?;
         if let Some(t) = thumb {
             remove_unreferenced_bucket_blob(s, &t).await?;
         }

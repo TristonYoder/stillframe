@@ -11,8 +11,7 @@ fn tombstone_ttl() -> chrono::Duration {
 
 /// Records that `object_key` was deleted while a URL signed for it may still be live.
 pub async fn remember_deleted(s: &AppState, object_key: &str) -> ApiResult<()> {
-    let expires =
-        (chrono::Utc::now() + tombstone_ttl()).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires = crate::util::stamp(chrono::Utc::now() + tombstone_ttl());
     sqlx::query(
         "INSERT INTO object_tombstones (object_key, expires_at) VALUES (?, ?)
          ON CONFLICT (object_key) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)",

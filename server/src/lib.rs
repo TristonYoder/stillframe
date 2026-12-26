@@ -18,6 +18,7 @@ pub mod reach;
 pub mod reports;
 pub mod routes;
 pub mod schedule;
+pub mod settings;
 pub mod show_dates;
 pub mod state;
 pub mod storage;

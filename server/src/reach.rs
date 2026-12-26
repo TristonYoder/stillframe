@@ -212,6 +212,15 @@ impl World {
         ids
     }
 
+    /// The groups a screen is in.
+    pub fn groups_of(&self, screen: &str) -> Vec<String> {
+        self.groups
+            .iter()
+            .filter(|(_, g)| g.screens.contains(screen))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn in_group(&self, screen: &str, group: &str) -> bool {
         self.groups
             .get(group)

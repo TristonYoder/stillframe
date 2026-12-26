@@ -9,6 +9,7 @@ use crate::{
     auth::Principal,
     error::{ApiJson, ApiResult},
     schedule::{has_future, EntryRow, ENTRY_COLUMNS},
+    settings,
     state::AppState,
 };
 
@@ -48,10 +49,7 @@ async fn scheduled(s: &AppState) -> ApiResult<bool> {
 }
 
 async fn checklist(s: &AppState) -> ApiResult<Value> {
-    let dismissed: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(DISMISSED)
-        .fetch_optional(&s.db)
-        .await?;
+    let dismissed = settings::get(&s.db, DISMISSED).await?;
     // A screen whose device was removed can't play, so it doesn't count.
     let screen: Option<String> = sqlx::query_scalar(
         "SELECT name FROM screens WHERE node_id IS NOT NULL ORDER BY created_at, rowid LIMIT 1",
@@ -107,13 +105,12 @@ pub async fn put(
     ApiJson(input): ApiJson<Input>,
 ) -> ApiResult<Json<Value>> {
     p.require_admin()?;
-    let query = if input.dismissed {
-        "INSERT INTO settings (key, value) VALUES (?1, 'true') ON CONFLICT(key) DO NOTHING"
-    } else {
-        "DELETE FROM settings WHERE key = ?1"
-    };
     let mut tx = crate::auth::begin_org_admin(&s, &p).await?;
-    sqlx::query(query).bind(DISMISSED).execute(&mut *tx).await?;
+    if input.dismissed {
+        settings::set(&mut tx, DISMISSED, "true").await?;
+    } else {
+        settings::delete(&mut tx, DISMISSED).await?;
+    }
     tx.commit().await?;
     Ok(Json(checklist(&s).await?))
 }

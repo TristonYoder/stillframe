@@ -191,6 +191,22 @@ impl Actor {
     }
 }
 
+/// The file is back or nothing uses it, so its "missing" notices are done.
+pub async fn resolve_media_missing(
+    conn: &mut sqlx::SqliteConnection,
+    media_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE notices SET resolved_at = ?
+         WHERE kind = 'media_missing' AND media_id = ? AND resolved_at IS NULL",
+    )
+    .bind(now())
+    .bind(media_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Writes one activity log entry and sends `screen_activity` to everyone who can see the screen.
 pub async fn log(s: &AppState, screen_id: &str, kind: &str, actor: &Actor, detail: Value) {
     let id = new_id();

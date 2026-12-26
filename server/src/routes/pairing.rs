@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -107,7 +107,7 @@ pub async fn start(
         PairingKind::Single => "single",
         PairingKind::Node => "node",
     };
-    let cutoff = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cutoff = crate::util::stamp(Utc::now() - Duration::hours(1));
     sqlx::query("DELETE FROM pairings WHERE expires_at < ?")
         .bind(cutoff)
         .execute(&s.db)
@@ -155,8 +155,7 @@ pub async fn start(
     };
     let id = new_id();
     let secret = random_token(32);
-    let expires_at =
-        (Utc::now() + Duration::minutes(10)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let expires_at = crate::util::stamp(Utc::now() + Duration::minutes(10));
     sqlx::query("INSERT INTO pairings (id, code, secret_hash, expires_at, kind, mode, created_at, requester_ip, model, device_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&code)

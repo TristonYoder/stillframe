@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     auth::{OrgRole, Principal, Unscoped},
     error::{ApiError, ApiJson, ApiResult},
-    library, schedule,
+    library, schedule, settings,
     state::AppState,
 };
 
@@ -239,55 +239,38 @@ pub async fn patch_settings(
         ("org_theme", &theme),
     ] {
         if let Some(v) = value {
-            sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
-                .bind(key)
-                .bind(v)
-                .execute(&mut *tx)
-                .await?;
+            settings::set(&mut tx, key, v).await?;
         }
     }
     if let Some(sha) = &image {
         if sha.is_empty() {
-            sqlx::query("DELETE FROM settings WHERE key = 'org_image'")
-                .execute(&mut *tx)
-                .await?;
+            settings::delete(&mut tx, "org_image").await?;
         } else {
-            sqlx::query("INSERT INTO settings (key, value) VALUES ('org_image', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
-                .bind(sha)
-                .execute(&mut *tx)
-                .await?;
+            settings::set(&mut tx, "org_image", sha).await?;
         }
     }
     for (key, _, sha) in &logos {
         match sha.as_deref() {
             None => {}
             Some("") => {
-                sqlx::query("DELETE FROM settings WHERE key = ?")
-                    .bind(key)
-                    .execute(&mut *tx)
-                    .await?;
+                settings::delete(&mut tx, key).await?;
             }
             Some(sha) => {
-                sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
-                    .bind(key)
-                    .bind(sha)
-                    .execute(&mut *tx)
-                    .await?;
+                settings::set(&mut tx, key, sha).await?;
             }
         }
     }
     if let Some(v) = input.guest_remote_enabled {
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('guest_remote_enabled', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
-            .bind(if v { "true" } else { "false" })
-            .execute(&mut *tx)
-            .await?;
+        settings::set(
+            &mut tx,
+            "guest_remote_enabled",
+            if v { "true" } else { "false" },
+        )
+        .await?;
     }
     if let Some(v) = input.guest_remote_duration_minutes {
         crate::util::check_guest_remote_duration(v)?;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('guest_remote_duration_minutes', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1")
-            .bind(v.to_string())
-            .execute(&mut *tx)
-            .await?;
+        settings::set(&mut tx, "guest_remote_duration_minutes", &v.to_string()).await?;
     }
     tx.commit().await?;
     {

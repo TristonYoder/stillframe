@@ -288,8 +288,8 @@ pub async fn create_for_device_screen(
     let token = auth::generate_guest_token();
     let token_hash = sha256_hex(token.as_bytes());
     let created_at = now();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(duration_minutes))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at =
+        crate::util::stamp(chrono::Utc::now() + chrono::Duration::minutes(duration_minutes));
     let created_by = p.subject.clone();
     let created_by_name = screen.name.clone();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -379,8 +379,8 @@ pub async fn revoke_for_screen(
             .await?;
     }
     tx.commit().await?;
+    s.hub.close_subject(&format!("guest:{link_id}"));
     if newly_revoked {
-        s.hub.close_subject(&format!("guest:{link_id}"));
         let actor = crate::notices::Actor::of(&p, &w, &screen_id);
         crate::notices::log(
             &s,
@@ -392,7 +392,6 @@ pub async fn revoke_for_screen(
         .await;
     }
     // What the guest chose ends with their link.
-    s.hub.close_subject(&format!("guest:{link_id}"));
     end_dead_guest_overrides(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -409,7 +408,7 @@ pub async fn get_self(State(s): State<AppState>, p: Principal) -> ApiResult<Json
         "id": link_id,
         "screen_id": screen_id,
         "screen_name": screen.name,
-        "expires_at": ends.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "expires_at": crate::util::stamp(ends),
         "organization_name": s.org_name(),
         "theme": playing_theme(&s, &screen).await?,
     })))
@@ -418,12 +417,7 @@ pub async fn get_self(State(s): State<AppState>, p: Principal) -> ApiResult<Json
 /// The theme of the space holding what the screen plays now, else the organization's.
 async fn playing_theme(s: &AppState, screen: &crate::models::ScreenRow) -> ApiResult<String> {
     let w = crate::reach::World::load(s).await?;
-    let groups: Vec<String> = w
-        .groups
-        .iter()
-        .filter(|(_, g)| g.screens.contains(&screen.id))
-        .map(|(id, _)| id.clone())
-        .collect();
+    let groups = w.groups_of(&screen.id);
     let entries = crate::schedule::entries_for_screen(s, &screen.id, &groups).await?;
     let now = chrono::Utc::now();
     let timeline = crate::schedule::screen_segments(
@@ -480,7 +474,7 @@ pub async fn extend_self(State(s): State<AppState>, p: Principal) -> ApiResult<J
     if new_expires <= chrono::Utc::now() {
         return Err(ApiError::unauthorized().because("guest_link_too_old"));
     }
-    let new_expires = new_expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let new_expires = crate::util::stamp(new_expires);
     sqlx::query("UPDATE guest_links SET expires_at = ? WHERE id = ?")
         .bind(&new_expires)
         .bind(&link_id)

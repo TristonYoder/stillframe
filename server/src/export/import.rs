@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use super::{data, upload, FORMAT};
-use crate::{state::AppState, storage::S3, util::now};
+use crate::{error::ApiError, state::AppState, storage::S3, util::now};
 
 #[derive(Debug, Default)]
 pub struct Imported {
@@ -56,13 +56,16 @@ fn plain_key(key: &str) -> bool {
             .any(|p| p.is_empty() || p == "." || p == "..")
 }
 
+fn plain(e: ApiError) -> anyhow::Error {
+    anyhow::anyhow!("{}", e.message)
+}
+
 /// Uploads one file, checking its SHA-256 on the way. False when it isn't what was listed.
 async fn put(s3: &S3, key: &str, path: &Path, sha: &str, check: bool) -> anyhow::Result<bool> {
     let mut file = tokio::fs::File::open(path).await?;
     let length = file.metadata().await?.len();
     let part = upload::part_size(length, upload::MIN_PART).context("a file is too large")?;
-    let fail = |e: crate::error::ApiError| anyhow::anyhow!("{}", e.message);
-    let id = s3.create_multipart(key, sha).await.map_err(fail)?;
+    let id = s3.create_multipart(key, sha).await.map_err(plain)?;
     let mut up = upload::Upload::new(s3, key, id.clone(), part);
     let mut hash = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
@@ -72,13 +75,13 @@ async fn put(s3: &S3, key: &str, path: &Path, sha: &str, check: bool) -> anyhow:
             break;
         }
         hash.update(&buf[..n]);
-        up.push(&buf[..n]).await.map_err(fail)?;
+        up.push(&buf[..n]).await.map_err(plain)?;
     }
     if check && hex::encode(hash.finalize()) != sha {
-        s3.abort_multipart(key, &id).await.map_err(fail)?;
+        s3.abort_multipart(key, &id).await.map_err(plain)?;
         return Ok(false);
     }
-    up.finish().await.map_err(fail)?;
+    up.finish().await.map_err(plain)?;
     Ok(true)
 }
 
@@ -358,7 +361,7 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
     let mut kept_blobs = vec![];
     if media.iter().any(|r| r.contains_key("file")) || blobs.iter().any(|b| b.contains_key("file"))
     {
-        let s3 = s.storage().map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        let s3 = s.storage().map_err(plain)?;
         for r in media.iter().filter(|r| r.contains_key("file")) {
             let (name, key) = (data::text(r, "file"), data::text(r, "object_key"));
             if stored.contains(key) {

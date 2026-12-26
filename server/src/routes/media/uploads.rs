@@ -665,10 +665,8 @@ pub async fn sweep_uploads(s: AppState) {
 /// One cleanup pass, also used by tests.
 pub async fn sweep_uploads_once(s: &AppState) {
     library::purge_expired_trash(s, chrono::Utc::now()).await;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let idle = (chrono::Utc::now() - IDLE_RESERVATION)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = crate::util::stamp(chrono::Utc::now() - chrono::Duration::hours(24));
+    let idle = crate::util::stamp(chrono::Utc::now() - IDLE_RESERVATION);
 
     let stale: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM media_uploads u WHERE created_at < ?1

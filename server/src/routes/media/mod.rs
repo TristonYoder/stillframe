@@ -127,6 +127,26 @@ pub async fn usage(
     Ok(Json(library::usage(&s, &p, &[m.id]).await?))
 }
 
+fn file_name_taken() -> ApiError {
+    ApiError::conflict(
+        "name_taken",
+        "That folder already has a file with that name. Use a different name.",
+    )
+    .because("file")
+}
+
+fn file_deleted() -> ApiError {
+    ApiError::unprocessable(
+        "media_missing",
+        "That file was deleted. Refresh and pick another.",
+    )
+}
+
+fn mime_missing() -> ApiError {
+    ApiError::bad_request("The file type is missing. Try uploading the file again.")
+        .because("mime_required")
+}
+
 async fn name_free(
     s: &AppState,
     folder_id: &str,
@@ -141,11 +161,7 @@ async fn name_free(
             .fetch_optional(&s.db)
             .await?;
     match taken {
-        Some(_) => Err(ApiError::conflict(
-            "name_taken",
-            "That folder already has a file with that name. Use a different name.",
-        )
-        .because("file")),
+        Some(_) => Err(file_name_taken()),
         None => Ok(()),
     }
 }
@@ -182,11 +198,7 @@ async fn check_thumbnail(s: &AppState, thumbnail: Option<&str>) -> ApiResult<()>
 
 fn taken_or(e: sqlx::Error) -> ApiError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::conflict(
-            "name_taken",
-            "That folder already has a file with that name. Use a different name.",
-        )
-        .because("file"),
+        sqlx::Error::Database(d) if d.is_unique_violation() => file_name_taken(),
         _ => e.into(),
     }
 }
@@ -217,10 +229,7 @@ pub async fn create(
     check_sha(&input.sha256)?;
     check_media_caps(&s, &p).await?;
     if input.mime.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "The file type is missing. Try uploading the file again.",
-        )
-        .because("mime_required"));
+        return Err(mime_missing());
     }
     let (space, name, path) = target(&s, &p, &input.folder_id, &input.name).await?;
     name_free(&s, &input.folder_id, &name, None).await?;
@@ -298,10 +307,7 @@ async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tr
         Some(f) => access::require_folder(p, &tree, f, Access::Edit)?,
         None => {
             access::require_space(p, &m.space_id, SpaceRole::Editor)?;
-            return Err(ApiError::unprocessable(
-                "media_missing",
-                "That file was deleted. Refresh and pick another.",
-            ));
+            return Err(file_deleted());
         }
     }
     Ok((m, tree))
@@ -606,10 +612,7 @@ pub async fn copy(
     let gate = s.media_gate.lock().await;
     let (source, _) = visible(&s, &p, &id).await?;
     if source.missing_at.is_some() {
-        return Err(ApiError::unprocessable(
-            "media_missing",
-            "That file was deleted. Refresh and pick another.",
-        ));
+        return Err(file_deleted());
     }
     if !library::space_holds_object(&s, &dest.space_id, &source.object_key).await? {
         let space = library::space(&s, &dest.space_id).await?;
@@ -675,10 +678,7 @@ pub async fn replace(
         check_sha(h)?;
     }
     if input.mime.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "The file type is missing. Try uploading the file again.",
-        )
-        .because("mime_required"));
+        return Err(mime_missing());
     }
     check_thumbnail(&s, input.thumbnail_sha256.as_deref()).await?;
     let (m, _) = editable(&s, &p, &id).await?;

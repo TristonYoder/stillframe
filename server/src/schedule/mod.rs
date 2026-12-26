@@ -517,8 +517,7 @@ pub fn screen_override(row: &ScreenRow) -> Option<Override> {
         until: row
             .override_until
             .as_deref()
-            .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
-            .map(|d| d.to_utc()),
+            .and_then(crate::util::parse_stamp),
         space_id: row.override_space_id.clone(),
         group_id: row.override_group_id.clone(),
     })
@@ -748,7 +747,7 @@ async fn tick(
     active: &mut HashMap<String, Option<(Option<String>, Display)>>,
     next: &mut DateTime<Utc>,
 ) -> ApiResult<()> {
-    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let stamp = crate::util::stamp(now);
     let expired: Vec<String> =
         sqlx::query_scalar("SELECT id FROM screens WHERE override_set = 1 AND override_until IS NOT NULL AND override_until <= ?")
             .bind(&stamp)

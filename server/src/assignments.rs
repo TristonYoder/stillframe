@@ -952,13 +952,11 @@ pub async fn sync_reported_outputs(
 }
 
 pub fn version_conflict(current: serde_json::Value) -> ApiError {
-    let mut e = ApiError::conflict(
-        "version_conflict",
+    ApiError::version_conflict(
         "Someone else changed these screen jobs. Reload and make your change again.",
+        "assignments",
+        &current,
     )
-    .because("assignments");
-    e.details.current = Some(current);
-    e
 }
 
 /// Validated full replace used by device and editor endpoints.

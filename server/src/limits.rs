@@ -249,13 +249,16 @@ impl Budgets {
     }
 }
 
+fn rate_limited(message: &str, wait: u64) -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+        .with("retry_after_secs", wait)
+}
+
 fn limited(wait: u64) -> ApiError {
-    ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
+    rate_limited(
         "Too many changes too quickly. Wait a few seconds and try again.",
+        wait,
     )
-    .with("retry_after_secs", wait)
 }
 
 /// Applies write rate limits per principal.
@@ -311,12 +314,10 @@ pub fn admit_guest_read(s: &AppState, p: &Principal) -> ApiResult<()> {
     s.budgets
         .admit(&format!("r\u{1f}{}", p.subject), 5.0, 300.0)
         .map_err(|wait| {
-            ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
+            rate_limited(
                 "Too many pictures asked for at once. Wait a few seconds and try again.",
+                wait,
             )
-            .with("retry_after_secs", wait)
         })
 }
 
@@ -519,8 +520,7 @@ const SWEEP_BATCH: i64 = 2000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
 pub(crate) fn days_ago(d: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::days(d))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::stamp(chrono::Utc::now() - chrono::Duration::days(d))
 }
 
 /// Deletes rows in batches and yields between batches.

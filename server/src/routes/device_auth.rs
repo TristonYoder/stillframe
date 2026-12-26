@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     Form, Json,
 };
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -81,7 +81,7 @@ pub async fn authorize(
         .get(header::USER_AGENT)
         .and_then(|h| h.to_str().ok())
         .and_then(|u| display_text(u, 200));
-    let cutoff = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cutoff = crate::util::stamp(Utc::now() - Duration::hours(1));
     sqlx::query("DELETE FROM device_authorizations WHERE expires_at < ?")
         .bind(cutoff)
         .execute(&s.db)
@@ -127,8 +127,7 @@ pub async fn authorize(
         }
     };
     let device_code = random_token(32);
-    let expires_at = (Utc::now() + Duration::seconds(LIFETIME_SECS))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let expires_at = crate::util::stamp(Utc::now() + Duration::seconds(LIFETIME_SECS));
     sqlx::query(
         "INSERT INTO device_authorizations (id, device_code_hash, user_code, client_name, user_agent, requester_ip, expires_at, interval_secs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -337,10 +336,8 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     let too_fast = row
         .last_polled_at
         .as_deref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .is_some_and(|t| {
-            (Utc::now() - t.with_timezone(&Utc)).num_milliseconds() < row.interval_secs * 1000 - 500
-        });
+        .and_then(crate::util::parse_stamp)
+        .is_some_and(|t| (Utc::now() - t).num_milliseconds() < row.interval_secs * 1000 - 500);
     if too_fast {
         sqlx::query("UPDATE device_authorizations SET interval_secs = interval_secs + 5, last_polled_at = ? WHERE id = ?").bind(now()).bind(&row.id).execute(&s.db).await?;
         return Ok(oauth_error("slow_down", "poll less often"));
@@ -412,7 +409,7 @@ pub async fn token(State(s): State<AppState>, Form(form): Form<TokenForm>) -> Ap
     let stale = at.is_some_and(|at| {
         approved_at
             .as_deref()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(crate::util::parse_stamp)
             .is_none_or(|a| a.timestamp() < at)
     });
     if stale {

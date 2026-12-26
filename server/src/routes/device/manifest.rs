@@ -27,12 +27,7 @@ pub async fn manifest(
     };
     let now = Utc::now();
     let w = World::load(&s).await?;
-    let screen_group_ids: Vec<String> = w
-        .groups
-        .iter()
-        .filter(|(_, g)| g.screens.contains(&screen.id))
-        .map(|(id, _)| id.clone())
-        .collect();
+    let screen_group_ids = w.groups_of(&screen.id);
     let entries = schedule::entries_for_screen(&s, &screen.id, &screen_group_ids).await?;
     let org = s.org_tz();
     let timeline = schedule::screen_segments(
@@ -95,7 +90,7 @@ pub async fn manifest(
             }
             // Charged after the hard check: an estimate never refuses what is scheduled, it
             // only leaves less room for optional playlists.
-            for m in canvas::player_files(&pl) {
+            for m in canvas::files_of(&pl.items, &pl.sections) {
                 if charged.insert(m) {
                     playlist_bytes += MEDIA_ESTIMATE;
                 }
@@ -115,7 +110,7 @@ pub async fn manifest(
                 continue;
             };
             canvas::strip_for_player(&mut pl);
-            let new_media: Vec<String> = canvas::player_files(&pl)
+            let new_media: Vec<String> = canvas::files_of(&pl.items, &pl.sections)
                 .into_iter()
                 .filter(|m| !charged.contains(m))
                 .collect::<HashSet<_>>()
@@ -140,7 +135,8 @@ pub async fn manifest(
             .collect();
     // A screen is only ever served files from the playing playlist's own space.
     for pl in playlists.iter_mut() {
-        let mut gone = foreign_media(&s, &pl.space_id, &canvas::player_files(pl)).await?;
+        let files = canvas::files_of(&pl.items, &pl.sections);
+        let mut gone = foreign_media(&s, &pl.space_id, &files).await?;
         gone.extend(missing.iter().cloned());
         canvas::prune_missing(pl, &gone);
     }
@@ -211,7 +207,7 @@ pub async fn manifest(
             .or_insert((pl_id.clone(), *first));
         match crate::routes::soundtracks::fetch(&s, sid).await {
             Ok(mut st) => {
-                let tracks: Vec<String> = st.tracks.iter().map(ToString::to_string).collect();
+                let tracks: HashSet<String> = st.tracks.iter().map(ToString::to_string).collect();
                 let mut gone = foreign_media(&s, &st.space_id, &tracks).await?;
                 gone.extend(missing.iter().cloned());
                 prune_soundtrack(&mut st, &gone);
@@ -267,7 +263,7 @@ pub async fn manifest(
         }
     };
     for pl in &playlists {
-        for m in canvas::player_files(pl) {
+        for m in canvas::files_of(&pl.items, &pl.sections) {
             push_need(m);
         }
     }
@@ -394,7 +390,11 @@ pub async fn manifest(
 }
 
 /// Those of `ids` that belong to a space other than `space_id`.
-async fn foreign_media(s: &AppState, space_id: &str, ids: &[String]) -> ApiResult<HashSet<String>> {
+async fn foreign_media(
+    s: &AppState,
+    space_id: &str,
+    ids: &HashSet<String>,
+) -> ApiResult<HashSet<String>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM media WHERE space_id != ?1 AND id IN (SELECT value FROM json_each(?2))",
     )

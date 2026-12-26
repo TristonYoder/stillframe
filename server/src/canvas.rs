@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{ApiError, ApiResult},
-    models::{ClipAudio, ItemKind, Playlist, PlaylistItem, Section},
+    models::{ClipAudio, ItemKind, Overlay, Playlist, PlaylistItem, Section},
     state::AppState,
 };
 
@@ -31,7 +31,7 @@ pub fn item_files(item: &PlaylistItem) -> Vec<Uuid> {
         ItemKind::Sequence => out.extend(item.pages.iter().flatten()),
     }
     if let Some(slide) = item.slide() {
-        out.extend(slide.overlay.iter().flat_map(super::models::Overlay::ids));
+        out.extend(slide.overlay.iter().flat_map(Overlay::ids));
         out.extend(slide.video);
     }
     out
@@ -44,14 +44,13 @@ pub fn backdrop_file(sections: &[Section], item: &PlaylistItem) -> Option<Uuid> 
     section.backdrop.as_ref().map(|b| b.media_id)
 }
 
-/// Every file a player needs for the playlist.
-pub fn player_files(pl: &Playlist) -> Vec<String> {
-    let backdrops = pl
-        .sections
+/// The files items and section backdrops show.
+pub fn files_of(items: &[PlaylistItem], sections: &[Section]) -> HashSet<String> {
+    let backdrops = sections
         .iter()
         .filter_map(|s| s.backdrop.as_ref())
         .map(|b| b.media_id);
-    pl.items
+    items
         .iter()
         .flat_map(item_files)
         .chain(backdrops)
@@ -69,6 +68,15 @@ pub fn ids_in(value: &Value, out: &mut HashSet<String>) {
         Value::Object(o) => o.values().for_each(|v| ids_in(v, out)),
         _ => {}
     }
+}
+
+/// Ids the editor's sources name; those that are files count as used.
+pub fn source_files(items: &[PlaylistItem]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for source in items.iter().filter_map(|i| i.slide()?.source.as_ref()) {
+        ids_in(source, &mut out);
+    }
+    out
 }
 
 /// Replaces ids in a copied slide's source.
@@ -140,7 +148,7 @@ pub fn strip_for_player(pl: &mut Playlist) {
     let used: HashSet<Uuid> = pl
         .items
         .iter()
-        .filter_map(super::models::PlaylistItem::section_id)
+        .filter_map(PlaylistItem::section_id)
         .collect();
     pl.sections.retain(|s| used.contains(&s.id));
 }
@@ -343,7 +351,7 @@ pub fn check_item(
                 format!("Item {i} can't be a slide. A slide needs a picture."),
             )));
         }
-        for m in slide.overlay.iter().flat_map(super::models::Overlay::ids) {
+        for m in slide.overlay.iter().flat_map(Overlay::ids) {
             check(&m, "image").map_err(at)?;
         }
         if let Some(m) = &slide.video {
@@ -398,9 +406,11 @@ fn timing(item: &PlaylistItem) -> (Option<u64>, Option<u64>, Option<u64>) {
     (item.trim_in_ms(), item.trim_out_ms(), item.poster_ms())
 }
 
+pub const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 /// Whether the bytes start a PNG that can be see-through: an alpha channel, or a `tRNS` chunk.
 fn png_has_alpha(head: &[u8]) -> bool {
-    if !head.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !head.starts_with(PNG_SIGNATURE) {
         return false;
     }
     let mut at = 8;

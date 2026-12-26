@@ -11,7 +11,7 @@ use std::{
 use axum::{extract::State, http::header, response::IntoResponse, routing::get, Router};
 use parking_lot::Mutex;
 
-use crate::{state::AppState, BRAND_SLUG};
+use crate::{state::AppState, util::count, BRAND_SLUG};
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const BUCKETS: &[f64] = &[
@@ -242,12 +242,6 @@ pub fn process() -> Option<(u64, f64)> {
 
 pub async fn render(s: &AppState) -> String {
     let p = BRAND_SLUG;
-    let count = |sql: &'static str| async move {
-        sqlx::query_scalar::<_, i64>(sql)
-            .fetch_one(&s.db)
-            .await
-            .unwrap_or(0)
-    };
     let screens: Vec<Option<String>> = sqlx::query_scalar("SELECT node_id FROM screens")
         .fetch_all(&s.db)
         .await
@@ -300,12 +294,12 @@ pub async fn render(s: &AppState) -> String {
         (
             "spaces",
             "Spaces",
-            count("SELECT COUNT(*) FROM spaces").await,
+            count(&s.db, "SELECT COUNT(*) FROM spaces").await,
         ),
         (
             "nodes",
             "Paired devices",
-            count("SELECT COUNT(*) FROM nodes").await,
+            count(&s.db, "SELECT COUNT(*) FROM nodes").await,
         ),
         (
             "nodes_online",
@@ -321,7 +315,7 @@ pub async fn render(s: &AppState) -> String {
         (
             "api_keys",
             "API keys, including expired ones",
-            count("SELECT COUNT(*) FROM api_keys").await,
+            count(&s.db, "SELECT COUNT(*) FROM api_keys").await,
         ),
         (
             "device_codes_pending",
@@ -331,7 +325,7 @@ pub async fn render(s: &AppState) -> String {
         (
             "db_schema_version",
             "SQLite schema version",
-            count("PRAGMA user_version").await,
+            count(&s.db, "PRAGMA user_version").await,
         ),
         (
             "uptime_seconds",
@@ -342,7 +336,7 @@ pub async fn render(s: &AppState) -> String {
         (
             "alert_outbox_depth",
             "Screen alerts waiting to be sent",
-            count("SELECT COUNT(*) FROM alert_outbox").await,
+            count(&s.db, "SELECT COUNT(*) FROM alert_outbox").await,
         ),
     ] {
         out.gauge(&n(name), help, value);

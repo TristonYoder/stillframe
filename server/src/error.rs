@@ -89,6 +89,16 @@ impl ApiError {
     pub fn conflict(code: &'static str, msg: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, msg)
     }
+    /// A 409 carrying the object as it is now, so the caller can redo the change on it.
+    pub fn version_conflict(
+        message: &str,
+        reason: &'static str,
+        current: &impl serde::Serialize,
+    ) -> Self {
+        let mut e = Self::conflict("version_conflict", message).because(reason);
+        e.details.current = serde_json::to_value(current).ok();
+        e
+    }
     pub fn because(mut self, reason: &'static str) -> Self {
         if let Some(message) = wording(self.code, reason) {
             self.message = message.into();

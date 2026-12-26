@@ -9,7 +9,9 @@ use crate::{
     access, audit,
     auth::SpaceRole,
     models::{PlaylistRow, PLAYLIST_COLUMNS},
+    notices,
     reach::World,
+    util::{parse_stamp, stamp},
 };
 
 /// How long a deleted item can be put back.
@@ -110,6 +112,11 @@ pub(super) async fn audit_content(
 ) {
     let detail = json!({ "kind": kind.as_str(), "name": name, "space_id": space_id });
     audit::record(s, p, action, Some(id), detail).await;
+}
+
+async fn audit_row(s: &AppState, p: Option<&Principal>, action: &str, row: &TrashRow) {
+    let kind = TrashKind::parse(&row.kind);
+    audit_content(s, p, action, &row.id, kind, &row.name, &row.space_id).await;
 }
 
 /// What a folder delete moved to Recently Deleted.
@@ -319,12 +326,8 @@ pub async fn list_trash(
 }
 
 fn purge_at(deleted_at: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(deleted_at)
-        .map(|t| {
-            (t + chrono::Duration::days(RECENTLY_DELETED_DAYS))
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        })
+    parse_stamp(deleted_at)
+        .map(|t| stamp(t + chrono::Duration::days(RECENTLY_DELETED_DAYS)))
         .unwrap_or_default()
 }
 
@@ -348,16 +351,7 @@ pub async fn restore_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<R
             Restored::default()
         }
     };
-    audit_content(
-        s,
-        Some(p),
-        "content.restored",
-        id,
-        kind,
-        &row.name,
-        &row.space_id,
-    )
-    .await;
+    audit_row(s, Some(p), "content.restored", &row).await;
     Ok(restored)
 }
 
@@ -474,11 +468,7 @@ async fn restore_files(s: &AppState, p: &Principal, row: &TrashRow) -> ApiResult
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE notices SET resolved_at = ? WHERE kind = 'media_missing' AND media_id = ? AND resolved_at IS NULL")
-            .bind(now())
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        notices::resolve_media_missing(&mut tx, id).await?;
     }
     remove_entry(&mut tx, &row.id).await?;
     tx.commit().await?;
@@ -719,14 +709,19 @@ async fn purge_entry(s: &AppState, row: &TrashRow) -> ApiResult<()> {
         .await?;
         remove_entry(&mut tx, &row.id).await?;
         tx.commit().await?;
+        // A failed delete stays tombstoned, and the sweep tries again.
         for (id, key) in files {
-            // A failed delete stays tombstoned, and the sweep tries again.
-            if let Err(e) = release_object(s, &key, &id).await {
-                tracing::warn!("deleting purged object {key}: {}", e.message);
-            }
+            release_purged(s, &key, &id).await;
         }
     }
     sweep_missing(s).await
+}
+
+/// Deletes a purged file's bytes. The caller holds `media_gate`.
+async fn release_purged(s: &AppState, key: &str, id: &str) {
+    if let Err(e) = release_object(s, key, id).await {
+        tracing::warn!("deleting purged object {key}: {}", e.message);
+    }
 }
 
 /// Delete Now.
@@ -734,17 +729,7 @@ pub async fn purge_trash(s: &AppState, p: &Principal, id: &str) -> ApiResult<()>
     let row = editable_entry(s, p, id).await?;
     drop(crate::auth::begin_space_edit(s, p, &row.space_id).await?);
     purge_entry(s, &row).await?;
-    let kind = TrashKind::parse(&row.kind);
-    audit_content(
-        s,
-        Some(p),
-        "content.purged",
-        id,
-        kind,
-        &row.name,
-        &row.space_id,
-    )
-    .await;
+    audit_row(s, Some(p), "content.purged", &row).await;
     Ok(())
 }
 
@@ -755,17 +740,7 @@ async fn purge_rows(s: &AppState, p: Option<&Principal>, rows: Vec<TrashRow>) {
             tracing::warn!("purging Recently Deleted item {}: {}", row.id, e.message);
             continue;
         }
-        let kind = TrashKind::parse(&row.kind);
-        audit_content(
-            s,
-            p,
-            "content.purged",
-            &row.id,
-            kind,
-            &row.name,
-            &row.space_id,
-        )
-        .await;
+        audit_row(s, p, "content.purged", &row).await;
     }
 }
 
@@ -788,7 +763,7 @@ pub async fn drop_space_trash(
     .bind(space_id)
     .fetch_all(&mut *conn)
     .await?;
-    let files = sqlx::query_as(
+    let files: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "DELETE FROM media WHERE space_id = ? AND (trash_id IS NOT NULL OR missing_at IS NOT NULL)
            AND id NOT IN (SELECT media_id FROM playlist_uses)
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
@@ -798,16 +773,8 @@ pub async fn drop_space_trash(
     .bind(space_id)
     .fetch_all(&mut *conn)
     .await?;
-    let at = crate::util::now();
     for (_, id, _) in &files {
-        sqlx::query(
-            "UPDATE notices SET resolved_at = ?
-             WHERE kind = 'media_missing' AND media_id = ? AND resolved_at IS NULL",
-        )
-        .bind(&at)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+        notices::resolve_media_missing(&mut *conn, id).await?;
     }
     sqlx::query("DELETE FROM trash WHERE space_id = ?")
         .bind(space_id)
@@ -821,9 +788,7 @@ pub async fn release_dropped_trash(s: &AppState, p: &Principal, dropped: Dropped
     {
         let _gate = s.media_gate.lock().await;
         for (key, id, _) in &dropped.files {
-            if let Err(e) = release_object(s, key, id).await {
-                tracing::warn!("deleting purged object {key}: {}", e.message);
-            }
+            release_purged(s, key, id).await;
         }
     }
     for thumb in dropped.files.iter().filter_map(|f| f.2.as_deref()) {
@@ -831,25 +796,14 @@ pub async fn release_dropped_trash(s: &AppState, p: &Principal, dropped: Dropped
             tracing::warn!("deleting purged thumbnail: {}", e.message);
         }
     }
-    for row in dropped.rows {
-        let kind = TrashKind::parse(&row.kind);
-        audit_content(
-            s,
-            Some(p),
-            "content.purged",
-            &row.id,
-            kind,
-            &row.name,
-            &row.space_id,
-        )
-        .await;
+    for row in &dropped.rows {
+        audit_row(s, Some(p), "content.purged", row).await;
     }
 }
 
 /// Removes what has been in Recently Deleted for `RECENTLY_DELETED_DAYS`.
 pub async fn purge_expired_trash(s: &AppState, at: chrono::DateTime<chrono::Utc>) {
-    let cutoff = (at - chrono::Duration::days(RECENTLY_DELETED_DAYS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = stamp(at - chrono::Duration::days(RECENTLY_DELETED_DAYS));
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TRASH_COLUMNS} FROM trash WHERE deleted_at <= ?"
     )))

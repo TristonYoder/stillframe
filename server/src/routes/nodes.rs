@@ -94,8 +94,7 @@ pub async fn tombstone(
             .execute(&mut *tx)
             .await?;
     }
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(90))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = crate::util::stamp(chrono::Utc::now() - chrono::Duration::days(90));
     sqlx::query("DELETE FROM revoked_tokens WHERE created_at < ?")
         .bind(cutoff)
         .execute(&mut *tx)

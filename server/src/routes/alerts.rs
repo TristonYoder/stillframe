@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -183,7 +183,7 @@ pub async fn mute(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let tz = may_mute(&s, &p, &id).await?;
-    let until = alerts::until_tomorrow(Utc::now(), tz).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let until = crate::util::stamp(alerts::until_tomorrow(Utc::now(), tz));
     sqlx::query("INSERT INTO alert_mutes (screen_id, until) VALUES (?1, ?2) ON CONFLICT(screen_id) DO UPDATE SET until = ?2")
         .bind(&id)
         .bind(&until)

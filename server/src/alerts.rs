@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use chrono::{DateTime, Duration as Span, SecondsFormat, Timelike, Utc};
+use chrono::{DateTime, Duration as Span, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ use crate::{
     reach::{self, World},
     schedule::{self, Display, Entry, Source},
     state::AppState,
-    util::new_id,
+    util::{new_id, parse_stamp, stamp},
 };
 
 /// How often outages are looked at.
@@ -77,40 +77,20 @@ impl Default for Settings {
 }
 
 pub async fn settings(s: &AppState) -> Result<Settings, sqlx::Error> {
-    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(SETTINGS_KEY)
-        .fetch_optional(&s.db)
-        .await?;
+    let stored = crate::settings::get(&s.db, SETTINGS_KEY).await?;
     Ok(stored
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default())
 }
 
 pub async fn save_settings(conn: &mut sqlx::SqliteConnection, v: &Settings) -> ApiResult<()> {
-    set(conn, SETTINGS_KEY, &serde_json::to_string(v)?).await?;
-    Ok(())
-}
-
-async fn set(conn: &mut sqlx::SqliteConnection, key: &str, value: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")
-        .bind(key)
-        .bind(value)
-        .execute(conn)
-        .await?;
+    crate::settings::set(conn, SETTINGS_KEY, &serde_json::to_string(v)?).await?;
     Ok(())
 }
 
 /// Email goes out only where a hosting gateway collects it.
 pub fn email_available(s: &AppState) -> bool {
     s.cfg.domain_members
-}
-
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-fn parse(t: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(t).ok().map(|t| t.to_utc())
 }
 
 /// "8:42 AM", with the date when it isn't today.
@@ -287,7 +267,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         };
         if s.hub.is_online(node) {
             let Some(o) = outage else { continue };
-            match o.back_since.as_deref().and_then(parse) {
+            match o.back_since.as_deref().and_then(parse_stamp) {
                 None => {
                     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
                     sqlx::query("UPDATE screen_outages SET back_since = ? WHERE id = ?")
@@ -302,7 +282,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
                 Some(since) if now - since >= Span::seconds(STEADY_SECS) => {
                     let mut line = None;
                     if o.alerted_at.is_some() && !muted.contains_key(&row.id) {
-                        let started = parse(&o.started_at).unwrap_or(since);
+                        let started = parse_stamp(&o.started_at).unwrap_or(since);
                         line = Some(json!({
                             "outage_id": o.id,
                             "screen_id": row.id,
@@ -322,7 +302,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
         let mut o = match outage {
             Some(mut o) => {
                 if let Some(back) = o.back_since.take() {
-                    let since = parse(&back).unwrap_or(now);
+                    let since = parse_stamp(&back).unwrap_or(now);
                     if now - since >= Span::seconds(BLIP_SECS) {
                         o.due_from = None;
                     }
@@ -350,7 +330,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
             None => {
                 // Never connected is not an outage.
                 let seen = heard.get(&row.id).or(row.last_seen_at.as_ref());
-                let Some(seen) = seen.and_then(|t| parse(t)) else {
+                let Some(seen) = seen.and_then(|t| parse_stamp(t)) else {
                     continue;
                 };
                 let started = seen.max(boot).min(now);
@@ -393,7 +373,7 @@ pub async fn tick(s: &AppState, now: DateTime<Utc>, boot: DateTime<Utc>) -> ApiR
                 .await?;
             o.due_from = due;
         }
-        let Some(due) = o.due_from.as_deref().and_then(parse) else {
+        let Some(due) = o.due_from.as_deref().and_then(parse_stamp) else {
             continue;
         };
         if !muted.contains_key(&row.id) {
@@ -464,7 +444,8 @@ async fn close(
     o: &Outage,
     at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let short = parse(&o.started_at).is_some_and(|t| (at - t).num_seconds() < HISTORY_FLOOR_SECS);
+    let short =
+        parse_stamp(&o.started_at).is_some_and(|t| (at - t).num_seconds() < HISTORY_FLOOR_SECS);
     let sql = if short && o.alerted_at.is_none() {
         "DELETE FROM screen_outages WHERE id = ?2 AND ?1 != ''"
     } else {
@@ -524,7 +505,7 @@ async fn alert(
     let mut alerted = vec![];
     for (row, o, _, playing) in waiting {
         let tz = schedule::screen_tz(row, &org);
-        let started = parse(&o.started_at).unwrap_or(now);
+        let started = parse_stamp(&o.started_at).unwrap_or(now);
         let playlist = playlist_name(s, playing.playlist_id.as_deref()).await?;
         let admins = space_admins(s, &row.id).await?;
         let spaces: Vec<&str> = w
@@ -594,6 +575,23 @@ async fn alert(
     Ok(())
 }
 
+/// Leaves mail for the hosting gateway to collect.
+pub(crate) async fn enqueue_mail(
+    conn: &mut sqlx::SqliteConnection,
+    kind: &str,
+    payload: &Value,
+    at: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, ?, ?, ?)")
+        .bind(new_id())
+        .bind(kind)
+        .bind(payload.to_string())
+        .bind(stamp(at))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn queue(
     s: &AppState,
     conn: &mut sqlx::SqliteConnection,
@@ -607,13 +605,7 @@ async fn queue(
     }
     for part in screens.chunks(LINES_PER_MAIL) {
         let payload = json!({ "send_to": cfg.send_to, "screens": part });
-        sqlx::query("INSERT INTO alert_outbox (id, kind, payload, created_at) VALUES (?, ?, ?, ?)")
-            .bind(new_id())
-            .bind(kind)
-            .bind(payload.to_string())
-            .bind(stamp(now))
-            .execute(&mut *conn)
-            .await?;
+        enqueue_mail(conn, kind, &payload, now).await?;
     }
     Ok(())
 }
@@ -631,10 +623,7 @@ async fn summary(
         return Ok(());
     }
     let day = local.date_naive().to_string();
-    let last: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(SUMMARY_KEY)
-        .fetch_optional(&s.db)
-        .await?;
+    let last = crate::settings::get(&s.db, SUMMARY_KEY).await?;
     if last.as_deref() == Some(day.as_str()) {
         return Ok(());
     }
@@ -656,11 +645,11 @@ async fn summary(
             "screen_id": row.id,
             "name": row.name,
             "space_admins": space_admins(s, &row.id).await?,
-            "since": clock(parse(&o.started_at).unwrap_or(now), now, tz),
+            "since": clock(parse_stamp(&o.started_at).unwrap_or(now), now, tz),
         }));
     }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    set(&mut tx, SUMMARY_KEY, &day).await?;
+    crate::settings::set(&mut tx, SUMMARY_KEY, &day).await?;
     queue(s, &mut tx, "summary", cfg, &lines, now).await?;
     tx.commit().await?;
     Ok(())

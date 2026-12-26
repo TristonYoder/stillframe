@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::layer::{Context, Layer};
 
-use crate::state::AppState;
+use crate::{state::AppState, util::count};
 
 pub const ENDPOINT: &str = "https://telemetry.stillfra.me/v1/report";
 pub const SCHEMA: u32 = 1;
@@ -230,15 +230,9 @@ fn save(dir: &Path, saved: &Saved) -> std::io::Result<()> {
 
 /// What would be sent now, without the errors.
 pub async fn report(s: &AppState, install_id: &str) -> Report {
-    let count = |sql: &'static str| async move {
-        sqlx::query_scalar::<_, i64>(sql)
-            .fetch_one(&s.db)
-            .await
-            .unwrap_or(0)
-    };
     let mut features = vec![];
     for (name, sql) in FEATURES {
-        if count(sql).await != 0 {
+        if count(&s.db, sql).await != 0 {
             features.push((*name).to_string());
         }
     }
@@ -261,8 +255,8 @@ pub async fn report(s: &AppState, install_id: &str) -> Report {
         arch: std::env::consts::ARCH.into(),
         counts: Counts {
             organizations: bucket(1).into(),
-            screens: bucket(count("SELECT COUNT(*) FROM screens").await).into(),
-            spaces: bucket(count("SELECT COUNT(*) FROM spaces").await).into(),
+            screens: bucket(count(&s.db, "SELECT COUNT(*) FROM screens").await).into(),
+            spaces: bucket(count(&s.db, "SELECT COUNT(*) FROM spaces").await).into(),
         },
         features,
         errors: vec![],

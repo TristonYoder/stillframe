@@ -601,7 +601,7 @@ pub async fn set_override_row(
         Some(pl) => w.playlist_space.get(pl).cloned(),
         None => actor.space_id.clone(),
     };
-    let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let until = until.map(crate::util::stamp);
     sqlx::query(
         "UPDATE screens SET override_set = 1, override_playlist_id = ?, override_until = ?, override_set_at = ?, \
          override_set_by = ?, override_set_by_name = ?, override_space_id = ?, override_group_id = ? WHERE id = ?",
