@@ -5624,15 +5624,12 @@ components:
           format: uuid
           description: >-
             A section of this playlist. This and the canvas fields below follow one rule in an
-            update: left out keeps the stored value and null clears it.
+            update: left out keeps the stored value and null clears it, `slide` included.
         trim_in_ms: { type: [integer, 'null'], minimum: 0, description: Video start; before trim_out_ms }
         trim_out_ms: { type: [integer, 'null'], minimum: 0, description: Video end; within the video }
         poster_ms: { type: [integer, 'null'], minimum: 0, description: Poster frame time }
         notes: { type: [string, 'null'], maxLength: 4000, description: Never sent to players }
-        slide:
-          oneOf:
-            - { $ref: '#/components/schemas/Slide' }
-            - { type: 'null' }
+        slide: { $ref: '#/components/schemas/Slide' }
 
     Slide:
       type: object
