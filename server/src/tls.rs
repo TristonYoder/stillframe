@@ -1,5 +1,5 @@
 //! Self-signed TLS for the TCP listener, speaking TLS and plain HTTP on one port.
-//! Clients pin the SHA-256 of the certificate's SubjectPublicKeyInfo, so the key must outlive certificates.
+//! Clients pin the SHA-256 of the certificate's `SubjectPublicKeyInfo`, so the key must outlive certificates.
 
 use std::{
     future::Future,
@@ -38,7 +38,7 @@ const VALID_DAYS: i64 = 824;
 const RENEW_WITHIN_DAYS: i64 = 30;
 
 pub struct Tls {
-    /// Lowercase hex SHA-256 of the certificate's SubjectPublicKeyInfo DER.
+    /// Lowercase hex SHA-256 of the certificate's `SubjectPublicKeyInfo` DER.
     pub pin: String,
     pub config: Arc<ServerConfig>,
 }

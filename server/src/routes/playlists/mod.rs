@@ -43,7 +43,7 @@ pub struct Summary {
     preview_media_ids: Vec<String>,
     #[sqlx(skip)]
     access: &'static str,
-    /// Raw items JSON, used to compute preview_media_ids.
+    /// Raw items JSON, used to compute `preview_media_ids`.
     #[serde(skip)]
     items: String,
 }
@@ -57,7 +57,7 @@ fn preview_media_ids(items_json: &str, valid: &HashSet<String>) -> Vec<String> {
     'items: for item in items {
         let kind = item.get("kind").and_then(|k| k.as_str());
         match kind {
-            Some("video") | Some("image") => {
+            Some("video" | "image") => {
                 let Some(id) = item.get("media_id").and_then(|m| m.as_str()) else {
                     continue;
                 };

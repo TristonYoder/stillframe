@@ -447,9 +447,12 @@ pub async fn page(
     let pairs: Vec<String> = t
         .columns
         .iter()
-        .map(|c| match t.json.contains(c) {
-            true => format!("'{c}', json(\"{c}\")"),
-            false => format!("'{c}', \"{c}\""),
+        .map(|c| {
+            if t.json.contains(c) {
+                format!("'{c}', json(\"{c}\")")
+            } else {
+                format!("'{c}', \"{c}\"")
+            }
         })
         .collect();
     let sql = format!(
