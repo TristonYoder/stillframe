@@ -38,8 +38,9 @@ const fn table(name: &'static str, file: &'static str, columns: &'static [&'stat
 /// Files that are part of the organization: not deleted, or still named by a playlist or
 /// soundtrack. The latter travel without their bytes.
 pub const MEDIA_KEPT: &str = "(trash_id IS NULL
-    OR EXISTS (SELECT 1 FROM playlist_media pm WHERE pm.media_id = media.id)
-    OR EXISTS (SELECT 1 FROM soundtrack_media sm WHERE sm.media_id = media.id))";
+    OR EXISTS (SELECT 1 FROM playlist_uses pm WHERE pm.media_id = media.id)
+    OR EXISTS (SELECT 1 FROM soundtrack_media sm WHERE sm.media_id = media.id)
+    OR EXISTS (SELECT 1 FROM template_media tm WHERE tm.media_id = media.id))";
 
 /// The settings that belong to the organization; an import takes no others.
 pub const SETTING_KEYS: &[&str] = &[
@@ -52,11 +53,12 @@ pub const SETTING_KEYS: &[&str] = &[
     "guest_remote_enabled",
     "guest_remote_duration_minutes",
     "screen_alerts",
+    "org_brand",
 ];
 
 const SETTINGS: &str = "key IN ('org_name', 'org_timezone', 'org_image', 'org_theme',
     'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes',
-    'screen_alerts')";
+    'screen_alerts', 'org_brand')";
 
 /// In the order an import inserts them.
 pub const TABLES: &[Table] = &[
@@ -169,7 +171,7 @@ pub const TABLES: &[Table] = &[
         )
     },
     Table {
-        json: &["defaults", "items", "soundtrack"],
+        json: &["defaults", "items", "sections", "soundtrack"],
         ..table(
             "playlists",
             "playlists",
@@ -185,12 +187,18 @@ pub const TABLES: &[Table] = &[
                 "updated_at",
                 "updated_by",
                 "soundtrack",
+                "sections",
             ],
         )
     },
     table(
         "playlist_media",
         "playlist-media",
+        &["playlist_id", "media_id"],
+    ),
+    table(
+        "playlist_source_media",
+        "playlist-source-media",
         &["playlist_id", "media_id"],
     ),
     Table {
@@ -223,6 +231,27 @@ pub const TABLES: &[Table] = &[
         "playlist_soundtracks",
         "playlist-soundtracks",
         &["playlist_id", "soundtrack_id"],
+    ),
+    Table {
+        json: &["source"],
+        ..table(
+            "templates",
+            "templates",
+            &[
+                "id",
+                "space_id",
+                "name",
+                "version",
+                "source",
+                "updated_at",
+                "updated_by",
+            ],
+        )
+    },
+    table(
+        "template_media",
+        "template-media",
+        &["template_id", "media_id"],
     ),
     table(
         "floor_plans",
@@ -593,7 +622,7 @@ pub fn readme(r: &Readme) -> String {
     let mut out = format!(
         "{org}: a copy of your organization\nMade {made} by {brand}.\n\n\
          WHAT IS HERE\n\n\
-         data/      Spaces, playlists, soundtracks, schedules, screens, settings and people, as JSON.\n",
+         data/      Spaces, playlists, soundtracks, templates, schedules, screens, settings and people, as JSON.\n",
         org = r.org,
         made = r.made,
     );

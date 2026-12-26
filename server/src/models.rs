@@ -201,7 +201,7 @@ pub enum WaitingDisplay {
     Black,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipAudio {
     Inherit,
@@ -251,9 +251,46 @@ pub struct PlaylistItem {
         skip_serializing_if = "unset"
     )]
     pub show_until: Option<Option<String>>,
+    /// The canvas fields follow the show dates' rule: left out keeps, null clears.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub section_id: Option<Option<Uuid>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub trim_in_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub trim_out_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub poster_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub notes: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub slide: Option<Option<Slide>>,
 }
 
-fn unset(value: &Option<Option<String>>) -> bool {
+fn unset<T>(value: &Option<Option<T>>) -> bool {
     matches!(value, None | Some(None))
 }
 
@@ -264,6 +301,114 @@ impl PlaylistItem {
 
     pub fn show_until(&self) -> Option<&str> {
         self.show_until.as_ref()?.as_deref()
+    }
+
+    pub fn section_id(&self) -> Option<Uuid> {
+        self.section_id.flatten()
+    }
+
+    pub fn trim_in_ms(&self) -> Option<u64> {
+        self.trim_in_ms.flatten()
+    }
+
+    pub fn trim_out_ms(&self) -> Option<u64> {
+        self.trim_out_ms.flatten()
+    }
+
+    pub fn poster_ms(&self) -> Option<u64> {
+        self.poster_ms.flatten()
+    }
+
+    pub fn notes(&self) -> Option<&str> {
+        self.notes.as_ref()?.as_deref()
+    }
+
+    pub fn slide(&self) -> Option<&Slide> {
+        self.slide.as_ref()?.as_ref()
+    }
+
+    pub fn slide_mut(&mut self) -> Option<&mut Slide> {
+        self.slide.as_mut()?.as_mut()
+    }
+}
+
+/// A run of items that may share a backdrop.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Section {
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop: Option<Backdrop>,
+}
+
+/// A video that keeps playing under the slides of its section.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Backdrop {
+    pub media_id: Uuid,
+    #[serde(default = "muted")]
+    pub audio: ClipAudio,
+    #[serde(default)]
+    pub shade: Shade,
+    #[serde(default)]
+    pub fit: Fit,
+}
+
+fn muted() -> ClipAudio {
+    ClipAudio::Mute
+}
+
+/// Where the player darkens a backdrop, under the overlay.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Shade {
+    #[default]
+    None,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Full,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    #[default]
+    Fill,
+    Fit,
+}
+
+/// One composed picture. The item's `media_id` is the flat composite.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Slide {
+    /// Transparent pictures shown over a video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Overlay>,
+    /// The slide's own video, when it isn't in a section with a backdrop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_rev: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer_version: Option<i64>,
+    /// The editor's layers. Kept as sent; players never get it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<serde_json::Value>,
+}
+
+/// One overlay per output height.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Overlay {
+    #[serde(default, rename = "2160", skip_serializing_if = "Option::is_none")]
+    pub uhd: Option<Uuid>,
+    #[serde(default, rename = "1080", skip_serializing_if = "Option::is_none")]
+    pub hd: Option<Uuid>,
+}
+
+impl Overlay {
+    pub fn ids(&self) -> impl Iterator<Item = Uuid> {
+        [self.uhd, self.hd].into_iter().flatten()
     }
 }
 
@@ -307,6 +452,8 @@ pub struct PlaylistInput {
     #[serde(default)]
     pub items: Vec<PlaylistItem>,
     #[serde(default)]
+    pub sections: Vec<Section>,
+    #[serde(default)]
     pub soundtrack: Option<SoundtrackCue>,
 }
 
@@ -318,6 +465,9 @@ pub struct PlaylistUpdate {
     pub looping: bool,
     pub defaults: PlaylistDefaults,
     pub items: Vec<PlaylistItem>,
+    /// Left out keeps the stored sections.
+    #[serde(default)]
+    pub sections: Option<Vec<Section>>,
     #[serde(default)]
     pub soundtrack: Option<SoundtrackCue>,
 }
@@ -334,6 +484,8 @@ pub struct Playlist {
     pub looping: bool,
     pub defaults: PlaylistDefaults,
     pub items: Vec<PlaylistItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
     #[serde(default, skip_serializing_if = "is_inherit")]
     pub soundtrack: Option<SoundtrackCue>,
     pub updated_at: String,
@@ -356,13 +508,14 @@ pub struct PlaylistRow {
     pub looping: bool,
     pub defaults: String,
     pub items: String,
+    pub sections: String,
     pub soundtrack: Option<String>,
     pub updated_at: String,
     pub updated_by: Option<String>,
 }
 
 pub const PLAYLIST_COLUMNS: &str =
-    "id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by";
+    "id, space_id, folder_id, name, version, loop, defaults, items, sections, soundtrack, updated_at, updated_by";
 
 impl PlaylistRow {
     pub fn into_playlist(self) -> Result<Playlist, serde_json::Error> {
@@ -375,6 +528,7 @@ impl PlaylistRow {
             looping: self.looping,
             defaults: serde_json::from_str(&self.defaults)?,
             items: serde_json::from_str(&self.items)?,
+            sections: serde_json::from_str(&self.sections)?,
             soundtrack: match &self.soundtrack {
                 Some(s) => Some(serde_json::from_str(s)?),
                 None => None,

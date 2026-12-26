@@ -2,8 +2,8 @@ use crate::error::ApiQuery;
 use std::collections::{HashMap, HashSet};
 
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{FromRequestParts, Path, State},
+    http::{request::Parts, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -12,11 +12,12 @@ use uuid::Uuid;
 use crate::{
     access,
     auth::{Principal, SpaceRole},
+    canvas,
     error::{ApiError, ApiJson, ApiResult},
     library,
     models::{
         CueMode, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem,
-        PlaylistRow, PlaylistUpdate, SoundtrackCue, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
+        PlaylistRow, PlaylistUpdate, Section, SoundtrackCue, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
     schedule, show_dates,
     state::AppState,
@@ -193,6 +194,39 @@ async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<Playlist> 
     Ok(pl)
 }
 
+/// A caller who may edit the playlist in the path. Checked before the body, which can be large,
+/// is read.
+pub struct PlaylistEditor(Principal);
+
+impl FromRequestParts<AppState> for PlaylistEditor {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, s: &AppState) -> ApiResult<Self> {
+        let p = Principal::from_request_parts(parts, s).await?;
+        let Path(id) = Path::<String>::from_request_parts(parts, s)
+            .await
+            .map_err(|_| ApiError::missing(crate::error::missing::PLAYLIST))?;
+        editable(s, &p, &id).await?;
+        Ok(Self(p))
+    }
+}
+
+/// As [`PlaylistEditor`], where the space is named in the body: an editor of some space.
+pub struct AnyEditor(Principal);
+
+impl FromRequestParts<AppState> for AnyEditor {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, s: &AppState) -> ApiResult<Self> {
+        let p = Principal::from_request_parts(parts, s).await?;
+        super::assignments::require_user(&p)?;
+        let edits = |space: &str| p.role_in(space).is_some_and(|r| r >= SpaceRole::Editor);
+        // An organization role reaches every space, whichever id is asked about.
+        if !edits("") && !p.memberships.iter().any(|m| edits(&m.space_id)) {
+            return Err(ApiError::forbidden());
+        }
+        Ok(Self(p))
+    }
+}
+
 pub async fn get(
     State(s): State<AppState>,
     p: Principal,
@@ -287,30 +321,48 @@ fn check_cue(
     }
 }
 
-/// Checks items and cues in `space_id`. `existing` is media the playlist already holds.
-async fn validate(
-    s: &AppState,
-    space_id: &str,
-    existing: &HashSet<String>,
-    defaults: &PlaylistDefaults,
-    items: &mut [PlaylistItem],
-    soundtrack: &Option<SoundtrackCue>,
-) -> ApiResult<()> {
-    let rows: Vec<(String, String, String, bool)> =
-        sqlx::query_as("SELECT id, kind, space_id, missing_at IS NOT NULL FROM media")
-            .fetch_all(&s.db)
-            .await?;
-    let media: HashMap<String, String> = rows
+/// A playlist as sent, to be checked.
+struct Draft<'a> {
+    space_id: &'a str,
+    /// Media the playlist already holds.
+    existing: &'a HashSet<String>,
+    /// Its items as stored.
+    stored: &'a [PlaylistItem],
+    defaults: &'a PlaylistDefaults,
+    items: &'a mut [PlaylistItem],
+    sections: &'a [Section],
+    soundtrack: &'a Option<SoundtrackCue>,
+}
+
+/// The files a playlist holds: those it plays, and those only its designs name.
+struct Held {
+    played: HashSet<String>,
+    designed: HashSet<String>,
+}
+
+/// Checks items, sections and cues. Returns every file the playlist uses.
+async fn validate(s: &AppState, draft: Draft<'_>) -> ApiResult<Held> {
+    let Draft {
+        space_id,
+        existing,
+        stored,
+        defaults,
+        items,
+        sections,
+        soundtrack,
+    } = draft;
+    let rows: Vec<canvas::FileInfo> = sqlx::query_as(canvas::FILE_INFO).fetch_all(&s.db).await?;
+    let media: HashMap<String, canvas::FileInfo> = rows
         .into_iter()
-        .filter(|(id, _, space, missing)| {
-            let held = existing.contains(id);
-            access::media_usable(space_id, space, held) && (held || !missing)
+        .filter(|m| {
+            let held = existing.contains(&m.id);
+            access::media_usable(space_id, &m.space_id, held) && (held || !m.missing)
         })
-        .map(|(id, kind, _, _)| (id, kind))
+        .map(|m| (m.id.clone(), m))
         .collect();
     let check = |id: &Uuid, kind: &str| -> ApiResult<()> {
         let key = id.to_string();
-        match media.get(&key) {
+        match media.get(&key).map(|m| m.kind.as_str()) {
             None => Err(access::media_not_addable(&key, space_id)),
             Some(k) if k == kind => Ok(()),
             Some(k) => Err(invalid(format!(
@@ -322,6 +374,15 @@ async fn validate(
             .with("expected", kind)),
         }
     };
+    canvas::check_sections(sections)?;
+    for backdrop in sections.iter().filter_map(|s| s.backdrop.as_ref()) {
+        check(&backdrop.media_id, "video")?;
+    }
+    let section_ids: HashSet<Uuid> = sections.iter().map(|s| s.id).collect();
+    let before: HashMap<Uuid, &PlaylistItem> = stored
+        .iter()
+        .filter_map(|item| Some((item.id?, item)))
+        .collect();
 
     if defaults.transition.duration_ms > 10000 {
         return Err(
@@ -398,6 +459,14 @@ async fn validate(
                 }
             }
         }
+        canvas::check_item(
+            i,
+            item,
+            before.get(&id).copied(),
+            &section_ids,
+            &media,
+            check,
+        )?;
         if let Some(e) = item.duration_ms.and_then(too_long) {
             return Err(e.with("item", i));
         }
@@ -434,7 +503,72 @@ async fn validate(
             check_cue(space_id, c, &known, Some(i))?;
         }
     }
+    check_size(items, sections)?;
+    check_overlays(s, items, stored, &media).await?;
+    let played = used_files(items, sections);
+    let designed = source_files(items)
+        .into_iter()
+        .filter(|id| media.contains_key(id) && !played.contains(id))
+        .collect();
+    Ok(Held { played, designed })
+}
+
+fn overlays(items: &[PlaylistItem]) -> impl Iterator<Item = Uuid> + '_ {
+    items
+        .iter()
+        .filter_map(|i| i.slide()?.overlay.as_ref())
+        .flat_map(super::super::models::Overlay::ids)
+}
+
+/// Reads each overlay the playlist didn't have before: a file that was fine stays fine.
+async fn check_overlays(
+    s: &AppState,
+    items: &[PlaylistItem],
+    stored: &[PlaylistItem],
+    media: &HashMap<String, canvas::FileInfo>,
+) -> ApiResult<()> {
+    let mut seen: HashSet<Uuid> = overlays(stored).collect();
+    for id in overlays(items) {
+        if let Some(file) = media.get(&id.to_string()).filter(|_| seen.insert(id)) {
+            canvas::check_overlay(s, file).await?;
+        }
+    }
     Ok(())
+}
+
+fn check_size(items: &[PlaylistItem], sections: &[Section]) -> ApiResult<()> {
+    let size = serde_json::to_vec(items)?.len() + serde_json::to_vec(sections)?.len();
+    if size > canvas::MAX_PLAYLIST_BYTES {
+        return Err(
+            invalid("This playlist's designs are too large. Split it into two playlists.")
+                .because("playlist_too_large")
+                .with("max_bytes", canvas::MAX_PLAYLIST_BYTES),
+        );
+    }
+    Ok(())
+}
+
+/// The files items and backdrops show.
+fn used_files(items: &[PlaylistItem], sections: &[Section]) -> HashSet<String> {
+    let backdrops = sections
+        .iter()
+        .filter_map(|s| s.backdrop.as_ref())
+        .map(|b| b.media_id);
+    items
+        .iter()
+        .flat_map(canvas::item_files)
+        .chain(backdrops)
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Ids the editor's sources name; those that are files count as used.
+fn source_files(items: &[PlaylistItem]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for source in items.iter().filter_map(|i| i.slide()?.source.as_ref()) {
+        canvas::ids_in(source, &mut out);
+    }
+    out
 }
 
 /// Show dates are well formed and leave some time to show.
@@ -448,41 +582,6 @@ fn check_show_dates(item: &PlaylistItem) -> ApiResult<()> {
         (Some(from), Some(until)) if until <= from => Err(bad()),
         _ => Ok(()),
     }
-}
-
-/// Older apps don't send show dates: an item keeps the ones it has unless the update names them.
-fn keep_show_dates(items: &mut [PlaylistItem], stored: &[PlaylistItem]) {
-    let stored: HashMap<Uuid, &PlaylistItem> = stored
-        .iter()
-        .filter_map(|item| Some((item.id?, item)))
-        .collect();
-    for item in items {
-        let Some(old) = item.id.and_then(|id| stored.get(&id)) else {
-            continue;
-        };
-        if item.show_from.is_none() {
-            item.show_from.clone_from(&old.show_from);
-        }
-        if item.show_until.is_none() {
-            item.show_until.clone_from(&old.show_until);
-        }
-    }
-}
-
-fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
-    let mut set = HashSet::new();
-    // By kind: an id the item doesn't play was never checked, so it is never recorded.
-    for item in items {
-        match item.kind {
-            ItemKind::Video | ItemKind::Image => {
-                set.extend(item.media_id.iter().map(ToString::to_string));
-            }
-            ItemKind::Sequence => {
-                set.extend(item.pages.iter().flatten().map(ToString::to_string));
-            }
-        }
-    }
-    set
 }
 
 fn referenced_soundtracks(
@@ -521,6 +620,32 @@ async fn sync_soundtrack_refs(
     Ok(())
 }
 
+async fn hold(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    playlist_id: &str,
+    held: &Held,
+) -> ApiResult<()> {
+    for (sql, files) in [
+        (
+            "INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)",
+            &held.played,
+        ),
+        (
+            "INSERT INTO playlist_source_media (playlist_id, media_id) VALUES (?, ?)",
+            &held.designed,
+        ),
+    ] {
+        for m in files {
+            sqlx::query(sql)
+                .bind(playlist_id)
+                .bind(m)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Checks room for one more playlist in the space.
 async fn check_caps(s: &AppState, p: &Principal, space_id: &str) -> ApiResult<()> {
     crate::limits::quota(
@@ -548,7 +673,9 @@ struct NewPlaylist<'a> {
     looping: bool,
     defaults: &'a PlaylistDefaults,
     items: &'a [PlaylistItem],
+    sections: &'a [Section],
     soundtrack: &'a Option<SoundtrackCue>,
+    held: &'a Held,
 }
 
 async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<String> {
@@ -559,8 +686,8 @@ async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<St
         None => None,
     };
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, sections, soundtrack, updated_at, updated_by)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(n.space_id)
@@ -569,18 +696,13 @@ async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<St
     .bind(n.looping)
     .bind(serde_json::to_string(n.defaults)?)
     .bind(serde_json::to_string(n.items)?)
+    .bind(serde_json::to_string(n.sections)?)
     .bind(soundtrack)
     .bind(now())
     .bind(&p.subject)
     .execute(&mut *tx)
     .await?;
-    for m in referenced_media(n.items) {
-        sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
-            .bind(&id)
-            .bind(m)
-            .execute(&mut *tx)
-            .await?;
-    }
+    hold(&mut tx, &id, n.held).await?;
     sync_soundtrack_refs(&mut tx, &id, n.soundtrack, n.items).await?;
     tx.commit().await?;
     Ok(id)
@@ -588,7 +710,7 @@ async fn insert(s: &AppState, p: &Principal, n: NewPlaylist<'_>) -> ApiResult<St
 
 pub async fn create(
     State(s): State<AppState>,
-    p: Principal,
+    AnyEditor(p): AnyEditor,
     ApiJson(mut input): ApiJson<PlaylistInput>,
 ) -> ApiResult<(StatusCode, Json<Playlist>)> {
     // Access as it is now that the body is in, not as it was when the request began.
@@ -605,13 +727,17 @@ pub async fn create(
     super::check_item_folder(&s, &input.space_id, input.folder_id.as_deref()).await?;
     // Hold `media_gate` so media can't change space between check and save.
     let gate = s.media_gate.lock().await;
-    validate(
+    let held = validate(
         &s,
-        &input.space_id,
-        &HashSet::new(),
-        &defaults,
-        &mut input.items,
-        &input.soundtrack,
+        Draft {
+            space_id: &input.space_id,
+            existing: &HashSet::new(),
+            stored: &[],
+            defaults: &defaults,
+            items: &mut input.items,
+            sections: &input.sections,
+            soundtrack: &input.soundtrack,
+        },
     )
     .await?;
     let id = insert(
@@ -624,7 +750,9 @@ pub async fn create(
             looping: input.looping.unwrap_or(true),
             defaults: &defaults,
             items: &input.items,
+            sections: &input.sections,
             soundtrack: &input.soundtrack,
+            held: &held,
         },
     )
     .await?;
@@ -664,7 +792,7 @@ pub async fn copy(
     let gate = s.media_gate.lock().await;
     let mut source = visible(&s, &p, &id).await?;
     let used: Vec<Media> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {MEDIA_COLUMNS} FROM media WHERE id IN (SELECT media_id FROM playlist_media WHERE playlist_id = ?)
+        "SELECT {MEDIA_COLUMNS} FROM media WHERE id IN (SELECT media_id FROM playlist_uses WHERE playlist_id = ?)
          ORDER BY path"
     )))
     .bind(&id)
@@ -675,7 +803,7 @@ pub async fn copy(
         .filter(|m| m.missing_at.is_some())
         .map(|m| m.id.clone())
         .collect();
-    super::device::prune_missing(&mut source, &missing);
+    canvas::prune_missing(&mut source, &missing);
     if let Some(name) = name {
         source.name = name;
     }
@@ -692,6 +820,23 @@ pub async fn copy(
     for item in &mut source.items {
         item.media_id.iter_mut().for_each(swap);
         item.pages.iter_mut().flatten().for_each(swap);
+        if let Some(slide) = item.slide_mut() {
+            if let Some(o) = slide.overlay.as_mut() {
+                o.uhd.iter_mut().for_each(swap);
+                o.hd.iter_mut().for_each(swap);
+            }
+            slide.video.iter_mut().for_each(swap);
+            if let Some(source) = slide.source.as_mut() {
+                canvas::swap_ids(source, &map);
+            }
+        }
+    }
+    for backdrop in source
+        .sections
+        .iter_mut()
+        .filter_map(|s| s.backdrop.as_mut())
+    {
+        swap(&mut backdrop.media_id);
     }
     if source.space_id != space.id {
         let mut st_map: HashMap<String, String> = HashMap::new();
@@ -719,6 +864,22 @@ pub async fn copy(
         }
     }
     renumber(&mut source);
+    let played = used_files(&source.items, &source.sections);
+    let named: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media WHERE space_id = ? AND missing_at IS NULL
+           AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&space.id)
+    .bind(serde_json::to_string(&source_files(&source.items))?)
+    .fetch_all(&s.db)
+    .await?;
+    let held = Held {
+        designed: named
+            .into_iter()
+            .filter(|id| !played.contains(id))
+            .collect(),
+        played,
+    };
     let new = insert(
         &s,
         &p,
@@ -729,7 +890,9 @@ pub async fn copy(
             looping: source.looping,
             defaults: &source.defaults,
             items: &source.items,
+            sections: &source.sections,
             soundtrack: &source.soundtrack,
+            held: &held,
         },
     )
     .await?;
@@ -743,7 +906,7 @@ pub async fn copy(
 
 pub async fn update(
     State(s): State<AppState>,
-    p: Principal,
+    PlaylistEditor(p): PlaylistEditor,
     Path(id): Path<String>,
     ApiJson(mut input): ApiJson<PlaylistUpdate>,
 ) -> ApiResult<Json<Playlist>> {
@@ -761,22 +924,30 @@ pub async fn update(
         return Err(conflict(&current));
     }
     let name = clean_name(&input.name)?;
-    keep_show_dates(&mut input.items, &current.items);
+    let sections = input
+        .sections
+        .take()
+        .unwrap_or_else(|| current.sections.clone());
+    canvas::keep_fields(&mut input.items, &sections, &current.items);
     let gate = s.media_gate.lock().await;
     let existing: HashSet<String> =
-        sqlx::query_scalar("SELECT media_id FROM playlist_media WHERE playlist_id = ?")
+        sqlx::query_scalar("SELECT media_id FROM playlist_uses WHERE playlist_id = ?")
             .bind(&id)
             .fetch_all(&s.db)
             .await?
             .into_iter()
             .collect();
-    validate(
+    let held = validate(
         &s,
-        &current.space_id,
-        &existing,
-        &input.defaults,
-        &mut input.items,
-        &input.soundtrack,
+        Draft {
+            space_id: &current.space_id,
+            existing: &existing,
+            stored: &current.items,
+            defaults: &input.defaults,
+            items: &mut input.items,
+            sections: &sections,
+            soundtrack: &input.soundtrack,
+        },
     )
     .await?;
 
@@ -786,13 +957,14 @@ pub async fn update(
         None => None,
     };
     let res = sqlx::query(
-        "UPDATE playlists SET name = ?, loop = ?, defaults = ?, items = ?, soundtrack = ?, version = version + 1,
+        "UPDATE playlists SET name = ?, loop = ?, defaults = ?, items = ?, sections = ?, soundtrack = ?, version = version + 1,
             updated_at = ?, updated_by = ? WHERE id = ? AND version = ?",
     )
     .bind(&name)
     .bind(input.looping)
     .bind(serde_json::to_string(&input.defaults)?)
     .bind(serde_json::to_string(&input.items)?)
+    .bind(serde_json::to_string(&sections)?)
     .bind(soundtrack)
     .bind(now())
     .bind(&p.subject)
@@ -804,17 +976,13 @@ pub async fn update(
         drop(tx);
         return Err(conflict(&for_caller(&p, fetch(&s, &id).await?)));
     }
-    sqlx::query("DELETE FROM playlist_media WHERE playlist_id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    for m in referenced_media(&input.items) {
-        sqlx::query("INSERT INTO playlist_media (playlist_id, media_id) VALUES (?, ?)")
-            .bind(&id)
-            .bind(m)
-            .execute(&mut *tx)
-            .await?;
+    for sql in [
+        "DELETE FROM playlist_media WHERE playlist_id = ?",
+        "DELETE FROM playlist_source_media WHERE playlist_id = ?",
+    ] {
+        sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
     }
+    hold(&mut tx, &id, &held).await?;
     sync_soundtrack_refs(&mut tx, &id, &input.soundtrack, &input.items).await?;
     tx.commit().await?;
     drop(gate);

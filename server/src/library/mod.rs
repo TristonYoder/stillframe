@@ -596,7 +596,9 @@ async fn readable_bucket_blob(
         "0"
     } else {
         "EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
-         OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)"
+         OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)
+         OR EXISTS (SELECT 1 FROM settings st, json_each(st.value, '$.logos') l
+                    WHERE st.key = 'org_brand' AND l.value ->> '$.sha256' = ?1)"
     };
     let (found,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {org_wide} OR EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = ?1 AND {scope})"
@@ -821,7 +823,7 @@ pub(crate) async fn trash_file(
     entry: &str,
 ) -> ApiResult<Trashed> {
     let playlists: Vec<User> = sqlx::query_as(
-        "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
+        "SELECT pl.id, pl.space_id, pl.updated_by FROM playlist_uses pm JOIN playlists pl ON pl.id = pm.playlist_id WHERE pm.media_id = ?",
     )
     .bind(&media.id)
     .fetch_all(&mut *conn)
@@ -944,9 +946,10 @@ async fn bump_soundtrack(s: &AppState, soundtrack: &str) -> Result<(), sqlx::Err
 pub async fn sweep_missing(s: &AppState) -> ApiResult<()> {
     let gone: Vec<(String, Option<String>)> = sqlx::query_as(
         "DELETE FROM media WHERE missing_at IS NOT NULL AND trash_id IS NULL
-           AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT media_id FROM playlist_uses)
            AND id NOT IN (SELECT j.value FROM trash t, json_each(t.data, '$.media') j WHERE t.kind = 'playlist')
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
+           AND id NOT IN (SELECT media_id FROM template_media)
          RETURNING id, thumbnail_sha256",
     )
     .fetch_all(&s.db)
@@ -973,75 +976,87 @@ pub fn notify_media_changed(s: &AppState, space_id: &str, folder_id: Option<&str
     s.hub.broadcast_space(space_id, &msg);
 }
 
-/// Playlists using any of `media_ids`, for the delete confirmation.
+/// How many of a playlist's items and section backdrops show or name any of `ids`.
+fn uses(items: &str, sections: &str, ids: &HashSet<String>) -> i64 {
+    let count = |json: &str| {
+        serde_json::from_str::<Vec<serde_json::Value>>(json)
+            .unwrap_or_default()
+            .iter()
+            .filter(|v| {
+                let mut named = HashSet::new();
+                crate::canvas::ids_in(v, &mut named);
+                named.iter().any(|id| ids.contains(id))
+            })
+            .count() as i64
+    };
+    count(items) + count(sections)
+}
+
+/// Playlists, soundtracks and templates using any of `media_ids`, for the delete confirmation.
 pub async fn usage(
     s: &AppState,
     p: &Principal,
     media_ids: &[String],
 ) -> ApiResult<serde_json::Value> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT pl.id, pl.name, pl.space_id, sp.name, pm.media_id FROM playlist_media pm
-         JOIN playlists pl ON pl.id = pm.playlist_id JOIN spaces sp ON sp.id = pl.space_id
-         WHERE pm.media_id IN (SELECT value FROM json_each(?))",
+    let wanted = serde_json::to_string(media_ids)?;
+    type Row = (String, String, String, String, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT pl.id, pl.name, pl.space_id, sp.name, pl.items, pl.sections FROM playlists pl
+         JOIN spaces sp ON sp.id = pl.space_id
+         WHERE pl.id IN (SELECT playlist_id FROM playlist_uses
+                         WHERE media_id IN (SELECT value FROM json_each(?)))",
     )
-    .bind(serde_json::to_string(media_ids)?)
+    .bind(&wanted)
     .fetch_all(&s.db)
     .await?;
     let ids: HashSet<String> = media_ids.iter().cloned().collect();
-    let mut by_playlist: HashMap<String, (String, String, String, i64)> = HashMap::new();
-    let mut items_json: HashMap<String, String> = HashMap::new();
-    for (id, name, space, space_name, _) in &rows {
-        by_playlist.entry(id.clone()).or_insert((
-            name.clone(),
-            space.clone(),
-            space_name.clone(),
-            0,
-        ));
-        if !items_json.contains_key(id) {
-            let items: String = sqlx::query_scalar("SELECT items FROM playlists WHERE id = ?")
-                .bind(id)
-                .fetch_one(&s.db)
-                .await?;
-            items_json.insert(id.clone(), items);
-        }
-    }
-    let members: HashMap<String, bool> = by_playlist
-        .iter()
-        .map(|(id, (_, space, _, _))| (id.clone(), p.role_in(space).is_some()))
-        .collect();
     let st_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT st.id, st.name, st.space_id, sp.name, sm.media_id FROM soundtrack_media sm
          JOIN soundtracks st ON st.id = sm.soundtrack_id JOIN spaces sp ON sp.id = st.space_id
          WHERE sm.media_id IN (SELECT value FROM json_each(?))",
     )
-    .bind(serde_json::to_string(media_ids)?)
+    .bind(&wanted)
+    .fetch_all(&s.db)
+    .await?;
+    let template_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.space_id, sp.name, tm.media_id FROM template_media tm
+         JOIN templates t ON t.id = tm.template_id JOIN spaces sp ON sp.id = t.space_id
+         WHERE tm.media_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&wanted)
     .fetch_all(&s.db)
     .await?;
     let count = media_ids.len();
-    let soundtracks: Vec<serde_json::Value> = st_rows
+    let named = |rows: Vec<(String, String, String, String, String)>| -> Vec<serde_json::Value> {
+        rows.into_iter()
+            .map(|(id, name, space, space_name, mid)| {
+                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "media_id": mid,
+                        "member": p.role_in(&space).is_some() })
+            })
+            .collect()
+    };
+    let soundtracks = named(st_rows);
+    let templates = named(template_rows);
+    let rows: Vec<(Row, bool)> = rows
         .into_iter()
-        .map(|(id, name, space, space_name, mid)| {
-            json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "media_id": mid,
-                    "member": p.role_in(&space).is_some() })
+        .map(|r| {
+            let member = p.role_in(&r.2).is_some();
+            (r, member)
         })
         .collect();
-    // CPU-bound token counting on owned rows; run on blocking thread.
+    // CPU-bound parsing on owned rows; run on blocking thread.
     tokio::task::spawn_blocking(move || {
-        for (id, entry) in by_playlist.iter_mut() {
-            let text = &items_json[id];
-            // One pass; count matching UUIDs once; per-id scans are O(media x text).
-            entry.3 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).filter(|t| t.len() == 36 && ids.contains(*t)).count() as i64;
-        }
-        let mut list: Vec<serde_json::Value> = by_playlist
+        let mut list: Vec<serde_json::Value> = rows
             .into_iter()
-            .map(|(id, (name, space, space_name, items))| {
-                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": members[&id] })
+            .map(|((id, name, space, space_name, items, sections), member)| {
+                let items = uses(&items, &sections, &ids);
+                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": member })
             })
             .collect();
         list.sort_by(|a, b| {
             (a["space_name"].as_str(), a["name"].as_str()).cmp(&(b["space_name"].as_str(), b["name"].as_str()))
         });
-        json!({ "media_count": count, "playlists": list, "soundtracks": soundtracks })
+        json!({ "media_count": count, "playlists": list, "soundtracks": soundtracks, "templates": templates })
     })
     .await
     .map_err(ApiError::internal)

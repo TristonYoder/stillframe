@@ -371,6 +371,10 @@ pub async fn delete(
     let gone = held(&s, &p, &id, SpaceRole::Operator).await?;
     p.require_admin()?;
     library::sweep_missing(&s).await?;
+    let templates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM templates WHERE space_id = ?")
+        .bind(&id)
+        .fetch_one(&s.db)
+        .await?;
     let (media, playlists, soundtracks, spaces): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1 AND trash_id IS NULL), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
                 (SELECT COUNT(*) FROM soundtracks WHERE space_id = ?1), (SELECT COUNT(*) FROM spaces)",
@@ -378,14 +382,15 @@ pub async fn delete(
     .bind(&id)
     .fetch_one(&s.db)
     .await?;
-    if media > 0 || playlists > 0 || soundtracks > 0 {
+    if media > 0 || playlists > 0 || soundtracks > 0 || templates > 0 {
         return Err(ApiError::conflict(
             "space_not_empty",
-            "Move or delete this space's media, playlists and soundtracks first.",
+            "Move or delete this space's media, playlists, soundtracks and templates first.",
         )
         .with("media", media)
         .with("playlists", playlists)
-        .with("soundtracks", soundtracks));
+        .with("soundtracks", soundtracks)
+        .with("templates", templates));
     }
     if spaces <= 1 {
         return Err(ApiError::conflict(

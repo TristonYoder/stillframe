@@ -31,7 +31,7 @@ pub const KEEP_DAYS: i64 = 7;
 /// Under the storage prefix. Neither reconciliation nor the file backups read it.
 const PREFIX: &str = ".stillframe/exports/";
 /// The layout `export.json` names; an import refuses others.
-pub const FORMAT: i64 = 1;
+pub const FORMAT: i64 = 2;
 const PER_DAY: i64 = 6;
 /// A build cut short this often by restarts is given up on.
 const MAX_ATTEMPTS: i64 = 3;
@@ -673,6 +673,12 @@ async fn snapshot(s: &AppState, row: &Row) -> Result<Snapshot, Stop> {
 
 /// Notes the stored images a row names.
 fn want(wanted: &mut HashSet<String>, table: &str, media: bool, row: &Map<String, Value>) {
+    if table == "settings" && data::text(row, "key") == "org_brand" {
+        // The brand's extra logos are named inside its JSON.
+        let brand: Value = serde_json::from_str(data::text(row, "value")).unwrap_or_default();
+        let logos = brand["logos"].as_array().into_iter().flatten();
+        wanted.extend(logos.filter_map(|l| l["sha256"].as_str()).map(String::from));
+    }
     let columns: &[&str] = match table {
         "spaces" => &["logo_light_sha256", "logo_dark_sha256"],
         "floor_plans" => &["image_sha256"],

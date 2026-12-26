@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::{
     access,
     auth::{Principal, SpaceRole},
+    canvas,
     error::{ApiError, ApiJson, ApiResult},
     library::{self, Access, SpaceRow, Tree},
     models::{Media, MediaInput, MediaPatch, MEDIA_COLUMNS},
@@ -333,7 +334,7 @@ pub async fn patch(
     name_free(&s, &folder, &name, Some(&m.id)).await?;
     if dest.space_id != m.space_id {
         let users: Vec<String> = sqlx::query_scalar(
-            "SELECT pl.id FROM playlist_media pm JOIN playlists pl ON pl.id = pm.playlist_id
+            "SELECT pl.id FROM playlist_uses pm JOIN playlists pl ON pl.id = pm.playlist_id
              WHERE pm.media_id = ?1 AND pl.space_id = ?2
              UNION SELECT t.data ->> '$.playlist.id' FROM trash t, json_each(t.data, '$.media') j
              WHERE j.value = ?1 AND t.space_id = ?2 AND t.kind = 'playlist' ORDER BY 1",
@@ -350,13 +351,22 @@ pub async fn patch(
         .bind(&m.space_id)
         .fetch_all(&s.db)
         .await?;
-        if !users.is_empty() || !st_users.is_empty() {
+        let templates: Vec<String> = sqlx::query_scalar(
+            "SELECT t.id FROM template_media tm JOIN templates t ON t.id = tm.template_id
+             WHERE tm.media_id = ? AND t.space_id = ? ORDER BY t.id",
+        )
+        .bind(&m.id)
+        .bind(&m.space_id)
+        .fetch_all(&s.db)
+        .await?;
+        if !users.is_empty() || !st_users.is_empty() || !templates.is_empty() {
             return Err(ApiError::conflict(
                 "media_in_use",
-                "Playlists or soundtracks use this file, or a playlist in Recently Deleted does. Copy it instead of moving it.",
+                "Playlists, soundtracks or templates use this file, or a playlist in Recently Deleted does. Copy it instead of moving it.",
             )
             .with("playlist_ids", users)
-            .with("soundtrack_ids", st_users));
+            .with("soundtrack_ids", st_users)
+            .with("template_ids", templates));
         }
         if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
             let space = library::space(&s, &dest.space_id).await?;
@@ -724,6 +734,11 @@ pub async fn replace(
             ))
         }
     };
+    // A slide's overlay has to stay see-through.
+    if canvas::used_as_overlay(&s, &m.id).await? {
+        let changed = key != m.object_key;
+        canvas::check_overlay_replacement(&s, input.mime.trim(), changed.then_some(&*key)).await?;
+    }
     let mut tx = crate::auth::begin_space_edit(&s, &p, &m.space_id).await?;
     sqlx::query(
         "UPDATE media SET name = ?, path = ?, object_key = ?, kind = ?, sha256 = ?, mime = ?, width = ?, height = ?,

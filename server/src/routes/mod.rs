@@ -2,6 +2,7 @@ mod alerts;
 mod api_keys;
 mod assignments;
 mod blobs;
+mod brand;
 pub mod claim;
 mod device;
 pub(crate) mod device_auth;
@@ -24,6 +25,7 @@ pub(crate) mod screens;
 mod soundtracks;
 mod spaces;
 mod system;
+mod templates;
 mod trash;
 mod users;
 mod ws;
@@ -33,6 +35,7 @@ pub use media::{sweep_uploads, sweep_uploads_once};
 pub use org::{DEFAULT_THEME, THEMES};
 
 use axum::{
+    extract::DefaultBodyLimit,
     http::{header, Request},
     response::Response,
     routing::{get, patch, post, put},
@@ -165,12 +168,27 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/media/{id}/usage", get(media::usage))
         .route("/v1/media/{id}/replace", post(media::replace))
         .route("/v1/media/{id}/copy", post(media::copy))
-        .route("/v1/playlists", get(playlists::list).post(playlists::create))
+        .route(
+            "/v1/playlists",
+            get(playlists::list)
+                .post(playlists::create)
+                .layer(DefaultBodyLimit::max(crate::canvas::MAX_PLAYLIST_BODY)),
+        )
         .route(
             "/v1/playlists/{id}",
-            get(playlists::get).put(playlists::update).patch(playlists::patch).delete(playlists::delete),
+            get(playlists::get)
+                .put(playlists::update)
+                .patch(playlists::patch)
+                .delete(playlists::delete)
+                .layer(DefaultBodyLimit::max(crate::canvas::MAX_PLAYLIST_BODY)),
         )
         .route("/v1/playlists/{id}/copy", post(playlists::copy))
+        .route("/v1/templates", get(templates::list).post(templates::create))
+        .route(
+            "/v1/templates/{id}",
+            get(templates::get).put(templates::update).delete(templates::delete),
+        )
+        .route("/v1/brand", get(brand::get).put(brand::put))
         .route("/v1/soundtracks", get(soundtracks::list).post(soundtracks::create))
         .route(
             "/v1/soundtracks/{id}",

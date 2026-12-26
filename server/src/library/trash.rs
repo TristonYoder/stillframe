@@ -213,9 +213,10 @@ pub async fn trash_playlist(
         "UPDATE trash SET data = (SELECT json_object(
            'playlist', json_object('id', p.id, 'space_id', p.space_id, 'folder_id', p.folder_id,
               'name', p.name, 'version', p.version, 'loop', p.loop, 'defaults', p.defaults,
-              'items', p.items, 'soundtrack', p.soundtrack, 'updated_at', p.updated_at,
+              'items', p.items, 'sections', p.sections, 'soundtrack', p.soundtrack, 'updated_at', p.updated_at,
               'updated_by', p.updated_by),
-           'media', json((SELECT json_group_array(media_id) FROM playlist_media WHERE playlist_id = p.id)),
+           'media', json((SELECT json_group_array(media_id) FROM playlist_uses WHERE playlist_id = p.id)),
+           'design_media', json((SELECT json_group_array(media_id) FROM playlist_source_media WHERE playlist_id = p.id)),
            'entries', json((SELECT json_group_array(json_object('id', id, 'title', title,
               'screen_ids', screen_ids, 'group_ids', group_ids, 'skip_screen_ids', skip_screen_ids,
               'kind', kind, 'enabled', enabled, 'days', days, 'start_time', start_time,
@@ -288,7 +289,7 @@ pub async fn list_trash(
             "SELECT
                (SELECT COUNT(*) FROM media WHERE trash_id = ?1),
                (SELECT COALESCE(SUM(size), 0) FROM media WHERE trash_id = ?1),
-               (SELECT COUNT(DISTINCT pm.playlist_id) FROM playlist_media pm
+               (SELECT COUNT(DISTINCT pm.playlist_id) FROM playlist_uses pm
                   JOIN media m ON m.id = pm.media_id WHERE m.trash_id = ?1),
                (SELECT COALESCE(json_array_length(data, '$.entries'), 0) FROM trash WHERE id = ?1),
                (SELECT thumbnail_sha256 FROM media WHERE thumbnail_sha256 IS NOT NULL
@@ -537,11 +538,12 @@ async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiRes
         .ok_or_else(not_in_trash)?
         .to_owned();
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, sections, soundtrack, updated_at, updated_by)
          SELECT data ->> '$.playlist.id', space_id,
                 (SELECT id FROM media_folders WHERE id = data ->> '$.playlist.folder_id'),
                 data ->> '$.playlist.name', (data ->> '$.playlist.version') + 1, data ->> '$.playlist.loop',
-                data ->> '$.playlist.defaults', data ->> '$.playlist.items', data ->> '$.playlist.soundtrack',
+                data ->> '$.playlist.defaults', data ->> '$.playlist.items',
+                COALESCE(data ->> '$.playlist.sections', '[]'), data ->> '$.playlist.soundtrack',
                 data ->> '$.playlist.updated_at', data ->> '$.playlist.updated_by'
          FROM trash WHERE id = ?",
     )
@@ -551,6 +553,16 @@ async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiRes
     sqlx::query(
         "INSERT INTO playlist_media (playlist_id, media_id)
          SELECT ?1, j.value FROM trash t, json_each(t.data, '$.media') j
+         WHERE t.id = ?2 AND j.value IN (SELECT id FROM media)
+           AND j.value NOT IN (SELECT value FROM json_each(t.data, '$.design_media'))",
+    )
+    .bind(&playlist)
+    .bind(&row.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO playlist_source_media (playlist_id, media_id)
+         SELECT ?1, j.value FROM trash t, json_each(t.data, '$.design_media') j
          WHERE t.id = ?2 AND j.value IN (SELECT id FROM media)",
     )
     .bind(&playlist)
@@ -778,8 +790,9 @@ pub async fn drop_space_trash(
     .await?;
     let files = sqlx::query_as(
         "DELETE FROM media WHERE space_id = ? AND (trash_id IS NOT NULL OR missing_at IS NOT NULL)
-           AND id NOT IN (SELECT media_id FROM playlist_media)
+           AND id NOT IN (SELECT media_id FROM playlist_uses)
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
+           AND id NOT IN (SELECT media_id FROM template_media)
          RETURNING object_key, id, thumbnail_sha256",
     )
     .bind(space_id)
