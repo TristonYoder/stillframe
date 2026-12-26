@@ -18,7 +18,7 @@ use crate::{
         CueMode, ItemKind, Media, Playlist, PlaylistDefaults, PlaylistInput, PlaylistItem,
         PlaylistRow, PlaylistUpdate, SoundtrackCue, MEDIA_COLUMNS, PLAYLIST_COLUMNS,
     },
-    schedule,
+    schedule, show_dates,
     state::AppState,
     util::{clean_name, new_id, now},
 };
@@ -166,7 +166,9 @@ pub async fn fetch(s: &AppState, id: &str) -> ApiResult<Playlist> {
     .fetch_optional(&s.db)
     .await?;
     let row = row.ok_or_else(|| ApiError::missing(crate::error::missing::PLAYLIST))?;
-    Ok(row.into_playlist()?)
+    let mut playlist = row.into_playlist()?;
+    playlist.timezone = s.org_tz().name().to_string();
+    Ok(playlist)
 }
 
 fn for_caller(p: &Principal, mut pl: Playlist) -> Playlist {
@@ -399,6 +401,7 @@ async fn validate(
         if let Some(e) = item.duration_ms.and_then(too_long) {
             return Err(e.with("item", i));
         }
+        check_show_dates(item).map_err(|e| e.with("item", i))?;
         if item.volume.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
             return Err(invalid(format!(
                 "Item {i} volume must be between 0 and 1. Change it and save."
@@ -432,6 +435,38 @@ async fn validate(
         }
     }
     Ok(())
+}
+
+/// Show dates are well formed and leave some time to show.
+fn check_show_dates(item: &PlaylistItem) -> ApiResult<()> {
+    let bad = || {
+        invalid("An item's show dates are wrong. The end must be after the start.")
+            .because("item_show_dates")
+    };
+    let read = |v: Option<&str>| v.map(|v| show_dates::parse(v).ok_or_else(bad)).transpose();
+    match (read(item.show_from())?, read(item.show_until())?) {
+        (Some(from), Some(until)) if until <= from => Err(bad()),
+        _ => Ok(()),
+    }
+}
+
+/// Older apps don't send show dates: an item keeps the ones it has unless the update names them.
+fn keep_show_dates(items: &mut [PlaylistItem], stored: &[PlaylistItem]) {
+    let stored: HashMap<Uuid, &PlaylistItem> = stored
+        .iter()
+        .filter_map(|item| Some((item.id?, item)))
+        .collect();
+    for item in items {
+        let Some(old) = item.id.and_then(|id| stored.get(&id)) else {
+            continue;
+        };
+        if item.show_from.is_none() {
+            item.show_from.clone_from(&old.show_from);
+        }
+        if item.show_until.is_none() {
+            item.show_until.clone_from(&old.show_until);
+        }
+    }
 }
 
 fn referenced_media(items: &[PlaylistItem]) -> HashSet<String> {
@@ -726,6 +761,7 @@ pub async fn update(
         return Err(conflict(&current));
     }
     let name = clean_name(&input.name)?;
+    keep_show_dates(&mut input.items, &current.items);
     let gate = s.media_gate.lock().await;
     let existing: HashSet<String> =
         sqlx::query_scalar("SELECT media_id FROM playlist_media WHERE playlist_id = ?")

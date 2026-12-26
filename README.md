@@ -139,6 +139,13 @@ of 20, people and keys 40 per second with a burst of 200) and new sockets answer
 ceiling (for example 5,000 screens, 1,000 nodes, 200,000 media) and creating past it is `422 quota_exceeded`. A sweep
 every ten minutes trims old screen events, resolved notices, long-expired keys and the audit log in bounded batches.
 
+## Show dates
+
+Playlist items can have `show_from` and `show_until` times in the organization's time zone.
+
+- Players older than show dates ignore them and show every item. Update every player with the server.
+- A Studio older than show dates makes a new item when it duplicates one, so the copy has no dates.
+
 ## Health, metrics and backups
 
 - `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.

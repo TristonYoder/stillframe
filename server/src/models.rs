@@ -237,6 +237,34 @@ pub struct PlaylistItem {
     pub volume: Option<f64>,
     #[serde(default, skip_serializing_if = "is_inherit")]
     pub soundtrack: Option<SoundtrackCue>,
+    /// Show dates, see `show_dates`. An update that leaves a key out keeps the stored value;
+    /// null clears it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub show_from: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "unset"
+    )]
+    pub show_until: Option<Option<String>>,
+}
+
+fn unset(value: &Option<Option<String>>) -> bool {
+    matches!(value, None | Some(None))
+}
+
+impl PlaylistItem {
+    pub fn show_from(&self) -> Option<&str> {
+        self.show_from.as_ref()?.as_deref()
+    }
+
+    pub fn show_until(&self) -> Option<&str> {
+        self.show_until.as_ref()?.as_deref()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -313,6 +341,8 @@ pub struct Playlist {
     pub updated_by: Option<String>,
     /// What the caller may do: `edit` or `view`.
     pub access: &'static str,
+    /// The organization's time zone, which item show dates are written in.
+    pub timezone: String,
 }
 
 #[derive(FromRow)]
@@ -352,6 +382,7 @@ impl PlaylistRow {
             updated_at: self.updated_at,
             updated_by: self.updated_by,
             access: "view",
+            timezone: String::new(),
         })
     }
 }

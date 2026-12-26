@@ -234,6 +234,8 @@ pub async fn manifest(
         "spaces": spaces,
         "picker": picker,
         "tz": tz.name(),
+        // Item show dates are in the organization's zone, which a screen's own zone can differ from.
+        "org_tz": org.name(),
         "guest_remote": guest_remote_enabled,
     });
     let etag = format!(

@@ -4103,7 +4103,7 @@ components:
             - `invalid_folder`: `folder_unknown`, `move_into_self`, `move_invalid`, `parent_other_space`, `parent_unknown`. Try: pick another folder.
             - `invalid_outputs`: `output_empty`, `output_repeated`. Try: update the device app and reconnect.
             - `invalid_override`. Try: pick a later end time.
-            - `invalid_playlist`: `duration_too_long`, `item_has_media`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `too_many_items`, `transition_too_long`. Try: fix the item named in the message.
+            - `invalid_playlist`: `duration_too_long`, `item_has_media`, `item_has_pages`, `item_needs_media`, `item_needs_pages`, `item_repeated`, `item_show_dates`, `item_transition_too_long`, `item_volume`, `media_kind`, `media_unreachable`, `playlist_unknown`, `soundtrack_cue_invalid`, `soundtrack_cue_volume`, `soundtrack_unknown`, `soundtrack_wrong_space`, `too_many_items`, `transition_too_long`. Try: fix the item named in the message.
             - `invalid_soundtrack`: `folder_unknown`, `soundtrack_fade`, `soundtrack_needs_track`, `soundtrack_track_invalid`, `soundtrack_volume`. Try: fix the track or level named in the message.
             - `invalid_schedule`: `date_invalid`, `datetime_invalid`, `days_invalid`, `end_before_start`, `nothing_left`, `range_reversed`, `skip_not_weekly`, `targets_required`, `time_invalid`, `title_too_long`. Try: check the dates, times and targets.
             - `invalid_space`: `space_unknown`. Try: pick another space.
@@ -5263,6 +5263,16 @@ components:
       required: [kind]
       properties:
         id: { type: string, format: uuid, description: Server assigns if absent }
+        show_from:
+          type: [string, 'null']
+          description: >-
+            `YYYY-MM-DDTHH:MM` in the organization's time zone. The item is skipped before it.
+            In an update, leaving it out keeps the item's stored value and null clears it.
+        show_until:
+          type: [string, 'null']
+          description: >-
+            `YYYY-MM-DDTHH:MM`, after `show_from`. The item is skipped from then on and stays in
+            the playlist. Left out and null as for `show_from`.
         kind: { $ref: '#/components/schemas/ItemKind' }
         media_id:
           type: string
@@ -5368,6 +5378,9 @@ components:
         updated_at: { type: string, format: date-time }
         updated_by: { type: string }
         access: { $ref: '#/components/schemas/FolderAccess' }
+        timezone:
+          type: string
+          description: The organization's time zone, which item show dates are written in.
 
     PlaylistPatch:
       type: object
@@ -6304,6 +6317,7 @@ components:
           description: 'Video/audio clip length, or the image effective hold time; null when unknown or missing'
         thumbnail_sha256: { type: [string, 'null'] }
         page_count: { type: integer, description: 'Sequence only: number of pages' }
+        off_air: { type: boolean, description: 'Outside its show dates now. Not counted in the totals.' }
 
     DevicePlaylistPreview:
       type: object

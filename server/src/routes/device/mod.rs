@@ -21,7 +21,7 @@ use crate::{
     },
     notices::Actor,
     reach::World,
-    schedule,
+    schedule, show_dates,
     state::AppState,
     util::{new_id, now, sha256_hex},
 };
@@ -397,6 +397,8 @@ pub struct PreviewItem {
     thumbnail_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page_count: Option<usize>,
+    /// Outside its show dates right now, so players skip it.
+    off_air: bool,
 }
 
 #[derive(Serialize)]
@@ -480,7 +482,10 @@ pub async fn playlist_preview(
 
     let mut items: Vec<PreviewItem> = Vec::with_capacity(pl.items.len());
     let mut total: Option<i64> = Some(0);
+    let now = chrono::Utc::now();
+    let tz = s.org_tz();
     for item in &pl.items {
+        let off_air = !show_dates::showing(item.show_from(), item.show_until(), tz, now);
         let kind = match item.kind {
             ItemKind::Video => "video",
             ItemKind::Image => "image",
@@ -529,9 +534,11 @@ pub async fn playlist_preview(
                 (name, None, None, thumb, Some(pages.len()))
             }
         };
-        match (total, duration_ms) {
-            (Some(t), Some(d)) => total = Some(t + d),
-            _ => total = None,
+        if !off_air {
+            match (total, duration_ms) {
+                (Some(t), Some(d)) => total = Some(t + d),
+                _ => total = None,
+            }
         }
         items.push(PreviewItem {
             id: item.id.map(|id| id.to_string()),
@@ -541,11 +548,15 @@ pub async fn playlist_preview(
             duration_ms,
             thumbnail_sha256,
             page_count,
+            off_air,
         });
     }
 
     let mut preview_media_ids: Vec<String> = Vec::new();
-    'outer: for item in &pl.items {
+    'outer: for (item, preview) in pl.items.iter().zip(&items) {
+        if preview.off_air {
+            continue;
+        }
         match item.kind {
             ItemKind::Video | ItemKind::Image => {
                 if let Some(m) = &item.media_id {
@@ -591,7 +602,7 @@ pub async fn playlist_preview(
         name: pl.name,
         looping: pl.looping,
         default_then,
-        item_count: items.len(),
+        item_count: items.iter().filter(|i| !i.off_air).count(),
         total_duration_ms: total,
         items,
         preview_media_ids,
