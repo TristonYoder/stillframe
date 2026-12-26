@@ -2391,7 +2391,7 @@ paths:
         Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
         and is pending until the node has made it and applied the new assignments version. Set its job, name,
         groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
-        never play audio. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        play the screen's audio with the picture. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
         `ndi_output_invalid`.
       requestBody:
         required: true
@@ -3983,7 +3983,7 @@ paths:
         Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
         and is pending until the node has made it and applied the new assignments version. Set its job, name,
         groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
-        never play audio. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        play the screen's audio with the picture. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
         `ndi_output_invalid`.
       requestBody:
         required: true
@@ -6365,7 +6365,7 @@ components:
     AssignmentSettings:
       type: object
       properties:
-        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
+        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. NDI and DeckLink outputs embed it with the picture. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
