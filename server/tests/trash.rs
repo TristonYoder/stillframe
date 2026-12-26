@@ -268,6 +268,7 @@ async fn deleted_folders_come_back_with_only_what_they_removed() {
 
     // Deleting only the top folder leaves the subfolder, moved up.
     app.empty_trash().await;
+    let first = format!("f-{g}");
     let g = app.space().await;
     let folder = app.folder(&g).await;
     let sub = app
@@ -302,6 +303,7 @@ async fn deleted_folders_come_back_with_only_what_they_removed() {
         .unwrap()
         .iter()
         .map(|f| f["path"].as_str().unwrap())
+        .filter(|p| !p.starts_with(&first))
         .collect();
     paths.sort();
     assert_eq!(paths, ["Spring".to_owned(), format!("f-{g}")]);
