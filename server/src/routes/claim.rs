@@ -61,7 +61,8 @@ main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--li
 p{margin:0 0 20px}\
 .button{display:inline-block;padding:14px 28px;border-radius:999px;background:var(--accent);color:var(--on);font-weight:600;text-decoration:none}\
 .button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}\
-.hint{margin:20px 0 0;color:var(--dim);font-size:15px}";
+.hint{margin:20px 0 0;color:var(--dim);font-size:15px}\
+.hint a{color:var(--accent)}";
 
 /// Content-Security-Policy allows no external content. Inline assets share a per-response nonce.
 fn page(status: StatusCode, body: impl FnOnce(&str) -> String) -> Response {
@@ -116,12 +117,19 @@ pub async fn page_for(
         }
         return r;
     }
-    claim_page(query.as_deref())
+    claim_page(query.as_deref(), None)
 }
 
-/// The `/claim` page for a raw query string, without rate limiting. Hosted gateways serve it too.
-pub fn claim_page(query: Option<&str>) -> Response {
+/// The `/claim` page for a raw query string, without rate limiting. Hosted gateways serve it too,
+/// with where to get the editing app.
+pub fn claim_page(query: Option<&str>, download: Option<&str>) -> Response {
     let editor = escape(BRAND_EDITOR_NAME);
+    let get = download.map_or_else(String::new, |url| {
+        format!(
+            "<p class=\"hint\">Don't have {editor} yet?<br><a href=\"{}\">Get it for Mac or iPad</a></p>",
+            escape(url)
+        )
+    });
     // Anything not code-shaped gets the same calm message.
     let code = query
         .and_then(|q| serde_urlencoded::from_str::<Query>(q).ok())
@@ -132,7 +140,7 @@ pub fn claim_page(query: Option<&str>) -> Response {
     let Some(code) = code else {
         return page(StatusCode::OK, |_| {
             format!(
-                "<p>This link doesn't carry a screen code. Open {editor} and enter the code shown on the screen.</p>"
+                "<p>This link doesn't carry a screen code. Open {editor} and enter the code shown on the screen.</p>{get}"
             )
         });
     };
@@ -143,7 +151,7 @@ pub fn claim_page(query: Option<&str>) -> Response {
             "<p class=\"code\"><span>{}</span><span>{}</span></p>\
 <p>Enter this code in {editor} to add the screen</p>\
 <a class=\"button\" id=\"open\" href=\"{link}\">Open {editor}</a>\
-<p class=\"hint\">If {editor} doesn't open, open it yourself and type the code.</p>\
+<p class=\"hint\">If {editor} doesn't open, open it yourself and type the code.</p>{get}\
 <script nonce=\"{nonce}\">setTimeout(function(){{var a=document.getElementById(\"open\");if(a){{location.href=a.href}}}},900);</script>",
             escape(a),
             escape(b)

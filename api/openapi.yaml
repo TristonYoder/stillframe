@@ -3740,6 +3740,44 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/getting-started:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getGettingStarted
+      tags: [settings]
+      description: |
+        Org admins. The first-week checklist, each step ticked from what the organization has now.
+        A hosting gateway answers `studio` and `team` from its own accounts and invitations.
+      responses:
+        '200':
+          description: The checklist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GettingStarted' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      operationId: putGettingStarted
+      tags: [settings]
+      description: Org admins. Hides the checklist for the whole organization, or shows it again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dismissed]
+              additionalProperties: false
+              properties:
+                dismissed: { type: boolean }
+      responses:
+        '200':
+          description: The checklist now
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GettingStarted' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   /v1/screen-alerts:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -6471,6 +6509,27 @@ components:
         quiet_hours: { type: boolean }
         quiet_from: { type: string }
         quiet_to: { type: string }
+
+    GettingStarted:
+      type: object
+      required: [dismissed, steps]
+      properties:
+        dismissed: { type: boolean, description: 'Hidden for the organization' }
+        steps:
+          type: array
+          items:
+            type: object
+            required: [id, done]
+            properties:
+              id:
+                type: string
+                enum: [studio, screen, content, schedule, team]
+                description: '`team` is left out where nobody can be invited'
+              done: { type: boolean }
+              name: { type: string, description: '`screen`: the first paired screen' }
+              needs_outputs:
+                type: string
+                description: '`screen`, not done: a paired computer whose outputs need screens'
 
     ScreenAlerts:
       type: object

@@ -7,6 +7,7 @@ mod device;
 pub(crate) mod device_auth;
 mod floor_plans;
 mod folders;
+mod getting_started;
 pub(crate) mod guest_links;
 mod media;
 mod media_folders;
@@ -128,6 +129,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(org::hosted_only),
         )
         .route("/v1/settings", get(org::get_settings).patch(org::patch_settings))
+        .route("/v1/getting-started", get(getting_started::get).put(getting_started::put))
         .route(
             "/v1/quality-profiles",
             get(quality_profiles::list).post(quality_profiles::create),
