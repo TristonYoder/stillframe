@@ -891,7 +891,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '422': { description: Invalid color, font or logo }
+        '422': { description: 'Invalid color, font or logo' }
 
   /v1/spaces:
     parameters:
