@@ -700,7 +700,7 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
 
     // The exported function serves the same page; only the per-response nonce differs.
     {
-        let page = screen_server::claim_page(Some("code=h7k-4pw"));
+        let page = screen_server::claim_page(Some("code=h7k-4pw"), None);
         assert_eq!(page.status(), StatusCode::OK);
         let html = page.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8_lossy(&html);
@@ -714,6 +714,16 @@ async fn the_claim_page_shows_only_a_well_formed_code() {
             h.replace(nonce, "N")
         };
         assert_eq!(strip(&html), strip(&String::from_utf8_lossy(&routed.body)));
+    }
+
+    // A hosting gateway adds where to get the editing app; a server alone links nowhere.
+    {
+        let page =
+            screen_server::claim_page(Some("code=h7k-4pw"), Some("https://example.org/start"));
+        let html = page.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains("href=\"https://example.org/start\""));
+        assert!(!page_text(&get_page(&app, "/claim?code=h7k-4pw").await).contains("yet?"));
     }
 
     // No existence check. Pending/invented match.
