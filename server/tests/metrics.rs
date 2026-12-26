@@ -266,6 +266,13 @@ async fn telemetry_sends_one_clean_report_a_day() {
 
 #[test]
 fn locations_lose_everything_but_the_source_path() {
+    assert_eq!(
+        telemetry::scrub_location(
+            "/home/pat/.cargo/registry/src/index-1/ring-0.17.0+build.1/src/lib.rs",
+            4
+        ),
+        "ring-0.17.0+build.1/src/lib.rs:4"
+    );
     for (file, want) in [
         ("src/hub.rs", "src/hub.rs:7"),
         (
@@ -329,4 +336,44 @@ fn a_report_with_anything_unexpected_is_refused() {
     let mut extra = good;
     extra["org_name"] = json!("Grace Hall");
     assert!(parse(extra).is_err());
+}
+
+#[tokio::test]
+async fn odd_versions_share_one_label() {
+    let app = App::new().await;
+    let space = app.space().await;
+    let (screen, device) = pair(&app, &space, "Lobby TV", None).await;
+    let addr = serve(&app).await;
+    let mut socket = connect(addr, &device, "Player/7 CFNetwork/1").await;
+    say(
+        &mut socket,
+        json!({ "type": "screen_report", "screen_id": screen,
+                "report": { "app_version": "1.0 (beta)", "os_version": "x".repeat(50) } }),
+    )
+    .await;
+    reports(&app, &screen).await;
+    let text = metrics::render(&app.state).await;
+    assert!(
+        text.contains("stillframe_screens_by_version{version=\"other\",os=\"other\"} 1"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn the_listener_waits_for_its_address() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let app = App::new().await;
+    let listen = metrics::Listen::parse(&addr.to_string()).unwrap();
+    tokio::spawn(metrics::serve(listen, metrics::router(app.state.clone())));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(taken);
+    for _ in 0..100 {
+        if let Ok(r) = reqwest::get(format!("http://{addr}/metrics")).await {
+            assert_eq!(r.status(), 200);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("never listened");
 }

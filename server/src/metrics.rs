@@ -20,6 +20,18 @@ const BUCKETS: &[f64] = &[
 /// Distinct version and OS pairs shown; the rest count as `other`.
 const MAX_VERSIONS: usize = 50;
 
+/// A device-supplied label value: short and plain, else `other`.
+pub fn safe_label(v: &str) -> &str {
+    let plain = v.len() <= 40
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_ ".contains(&b));
+    if plain {
+        v
+    } else {
+        "other"
+    }
+}
+
 /// Exposition text being built.
 #[derive(Default)]
 pub struct Expo(pub String);
@@ -259,8 +271,8 @@ pub async fn render(s: &AppState) -> String {
         .unwrap_or(0);
     let versions: Vec<(Option<String>, Option<String>, i64)> = sqlx::query_as(
         "SELECT json_extract(report, '$.app_version'), json_extract(report, '$.os_version'), COUNT(*)
-         FROM screen_reports r WHERE reported_at =
-             (SELECT MAX(reported_at) FROM screen_reports WHERE screen_id = r.screen_id)
+         FROM screens s CROSS JOIN screen_reports r ON r.screen_id = s.id AND r.hour =
+             (SELECT hour FROM screen_reports WHERE screen_id = s.id ORDER BY hour DESC LIMIT 1)
          GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2",
     )
     .fetch_all(&s.db)
@@ -386,17 +398,20 @@ pub async fn render(s: &AppState) -> String {
         "gauge",
         "Screens by the app and OS they last reported",
     );
-    let mut other = 0;
-    for (i, (app, os, count)) in versions.into_iter().enumerate() {
-        if i < MAX_VERSIONS {
-            let (app, os) = (app.unwrap_or_default(), os.unwrap_or_default());
-            out.sample(&name, &[("version", &app), ("os", &os)], count);
-        } else {
-            other += count;
+    // Added up after cleaning, so devices can't make series of their own.
+    let mut shown: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (app, os, count) in versions {
+        let mut key = (
+            safe_label(&app.unwrap_or_default()).to_string(),
+            safe_label(&os.unwrap_or_default()).to_string(),
+        );
+        if shown.len() >= MAX_VERSIONS && !shown.contains_key(&key) {
+            key = ("other".into(), "other".into());
         }
+        *shown.entry(key).or_insert(0) += count;
     }
-    if other > 0 {
-        out.sample(&name, &[("version", "other"), ("os", "other")], other);
+    for ((app, os), count) in shown {
+        out.sample(&name, &[("version", &app), ("os", &os)], count);
     }
     st.http.render(&mut out, p);
     let name = n("build_info");
@@ -445,24 +460,48 @@ impl Listen {
     }
 }
 
-/// Serves `app` on the metrics listener until the process ends.
+/// Serves `app` on the metrics listener until the process ends. An address that isn't up yet
+/// (a tailnet one at boot) is tried again, waiting longer each time.
 pub async fn serve(listen: Listen, app: Router) -> anyhow::Result<()> {
     match listen {
         Listen::Tcp(addr) => {
-            let l = tokio::net::TcpListener::bind(addr).await?;
+            let l = bound(|| tokio::net::TcpListener::bind(addr)).await;
             axum::serve(l, app).await?;
         }
         Listen::Unix(path) => {
             use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
-                std::fs::remove_file(&path)?;
-            }
-            let l = tokio::net::UnixListener::bind(&path)?;
+            let l = bound(|| async {
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+                    std::fs::remove_file(&path)?;
+                }
+                tokio::net::UnixListener::bind(&path)
+            })
+            .await;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
             axum::serve(l, app).await?;
         }
     }
     Ok(())
+}
+
+async fn bound<T, F>(mut bind: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut wait = std::time::Duration::from_millis(500);
+    let mut logged = false;
+    loop {
+        match bind().await {
+            Ok(l) => return l,
+            Err(e) if !logged => {
+                logged = true;
+                tracing::warn!("metrics listener not up yet, retrying: {e}");
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(60));
+    }
 }
 
 /// The metrics listener's only route. It has no sign-in, so it is never the public one.

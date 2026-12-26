@@ -90,7 +90,7 @@ pub fn location_ok(v: &str) -> bool {
     let Some((path, line)) = v.rsplit_once(':') else {
         return false;
     };
-    plain(path, 120, "_./-")
+    plain(path, 120, "_./-+")
         && plain(line, 7, "")
         && line.bytes().all(|b| b.is_ascii_digit())
         && path.ends_with(".rs")
