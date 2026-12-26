@@ -58,6 +58,8 @@ let
   // lib.optionalAttrs cfg.trustForwardedFor { "${prefix}_TRUST_FORWARDED_FOR" = "true"; }
   // lib.optionalAttrs (cfg.unknownGroups != "trust") { "${prefix}_UNKNOWN_GROUPS" = cfg.unknownGroups; }
   // lib.optionalAttrs cfg.reconcileBucket { "${prefix}_RECONCILE_BUCKET" = "true"; }
+  // lib.optionalAttrs (cfg.metrics.listen != null) { "${prefix}_METRICS_LISTEN" = cfg.metrics.listen; }
+  // lib.optionalAttrs cfg.telemetry { "${prefix}_TELEMETRY" = "true"; }
   // lib.optionalAttrs (cfg.bootstrapTokenFile != null) {
     "${prefix}_BOOTSTRAP_TOKEN_FILE" = "%d/bootstrap-token";
   }
@@ -131,6 +133,25 @@ in
       type = lib.types.bool;
       default = false;
       description = "Believe the last X-Forwarded-For hop as the client address (shown to people approving a sign-in code and used for per-address limits). Only enable behind a reverse proxy you control that sets the header.";
+    };
+    metrics = {
+      listen = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "100.64.0.1:9431";
+        description = "Address of a listener serving only /metrics, without sign-in: loopback, private or tailnet.";
+      };
+      openOnInterface = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "tailscale0";
+        description = "Open the metrics port in the firewall on this interface only.";
+      };
+    };
+    telemetry = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Send a daily anonymous report: a random install id, versions, bucketed counts, features in use and where errors happened. See the README.";
     };
     storage = {
       endpoint = lib.mkOption {
@@ -253,6 +274,10 @@ in
     ];
 
     networking.firewall = {
+      interfaces = lib.optionalAttrs (cfg.metrics.listen != null && cfg.metrics.openOnInterface != null) {
+        ${cfg.metrics.openOnInterface}.allowedTCPPorts =
+          [ (lib.toInt (lib.last (lib.splitString ":" cfg.metrics.listen))) ];
+      };
       allowedTCPPorts = lib.optional (cfg.openFirewall && cfg.listen == null) cfg.port
         ++ lib.optional (local.enable && local.openFirewall) local.port;
       allowedUDPPorts = lib.optional (cfg.openFirewall && cfg.bonjour) 5353;

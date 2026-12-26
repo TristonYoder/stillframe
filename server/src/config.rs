@@ -97,6 +97,12 @@ pub struct Config {
     /// The operator's own PEM pair (`<SLUG>_TLS_CERT_FILE`, `<SLUG>_TLS_KEY_FILE`).
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
+    /// `<SLUG>_METRICS_LISTEN`: a second listener serving only `/metrics`, without sign-in.
+    pub metrics_listen: Option<crate::metrics::Listen>,
+    /// `<SLUG>_TELEMETRY`: send the daily anonymous report. Off unless turned on.
+    pub telemetry: bool,
+    /// `<SLUG>_TELEMETRY_URL`.
+    pub telemetry_url: String,
 }
 
 impl Config {
@@ -134,6 +140,9 @@ impl Config {
             tls: true,
             tls_cert_file: None,
             tls_key_file: None,
+            metrics_listen: None,
+            telemetry: false,
+            telemetry_url: crate::telemetry::ENDPOINT.into(),
             max_storage_bytes: None,
             default_timezone: iana_time_zone::get_timezone()
                 .ok()
@@ -324,6 +333,19 @@ impl Config {
         if let Some(v) = get("tls") {
             cfg.tls = parse_tls(&v)
                 .ok_or_else(|| anyhow::anyhow!("{prefix}_TLS must be auto or off, not {v}"))?;
+        }
+        if let Some(v) = get("metrics_listen") {
+            cfg.metrics_listen = Some(crate::metrics::Listen::parse(&v)?);
+        }
+        if let Some(v) = get("telemetry") {
+            cfg.telemetry = truthy(&v);
+        }
+        if let Some(v) = get("telemetry_url") {
+            anyhow::ensure!(
+                v.starts_with("https://") || v.starts_with("http://127.0.0.1"),
+                "telemetry_url must be https"
+            );
+            cfg.telemetry_url = v;
         }
         cfg.tls_cert_file = get("tls_cert_file").map(PathBuf::from);
         cfg.tls_key_file = get("tls_key_file").map(PathBuf::from);

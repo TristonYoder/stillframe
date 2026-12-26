@@ -35,6 +35,9 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_BONJOUR` | true | mDNS advertisement |
 | `STILLFRAME_ORG_NAME` | | organization name shown in the apps and on paired TVs; if unset, set it in Studio's first-run setup |
 | `STILLFRAME_ORG_TIMEZONE` | host zone, else UTC | IANA zone for every schedule; if unset, Studio can set it. `STILLFRAME_TIMEZONE` is refused at startup |
+| `STILLFRAME_METRICS_LISTEN` | | a second listener serving only `/metrics`, without sign-in (see [Metrics](#metrics)) |
+| `STILLFRAME_TELEMETRY` | false | send the daily anonymous report (see [What a server reports](#what-a-server-reports)) |
+| `STILLFRAME_TELEMETRY_URL` | `https://telemetry.stillfra.me/v1/report` | where it goes |
 | `STILLFRAME_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
 | `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info`. Setting it turns on the pairing claim link and QR code on the TV (see Pairing and the TV menus) |
 | `STILLFRAME_S3_ENDPOINT` | | file storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
@@ -242,3 +245,27 @@ To build it yourself on a Linux builder: `nix build .#docker && docker load < re
 ## License and contributing
 
 AGPL-3.0, see [LICENSE](LICENSE). Contributions need a `git commit -s` sign-off under the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Metrics
+
+Prometheus text format, at `/v1/metrics` (org admin or a `monitor` API key).
+
+`STILLFRAME_METRICS_LISTEN` adds a listener that serves the same at `/metrics` with no sign-in, for a
+scraper on the same network: `127.0.0.1:9431`, a private or tailnet address, or `unix:/path.sock`.
+Public and wildcard addresses are refused. Labels hold route templates, app and OS versions; never
+ids or names.
+
+## What a server reports
+
+Nothing, unless you turn it on. With `STILLFRAME_TELEMETRY=true` (the Mac server app asks during
+setup) the server sends once a day:
+
+- a random install id, not made from your hardware
+- the server version, operating system and processor type
+- how many organizations, screens and spaces, as ranges (such as 2-5)
+- which features are in use: schedule, soundtracks, screen groups, floor plans, guest remote, API
+  keys, paired devices, sign-in, storage
+- errors, as their kind, the place in the source code and the version
+
+It never sends names, email addresses, addresses, file names, media or message text.
+

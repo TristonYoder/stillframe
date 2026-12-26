@@ -582,6 +582,13 @@ async fn finish_upload(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    s.stats
+        .uploads_ok
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    s.stats.upload_bytes.fetch_add(
+        row.size.unsigned_abs(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::response::IntoResponse;
 use axum::{
@@ -6,6 +6,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
+    http::{header, HeaderMap},
     response::Response,
 };
 use serde::Deserialize;
@@ -16,7 +17,9 @@ use crate::{
     auth::Principal,
     error::ApiError,
     hub::Out,
+    metrics::Client,
     models::{NodeStatus, OutputStatus, ScreenStatus},
+    reports::ScreenReport,
     state::AppState,
     util::now,
 };
@@ -84,6 +87,9 @@ const MAX_GUEST_SOCKETS: usize = 3;
 /// How long a guest socket trusts its last look at the link. Revoking closes it at once.
 const LINK_CHECK_FOR: Duration = Duration::from_secs(2);
 
+/// A screen's report is saved at most this often.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
+
 /// Outputs a node may report.
 const MAX_OUTPUTS: usize = 64;
 
@@ -95,7 +101,17 @@ fn too_many_sockets() -> ApiError {
     )
 }
 
-pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgrade) -> Response {
+pub async fn upgrade(
+    State(s): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    up: WebSocketUpgrade,
+) -> Response {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let client = Client::of(p.is_device(), p.is_guest(), agent);
     // Connecting costs a broadcast to every viewer, so it has a budget too.
     if let Err(e) = crate::limits::admit_connect(&s, &p) {
         return e.into_response();
@@ -111,6 +127,7 @@ pub async fn upgrade(State(s): State<AppState>, p: Principal, up: WebSocketUpgra
     up.max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |sock| async move {
+            let _counted = s.count_socket(client);
             if p.is_device() {
                 device_socket(s, p, sock).await;
             } else if p.is_guest() {
@@ -127,6 +144,7 @@ struct ClientMessage {
     kind: String,
     screen_id: Option<String>,
     status: Option<ScreenStatus>,
+    report: Option<ScreenReport>,
     outputs: Option<Vec<OutputStatus>>,
     /// Assignments version the device is running. Studio shows it as Applied.
     assignments_version: Option<i64>,
@@ -174,6 +192,7 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     let (mut heard, mut heard_at, mut saved) = (Instant::now(), now(), Instant::now());
     let mut reported_info = (None, None, None);
     let mut applied_version = -1;
+    let mut reported: HashMap<String, Instant> = HashMap::new();
     let mut limiter = RateLimiter::default();
     while alive {
         tokio::select! {
@@ -236,6 +255,22 @@ async fn device_socket(s: AppState, p: Principal, mut sock: WebSocket) {
                             if last_write.elapsed() > Duration::from_secs(30) {
                                 last_write = std::time::Instant::now();
                                 touch_last_seen(&s, &node_id).await;
+                            }
+                        }
+                        "screen_report" => {
+                            let (Some(report), Some(screen_id)) = (m.report, m.screen_id) else {
+                                continue;
+                            };
+                            if reported.get(&screen_id).is_some_and(|at| at.elapsed() < REPORT_EVERY) {
+                                continue;
+                            }
+                            // Only a screen of this node; asked again, as screens move.
+                            if !node_screens(&s, &node_id).await.is_ok_and(|ids| ids.contains(&screen_id)) {
+                                continue;
+                            }
+                            reported.insert(screen_id.clone(), Instant::now());
+                            if let Err(e) = crate::reports::record(&s, &screen_id, report).await {
+                                tracing::warn!("saving a screen report: {e}");
                             }
                         }
                         "node_status" => {
