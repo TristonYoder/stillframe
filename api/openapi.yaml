@@ -86,6 +86,7 @@ tags:
   - name: schedule
   - name: floor-plans
   - name: notices
+  - name: exports
 
 paths:
   /v1/info:
@@ -1602,6 +1603,96 @@ paths:
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
 
+  /v1/exports:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listExports
+      tags: [exports]
+      description: |
+        Copies of the organization, newest first, and what one with media would hold now. Org admins, signed in
+        as themselves: API keys get 403.
+      responses:
+        '200':
+          description: Copies and estimate
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exports, media]
+                properties:
+                  exports: { type: array, items: { $ref: '#/components/schemas/Export' } }
+                  media:
+                    type: object
+                    required: [files, bytes]
+                    properties:
+                      files: { type: integer }
+                      bytes: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createExport
+      tags: [exports]
+      description: |
+        Org admins. Queues a zip of the organization: files in their stored formats, data as JSON and a README.
+        Recently Deleted, backups, passwords, keys and pairing secrets are never in it. It is built in the
+        organization's own file storage, counts toward no quota and is removed after 7 days; a new one replaces
+        the last. The requester gets an `export_ready` or `export_failed` notice (and, hosted, an email).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                include_media: { type: boolean, default: true }
+                include_audit_log: { type: boolean, default: true }
+      responses:
+        '201':
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Export' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: '`export_in_progress`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: '`storage_not_configured`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: '`too_many_exports` (6 in a day)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/exports/{exportId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: exportId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteExport
+      tags: [exports]
+      description: Org admins. Removes the copy, or cancels one being prepared.
+      responses:
+        '204': { description: Removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/exports/{exportId}/download:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: exportId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: downloadExport
+      tags: [exports]
+      description: Org admins. A signed link to a ready copy, good for 6 hours. Ask again for a new one.
+      responses:
+        '200':
+          description: Link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, filename]
+                properties:
+                  url: { type: string }
+                  filename: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/trash:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -3077,7 +3168,8 @@ paths:
       description: |
         Org admin only. Security-relevant events, newest first: `api_key.created` (with `via` direct or claim),
         `api_key.approved`, `api_key.previewed`, `api_key.revoked`, `api_key.renewed`, `api_key.claim_failed`,
-        `user.access_set` (the hosting gateway set a person's groups), and `node.deleted` (with `screens` and the
+        `user.access_set` (the hosting gateway set a person's groups), `export.requested`,
+        `export.downloaded`, `export.deleted`, `export.imported`, and `node.deleted` (with `screens` and the
         deleted `screen_ids`). Tokens are never recorded.
         Rows are kept for 400 days.
       parameters:
@@ -4125,10 +4217,12 @@ components:
             - `storage_check_failed`: a new bucket failed the check named in the body's `step` (`settings`, `upload`, `download`, `file_info`, `multipart`, `delete`); nothing changed. Try: check the settings and key.
             - `switching`: files are already being moved (409). Try: wait for it to finish.
             - `invalid`: storage settings missing or malformed (422 or 400, hosted). Try: enter every field.
+            - `too_many_exports`: 6 copies were asked for in a day (429). Try: try again tomorrow.
             - `too_many_switches`: storage was changed or tried 3 times today (429). Try: try again tomorrow.
             - `blob_missing`: `file`, `image`, `logo`, `thumbnail`. Try: upload the file again.
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503). Try: wait a moment and retry.
             - `control_needs_input`. Try: pick an output that takes input.
+            - `export_in_progress`: a copy is already being prepared (409). Try: wait for it to finish.
             - `file_too_large`. Try: pick a smaller file.
             - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `soundtrack_edit_required`, `space_admin_required`, `space_editor_required`. Try: ask an admin for the needed role.
             - `hash_mismatch`: `joined`, `object`. Try: upload the file again.
@@ -5184,6 +5278,25 @@ components:
       type: string
       description: '`edit`: editor in the space. `view`: operator.'
       enum: [edit, view]
+
+    Export:
+      type: object
+      required: [id, status, include_media, include_audit_log, created_at, size_bytes, bytes_done, bytes_total, files, missing_files]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [queued, building, ready, failed] }
+        include_media: { type: boolean }
+        include_audit_log: { type: boolean }
+        created_at: { type: string, format: date-time }
+        requested_by_name: { type: string }
+        finished_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        size_bytes: { type: integer, description: The zip's size once ready }
+        bytes_done: { type: integer, description: 'Media bytes copied so far, of `bytes_total`' }
+        bytes_total: { type: integer }
+        files: { type: integer }
+        missing_files: { type: integer, description: Files storage no longer had; the README names them }
+        error: { type: string, description: Why it failed, in plain English }
 
     TrashItem:
       type: object
@@ -6580,7 +6693,7 @@ components:
 
     NoticeKind:
       type: string
-      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing, screen_offline]
+      enum: [schedule_conflict, background_conflict, spaceless_screen, media_missing, screen_offline, export_ready, export_failed]
 
     Notice:
       type: object
@@ -6596,6 +6709,8 @@ components:
         `screen_offline`: `screen_id` has been offline past the alert wait (`detail.screen_name`, `detail.since`,
         `detail.playlist_name`); addressed to org admins, and to space admins when the settings say so. It
         resolves when the screen is back, or is deleted or unpaired.
+        `export_ready` and `export_failed`: the copy of the organization the addressee asked for
+        (`detail.export_id`; `detail.expires_at` or `detail.error`). Resolves when the copy is removed.
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: '#/components/schemas/NoticeKind' }

@@ -5,6 +5,7 @@ mod blobs;
 pub mod claim;
 mod device;
 pub(crate) mod device_auth;
+mod exports;
 mod floor_plans;
 mod folders;
 mod getting_started;
@@ -179,6 +180,9 @@ pub fn router(state: AppState) -> Router {
                 .delete(soundtracks::delete),
         )
         .route("/v1/soundtracks/{id}/copy", post(soundtracks::copy))
+        .route("/v1/exports", get(exports::list).post(exports::create))
+        .route("/v1/exports/{id}", axum::routing::delete(exports::delete))
+        .route("/v1/exports/{id}/download", get(exports::download))
         .route("/v1/trash", get(trash::list))
         .route("/v1/trash/{id}", axum::routing::delete(trash::delete))
         .route("/v1/trash/{id}/restore", post(trash::restore))

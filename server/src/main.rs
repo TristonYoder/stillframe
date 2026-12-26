@@ -11,14 +11,42 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let mut args = std::env::args_os().skip(1);
+    let import = match args.next() {
+        Some(a) if a == "import" => Some(
+            args.next()
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("usage: {BRAND_SLUG}-server import <folder>"))?,
+        ),
+        Some(a) => anyhow::bail!("unknown command {a:?}; the only one is `import <folder>`"),
+        None => None,
+    };
+
     let cfg = Config::from_env()?;
     let state = build_state(cfg.clone()).await?;
     tracing::info!("data dir {}", cfg.data_dir.display());
+    if let Some(folder) = import {
+        let done = screen_server::export::import(&state, &folder).await?;
+        println!(
+            "Imported {} spaces, {} files, {} playlists, {} screens and {} schedules. \
+             {} people get their spaces back when they sign in.",
+            done.spaces, done.files, done.playlists, done.screens, done.schedules, done.invited
+        );
+        if !done.missing.is_empty() {
+            println!(
+                "These files could not be loaded:\n{}",
+                done.missing.join("\n")
+            );
+        }
+        state.db.close().await;
+        return Ok(());
+    }
     screen_server::auth::warn_unknown_creators(&state).await;
     tokio::spawn(screen_server::schedule::run(state.clone()));
     tokio::spawn(screen_server::routes::sweep_uploads(state.clone()));
     tokio::spawn(screen_server::limits::run(state.clone()));
     tokio::spawn(screen_server::alerts::run(state.clone()));
+    tokio::spawn(screen_server::export::run(state.clone()));
 
     let shutdown_tx = state.shutdown.clone();
     let shutdown = async move {

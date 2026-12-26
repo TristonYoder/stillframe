@@ -46,6 +46,8 @@ pub struct Inner {
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
     pub shutdown: watch::Sender<bool>,
     pub schedule_wake: Notify,
+    /// Wakes the export builder.
+    pub export_wake: Notify,
     pub org: Mutex<StoredOrg>,
     /// Serialises checks for unreferenced bucket objects across media changes + playlist saves.
     pub media_gate: tokio::sync::Mutex<()>,
@@ -328,6 +330,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         node_statuses: Mutex::default(),
         shutdown,
         schedule_wake: Notify::new(),
+        export_wake: Notify::new(),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
         folder_gate: tokio::sync::Mutex::new(()),
@@ -366,6 +369,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0042_screen_alerts.sql"),
     include_str!("../migrations/0043_recently_deleted.sql"),
     include_str!("../migrations/0044_item_show_dates.sql"),
+    include_str!("../migrations/0045_exports.sql"),
 ];
 /// Upgrades a database at version 1 to 38 up to 39; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

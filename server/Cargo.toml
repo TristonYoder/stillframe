@@ -53,6 +53,8 @@ rusty-s3 = "0.12.0"
 quick-xml = "0.42"
 url = "2.5.9"
 unicode-normalization = "0.1"
+bytes = "1"
+crc32fast = "1"
 # TLS for the TCP listener. ring, as reqwest already uses.
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
@@ -64,8 +66,9 @@ futures-util = "0.3"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-bytes = "1"
 http-body-util = "0.1"
 ring = "0.17"
+# An independent reader, to check the exports we write.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 [build-dependencies]
 toml = "1.2"
