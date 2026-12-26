@@ -827,6 +827,14 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     );
     assert_eq!(seeded, rows(&old).await);
     assert!(!new.path().join("backups").exists());
+
+    // Already at the baseline's version by the old steps: nothing runs.
+    let current = tempfile::tempdir().unwrap();
+    database_at(current.path(), 47).await.close().await;
+    let db = started(current.path()).await;
+    assert_eq!(version(&db).await, 47);
+    assert_eq!(schema(&db).await, schema(&fresh).await);
+    assert!(!current.path().join("backups").exists());
 }
 
 #[tokio::test]
@@ -897,7 +905,7 @@ async fn the_audio_default_migration_makes_affected_devices_read_their_jobs_agai
 async fn every_old_version_upgrades_to_the_current_schema() {
     let new = tempfile::tempdir().unwrap();
     let want = schema(&started(new.path()).await).await;
-    for from in 1..40 {
+    for from in 1..47 {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;

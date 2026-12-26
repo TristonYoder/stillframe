@@ -1,4 +1,4 @@
--- Schema version 39, for an empty database. Older databases get there through legacy/.
+-- Schema version 47, for an empty database. Older databases get there through legacy/.
 -- Timestamps are RFC 3339 UTC text; `*_json` and list columns are JSON text.
 
 -- Settings and people
@@ -38,7 +38,6 @@ CREATE TABLE spaces (
   name TEXT NOT NULL,
   -- All screens are in it, and everyone with a role anywhere has one here.
   everyone INTEGER NOT NULL DEFAULT 0,
-  oidc_bindings TEXT NOT NULL DEFAULT '[]',
   quota_bytes INTEGER,
   position INTEGER NOT NULL,
   created_at TEXT NOT NULL,
@@ -112,8 +111,12 @@ CREATE TABLE media (
   created_at TEXT NOT NULL,
   source_fingerprint TEXT,
   -- 0: the bucket never checked `sha256`, so hash lookups rank it last.
-  sha_verified INTEGER NOT NULL DEFAULT 1
+  sha_verified INTEGER NOT NULL DEFAULT 1,
+  -- A file in Recently Deleted is also marked missing, so players and lists leave it out.
+  trash_id TEXT,
+  trash_folder_id TEXT
 );
+CREATE INDEX media_trash ON media(trash_id) WHERE trash_id IS NOT NULL;
 CREATE INDEX media_sha ON media(sha256);
 CREATE INDEX media_thumbnail_sha256 ON media(thumbnail_sha256);
 CREATE INDEX media_source_sha256 ON media(source_sha256);
@@ -133,7 +136,8 @@ CREATE TABLE playlists (
   items TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   updated_by TEXT,
-  soundtrack TEXT
+  soundtrack TEXT,
+  sections TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX playlists_space ON playlists(space_id);
 
@@ -299,7 +303,9 @@ CREATE TABLE screens (
   placement_width REAL,
   placement_style TEXT,
   -- The device it was on before being detached.
-  last_node_id TEXT
+  last_node_id TEXT,
+  -- When a frame last arrived from the screen's device; a disconnect doesn't move it.
+  last_heard_at TEXT
 );
 CREATE INDEX screens_node ON screens(node_id);
 
@@ -488,6 +494,124 @@ CREATE TABLE audit_log (
 );
 CREATE INDEX audit_log_at ON audit_log(at);
 CREATE INDEX audit_log_action_target ON audit_log(action, target);
+
+-- Screen offline alerts: one row per outage, mutes, and mail waiting for the hosting gateway.
+CREATE TABLE screen_outages (
+  id TEXT PRIMARY KEY,
+  screen_id TEXT NOT NULL REFERENCES screens(id) ON DELETE CASCADE,
+  started_at TEXT NOT NULL,
+  -- NULL while the outage is open.
+  ended_at TEXT,
+  -- Back online, waiting to see that it stays.
+  back_since TEXT,
+  -- Since when it should have been playing; NULL while nothing is scheduled.
+  due_from TEXT,
+  alerted_at TEXT,
+  -- JSON list of the names emailed.
+  emailed_to TEXT NOT NULL DEFAULT '[]'
+);
+CREATE UNIQUE INDEX screen_outages_open ON screen_outages(screen_id) WHERE ended_at IS NULL;
+CREATE INDEX screen_outages_ended ON screen_outages(ended_at);
+
+CREATE TABLE alert_mutes (
+  screen_id TEXT PRIMARY KEY REFERENCES screens(id) ON DELETE CASCADE,
+  until TEXT NOT NULL
+);
+
+CREATE TABLE alert_outbox (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Recently Deleted: one row per thing a person deleted, kept until restored or purged.
+CREATE TABLE trash (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  -- playlist, file or folder
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  deleted_by TEXT,
+  deleted_by_name TEXT,
+  data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX trash_space ON trash(space_id);
+CREATE INDEX trash_deleted_at ON trash(deleted_at);
+
+-- Downloads of the whole organization: one row per request, removed when the file is.
+CREATE TABLE exports (
+  id TEXT PRIMARY KEY,
+  requested_by TEXT NOT NULL,
+  requested_by_name TEXT,
+  created_at TEXT NOT NULL,
+  include_media INTEGER NOT NULL,
+  include_audit_log INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT,
+  expires_at TEXT,
+  object_key TEXT,
+  upload_id TEXT,
+  -- Which bucket the file went to; a storage move leaves it behind.
+  storage TEXT,
+  size INTEGER NOT NULL DEFAULT 0,
+  bytes_done INTEGER NOT NULL DEFAULT 0,
+  bytes_total INTEGER NOT NULL DEFAULT 0,
+  files INTEGER NOT NULL DEFAULT 0,
+  missing_files INTEGER NOT NULL DEFAULT 0,
+  error TEXT
+);
+
+-- Files of removed or abandoned copies that storage has not let go of yet.
+CREATE TABLE export_leftovers (
+  object_key TEXT PRIMARY KEY,
+  upload_id TEXT,
+  storage TEXT NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0,
+  retry_at TEXT NOT NULL
+);
+
+-- What each screen's device says about itself: at most one row an hour, a week of them.
+CREATE TABLE screen_reports (
+  screen_id TEXT NOT NULL REFERENCES screens(id) ON DELETE CASCADE,
+  hour TEXT NOT NULL,
+  reported_at TEXT NOT NULL,
+  report TEXT NOT NULL,
+  PRIMARY KEY (screen_id, hour)
+);
+
+CREATE TABLE templates (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id),
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  updated_by TEXT
+);
+CREATE INDEX templates_space ON templates(space_id);
+
+CREATE TABLE template_media (
+  template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+  media_id TEXT NOT NULL REFERENCES media(id),
+  PRIMARY KEY (template_id, media_id)
+);
+CREATE INDEX template_media_media ON template_media(media_id);
+
+-- Files only a slide's design names: kept, but not part of what players fetch or the playlist's size.
+CREATE TABLE playlist_source_media (
+  playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  media_id TEXT NOT NULL REFERENCES media(id),
+  PRIMARY KEY (playlist_id, media_id)
+);
+CREATE INDEX playlist_source_media_media ON playlist_source_media(media_id);
+
+-- Every file a playlist holds on to. The two tables never share a row.
+CREATE VIEW playlist_uses AS
+  SELECT playlist_id, media_id FROM playlist_media
+  UNION ALL SELECT playlist_id, media_id FROM playlist_source_media;
 
 -- Seed rows
 

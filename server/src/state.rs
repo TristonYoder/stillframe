@@ -378,21 +378,12 @@ fn load_or_create_bootstrap(dir: &std::path::Path) -> anyhow::Result<String> {
     Ok(token)
 }
 
-/// Creates schema version 39 in an empty database.
-const BASELINE: &str = include_str!("../migrations/0039_baseline.sql");
-const BASELINE_VERSION: i64 = 39;
-/// Migrations from version 40 on, in order.
-const NEXT: &[&str] = &[
-    include_str!("../migrations/0040_drop_space_oidc_bindings.sql"),
-    include_str!("../migrations/0041_default_screen_audio.sql"),
-    include_str!("../migrations/0042_screen_alerts.sql"),
-    include_str!("../migrations/0043_recently_deleted.sql"),
-    include_str!("../migrations/0044_item_show_dates.sql"),
-    include_str!("../migrations/0045_exports.sql"),
-    include_str!("../migrations/0046_screen_reports.sql"),
-    include_str!("../migrations/0047_canvas.sql"),
-];
-/// Upgrades a database at version 1 to 38 up to 39; step `n` leaves it at version `n`. Never edit.
+/// Creates schema version 47 in an empty database.
+const BASELINE: &str = include_str!("../migrations/0047_baseline.sql");
+const BASELINE_VERSION: i64 = 47;
+/// Migrations from version 48 on, in order.
+const NEXT: &[&str] = &[];
+/// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[
     include_str!("../migrations/legacy/0001_init.sql"),
     include_str!("../migrations/legacy/0002_schedule.sql"),
@@ -433,6 +424,14 @@ const LEGACY: &[&str] = &[
     include_str!("../migrations/legacy/0037_rights_follow_people.sql"),
     include_str!("../migrations/legacy/0038_round3_hardening.sql"),
     include_str!("../migrations/legacy/0039_max_screens.sql"),
+    include_str!("../migrations/legacy/0040_drop_space_oidc_bindings.sql"),
+    include_str!("../migrations/legacy/0041_default_screen_audio.sql"),
+    include_str!("../migrations/legacy/0042_screen_alerts.sql"),
+    include_str!("../migrations/legacy/0043_recently_deleted.sql"),
+    include_str!("../migrations/legacy/0044_item_show_dates.sql"),
+    include_str!("../migrations/legacy/0045_exports.sql"),
+    include_str!("../migrations/legacy/0046_screen_reports.sql"),
+    include_str!("../migrations/legacy/0047_canvas.sql"),
 ];
 
 /// Apply pending migrations; refuse newer schemas; snapshot existing DBs.
