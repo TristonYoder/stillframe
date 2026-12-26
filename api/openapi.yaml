@@ -3950,7 +3950,7 @@ paths:
         program outputs are on another node), `control_needs_input` (output kind decklink, virtual or ndi),
         `unknown_screen`, `unknown_output` (output not in the reported outputs; allowed only for job
         `off`), `screen_required` (control and confidence need `screen_id`), `audio_conflict` (one
-        audio-enabled assignment per screen across the org), `invalid_assignments` (including reason
+        device per screen may play its audio; that devices outputs may all do so), `invalid_assignments` (including reason
         `job_not_supported` with `params.job`, `params.output` and `params.platform` when a job is not in
         the node's reported capabilities; unknown capabilities allow every job), `screen_not_played` (a new
         confidence job for a screen no output plays; one the node already had is kept). A device can't raise its
@@ -4503,7 +4503,7 @@ components:
             their own from `code`, `reason` and `params`. Codes, the reasons each can carry, and what to try:
             - `already_own`: the organization already uses its own bucket (hosted). Try: move back first.
             - `already_ours`: the organization already uses the host's storage (hosted). Try: refresh.
-            - `audio_conflict`: `one_output`, `other_device`. Try: turn audio off on the other output.
+            - `audio_conflict`: `other_device`. Try: turn audio off on the other output.
             - `automatic_group`: an automatic group can't be edited or deleted. Try: change the spaces instead.
             - `bad_request`: `email_invalid`, `field_too_long`, `folder_mismatch`, `image_size_invalid`, `invalid_body`, `invalid_query`, `item_index_invalid`, `mime_required`, `name_empty`, `name_invalid`, `org_name_empty`, `part_batch_invalid`, `part_number_invalid`, `placement_invalid`, `quota_negative`, `s3_bucket_invalid`, `s3_endpoint_invalid`, `sha256_invalid`, `single_screen_only`, `size_negative`, `step_index_invalid`, `timeline_range_invalid`, `too_complex`, `too_many_items`. Try: correct the value named in the message, or update the app.
             - `not_allowed`: this organization may not do that (hosted). Try: ask an organization admin or support.
@@ -6339,6 +6339,16 @@ components:
           items: { $ref: '#/components/schemas/CapabilityJob' }
         max_virtual_outputs: { type: integer, minimum: 0, maximum: 16 }
         max_ndi_outputs: { type: integer, minimum: 0, maximum: 16, description: NDI outputs the device can run. Absent or 0 means it can't. }
+        audio_devices:
+          type: array
+          maxItems: 32
+          description: Sound devices plugged into the device, for a picker.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
 
     AssignmentView:
       type: string
@@ -6349,7 +6359,8 @@ components:
       required: [enabled]
       properties:
         enabled: { type: boolean }
-        device: { type: string }
+        device: { type: string, description: 'An id from the node''s `audio_devices`, or `default` for the system default. Absent: the output''s own device (its display''s speakers, or embedded audio on DeckLink and NDI).' }
+        delay_ms: { type: integer, minimum: 0, maximum: 500, description: Plays the sound this much later. Larger values are cut to 500. }
 
     AssignmentSettings:
       type: object
@@ -6508,6 +6519,7 @@ components:
         connected: { type: boolean }
         format: { type: string }
         audio_device: { type: string }
+        audio_state: { type: string, enum: [no_sound, decode_failed, device_missing], description: 'Why the output is silent: the playing file has no sound, its sound can''t be read, or the chosen device is missing.' }
         dropped_frames: { type: integer, format: int64 }
         late_frames: { type: integer, format: int64 }
         connections: { type: integer, format: int64, description: Receivers connected (NDI) }

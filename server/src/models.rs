@@ -1023,6 +1023,9 @@ pub struct OutputStatus {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_device: Option<String>,
+    /// `no_sound`, `decode_failed` or `device_missing`; absent when fine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_frames: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1050,6 +1053,7 @@ impl OutputStatus {
         }
         clip(&mut self.format);
         clip(&mut self.audio_device);
+        clip(&mut self.audio_state);
         clip(&mut self.error);
     }
 }
@@ -1114,6 +1118,7 @@ mod tests {
             connected: true,
             format: Some(long.clone()),
             audio_device: None,
+            audio_state: None,
             dropped_frames: None,
             late_frames: None,
             connections: None,

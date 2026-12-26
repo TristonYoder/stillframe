@@ -1,6 +1,6 @@
 //! Per-output jobs, device modes, validation, and the side effects of changing them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -86,8 +86,12 @@ impl Job {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AudioSettings {
     pub enabled: bool,
+    /// A device id from the node's `audio_devices`, or "default". Ignored for NDI and DeckLink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Plays the sound this much later, 0 to 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -197,15 +201,14 @@ impl Assignment {
 /// that screen's. A mirror or confidence output never gets it by default, and an "off" on one is
 /// dropped: kept, it would outlast a change to the program job.
 pub fn normalize_audio(set: &mut [Assignment]) {
+    for audio in set.iter_mut().filter_map(|a| a.settings.audio.as_mut()) {
+        audio.delay_ms = audio.delay_ms.map(|ms| ms.min(500)).filter(|ms| *ms > 0);
+    }
     for a in set.iter_mut().filter(|a| a.job != Job::Program) {
         let off = |x: &AudioSettings| !x.enabled && x.device.is_none();
         if a.settings.audio.as_ref().is_some_and(off) {
             a.settings.audio = None;
         }
-    }
-    // NDI outputs are video only: they never play, or claim, a screen's audio.
-    for a in set.iter_mut().filter(|a| crate::ndi::is_key(&a.output_key)) {
-        a.settings.audio = None;
     }
     let mut taken: HashSet<String> = set
         .iter()
@@ -216,8 +219,7 @@ pub fn normalize_audio(set: &mut [Assignment]) {
     let mut by_key: Vec<&mut Assignment> = set.iter_mut().collect();
     by_key.sort_by(|a, b| a.output_key.cmp(&b.output_key));
     for a in by_key {
-        if a.job != Job::Program || a.settings.audio.is_some() || crate::ndi::is_key(&a.output_key)
-        {
+        if a.job != Job::Program || a.settings.audio.is_some() {
             continue;
         }
         let Some(screen) = a.screen_id.clone() else {
@@ -226,6 +228,7 @@ pub fn normalize_audio(set: &mut [Assignment]) {
         a.settings.audio = Some(AudioSettings {
             enabled: taken.insert(screen),
             device: None,
+            delay_ms: None,
         });
     }
 }
@@ -266,6 +269,15 @@ pub struct Capabilities {
     /// NDI outputs this device can run; absent = it can't.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub max_ndi_outputs: i64,
+    /// Sound devices plugged into the device, for Studio's picker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_devices: Vec<AudioDevice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -285,6 +297,8 @@ pub struct CapabilitiesInput {
     pub max_virtual_outputs: i64,
     #[serde(default)]
     pub max_ndi_outputs: i64,
+    #[serde(default)]
+    pub audio_devices: Vec<AudioDevice>,
 }
 
 /// Validates a device capabilities report before it is stored.
@@ -319,7 +333,15 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
         .with("field", "max_ndi_outputs")
         .with("max", 16));
     }
+    let mut audio_devices = input.audio_devices;
+    // A list too long or oddly named is trimmed rather than refusing the whole report.
+    audio_devices.truncate(32);
+    for device in &mut audio_devices {
+        device.id = device.id.chars().take(200).collect();
+        device.name = device.name.chars().take(100).collect();
+    }
     Ok(Capabilities {
+        audio_devices,
         max_ndi_outputs: input.max_ndi_outputs,
         platform: input.platform,
         jobs: input.jobs,
@@ -687,20 +709,12 @@ async fn check(
         }
     }
 
-    // One audio-enabled assignment per screen, across the org.
-    let mut audio: HashMap<&str, usize> = HashMap::new();
-    for a in set.iter().filter(|a| a.settings.audio_on()) {
-        if let Some(id) = a.target_screen() {
-            *audio.entry(id).or_default() += 1;
-        }
-    }
-    if audio.values().any(|n| *n > 1) {
-        return Err(ApiError::unprocessable(
-            "audio_conflict",
-            "A screen can play audio on one output only. Turn audio off on the other output.",
-        )
-        .because("one_output"));
-    }
+    // One device plays a screen's audio; any number of its outputs may.
+    let audio: HashSet<&str> = set
+        .iter()
+        .filter(|a| a.settings.audio_on())
+        .filter_map(|a| a.target_screen())
+        .collect();
     if !audio.is_empty() {
         let others: Vec<(Option<String>, String, String)> = sqlx::query_as(
             "SELECT screen_id, settings, node_id FROM assignments WHERE node_id != ? AND screen_id IS NOT NULL AND job != 'off'",
@@ -714,11 +728,7 @@ async fn check(
             }
             let audio_enabled = serde_json::from_str::<AssignmentSettings>(&settings)
                 .is_ok_and(|value| value.audio_on());
-            if audio_enabled
-                && screen_id
-                    .as_deref()
-                    .is_some_and(|id| audio.contains_key(id))
-            {
+            if audio_enabled && screen_id.as_deref().is_some_and(|id| audio.contains(id)) {
                 return Err(ApiError::unprocessable(
                     "audio_conflict",
                     "Another device already plays audio for that screen. Turn it off there first.",
@@ -1194,6 +1204,7 @@ mod default_audio_tests {
         a.settings.audio = audio.map(|enabled| AudioSettings {
             enabled,
             device: None,
+            delay_ms: None,
         });
         a
     }

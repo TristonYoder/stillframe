@@ -1121,9 +1121,9 @@ async fn assignments_validation_and_versions() {
         .ok();
     assert_eq!(ok.json()["version"], 2);
 
-    // Only one enabled audio assignment per screen across devices.
-    let audio = |key: &str, job: &str, sid: &str| json!({ "output_key": key, "job": job, "screen_id": sid, "settings": { "audio": { "enabled": true } } });
-    let c = put_a(
+    // Several outputs of one device may play a screen's audio; a second device may not.
+    let audio = |key: &str, job: &str, sid: &str| json!({ "output_key": key, "job": job, "screen_id": sid, "settings": { "audio": { "enabled": true, "delay_ms": 40 } } });
+    let both = put_a(
         &app,
         &token,
         2,
@@ -1133,12 +1133,12 @@ async fn assignments_validation_and_versions() {
         ]),
     )
     .await
-    .unprocessable()
-    .error_code();
-    assert_eq!(c, "audio_conflict");
-    let _r = put_a(&app, &token, 2, json!([audio("a", "program", &screen)]))
-        .await
-        .ok();
+    .ok()
+    .json();
+    assert_eq!(
+        both["assignments"][1]["settings"]["audio"]["delay_ms"], 40,
+        "{both}"
+    );
     let (n4, t4) = pair_mode(&app, &g, "iPad", "controller").await;
     outputs(&app, &t4).await;
     let r = put_n(&app, &n4, 0, json!([audio("a", "control", &screen)])).await;
@@ -4118,7 +4118,7 @@ async fn studio_and_the_device_add_edit_and_remove_ndi_outputs() {
         .json();
     assert_eq!(
         saved["assignments"][0]["settings"],
-        json!({ "ndi_name": "Stage", "ndi_groups": "av", "format": "1920x1080@59.94" })
+        json!({ "ndi_name": "Stage", "ndi_groups": "av", "format": "1920x1080@59.94", "audio": { "enabled": true } })
     );
     assert_eq!(saved["wanted_outputs"][0]["ndi_name"], "Stage");
 
