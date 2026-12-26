@@ -496,7 +496,15 @@ pub struct CacheProgress {
     pub total: i64,
     pub bytes_ready: i64,
     pub bytes_total: i64,
+    /// Hashes not saved yet, at most `MAX_MISSING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Vec<String>>,
+    /// When the download last moved. Server-set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressed_at: Option<String>,
 }
+
+pub const MAX_MISSING: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ScreenStatus {
@@ -570,6 +578,24 @@ impl ScreenStatus {
         ] {
             clip(f);
         }
+        if let Some(missing) = self.cache.as_mut().and_then(|c| c.missing.as_mut()) {
+            missing.truncate(MAX_MISSING);
+            missing.retain(|sha| sha.len() == 64);
+        }
+    }
+
+    /// Stamps an unfinished download with when its counts last changed; the device's value is ignored.
+    pub fn stamp_progress(&mut self, previous: Option<&ScreenStatus>, now: String) {
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        let held = previous
+            .and_then(|p| p.cache.as_ref())
+            .filter(|p| {
+                (p.ready, p.total, p.bytes_ready) == (cache.ready, cache.total, cache.bytes_ready)
+            })
+            .and_then(|p| p.progressed_at.clone());
+        cache.progressed_at = (cache.ready < cache.total).then(|| held.unwrap_or(now));
     }
 
     pub fn simple(state: ScreenState) -> Self {
@@ -928,6 +954,36 @@ mod tests {
         assert_eq!(o.error.as_ref().unwrap().chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.key.chars().count(), MAX_DEVICE_TEXT);
         assert_eq!(o.format.unwrap().chars().count(), MAX_DEVICE_TEXT);
+    }
+
+    #[test]
+    fn download_progress_is_stamped_only_when_it_moves() {
+        let status = |ready: i64, bytes: i64| -> ScreenStatus {
+            serde_json::from_value(serde_json::json!({
+                "state": "caching",
+                "cache": { "ready": ready, "total": 2, "bytes_ready": bytes, "bytes_total": 20,
+                           "missing": ["a".repeat(64), "short"], "progressed_at": "device" },
+            }))
+            .unwrap()
+        };
+        let at = |s: &ScreenStatus| s.cache.as_ref().unwrap().progressed_at.clone();
+        let mut first = status(0, 5);
+        first.clip();
+        first.stamp_progress(None, "t1".into());
+        assert_eq!(at(&first).as_deref(), Some("t1"));
+        assert_eq!(
+            first.cache.as_ref().unwrap().missing,
+            Some(vec!["a".repeat(64)])
+        );
+        let mut same = status(0, 5);
+        same.stamp_progress(Some(&first), "t2".into());
+        assert_eq!(at(&same).as_deref(), Some("t1"));
+        let mut moved = status(0, 9);
+        moved.stamp_progress(Some(&same), "t3".into());
+        assert_eq!(at(&moved).as_deref(), Some("t3"));
+        let mut done = status(2, 20);
+        done.stamp_progress(Some(&moved), "t4".into());
+        assert_eq!(at(&done), None);
     }
 
     #[test]
