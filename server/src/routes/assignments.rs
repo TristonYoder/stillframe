@@ -6,7 +6,7 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{device::device_node, nodes};
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     auth::{Principal, SpaceRole},
     error::{ApiError, ApiJson, ApiResult},
     models::{CommandName, NodeRow, Output, Screen, ScreenCommand},
+    ndi::{self, NewOutput},
     reach::World,
     state::AppState,
 };
@@ -331,6 +332,15 @@ pub async fn move_screen(
         }
         None => {}
     }
+    // An NDI output's name, groups and format belong to it, not to the screen moving onto or off it.
+    let ndi_move = crate::ndi::is_key(&input.output_key)
+        || settings.ndi_name.is_some()
+        || settings.ndi_groups.is_some();
+    if ndi_move {
+        settings.format = None;
+        settings.ndi_name = None;
+        settings.ndi_groups = None;
+    }
     let new = Assignment {
         output_key: input.output_key.clone(),
         job: Job::Program,
@@ -455,6 +465,180 @@ pub async fn move_screen(
         super::screens::screen_from_row(&s, Some(&p), super::screens::fetch_row(&s, &id).await?)
             .await?,
     ))
+}
+
+// MARK: NDI outputs
+
+async fn add_ndi(
+    s: &AppState,
+    node: NodeRow,
+    input: NewOutput,
+    updated_by: &str,
+    by_device: bool,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let key = match (&input.key, by_device) {
+        (Some(key), true) => key.clone(),
+        _ => format!("{}{}", ndi::KEY_PREFIX, crate::util::new_id()),
+    };
+    let added = input.checked(key.clone())?;
+    let mut wanted = ndi::parse(&node.wanted_outputs);
+    // A device that lost the answer asks again.
+    if !wanted.iter().any(|w| w.key == key) {
+        let max = assignments::capabilities_of(&node).map_or(0, |c| c.max_ndi_outputs);
+        if max == 0 {
+            return Err(ApiError::unprocessable(
+                "invalid_outputs",
+                "This device can't run NDI outputs. Pick a Mac with Apple silicon and update its app.",
+            )
+            .because("ndi_unsupported"));
+        }
+        if wanted.len() as i64 >= max
+            || nodes::outputs_of(&node).len() >= super::device::MAX_OUTPUTS
+        {
+            return Err(ApiError::unprocessable(
+                "invalid_outputs",
+                "This device has all the NDI outputs it can run. Remove one first.",
+            )
+            .because("ndi_output_limit")
+            .with("max", max));
+        }
+        if wanted
+            .iter()
+            .any(|w| w.ndi_name.eq_ignore_ascii_case(&added.ndi_name))
+        {
+            return Err(ApiError::unprocessable(
+                "invalid_outputs",
+                "This device already has an NDI output with that name. Pick another.",
+            )
+            .because("ndi_name_taken"));
+        }
+        wanted.push(added);
+        let set = assignments::load(s, &node.id).await?;
+        set_wanted(s, &node, &wanted, &set, updated_by, by_device).await?;
+    }
+    let fresh = nodes::fetch_row(s, &node.id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "key": key, "assignments": assignments::snapshot(s, &fresh).await? })),
+    ))
+}
+
+/// Stores the wanted list and sends it through the pending-then-applied flow. A screen on a
+/// removed output is left unplaced, with its schedule.
+async fn set_wanted(
+    s: &AppState,
+    node: &NodeRow,
+    wanted: &[ndi::WantedOutput],
+    set: &[Assignment],
+    updated_by: &str,
+    by_device: bool,
+) -> ApiResult<()> {
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (version, outputs): (i64, String) =
+        sqlx::query_as("SELECT assignments_version, outputs FROM nodes WHERE id = ?")
+            .bind(&node.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if version != node.assignments_version {
+        drop(tx);
+        return Err(stale(s, node).await);
+    }
+    let mut outputs: Vec<Output> = serde_json::from_str(&outputs).unwrap_or_default();
+    ndi::reconcile_outputs(&mut outputs, wanted);
+    sqlx::query("UPDATE nodes SET wanted_outputs = ?, outputs = ? WHERE id = ?")
+        .bind(serde_json::to_string(wanted)?)
+        .bind(serde_json::to_string(&outputs)?)
+        .bind(&node.id)
+        .execute(&mut *tx)
+        .await?;
+    // A device's own change is applied, unless an earlier one is still waiting for it.
+    let applied = by_device && node.applied_assignments_version == node.assignments_version;
+    let applied = assignments::apply_set(&mut tx, node, set, updated_by, applied).await?;
+    tx.commit().await?;
+    assignments::announce(s, node, &applied).await;
+    Ok(())
+}
+
+async fn remove_ndi(
+    s: &AppState,
+    node: &NodeRow,
+    key: &str,
+    current: Vec<Assignment>,
+    updated_by: &str,
+    by_device: bool,
+) -> ApiResult<Json<Value>> {
+    let mut wanted = ndi::parse(&node.wanted_outputs);
+    if wanted.iter().any(|w| w.key == key) {
+        wanted.retain(|w| w.key != key);
+        let set: Vec<Assignment> = current
+            .into_iter()
+            .filter(|a| a.output_key != key)
+            .collect();
+        set_wanted(s, node, &wanted, &set, updated_by, by_device).await?;
+    }
+    let fresh = nodes::fetch_row(s, &node.id).await?;
+    Ok(Json(assignments::snapshot(s, &fresh).await?))
+}
+
+pub async fn device_add_ndi(
+    State(s): State<AppState>,
+    p: Principal,
+    ApiJson(input): ApiJson<NewOutput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let node = device_row(&s, &p).await?;
+    let by = node.id.clone();
+    add_ndi(&s, node, input, &by, true).await
+}
+
+pub async fn device_remove_ndi(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let node = device_row(&s, &p).await?;
+    let current = assignments::load(&s, &node.id).await?;
+    let by = node.id.clone();
+    remove_ndi(&s, &node, &key, current, &by, true).await
+}
+
+/// A device the caller can see and change.
+async fn managed(s: &AppState, p: &Principal, id: &str) -> ApiResult<NodeRow> {
+    let node = nodes::visible(s, p, id).await?;
+    if !can_manage_node(p, &s.node_spaces(&node.id).await) {
+        return Err(ApiError::forbidden()
+            .because("node_manage_required")
+            .with("node", &node.id));
+    }
+    Ok(node)
+}
+
+pub async fn node_add_ndi(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+    ApiJson(input): ApiJson<NewOutput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    // Access as it is now that the body is in, not as it was when the request began.
+    let p = crate::auth::refreshed(&s, &p).await?;
+    let node = managed(&s, &p, &id).await?;
+    add_ndi(&s, node, input, &p.subject, false).await
+}
+
+pub async fn node_remove_ndi(
+    State(s): State<AppState>,
+    p: Principal,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let node = managed(&s, &p, &id).await?;
+    let current = assignments::load(&s, &id).await?;
+    // Taking its job away needs what any change to that job needs.
+    let after: Vec<Assignment> = current
+        .iter()
+        .filter(|a| a.output_key != key)
+        .cloned()
+        .collect();
+    check_changes(&p, &World::load(&s).await?, &current, &after)?;
+    remove_ndi(&s, &node, &key, current, &p.subject, false).await
 }
 
 async fn stale(s: &AppState, target: &NodeRow) -> ApiError {

@@ -382,7 +382,7 @@ fn load_or_create_bootstrap(dir: &std::path::Path) -> anyhow::Result<String> {
 const BASELINE: &str = include_str!("../migrations/0047_baseline.sql");
 const BASELINE_VERSION: i64 = 47;
 /// Migrations from version 48 on, in order.
-const NEXT: &[&str] = &[];
+const NEXT: &[&str] = &[include_str!("../migrations/0048_ndi_outputs.sql")];
 /// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[
     include_str!("../migrations/legacy/0001_init.sql"),

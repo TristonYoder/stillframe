@@ -363,7 +363,7 @@ pub const TABLES: &[Table] = &[
     },
     // For reference only: players and their outputs are paired again.
     Table {
-        json: &["outputs", "capabilities"],
+        json: &["outputs", "capabilities", "wanted_outputs"],
         skipped: &[
             "token_hash",
             "assignments_version",
@@ -388,6 +388,7 @@ pub const TABLES: &[Table] = &[
                 "max_screens",
                 "capabilities",
                 "created_at",
+                "wanted_outputs",
             ],
         )
     },

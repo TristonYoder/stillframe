@@ -13,6 +13,7 @@ pub mod library;
 pub mod limits;
 pub mod metrics;
 pub mod models;
+pub mod ndi;
 pub mod notices;
 pub mod reach;
 pub mod reports;

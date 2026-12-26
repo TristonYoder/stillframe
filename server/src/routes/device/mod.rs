@@ -707,6 +707,7 @@ pub async fn put_outputs(
         .map_err(|_| ApiError::unauthorized())?;
     let set = crate::assignments::load(&s, node_id).await?;
     let mut stored = outputs;
+    crate::ndi::reconcile_outputs(&mut stored, &crate::ndi::parse(&node.wanted_outputs));
     crate::assignments::overlay_outputs(&mut stored, &set);
     let res = sqlx::query("UPDATE nodes SET outputs = ? WHERE id = ?")
         .bind(serde_json::to_string(&stored)?)

@@ -214,6 +214,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/nodes/{id}/outputs", get(nodes::list_outputs))
         .route("/v1/nodes/{id}/outputs/{output_key}/assign", post(nodes::assign_output))
         .route("/v1/nodes/{id}/assignments", get(assignments::node_get).put(assignments::node_put))
+        .route("/v1/nodes/{id}/ndi-outputs", post(assignments::node_add_ndi))
+        .route("/v1/nodes/{id}/ndi-outputs/{output_key}", axum::routing::delete(assignments::node_remove_ndi))
         .route("/v1/screens/{id}/move", post(assignments::move_screen))
         .route("/v1/screen-groups", get(screen_groups::list).post(screen_groups::create))
         .route(
@@ -274,6 +276,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/screens/{id}/guest-link", post(guest_links::create_for_device_screen))
         .route("/v1/device/assignments", get(assignments::device_get).put(assignments::device_put))
         .route("/v1/device/mode", put(assignments::device_mode))
+        .route("/v1/device/ndi-outputs", post(assignments::device_add_ndi))
+        .route("/v1/device/ndi-outputs/{output_key}", axum::routing::delete(assignments::device_remove_ndi))
         .route("/v1/device/screens/{id}/command", post(assignments::device_command))
         .route("/v1/device/screens/{id}/status", get(assignments::device_screen_status))
         .route("/v1/ws", get(ws::upgrade))

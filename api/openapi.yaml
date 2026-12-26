@@ -2380,6 +2380,61 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/nodes/{nodeId}/ndi-outputs:
+    parameters:
+      - { $ref: '#/components/parameters/NodeId' }
+    post:
+      operationId: addNodeNdiOutput
+      tags: [nodes]
+      description: |
+        Editor in one of the node's spaces, or org admin.
+        Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
+        and is pending until the node has made it and applied the new assignments version. Set its job, name,
+        groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
+        never play audio. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        `ndi_output_invalid`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NdiOutputInput' }
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NdiOutputAdded' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/nodes/{nodeId}/ndi-outputs/{outputKey}:
+    parameters:
+      - { $ref: '#/components/parameters/NodeId' }
+      - name: outputKey
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: removeNodeNdiOutput
+      tags: [nodes]
+      description: |
+        Editor in one of the node's spaces (and on a screen the output plays), or org admin.
+        Removes an NDI output. A screen it played is left unplaced, with its schedule. Removing one that is
+        not there succeeds.
+      responses:
+        '200':
+          description: Assignments after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Assignments' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/screens/{screenId}/move:
     parameters:
       - { $ref: '#/components/parameters/ScreenId' }
@@ -3892,7 +3947,7 @@ paths:
         and new screens from `createDeviceScreen`. 409 `version_conflict` (current `Assignments` in
         `Error.current`) when `base_version` is stale. 422 codes: `job_not_allowed_in_mode` (controller and
         stage: only control, confidence, off), `screen_must_be_local` (program job for a screen whose
-        program outputs are on another node), `control_needs_input` (output kind decklink or virtual),
+        program outputs are on another node), `control_needs_input` (output kind decklink, virtual or ndi),
         `unknown_screen`, `unknown_output` (output not in the reported outputs; allowed only for job
         `off`), `screen_required` (control and confidence need `screen_id`), `audio_conflict` (one
         audio-enabled assignment per screen across the org), `invalid_assignments` (including reason
@@ -3918,6 +3973,54 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/device/ndi-outputs:
+    post:
+      operationId: addDeviceNdiOutput
+      tags: [device]
+      description: |
+        Device token only. For an output added on the device itself. Send the same `key` to retry.
+        Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
+        and is pending until the node has made it and applied the new assignments version. Set its job, name,
+        groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
+        never play audio. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        `ndi_output_invalid`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NdiOutputInput' }
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NdiOutputAdded' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/device/ndi-outputs/{outputKey}:
+    parameters:
+      - name: outputKey
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: removeDeviceNdiOutput
+      tags: [device]
+      description: |
+        Device token only.
+        Removes an NDI output. A screen it played is left unplaced, with its schedule. Removing one that is
+        not there succeeds.
+      responses:
+        '200':
+          description: Assignments after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Assignments' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /v1/device/mode:
     put:
@@ -6197,7 +6300,8 @@ components:
 
     OutputKind:
       type: string
-      enum: [display, external, built_in, decklink, virtual]
+      enum: [display, external, built_in, decklink, virtual, ndi]
+      description: A client must read a kind it does not know as an output it cannot open.
 
     NodeMode:
       type: string
@@ -6234,6 +6338,7 @@ components:
           description: The supported jobs, each at most once. `off` is always allowed.
           items: { $ref: '#/components/schemas/CapabilityJob' }
         max_virtual_outputs: { type: integer, minimum: 0, maximum: 16 }
+        max_ndi_outputs: { type: integer, minimum: 0, maximum: 16, description: NDI outputs the device can run. Absent or 0 means it can't. }
 
     AssignmentView:
       type: string
@@ -6255,7 +6360,9 @@ components:
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }
         enabled: { type: boolean, description: 'Hardware outputs shared with other software (DeckLink): the node only opens the output while this is true. Absent means off.' }
         pixel_format: { type: string, enum: [v210, 2vuy, BGRA], description: 'DeckLink pixel format: 10-bit, 8-bit or BGRA. Absent means the node''s default.' }
-        idle: { type: string, enum: [black, hold, off], description: 'DeckLink: what the output shows when no job plays. Absent means black.' }
+        idle: { type: string, enum: [black, hold, off], description: 'DeckLink and NDI: what the output shows when nothing is playing. Absent means the device''s default.' }
+        ndi_name: { type: string, description: 'NDI outputs only: the source name receivers show as `MACHINE (name)`. Unique per device (422 reason `ndi_name_taken`). Absent means unchanged.' }
+        ndi_groups: { type: string, description: 'NDI outputs only: comma-separated NDI groups. Empty means the default group; absent means unchanged.' }
         show_as: { type: string, enum: [full_screen, window], description: 'A Mac''s own display (kind `display`): take over the whole display, or run in an ordinary window. Absent or unknown means a window. Other output kinds ignore it.' }
 
     Assignment:
@@ -6270,10 +6377,41 @@ components:
         updated_by: { type: string, description: Server-set, ignored on input }
         updated_at: { type: string, format: date-time, description: Server-set, ignored on input }
 
+    WantedOutput:
+      type: object
+      description: An NDI output the device is asked to run. It creates what is listed and removes what is not.
+      required: [key, kind, ndi_name]
+      properties:
+        key: { type: string, description: Starts with `ndi-` and is kept for good }
+        kind: { $ref: '#/components/schemas/OutputKind' }
+        ndi_name: { type: string }
+        ndi_groups: { type: string }
+        format: { type: string }
+
+    NdiOutputInput:
+      type: object
+      required: [name]
+      properties:
+        key: { type: string, description: 'Device calls only: the key the device made, `ndi-` then a unique id' }
+        name: { type: string }
+        groups: { type: string }
+        format: { type: string }
+
+    NdiOutputAdded:
+      type: object
+      required: [key, assignments]
+      properties:
+        key: { type: string }
+        assignments: { $ref: '#/components/schemas/Assignments' }
+
     Assignments:
       type: object
       required: [version, mode, assignments]
       properties:
+        wanted_outputs:
+          type: array
+          description: NDI outputs the device should run. Servers without NDI support omit it.
+          items: { $ref: '#/components/schemas/WantedOutput' }
         version: { type: integer, format: int64 }
         mode: { $ref: '#/components/schemas/NodeMode' }
         assignments:
@@ -6372,6 +6510,10 @@ components:
         audio_device: { type: string }
         dropped_frames: { type: integer, format: int64 }
         late_frames: { type: integer, format: int64 }
+        connections: { type: integer, format: int64, description: Receivers connected (NDI) }
+        slow_sends: { type: integer, format: int64, description: Frames the sender was too busy to take (NDI) }
+        on_program: { type: boolean, description: A receiver has the output on program (NDI tally) }
+        on_preview: { type: boolean, description: A receiver has the output on preview (NDI tally) }
         error: { type: string, description: 'The output''s last problem in plain words (mode refused, device busy, no lock); absent when healthy' }
 
     NodeStatus:

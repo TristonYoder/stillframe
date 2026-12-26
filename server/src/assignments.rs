@@ -136,9 +136,14 @@ pub struct AssignmentSettings {
     /// DeckLink `v210` (10-bit), `2vuy` (8-bit), `BGRA`; absent = node default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixel_format: Option<String>,
-    /// DeckLink idle `black`/`hold`/`off`; absent = black.
+    /// DeckLink and NDI idle `black`/`hold`/`off`; absent = the device's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<String>,
+    /// NDI source name and comma-separated groups; absent = unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndi_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndi_groups: Option<String>,
 }
 
 impl AssignmentSettings {
@@ -198,6 +203,10 @@ pub fn normalize_audio(set: &mut [Assignment]) {
             a.settings.audio = None;
         }
     }
+    // NDI outputs are video only: they never play, or claim, a screen's audio.
+    for a in set.iter_mut().filter(|a| crate::ndi::is_key(&a.output_key)) {
+        a.settings.audio = None;
+    }
     let mut taken: HashSet<String> = set
         .iter()
         .filter(|a| a.settings.audio_on())
@@ -207,7 +216,8 @@ pub fn normalize_audio(set: &mut [Assignment]) {
     let mut by_key: Vec<&mut Assignment> = set.iter_mut().collect();
     by_key.sort_by(|a, b| a.output_key.cmp(&b.output_key));
     for a in by_key {
-        if a.job != Job::Program || a.settings.audio.is_some() {
+        if a.job != Job::Program || a.settings.audio.is_some() || crate::ndi::is_key(&a.output_key)
+        {
             continue;
         }
         let Some(screen) = a.screen_id.clone() else {
@@ -253,6 +263,13 @@ pub struct Capabilities {
     pub platform: Platform,
     pub jobs: Vec<Job>,
     pub max_virtual_outputs: i64,
+    /// NDI outputs this device can run; absent = it can't.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_ndi_outputs: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl Capabilities {
@@ -266,6 +283,8 @@ pub struct CapabilitiesInput {
     pub platform: Platform,
     pub jobs: Vec<Job>,
     pub max_virtual_outputs: i64,
+    #[serde(default)]
+    pub max_ndi_outputs: i64,
 }
 
 /// Validates a device capabilities report before it is stored.
@@ -291,7 +310,17 @@ pub fn checked_capabilities(input: CapabilitiesInput) -> ApiResult<Capabilities>
         .with("field", "max_virtual_outputs")
         .with("max", 16));
     }
+    if !(0..=16).contains(&input.max_ndi_outputs) {
+        return Err(ApiError::unprocessable(
+            "invalid_capabilities",
+            "The device reported too many NDI outputs. Update the app and reconnect it.",
+        )
+        .because("capabilities_invalid")
+        .with("field", "max_ndi_outputs")
+        .with("max", 16));
+    }
     Ok(Capabilities {
+        max_ndi_outputs: input.max_ndi_outputs,
         platform: input.platform,
         jobs: input.jobs,
         max_virtual_outputs: input.max_virtual_outputs,
@@ -379,6 +408,7 @@ pub async fn snapshot(s: &AppState, node: &NodeRow) -> ApiResult<serde_json::Val
         "version": fresh.assignments_version,
         "mode": fresh.mode,
         "assignments": load(s, &node.id).await?,
+        "wanted_outputs": crate::ndi::parse(&fresh.wanted_outputs),
     }))
 }
 
@@ -460,6 +490,8 @@ async fn check(
     if set.iter().any(|a| {
         too_long(&a.output_key)
             || a.settings.format.as_deref().is_some_and(too_long)
+            || a.settings.ndi_name.as_deref().is_some_and(too_long)
+            || a.settings.ndi_groups.as_deref().is_some_and(too_long)
             || a.settings
                 .audio
                 .as_ref()
@@ -539,7 +571,10 @@ async fn check(
             .with("output", &a.output_key));
         };
         if a.job == Job::Control
-            && matches!(output.kind, OutputKind::Decklink | OutputKind::Virtual)
+            && matches!(
+                output.kind,
+                OutputKind::Decklink | OutputKind::Virtual | OutputKind::Ndi
+            )
         {
             return Err(ApiError::unprocessable(
                 "control_needs_input",
@@ -548,6 +583,14 @@ async fn check(
                     output.key
                 ),
             )
+            .with("output", &output.key));
+        }
+        if a.job == Job::Confidence && output.kind == OutputKind::Ndi {
+            return Err(invalid(
+                "An NDI output can play a screen or mirror one. Pick another job.",
+            )
+            .because("job_not_supported")
+            .with("job", a.job.as_str())
             .with("output", &output.key));
         }
         if a.job == Job::Mirror {
@@ -623,6 +666,24 @@ async fn check(
                 "screen_must_be_local",
                 "Another device plays that screen. Move the screen to this device instead.",
             ));
+        }
+    }
+
+    // NDI can't have two sources of one name on a machine.
+    let mut names = HashSet::new();
+    for w in crate::ndi::parse(&node.wanted_outputs) {
+        let name = set
+            .iter()
+            .find(|a| a.output_key == w.key)
+            .and_then(|a| a.settings.ndi_name.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&w.ndi_name);
+        if !names.insert(name.to_lowercase()) {
+            return Err(
+                invalid("Two NDI outputs have the same name. Give each its own.")
+                    .because("ndi_name_taken"),
+            );
         }
     }
 
@@ -777,6 +838,14 @@ pub async fn apply_set(
         .bind(&node.id)
         .execute(&mut **tx)
         .await?;
+    let wanted_json: String = sqlx::query_scalar("SELECT wanted_outputs FROM nodes WHERE id = ?")
+        .bind(&node.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let mut wanted = crate::ndi::parse(&wanted_json);
+    let mut set = set.to_vec();
+    crate::ndi::carry(&mut wanted, &mut set);
+    let set = set.as_slice();
     let mut claimed = vec![];
     for a in set {
         let mirror_of = a.mirror_of.as_deref().or(a.screen_id.as_deref());
@@ -833,13 +902,15 @@ pub async fn apply_set(
         .fetch_one(&mut **tx)
         .await?;
     let mut outputs: Vec<Output> = serde_json::from_str(&current).unwrap_or_default();
+    crate::ndi::reconcile_outputs(&mut outputs, &wanted);
     overlay_outputs(&mut outputs, set);
     let version: i64 = sqlx::query_scalar(
-        "UPDATE nodes SET assignments_version = assignments_version + 1, outputs = ?, \
+        "UPDATE nodes SET assignments_version = assignments_version + 1, outputs = ?, wanted_outputs = ?, \
          applied_assignments_version = CASE WHEN ? THEN assignments_version + 1 ELSE applied_assignments_version END \
          WHERE id = ? RETURNING assignments_version",
     )
     .bind(serde_json::to_string(&outputs)?)
+    .bind(serde_json::to_string(&wanted)?)
     .bind(applied)
     .bind(&node.id)
     .fetch_one(&mut **tx)

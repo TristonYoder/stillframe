@@ -959,6 +959,7 @@ pub enum OutputKind {
     BuiltIn,
     Decklink,
     Virtual,
+    Ndi,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1008,9 +1009,11 @@ pub struct NodeRow {
     /// JSON `Capabilities`, or NULL for a device that has not reported any.
     pub capabilities: Option<String>,
     pub max_screens: i64,
+    /// JSON list of `ndi::WantedOutput`.
+    pub wanted_outputs: String,
 }
 
-pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities, max_screens";
+pub const NODE_COLUMNS: &str = "id, name, model, os_version, app_version, outputs, single, created_at, last_seen_at, mode, assignments_version, applied_assignments_version, capabilities, max_screens, wanted_outputs";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OutputStatus {
@@ -1024,6 +1027,17 @@ pub struct OutputStatus {
     pub dropped_frames: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_frames: Option<i64>,
+    /// Receivers connected (NDI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<i64>,
+    /// Frames the sender was too busy to take (NDI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_sends: Option<i64>,
+    /// A receiver has the output on program or preview (NDI tally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_program: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_preview: Option<bool>,
     /// Last output problem in plain words; absent when healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1102,6 +1116,10 @@ mod tests {
             audio_device: None,
             dropped_frames: None,
             late_frames: None,
+            connections: None,
+            slow_sends: None,
+            on_program: None,
+            on_preview: None,
             error: Some(long.clone()),
         };
         o.clip();

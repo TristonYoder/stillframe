@@ -4018,3 +4018,161 @@ async fn a_screen_is_never_served_media_from_outside_the_playlist_s_space() {
         .json();
     assert_eq!(preview["items"][0]["name"], "Unknown", "{preview}");
 }
+
+#[tokio::test]
+async fn studio_and_the_device_add_edit_and_remove_ndi_outputs() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    let add = format!("/v1/nodes/{node}/ndi-outputs");
+    let r = app
+        .call("POST", &add, Some(json!({ "name": "Lobby" })))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "ndi_unsupported");
+    let _r = app
+        .call_as(
+            &token,
+            "PUT",
+            "/v1/device/capabilities",
+            Some(
+                json!({ "platform": "macos", "jobs": ["program", "mirror", "confidence"],
+                "max_virtual_outputs": 0, "max_ndi_outputs": 2 }),
+            ),
+        )
+        .await
+        .ok();
+    outputs(&app, &token).await;
+
+    // Added from Studio: listed at once, and pending until the device applies it.
+    let body = app
+        .call(
+            "POST",
+            &add,
+            Some(json!({ "name": "Lobby", "format": "1920x1080@59.94" })),
+        )
+        .await
+        .created()
+        .json();
+    let key = body["key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("ndi-"), "{key}");
+    let set = app
+        .call_as(&token, "GET", "/v1/device/assignments", None)
+        .await
+        .json();
+    assert_eq!(
+        set["wanted_outputs"],
+        json!([{ "key": key, "kind": "ndi", "ndi_name": "Lobby", "format": "1920x1080@59.94" }])
+    );
+    let node_url = format!("/v1/nodes/{node}");
+    let seen = app.call("GET", &node_url, None).await.json();
+    assert!(
+        seen["assignments_version"].as_i64() > seen["applied_assignments_version"].as_i64(),
+        "{seen}"
+    );
+    // A report from before the device made it does not drop it.
+    outputs(&app, &token).await;
+    let listed = |v: &Value| {
+        v["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["key"] == key.as_str() && o["kind"] == "ndi")
+    };
+    assert!(listed(&app.call("GET", &node_url, None).await.json()));
+
+    // It takes a screen; its name and groups are ordinary settings; it never plays audio.
+    let made = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node}/outputs/{key}/assign"),
+            Some(json!({ "action": "new_screen", "name": "Feed" })),
+        )
+        .await
+        .created()
+        .json();
+    let screen = made["screen"]["id"].as_str().unwrap().to_string();
+    let version = made["assignments"]["version"].as_i64().unwrap();
+    let edit = |job: &str, settings: Value| {
+        json!({ "base_version": version, "assignments": [
+            { "output_key": key, "job": job, "screen_id": screen, "settings": settings }] })
+    };
+    let put = format!("/v1/nodes/{node}/assignments");
+    for job in ["control", "confidence"] {
+        let _r = app
+            .call("PUT", &put, Some(edit(job, json!({}))))
+            .await
+            .unprocessable();
+    }
+    let saved = app
+        .call(
+            "PUT",
+            &put,
+            Some(edit(
+                "program",
+                json!({ "ndi_name": "Stage", "ndi_groups": "av", "audio": { "enabled": true } }),
+            )),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(
+        saved["assignments"][0]["settings"],
+        json!({ "ndi_name": "Stage", "ndi_groups": "av", "format": "1920x1080@59.94" })
+    );
+    assert_eq!(saved["wanted_outputs"][0]["ndi_name"], "Stage");
+
+    // Added on the device, twice for a lost answer. A third is one too many.
+    let local = json!({ "key": "ndi-local", "name": "Booth" });
+    for _ in 0..2 {
+        let r = app
+            .call_as(
+                &token,
+                "POST",
+                "/v1/device/ndi-outputs",
+                Some(local.clone()),
+            )
+            .await
+            .created()
+            .json();
+        assert_eq!(
+            r["assignments"]["wanted_outputs"].as_array().unwrap().len(),
+            2
+        );
+    }
+    let r = app
+        .call("POST", &add, Some(json!({ "name": "Third" })))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "ndi_output_limit");
+
+    // Removed from Studio: the screen stays, unplaced, and a late report cannot bring it back.
+    let after = app
+        .call("DELETE", &format!("{add}/{key}"), None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(after["wanted_outputs"].as_array().unwrap().len(), 1);
+    let screen = app
+        .call("GET", &format!("/v1/screens/{screen}"), None)
+        .await
+        .ok()
+        .json();
+    assert!(screen.get("node_id").is_none_or(Value::is_null), "{screen}");
+    let _r = app
+        .call_as(
+            &token,
+            "PUT",
+            "/v1/device/outputs",
+            Some(json!([{ "key": key, "kind": "ndi", "name": "Stage" }])),
+        )
+        .await
+        .ok();
+    assert!(!listed(&app.call("GET", &node_url, None).await.json()));
+    let none = app
+        .call_as(&token, "DELETE", "/v1/device/ndi-outputs/ndi-local", None)
+        .await
+        .ok()
+        .json();
+    assert_eq!(none["wanted_outputs"], json!([]));
+}
