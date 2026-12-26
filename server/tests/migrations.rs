@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v45-"));
+        .starts_with("pre-migrate-v10-to-v46-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 45);
+    assert_eq!(v, 46);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -817,7 +817,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 45);
+    assert_eq!(version(&fresh).await, 46);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
@@ -843,7 +843,7 @@ async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_els
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 45);
+    assert_eq!(version(&db).await, 46);
     let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
     assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
     assert_eq!(
@@ -901,7 +901,7 @@ async fn every_old_version_upgrades_to_the_current_schema() {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 45, "from {from}");
+        assert_eq!(version(&db).await, 46, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
 }

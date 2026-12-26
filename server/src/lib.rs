@@ -10,14 +10,17 @@ pub mod export;
 pub mod hub;
 pub mod library;
 pub mod limits;
+pub mod metrics;
 pub mod models;
 pub mod notices;
 pub mod reach;
+pub mod reports;
 pub mod routes;
 pub mod schedule;
 pub mod show_dates;
 pub mod state;
 pub mod storage;
+pub mod telemetry;
 pub mod tls;
 pub mod util;
 

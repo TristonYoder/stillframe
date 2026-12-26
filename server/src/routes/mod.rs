@@ -206,6 +206,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/screens/commands", post(screens::bulk_command))
         .route("/v1/screens/{id}/spaces", put(screens::put_spaces))
         .route("/v1/screens/{id}/events", get(screens::events))
+        .route("/v1/screens/{id}/report", get(screens::report))
         .route("/v1/screens/{id}", get(screens::get).patch(screens::patch).delete(screens::delete))
         .route("/v1/screens/{id}/guest-links", get(guest_links::list_for_screen))
         .route("/v1/screens/{id}/guest-links/{link_id}", axum::routing::delete(guest_links::revoke_for_screen))

@@ -402,13 +402,16 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 45",
+        "stillframe_db_schema_version 46",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
-    assert!(!text.contains("/v1/"), "no paths or ids in labels");
+    assert!(
+        !text.contains(&o.lobby),
+        "route templates in labels, never ids"
+    );
 }
 
 #[tokio::test]

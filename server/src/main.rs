@@ -1,15 +1,23 @@
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-use screen_server::{bonjour, build_state, config::Config, lock_data_dir, router, tls, BRAND_SLUG};
-use tracing_subscriber::EnvFilter;
+use screen_server::{
+    bonjour, build_state, config::Config, lock_data_dir, metrics, router, telemetry, tls,
+    BRAND_SLUG,
+};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    let cfg = Config::from_env()?;
+    let errors = telemetry::Errors::default();
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_subscriber::fmt::layer())
+        .with(cfg.telemetry.then(|| errors.clone()))
         .init();
+    if cfg.telemetry {
+        errors.catch_panics();
+    }
 
     let mut args = std::env::args_os().skip(1);
     let import = match args.next() {
@@ -22,7 +30,6 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let cfg = Config::from_env()?;
     // Held until exit.
     let _lock = lock_data_dir(&cfg.data_dir)?;
     let state = build_state(cfg.clone()).await?;
@@ -49,6 +56,17 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(screen_server::limits::run(state.clone()));
     tokio::spawn(screen_server::alerts::run(state.clone()));
     tokio::spawn(screen_server::export::run(state.clone()));
+    if cfg.telemetry {
+        tokio::spawn(telemetry::run(state.clone(), errors));
+    }
+    if let Some(listen) = cfg.metrics_listen.clone() {
+        let app = metrics::router(state.clone());
+        tokio::spawn(async move {
+            if let Err(e) = metrics::serve(listen, app).await {
+                tracing::error!("metrics listener: {e}");
+            }
+        });
+    }
 
     let shutdown_tx = state.shutdown.clone();
     let shutdown = async move {

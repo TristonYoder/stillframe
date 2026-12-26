@@ -27,8 +27,7 @@ pub struct Inner {
     pub oidc: Option<Oidc>,
     pub devices: Mutex<HashMap<String, DeviceInfo>>,
     pub touched: Mutex<HashMap<String, std::time::Instant>>,
-    /// Responses by (method, status), for `/v1/metrics`; coarse labels, no paths or ids.
-    pub requests: Mutex<HashMap<(String, u16), u64>>,
+    pub stats: crate::metrics::Stats,
     pub started: std::time::Instant,
     /// Serialises count + insert for unauthenticated codes so bursts can't all pass the cap.
     pub code_gate: tokio::sync::Mutex<()>,
@@ -339,7 +338,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         devices: Mutex::default(),
         touched: Mutex::default(),
         claim_failures: Mutex::default(),
-        requests: Mutex::default(),
+        stats: Default::default(),
         started: std::time::Instant::now(),
         code_gate: tokio::sync::Mutex::new(()),
         budgets: Default::default(),
@@ -390,6 +389,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0043_recently_deleted.sql"),
     include_str!("../migrations/0044_item_show_dates.sql"),
     include_str!("../migrations/0045_exports.sql"),
+    include_str!("../migrations/0046_screen_reports.sql"),
 ];
 /// Upgrades a database at version 1 to 38 up to 39; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

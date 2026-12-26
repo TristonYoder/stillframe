@@ -526,6 +526,27 @@ struct EventRow {
     created_at: String,
 }
 
+/// The latest screen report and up to a week of hourly ones.
+pub async fn report(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    held(&s, &p, &id, SpaceRole::Operator).await?;
+    let history: Vec<Value> = crate::reports::history(&s, &id, crate::reports::HISTORY)
+        .await?
+        .into_iter()
+        .map(|(at, r)| {
+            let mut v = json!(r);
+            v["reported_at"] = json!(at);
+            v
+        })
+        .collect();
+    Ok(Json(
+        json!({ "latest": history.first(), "history": history }),
+    ))
+}
+
 pub async fn events(
     State(s): State<AppState>,
     p: Principal,

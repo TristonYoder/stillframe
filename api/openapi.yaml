@@ -2516,6 +2516,33 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/screens/{screenId}/report:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { $ref: '#/components/parameters/ScreenId' }
+    get:
+      operationId: getScreenReport
+      tags: [screens]
+      description: |
+        What the screen's device last said about itself, and one row an hour for up to a week.
+        Operators and above on the screen. A device sends it over `/v1/ws` as
+        `{"type":"screen_report","screen_id":…,"report":{…}}`, when it connects and every few minutes.
+      responses:
+        '200':
+          description: The latest report (null before the first) and the history, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [history]
+                properties:
+                  latest: { $ref: '#/components/schemas/ScreenReport' }
+                  history:
+                    type: array
+                    items: { $ref: '#/components/schemas/ScreenReport' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/screens/{screenId}/events:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -2955,8 +2982,9 @@ paths:
       tags: [system]
       description: |
         Org admin, or a `monitor` API key (give a scraper a monitor key: it can read this and nothing else). Prometheus text format: counts of screens, spaces, devices,
-        sockets, API keys and pending sign-in codes, the schema version, uptime, and responses by method and
-        status (no paths or ids).
+        sockets, API keys and pending sign-in codes, storage, uploads, playlist syncs, screens by app and OS
+        version, and requests by method, route template and status (no ids or names). The same text is served
+        without sign-in on the private metrics listener (`metrics_listen`), when one is set.
       responses:
         '200':
           description: Metrics
@@ -5668,6 +5696,28 @@ components:
           type: string
           format: date-time
           description: When an unfinished download last moved. Set by the server.
+
+    ScreenReport:
+      type: object
+      description: |
+        Counts run since the app started. `last_error` is one of download_failed, hash_mismatch,
+        manifest_failed, playback_failed, storage_full, output_lost or other.
+      properties:
+        reported_at: { type: string, format: date-time }
+        app_version: { type: string }
+        app_build: { type: string }
+        os_version: { type: string }
+        model: { type: string }
+        uptime_seconds: { type: integer, format: int64 }
+        playback_errors: { type: integer, format: int64 }
+        dropped_frames: { type: integer, format: int64 }
+        cache_bytes: { type: integer, format: int64 }
+        cache_filled_percent: { type: integer, minimum: 0, maximum: 100 }
+        display_width: { type: integer }
+        display_height: { type: integer }
+        last_error: { type: string }
+        syncs: { type: integer, format: int64 }
+        sync_failures: { type: integer, format: int64 }
 
     ScreenStatus:
       type: object
