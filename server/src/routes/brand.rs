@@ -2,7 +2,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use axum::{extract::State, Json};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,6 +23,9 @@ const MAX_LOGOS: usize = 16;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Brand {
+    /// Goes up with every save.
+    #[serde(default)]
+    pub version: i64,
     /// Name to `#RRGGBB`.
     #[serde(default)]
     pub colors: BTreeMap<String, String>,
@@ -45,6 +53,8 @@ pub struct Logo {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrandInput {
+    /// The version this change was made from. Needed to remove a logo.
+    version: Option<i64>,
     colors: Option<BTreeMap<String, String>>,
     fonts: Option<Vec<Font>>,
     logos: Option<Vec<Logo>>,
@@ -128,6 +138,19 @@ pub async fn put(
     let _settings = s.settings_write.lock().await;
     let mut brand = load(&s).await?;
     let before: Vec<String> = brand.logos.iter().map(|l| l.sha256.clone()).collect();
+    // A stale client must not undo another's change, or drop a logo it never saw.
+    let removes = input
+        .logos
+        .as_ref()
+        .is_some_and(|next| before.iter().any(|b| !next.iter().any(|l| l.sha256 == *b)));
+    if input.version.map_or(removes, |v| v != brand.version) {
+        return Err(ApiError::conflict(
+            "conflict",
+            "The brand changed since you opened it. Try your change again.",
+        )
+        .because("brand_version"));
+    }
+    brand.version += 1;
     if let Some(colors) = input.colors {
         brand.colors = colors;
     }
@@ -151,4 +174,45 @@ pub async fn put(
         library::remove_unreferenced_bucket_blob(&s, &old).await?;
     }
     Ok(Json(brand))
+}
+
+/// Stores a brand logo sent as the request body, in the organization's storage.
+pub async fn upload_logo(
+    State(s): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Json<serde_json::Value>> {
+    p.require_admin()?;
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let bytes = axum::body::to_bytes(body, library::LOGO_MAX_BYTES as usize)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "logo_too_large",
+                "The logo is over 1 MiB. Pick a smaller image.",
+            )
+            .with("max_bytes", library::LOGO_MAX_BYTES)
+        })?;
+    // The bytes decide the type; SVG and anything else that can carry script is refused.
+    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    };
+    if kind != Some(declared) {
+        return Err(ApiError::unprocessable(
+            "invalid_brand",
+            "A logo must be a PNG or JPEG image.",
+        )
+        .because("logo_type"));
+    }
+    let sha = library::store_org_blob(&s, &p, bytes.to_vec()).await?;
+    Ok(Json(serde_json::json!({ "sha256": sha })))
 }

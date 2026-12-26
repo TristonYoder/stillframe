@@ -875,7 +875,7 @@ paths:
     put:
       operationId: putBrand
       tags: [settings]
-      description: Org admin. A part left out keeps what is stored.
+      description: Org admin. A part left out keeps what is stored. Removing a logo needs `version`.
       requestBody:
         required: true
         content:
@@ -891,7 +891,34 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'The brand is not at `version` any more' }
         '422': { description: 'Invalid color, font or logo' }
+
+  /v1/brand/logos:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: uploadBrandLogo
+      tags: [settings]
+      description: Org admin. Stores a logo, up to 1 MB, in the organization's storage.
+      requestBody:
+        required: true
+        content:
+          image/png: { schema: { type: string, format: binary } }
+          image/jpeg: { schema: { type: string, format: binary } }
+      responses:
+        '200':
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sha256: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { description: 'Over 1 MB' }
+        '422': { description: 'Not a PNG or JPEG' }
 
   /v1/spaces:
     parameters:
@@ -5703,6 +5730,7 @@ components:
     Brand:
       type: object
       properties:
+        version: { type: integer, description: Goes up with every save. Send it back with a change. }
         colors:
           type: object
           description: Name to #RRGGBB, at most 24

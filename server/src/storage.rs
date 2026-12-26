@@ -319,6 +319,20 @@ impl S3 {
         ))
     }
 
+    /// Writes a small object the way an app's upload would: the bucket checks its SHA-256.
+    pub async fn put_checked(&self, path: &str, sha: &str, body: Vec<u8>) -> ApiResult<()> {
+        let (url, headers) = self.put_url(path, sha, body.len() as i64)?;
+        let mut request = self.http.put(url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let resp = request.body(body).send().await.map_err(s3_err)?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("PUT {path}: {}", resp.status())));
+        }
+        Ok(())
+    }
+
     /// Part size and count for a file of `size` bytes, or None when it goes up in one PUT.
     pub fn plan(&self, size: i64) -> Option<(i64, i64)> {
         if size <= self.part_size {

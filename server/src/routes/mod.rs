@@ -189,6 +189,7 @@ pub fn router(state: AppState) -> Router {
             get(templates::get).put(templates::update).delete(templates::delete),
         )
         .route("/v1/brand", get(brand::get).put(brand::put))
+        .route("/v1/brand/logos", post(brand::upload_logo))
         .route("/v1/soundtracks", get(soundtracks::list).post(soundtracks::create))
         .route(
             "/v1/soundtracks/{id}",
