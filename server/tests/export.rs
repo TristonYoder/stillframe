@@ -463,9 +463,22 @@ async fn a_new_server_takes_the_copy() {
         .execute(&s.org.app.state.db)
         .await
         .unwrap();
+    // An admin's invite for someone who is already a member, as well as the one an import adds.
+    sqlx::query(
+        "INSERT INTO space_invites (id, space_id, email, role, created_by, created_at)
+         VALUES ('i-1', ?, 'lobby@example.org', 'viewer', 'u-admin', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(&s.org.lobby)
+    .execute(&s.org.app.state.db)
+    .await
+    .unwrap();
     let (_, mut zip) = make(&s.org.app, json!({})).await;
     let dir = tempfile::tempdir().unwrap();
     unzip(&mut zip, dir.path());
+    let path = dir.path().join("data/settings.json");
+    let mut settings: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings.push(json!({ "key": "not_a_setting", "value": "x" }));
+    std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
 
     let new = App::new().await;
     let done = export::import(&new.state, dir.path()).await.unwrap();
@@ -474,7 +487,19 @@ async fn a_new_server_takes_the_copy() {
         (2, 2, 1, 1)
     );
     assert!(done.missing.is_empty(), "{:?}", done.missing);
-    assert_eq!(done.invited, 1);
+    let invites: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, created_by FROM space_invites WHERE email = 'lobby@example.org'",
+    )
+    .fetch_all(&new.state.db)
+    .await
+    .unwrap();
+    assert_eq!(invites.len(), 1, "{invites:?}");
+    let unknown: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'not_a_setting'")
+            .fetch_one(&new.state.db)
+            .await
+            .unwrap();
+    assert_eq!(unknown, 0);
 
     let spaces = new.get("/v1/spaces").await.to_string();
     assert!(
@@ -524,4 +549,147 @@ async fn an_import_reads_nothing_outside_its_folder() {
     let new = App::new().await;
     let err = export::import(&new.state, &inside).await.unwrap_err();
     assert!(err.to_string().contains("outside itself"), "{err}");
+}
+
+#[tokio::test]
+async fn bad_data_stops_an_import_before_anything_is_uploaded() {
+    let s = sample().await;
+    let (_, mut zip) = make(&s.org.app, json!({})).await;
+    let dir = tempfile::tempdir().unwrap();
+    unzip(&mut zip, dir.path());
+    let new = App::new().await;
+    let broken = [
+        // A column that may not be empty.
+        ("screens", "name", Value::Null, "screens"),
+        // A row naming something the export doesn't hold.
+        (
+            "playlist-media",
+            "media_id",
+            json!("nowhere"),
+            "playlist_media",
+        ),
+    ];
+    for (file, column, value, says) in broken {
+        let path = dir.path().join(format!("data/{file}.json"));
+        let good = std::fs::read(&path).unwrap();
+        let mut rows: Vec<Value> = serde_json::from_slice(&good).unwrap();
+        rows[0][column] = value;
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let err = export::import(&new.state, dir.path()).await.unwrap_err();
+        assert!(format!("{err:#}").contains(says), "{err:#}");
+        assert!(new.store.lock().unwrap().is_empty());
+        std::fs::write(&path, good).unwrap();
+    }
+    // The server is still new, so the mended export loads.
+    export::import(&new.state, dir.path()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_audit_log_is_copied_whole_and_leaves_nothing_on_disk() {
+    let org = org_with(small_parts).await;
+    let app = &org.app;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1700)
+         INSERT INTO audit_log (id, at, actor, actor_name, action, target, detail, org_level)
+         SELECT 'row-' || printf('%05d', i), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'u-admin',
+                'Admin', 'media.created', NULL, '{\"n\":1}', 0 FROM n",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let (_, mut zip) = make(app, json!({})).await;
+    let ids: Vec<String> = data(&mut zip, "audit-log")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .filter(|id| id.starts_with("row-"))
+        .map(String::from)
+        .collect();
+    let wanted: Vec<String> = (1..=1700).map(|i| format!("row-{i:05}")).collect();
+    assert_eq!(ids, wanted);
+    let left = std::fs::read_dir(app.state.cfg.data_dir.join("tmp"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_file_storage_will_not_delete_is_tried_again() {
+    let s = sample().await;
+    let app = &s.org.app;
+    let endpoint = app
+        .state
+        .cfg
+        .default_storage
+        .as_ref()
+        .and_then(|d| d.s3.endpoint.clone())
+        .unwrap();
+    let held = || {
+        app.store
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("signage/.stillframe/exports/"))
+            .count()
+    };
+    let noted = || async {
+        sqlx::query_scalar::<_, i64>("SELECT tries FROM export_leftovers")
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap()
+    };
+    let (row, _) = make(app, json!({})).await;
+    S3_REFUSE_DELETE.lock().unwrap().insert(endpoint.clone());
+    app.call(
+        "DELETE",
+        &format!("/v1/exports/{}", row["id"].as_str().unwrap()),
+        None,
+    )
+    .await
+    .no_content();
+    assert!(exports(app).await.is_empty());
+    assert_eq!((held(), noted().await), (1, vec![1]));
+    let at = |minutes| chrono::Utc::now() + chrono::Duration::minutes(minutes);
+    // Not due yet, then due and refused again, which puts it further off.
+    export::sweep(&app.state, at(1)).await;
+    assert_eq!(noted().await, [1]);
+    export::sweep(&app.state, at(11)).await;
+    assert_eq!(noted().await, [2]);
+    S3_REFUSE_DELETE.lock().unwrap().remove(&endpoint);
+    export::sweep(&app.state, at(60)).await;
+    assert_eq!((held(), noted().await), (0, vec![]));
+}
+
+#[tokio::test]
+async fn cancelling_a_build_takes_its_file_with_it() {
+    let s = sample().await;
+    let app = &s.org.app;
+    let (row, _) = make(app, json!({})).await;
+    sqlx::query("UPDATE exports SET status = 'building'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    app.call(
+        "DELETE",
+        &format!("/v1/exports/{}", row["id"].as_str().unwrap()),
+        None,
+    )
+    .await
+    .no_content();
+    let held = app
+        .store
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.contains("/exports/"));
+    assert!(!held);
+}
+
+#[test]
+fn one_process_at_a_time_holds_the_data_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = screen_server::lock_data_dir(dir.path()).unwrap();
+    let err = screen_server::lock_data_dir(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("already using"), "{err}");
+    drop(held);
+    screen_server::lock_data_dir(dir.path()).unwrap();
 }

@@ -1,6 +1,6 @@
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-use screen_server::{bonjour, build_state, config::Config, router, tls, BRAND_SLUG};
+use screen_server::{bonjour, build_state, config::Config, lock_data_dir, router, tls, BRAND_SLUG};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -23,6 +23,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = Config::from_env()?;
+    // Held until exit.
+    let _lock = lock_data_dir(&cfg.data_dir)?;
     let state = build_state(cfg.clone()).await?;
     tracing::info!("data dir {}", cfg.data_dir.display());
     if let Some(folder) = import {

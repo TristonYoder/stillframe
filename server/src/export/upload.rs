@@ -41,7 +41,7 @@ impl<'a> Upload<'a> {
             key: key.to_string(),
             id,
             part,
-            buf: BytesMut::new(),
+            buf: BytesMut::with_capacity(part),
             parts: vec![],
             sent: 0,
         }
@@ -85,6 +85,14 @@ impl<'a> Upload<'a> {
             }
         }
         self.sent += body.len() as u64;
+        // The same memory holds the next part, unless the request still has hold of it.
+        self.buf = match body.try_into_mut() {
+            Ok(mut free) => {
+                free.clear();
+                free
+            }
+            Err(_) => BytesMut::with_capacity(self.part),
+        };
         Ok(())
     }
 

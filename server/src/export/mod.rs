@@ -1,17 +1,20 @@
 //! A copy of the whole organization as one zip: built in the background straight from file
-//! storage into file storage, so nothing is held on this server's disk. Kept for 7 days.
+//! storage into file storage. Only the database rows pass through this server's disk. Kept 7 days.
 
 mod data;
 mod import;
+mod spool;
 pub mod upload;
 mod zip;
 
-use std::{collections::HashSet, time::Instant};
+use std::{collections::HashSet, path::Path, time::Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use sqlx::FromRow;
+use spool::Spool;
+use sqlx::{FromRow, SqliteConnection};
+use tokio::io::AsyncReadExt;
 
 pub use import::{import, Imported};
 
@@ -32,7 +35,7 @@ pub const FORMAT: i64 = 1;
 const PER_DAY: i64 = 6;
 /// A build cut short this often by restarts is given up on.
 const MAX_ATTEMPTS: i64 = 3;
-const LINK_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+const LINK_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const SAVE_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -211,7 +214,7 @@ pub async fn request(
     Ok(find(s, &id).await?.ok_or_else(gone)?.into())
 }
 
-/// A signed link to a ready copy, good for a few hours.
+/// A signed link to a ready copy, good for 15 minutes.
 pub async fn download(s: &AppState, p: &Principal, id: &str) -> ApiResult<Download> {
     let row = find(s, id).await?.ok_or_else(gone)?;
     let live = row.status == "ready" && row.expires_at.as_deref().is_some_and(|e| *e > *now());
@@ -238,32 +241,33 @@ pub async fn download(s: &AppState, p: &Principal, id: &str) -> ApiResult<Downlo
 /// Removes a copy, or cancels one being prepared.
 pub async fn delete(s: &AppState, p: &Principal, id: &str) -> ApiResult<()> {
     crate::auth::begin_org_admin(s, p).await?.commit().await?;
-    let row = find(s, id).await?.ok_or_else(gone)?;
-    if row.status == "building" {
-        // The builder sees its row is gone and stops.
-        sqlx::query("DELETE FROM exports WHERE id = ?")
-            .bind(id)
-            .execute(&s.db)
-            .await?;
-    } else {
-        remove(s, &row).await?;
+    if !forget(s, id).await? {
+        return Err(gone());
     }
     crate::audit::record(s, Some(p), "export.deleted", Some(id), json!({})).await;
     Ok(())
 }
 
-/// Deletes a finished copy's file and row. The row stays, to try again, if storage refuses.
-async fn remove(s: &AppState, row: &Row) -> ApiResult<()> {
-    if let Some(key) = &row.object_key {
-        let s3 = s.storage()?;
-        // Left in a bucket the organization has moved away from, it isn't ours to reach.
-        if row.storage.as_deref() == Some(s3.location().as_str()) {
-            s3.delete(key).await?;
-        }
+/// Removes a copy's row and then its file. A builder that finds the row gone stops. False when
+/// there was no such copy.
+async fn forget(s: &AppState, id: &str) -> ApiResult<bool> {
+    // One transaction, so a build finishing now can't slip between the read and the delete.
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT object_key, upload_id, storage FROM exports WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((key, upload_id, storage)) = row else {
+        return Ok(false);
+    };
+    if let Some(key) = &key {
+        let storage = storage.unwrap_or_default();
+        leave(&mut tx, key, upload_id.as_deref(), &storage).await?;
     }
     sqlx::query("DELETE FROM exports WHERE id = ?")
-        .bind(&row.id)
-        .execute(&s.db)
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
     sqlx::query(
         "UPDATE notices SET resolved_at = ? WHERE resolved_at IS NULL
@@ -271,27 +275,115 @@ async fn remove(s: &AppState, row: &Row) -> ApiResult<()> {
            AND json_extract(detail, '$.export_id') = ?",
     )
     .bind(now())
-    .bind(&row.id)
-    .execute(&s.db)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if let Some(key) = key {
+        try_leftover(s, &key, Utc::now()).await;
+    }
+    Ok(true)
+}
+
+/// Notes a file to delete, so it survives until storage has let it go.
+async fn leave(
+    conn: &mut SqliteConnection,
+    key: &str,
+    upload_id: Option<&str>,
+    storage: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO export_leftovers (object_key, upload_id, storage, retry_at)
+         VALUES (?, ?, ?, ?) ON CONFLICT (object_key) DO UPDATE SET
+           upload_id = COALESCE(excluded.upload_id, upload_id), retry_at = excluded.retry_at",
+    )
+    .bind(key)
+    .bind(upload_id)
+    .bind(storage)
+    .bind(now())
+    .execute(conn)
     .await?;
     Ok(())
 }
 
-/// Removes copies older than `KEEP_DAYS`, ready or failed.
+/// Aborts and deletes one noted file, or puts the next try further off.
+async fn try_leftover(s: &AppState, key: &str, at: DateTime<Utc>) {
+    let found: Result<Option<(Option<String>, String, i64)>, _> = sqlx::query_as(
+        "SELECT upload_id, storage, tries FROM export_leftovers WHERE object_key = ?",
+    )
+    .bind(key)
+    .fetch_optional(&s.db)
+    .await;
+    let Ok(Some((upload_id, storage, tries))) = found else {
+        return;
+    };
+    let dropped = async {
+        let s3 = s.storage()?;
+        // In a bucket the organization has moved away from, it isn't ours to reach.
+        if storage != s3.location() {
+            return Err(ApiError::internal("it is in other storage"));
+        }
+        if let Some(upload) = &upload_id {
+            s3.abort_multipart(key, upload).await?;
+        }
+        s3.delete(key).await
+    };
+    let noted = match dropped.await {
+        Ok(()) => {
+            sqlx::query("DELETE FROM export_leftovers WHERE object_key = ?")
+                .bind(key)
+                .execute(&s.db)
+                .await
+        }
+        Err(e) => {
+            tracing::warn!("removing an export file, will try again: {}", e.message);
+            let minutes: i64 = (10 << tries.clamp(0, 8)).min(24 * 60);
+            sqlx::query(
+                "UPDATE export_leftovers SET tries = tries + 1, retry_at = ? WHERE object_key = ?",
+            )
+            .bind(stamp(at + chrono::Duration::minutes(minutes)))
+            .bind(key)
+            .execute(&s.db)
+            .await
+        }
+    };
+    if let Err(e) = noted {
+        tracing::warn!("noting an export file: {e}");
+    }
+}
+
+/// Deletes a file no row will name again.
+async fn discard(s: &AppState, key: &str, upload_id: Option<&str>, storage: &str) {
+    let noted = async { leave(&mut *s.db.acquire().await?, key, upload_id, storage).await };
+    if let Err(e) = noted.await {
+        tracing::warn!("noting an export file: {e}");
+    }
+    try_leftover(s, key, Utc::now()).await;
+}
+
+/// Removes copies older than `KEEP_DAYS`, ready or failed, and retries deletions that are due.
 pub async fn sweep(s: &AppState, at: DateTime<Utc>) {
     let old = stamp(at - chrono::Duration::days(KEEP_DAYS));
-    let rows: Result<Vec<Row>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM exports WHERE (status = 'ready' AND expires_at <= ?)
-           OR (status = 'failed' AND finished_at <= ?)"
-    )))
+    let expired: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT id FROM exports WHERE (status = 'ready' AND expires_at <= ?)
+           OR (status = 'failed' AND finished_at <= ?)",
+    )
     .bind(stamp(at))
     .bind(old)
     .fetch_all(&s.db)
     .await;
-    for row in rows.unwrap_or_default() {
-        if let Err(e) = remove(s, &row).await {
+    for id in expired.unwrap_or_default() {
+        if let Err(e) = forget(s, &id).await {
             tracing::warn!("removing an expired export: {}", e.message);
         }
+    }
+    let due: Result<Vec<String>, _> =
+        sqlx::query_scalar("SELECT object_key FROM export_leftovers WHERE retry_at <= ?")
+            .bind(stamp(at))
+            .fetch_all(&s.db)
+            .await;
+    for key in due.unwrap_or_default() {
+        try_leftover(s, &key, at).await;
     }
 }
 
@@ -312,10 +404,13 @@ pub async fn recover(s: &AppState) {
             )
             .await;
         } else {
-            let queued = sqlx::query("UPDATE exports SET status = 'queued' WHERE id = ?")
-                .bind(&row.id)
-                .execute(&s.db)
-                .await;
+            let queued = sqlx::query(
+                "UPDATE exports SET status = 'queued', object_key = NULL, upload_id = NULL
+                 WHERE id = ?",
+            )
+            .bind(&row.id)
+            .execute(&s.db)
+            .await;
             if let Err(e) = queued {
                 tracing::warn!("queueing an export again: {e}");
             }
@@ -328,20 +423,9 @@ async fn clear_partial(s: &AppState, id: &str) {
     let Ok(Some(row)) = find(s, id).await else {
         return;
     };
-    drop_upload(s, row.object_key.as_deref(), row.upload_id.as_deref()).await;
-}
-
-async fn drop_upload(s: &AppState, key: Option<&str>, upload_id: Option<&str>) {
-    let (Some(key), Ok(s3)) = (key, s.storage()) else {
-        return;
-    };
-    if let Some(upload) = upload_id {
-        if let Err(e) = s3.abort_multipart(key, upload).await {
-            tracing::warn!("aborting an export upload: {}", e.message);
-        }
-    }
-    if let Err(e) = s3.delete(key).await {
-        tracing::warn!("removing an unfinished export: {}", e.message);
+    if let Some(key) = &row.object_key {
+        let storage = row.storage.unwrap_or_default();
+        discard(s, key, row.upload_id.as_deref(), &storage).await;
     }
 }
 
@@ -381,7 +465,7 @@ pub async fn run_once(s: &AppState) -> bool {
         }
     };
     match build(s, &row).await {
-        Ok(()) => ready(s, &row).await,
+        Ok((size, expires)) => announce(s, &row, size, &expires).await,
         Err(Stop::Cancelled) => tracing::info!("export {} was cancelled", row.id),
         Err(Stop::Failed(message, cause)) => {
             tracing::warn!("export {} failed: {cause}", row.id);
@@ -423,33 +507,20 @@ impl From<&'static str> for Stop {
     }
 }
 
-async fn ready(s: &AppState, row: &Row) {
-    let expires = stamp(Utc::now() + chrono::Duration::days(KEEP_DAYS));
-    let done = sqlx::query(
-        "UPDATE exports SET status = 'ready', finished_at = ?, expires_at = ?, upload_id = NULL
-         WHERE id = ?",
-    )
-    .bind(now())
-    .bind(&expires)
-    .bind(&row.id)
-    .execute(&s.db)
-    .await;
-    if done.map_or(0, |r| r.rows_affected()) == 0 {
-        return;
-    }
+/// Replaces the older copy and tells whoever asked.
+async fn announce(s: &AppState, row: &Row, size: u64, expires: &str) {
     // One copy is kept: the newest.
-    let older: Result<Vec<Row>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM exports WHERE id != ? AND status IN ('ready', 'failed')"
-    )))
+    let older: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT id FROM exports WHERE id != ? AND status IN ('ready', 'failed')",
+    )
     .bind(&row.id)
     .fetch_all(&s.db)
     .await;
     for old in older.unwrap_or_default() {
-        if let Err(e) = remove(s, &old).await {
+        if let Err(e) = forget(s, &old).await {
             tracing::warn!("removing the previous export: {}", e.message);
         }
     }
-    let size = find(s, &row.id).await.ok().flatten().map_or(0, |r| r.size);
     let detail = json!({ "export_id": row.id, "expires_at": expires });
     if let Err(e) = notices::create(
         s,
@@ -511,63 +582,114 @@ async fn fail(s: &AppState, row: &Row, message: &str) {
     }
 }
 
-/// Everything read from the database, as of one moment.
+/// Everything read from the database, as of one moment, parked in temporary files.
 struct Snapshot {
-    tables: Vec<(&'static data::Table, Vec<Map<String, Value>>)>,
-    blobs: Vec<Map<String, Value>>,
+    /// Every table but the media, in the order an import reads them.
+    tables: Vec<(&'static data::Table, Spool)>,
+    media: Spool,
+    blobs: Spool,
+    spaces: Vec<Map<String, Value>>,
+    folders: Vec<Map<String, Value>>,
+    media_bytes: u64,
+    blob_bytes: u64,
 }
 
-impl Snapshot {
-    fn table(&self, name: &str) -> &[Map<String, Value>] {
-        self.tables
-            .iter()
-            .find(|(t, _)| t.name == name)
-            .map_or(&[], |(_, r)| r.as_slice())
-    }
+fn local(e: std::io::Error) -> Stop {
+    Stop::Failed(FAILED.into(), format!("the temporary files: {e}"))
+}
+
+fn size_of(row: &Map<String, Value>) -> u64 {
+    row.get("size").and_then(Value::as_u64).unwrap_or(0)
 }
 
 async fn snapshot(s: &AppState, row: &Row) -> Result<Snapshot, Stop> {
+    let dir = s.cfg.data_dir.join("tmp");
     let mut tx = s.db.begin().await?;
-    let mut tables = vec![];
-    for table in data::TABLES {
-        tables.push((table, data::rows(&mut tx, table).await?));
-    }
-    if row.include_audit_log {
-        tables.push((&data::AUDIT, data::rows(&mut tx, &data::AUDIT).await?));
-    }
-    let blobs = data::rows(&mut tx, &data::BLOBS).await?;
-    drop(tx);
-    let mut snapshot = Snapshot { tables, blobs };
     let mut wanted = HashSet::new();
-    for (table, rows) in &mut snapshot.tables {
-        for r in rows.iter_mut() {
-            // A file without its bytes brings no preview either.
-            if table.name == "media" && !r["missing_at"].is_null() {
-                r.insert("thumbnail_sha256".into(), Value::Null);
+    let mut tables = vec![];
+    let (mut spaces, mut folders, mut media, mut media_bytes) = (vec![], vec![], None, 0);
+    let audit = row.include_audit_log.then_some(&data::AUDIT);
+    for table in data::TABLES.iter().chain(audit) {
+        let mut spool = Spool::create(&dir, table.file).await.map_err(local)?;
+        let mut after = 0;
+        loop {
+            let (rows, last) = data::page(&mut tx, table, after).await?;
+            if rows.is_empty() {
+                break;
             }
-            let columns: &[&str] = match table.name {
-                "spaces" => &["logo_light_sha256", "logo_dark_sha256"],
-                "floor_plans" => &["image_sha256"],
-                "media" if row.include_media => &["thumbnail_sha256"],
-                "settings"
-                    if matches!(
-                        data::text(r, "key"),
-                        "org_image" | "org_logo_light" | "org_logo_dark"
-                    ) =>
-                {
-                    &["value"]
+            after = last;
+            for mut r in rows {
+                if table.name == "media" {
+                    // A file without its bytes brings no preview either.
+                    if !r["missing_at"].is_null() {
+                        r.insert("thumbnail_sha256".into(), Value::Null);
+                    } else if row.include_media {
+                        media_bytes += size_of(&r);
+                    }
                 }
-                _ => &[],
-            };
-            for c in columns {
-                wanted.extend(r.get(*c).and_then(Value::as_str).map(String::from));
+                want(&mut wanted, table.name, row.include_media, &r);
+                match table.name {
+                    "spaces" => spaces.push(r.clone()),
+                    "media_folders" => folders.push(r.clone()),
+                    _ => {}
+                }
+                spool.push(r).await.map_err(local)?;
+            }
+        }
+        spool.close().await.map_err(local)?;
+        match table.name {
+            "media" => media = Some(spool),
+            _ => tables.push((table, spool)),
+        }
+    }
+    let mut blobs = Spool::create(&dir, "stored-blobs").await.map_err(local)?;
+    let (mut after, mut blob_bytes) = (0, 0);
+    loop {
+        let (rows, last) = data::page(&mut tx, &data::BLOBS, after).await?;
+        if rows.is_empty() {
+            break;
+        }
+        after = last;
+        for r in rows {
+            if wanted.contains(data::text(&r, "sha256")) {
+                blob_bytes += size_of(&r);
+                blobs.push(r).await.map_err(local)?;
             }
         }
     }
-    snapshot
-        .blobs
-        .retain(|b| wanted.contains(data::text(b, "sha256")));
-    Ok(snapshot)
+    blobs.close().await.map_err(local)?;
+    drop(tx);
+    let media = media.ok_or("no media table")?;
+    Ok(Snapshot {
+        tables,
+        media,
+        blobs,
+        spaces,
+        folders,
+        media_bytes,
+        blob_bytes,
+    })
+}
+
+/// Notes the stored images a row names.
+fn want(wanted: &mut HashSet<String>, table: &str, media: bool, row: &Map<String, Value>) {
+    let columns: &[&str] = match table {
+        "spaces" => &["logo_light_sha256", "logo_dark_sha256"],
+        "floor_plans" => &["image_sha256"],
+        "media" if media => &["thumbnail_sha256"],
+        "settings"
+            if matches!(
+                data::text(row, "key"),
+                "org_image" | "org_logo_light" | "org_logo_dark"
+            ) =>
+        {
+            &["value"]
+        }
+        _ => &[],
+    };
+    for c in columns {
+        wanted.extend(row.get(*c).and_then(Value::as_str).map(String::from));
+    }
 }
 
 /// Writes the archive into storage, one part in memory at a time.
@@ -616,6 +738,24 @@ impl Writer<'_> {
         self.drain().await
     }
 
+    /// Copies a table parked on disk into the archive.
+    async fn spool(&mut self, name: &str, spool: &Spool) -> Result<(), Stop> {
+        let mut file = spool.open().await.map_err(local)?;
+        let mut chunk = vec![0; 64 * 1024];
+        self.zip.start(name, spool.bytes, &mut self.out);
+        loop {
+            let n = file.read(&mut chunk).await.map_err(local)?;
+            if n == 0 {
+                break;
+            }
+            self.zip.data(&chunk[..n], &mut self.out);
+            self.drain().await?;
+            self.progress(false).await?;
+        }
+        self.zip.end(&mut self.out)?;
+        self.drain().await
+    }
+
     /// Streams one stored object into the archive. False when storage no longer has it.
     async fn object(&mut self, key: &str, name: &str, size: u64) -> Result<bool, Stop> {
         let Some(mut response) = self.s3.open(key, 0).await? else {
@@ -657,21 +797,12 @@ impl Writer<'_> {
     }
 }
 
-async fn build(s: &AppState, row: &Row) -> Result<(), Stop> {
+/// Builds the zip and marks the copy ready. Returns its size and when it expires.
+async fn build(s: &AppState, row: &Row) -> Result<(u64, String), Stop> {
     let s3 = s.storage()?;
-    let mut snapshot = snapshot(s, row).await?;
-    let size = |r: &Map<String, Value>| r.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let media_bytes: u64 = match row.include_media {
-        true => snapshot
-            .table("media")
-            .iter()
-            .filter(|r| r["missing_at"].is_null())
-            .map(size)
-            .sum(),
-        false => 0,
-    };
-    let rows: usize = snapshot.tables.iter().map(|(_, r)| r.len()).sum();
-    let estimate = media_bytes + snapshot.blobs.iter().map(size).sum::<u64>() + rows as u64 * 1024;
+    let snapshot = snapshot(s, row).await?;
+    let rows: u64 = snapshot.tables.iter().map(|(_, t)| t.bytes).sum();
+    let estimate = snapshot.media_bytes + snapshot.blob_bytes + snapshot.media.bytes + rows;
     let smallest = s.cfg.export_min_part;
     let part = upload::part_size(estimate + estimate / 50, smallest).ok_or_else(|| {
         Stop::Failed(
@@ -680,44 +811,65 @@ async fn build(s: &AppState, row: &Row) -> Result<(), Stop> {
         )
     })?;
 
-    let key = format!("{PREFIX}{}.zip", row.id);
-    let upload_id = s3.create_multipart_typed(&key, "application/zip").await?;
-    let noted = sqlx::query(
-        "UPDATE exports SET object_key = ?, upload_id = ?, storage = ?, bytes_total = ?
-         WHERE id = ?",
-    )
-    .bind(&key)
-    .bind(&upload_id)
-    .bind(s3.location())
-    .bind(media_bytes as i64)
-    .bind(&row.id)
-    .execute(&s.db)
-    .await?;
+    // A new name for every try, so deleting an abandoned one never touches this one.
+    let key = format!("{PREFIX}{}.zip", new_id());
+    let storage = s3.location();
+    // The name is noted before anything exists under it.
+    let noted =
+        sqlx::query("UPDATE exports SET object_key = ?, storage = ?, bytes_total = ? WHERE id = ?")
+            .bind(&key)
+            .bind(&storage)
+            .bind(snapshot.media_bytes as i64)
+            .bind(&row.id)
+            .execute(&s.db)
+            .await?;
     if noted.rows_affected() == 0 {
-        drop_upload(s, Some(&key), Some(&upload_id)).await;
         return Err(Stop::Cancelled);
     }
+    let upload_id = s3.create_multipart_typed(&key, "application/zip").await?;
+    let built = async {
+        let noted = sqlx::query("UPDATE exports SET upload_id = ? WHERE id = ?")
+            .bind(&upload_id)
+            .bind(&row.id)
+            .execute(&s.db)
+            .await?;
+        if noted.rows_affected() == 0 {
+            return Err(Stop::Cancelled);
+        }
+        send(s, &s3, row, &key, &upload_id, part, snapshot).await
+    };
+    match built.await {
+        Ok(done) => Ok(done),
+        Err(e) => {
+            // A cancelled export has no row left to say what to clear.
+            discard(s, &key, Some(&upload_id), &storage).await;
+            Err(e)
+        }
+    }
+}
+
+async fn send(
+    s: &AppState,
+    s3: &S3,
+    row: &Row,
+    key: &str,
+    upload_id: &str,
+    part: u64,
+    snapshot: Snapshot,
+) -> Result<(u64, String), Stop> {
     let started = Utc::now();
     let mut w = Writer {
         s,
-        s3: &s3,
+        s3,
         id: &row.id,
         zip: zip::Zip::new(started.with_timezone(&s.org_tz()).naive_local()),
-        upload: upload::Upload::new(&s3, &key, upload_id.clone(), part),
+        upload: upload::Upload::new(s3, key, upload_id.to_string(), part),
         out: Vec::new(),
         copied: 0,
         saved: 0,
         saved_at: Instant::now(),
     };
-    let built = write(&mut w, row, &mut snapshot, started).await;
-    let (files, missing) = match built {
-        Ok(counts) => counts,
-        Err(e) => {
-            // A cancelled export has no row left to say what to clear.
-            drop_upload(s, Some(&key), Some(&upload_id)).await;
-            return Err(e);
-        }
-    };
+    let (files, missing) = write(&mut w, row, snapshot, started).await?;
     let Writer {
         zip,
         mut upload,
@@ -727,67 +879,78 @@ async fn build(s: &AppState, row: &Row) -> Result<(), Stop> {
     zip.finish(&mut out);
     upload.push(&out).await?;
     let size = upload.finish().await?;
+    let expires = stamp(Utc::now() + chrono::Duration::days(KEEP_DAYS));
+    // Ready in one step: a cancel lands either before it, or on a finished copy.
     let done = sqlx::query(
-        "UPDATE exports SET size = ?, files = ?, missing_files = ?, bytes_done = bytes_total
+        "UPDATE exports SET status = 'ready', size = ?, files = ?, missing_files = ?,
+             bytes_done = bytes_total, finished_at = ?, expires_at = ?, upload_id = NULL
          WHERE id = ?",
     )
     .bind(size as i64)
     .bind(files)
     .bind(missing)
+    .bind(now())
+    .bind(&expires)
     .bind(&row.id)
     .execute(&s.db)
     .await?;
     if done.rows_affected() == 0 {
-        drop_upload(s, Some(&key), None).await;
         return Err(Stop::Cancelled);
     }
-    Ok(())
+    Ok((size, expires))
 }
 
 /// Every entry of the archive. Returns how many files went in and how many were gone.
 async fn write(
     w: &mut Writer<'_>,
     row: &Row,
-    snapshot: &mut Snapshot,
+    snapshot: Snapshot,
     started: DateTime<Utc>,
 ) -> Result<(i64, i64), Stop> {
-    let mut names = data::Names::new(snapshot.table("spaces"), snapshot.table("media_folders"));
+    let dir: &Path = &w.s.cfg.data_dir.join("tmp");
+    let mut names = data::Names::new(&snapshot.spaces, &snapshot.folders);
     let mut files = 0;
     let mut missing = vec![];
     w.progress(true).await?;
-    if let Some((_, media)) = snapshot.tables.iter_mut().find(|(t, _)| t.name == "media") {
-        for r in media
-            .iter_mut()
-            .filter(|r| row.include_media && r["missing_at"].is_null())
-        {
-            let name = names.media(r);
-            let size = r.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let key = data::text(r, "object_key").to_string();
-            if w.object(&key, &name, size).await? {
+    let mut media = Spool::create(dir, "media-written").await.map_err(local)?;
+    let mut rows = snapshot.media.read().await.map_err(local)?;
+    while let Some(mut r) = rows.next().await.map_err(local)? {
+        if row.include_media && r["missing_at"].is_null() {
+            let name = names.media(&r);
+            let key = data::text(&r, "object_key").to_string();
+            if w.object(&key, &name, size_of(&r)).await? {
                 files += 1;
                 r.insert("file".into(), json!(name));
             } else {
                 missing.push(name);
             }
         }
+        media.push(r).await.map_err(local)?;
     }
-    for blob in &mut snapshot.blobs {
-        let sha = data::text(blob, "sha256").to_string();
+    media.close().await.map_err(local)?;
+    let mut blobs = Spool::create(dir, "blobs-written").await.map_err(local)?;
+    let mut rows = snapshot.blobs.read().await.map_err(local)?;
+    while let Some(mut blob) = rows.next().await.map_err(local)? {
+        let sha = data::text(&blob, "sha256").to_string();
         let name = format!("blobs/{sha}");
-        let size = blob.get("size").and_then(Value::as_u64).unwrap_or(0);
-        if w.object(&crate::library::bucket_blob_key(&sha), &name, size)
-            .await?
+        if w.object(
+            &crate::library::bucket_blob_key(&sha),
+            &name,
+            size_of(&blob),
+        )
+        .await?
         {
             blob.insert("file".into(), json!(name));
         }
+        blobs.push(blob).await.map_err(local)?;
     }
-    for (table, rows) in &snapshot.tables {
-        let name = format!("data/{}.json", table.file);
-        w.file(&name, &data::to_json(rows)).await?;
-        w.progress(false).await?;
+    blobs.close().await.map_err(local)?;
+    for (table, spool) in &snapshot.tables {
+        w.spool(&format!("data/{}.json", table.file), spool).await?;
     }
-    let name = format!("data/{}.json", data::BLOBS.file);
-    w.file(&name, &data::to_json(&snapshot.blobs)).await?;
+    w.spool("data/media.json", &media).await?;
+    w.spool(&format!("data/{}.json", data::BLOBS.file), &blobs)
+        .await?;
 
     let org = w.s.org_name();
     let manifest = json!({

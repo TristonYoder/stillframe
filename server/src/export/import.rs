@@ -122,6 +122,148 @@ async fn insert(
         .rows_affected())
 }
 
+/// Puts every row in. `stored` is the set of media keys whose files are in storage.
+async fn load(
+    conn: &mut sqlx::SqliteConnection,
+    tables: &[(&data::Table, Rows)],
+    blobs: &[Map<String, Value>],
+    manifest: &Value,
+    stored: &HashSet<String>,
+    out: &mut Imported,
+) -> anyhow::Result<()> {
+    let emails: HashMap<String, String> = tables
+        .iter()
+        .find(|(t, _)| t.name == "users")
+        .into_iter()
+        .flat_map(|(_, rows)| rows)
+        .filter_map(|r| {
+            let email = data::text(r, "email").trim().to_lowercase();
+            (!email.is_empty()).then(|| (data::text(r, "subject").to_string(), email))
+        })
+        .collect();
+    let at = now();
+    // Folders may come before their parents.
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *conn)
+        .await?;
+    // What a new server starts with gives way to the export's own.
+    sqlx::query("DELETE FROM spaces")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM quality_profiles")
+        .execute(&mut *conn)
+        .await?;
+    let mut invited = HashSet::new();
+    for (table, rows) in tables {
+        for row in rows {
+            let mut row = row.clone();
+            match table.name {
+                "users" => {
+                    let columns = "INSERT OR IGNORE INTO users
+                        (subject, display_name, email, timezone, last_seen_at) VALUES (?, ?, ?, ?, ?)";
+                    let get = |k: &str| row.get(k).and_then(Value::as_str).map(String::from);
+                    sqlx::query(columns)
+                        .bind(get("subject"))
+                        .bind(get("display_name"))
+                        .bind(get("email"))
+                        .bind(get("timezone"))
+                        .bind(&at)
+                        .execute(&mut *conn)
+                        .await
+                        .context("adding to users")?;
+                    continue;
+                }
+                "media"
+                    if !stored.contains(data::text(&row, "object_key"))
+                        && row.get("missing_at").is_none_or(Value::is_null) =>
+                {
+                    row.insert("missing_at".into(), Value::String(at.clone()));
+                }
+                _ => {}
+            }
+            let verb = match table.name {
+                "settings" => "INSERT OR REPLACE",
+                // A member's own invite, added just above, may already stand for this one.
+                "space_invites" => "INSERT OR IGNORE",
+                _ => "INSERT",
+            };
+            insert(conn, table, &row, verb).await?;
+            match table.name {
+                "spaces" => out.spaces += 1,
+                "playlists" => out.playlists += 1,
+                "screens" => out.screens += 1,
+                "schedule_entries" => out.schedules += 1,
+                // Sign-in ids differ between providers; an address finds the person again.
+                "space_members" => {
+                    let Some(email) = emails.get(data::text(&row, "subject")) else {
+                        continue;
+                    };
+                    let added = sqlx::query(
+                        "INSERT OR IGNORE INTO space_invites (id, space_id, email, role, created_by, created_at)
+                         VALUES (?, ?, ?, ?, 'bootstrap', ?)",
+                    )
+                    .bind(crate::util::new_id())
+                    .bind(data::text(&row, "space_id"))
+                    .bind(email)
+                    .bind(data::text(&row, "role"))
+                    .bind(&at)
+                    .execute(&mut *conn)
+                    .await
+                    .context("adding to space_invites")?;
+                    if added.rows_affected() > 0 {
+                        invited.insert(email.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in blobs {
+        insert(conn, &data::BLOBS, b, "INSERT OR IGNORE").await?;
+    }
+    // A name or zone set in the old server's configuration isn't among its settings.
+    for (key, field) in [("org_name", "name"), ("org_timezone", "timezone")] {
+        if let Some(value) = manifest["organization"][field].as_str() {
+            sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
+                .bind(key)
+                .bind(value)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    out.invited = invited.len();
+    Ok(())
+}
+
+/// Loads the rows and takes them out again, so bad data stops an import before any upload.
+async fn check(
+    s: &AppState,
+    tables: &[(&data::Table, Rows)],
+    blobs: &[Map<String, Value>],
+    manifest: &Value,
+) -> anyhow::Result<()> {
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let stored = HashSet::new();
+    load(
+        &mut tx,
+        tables,
+        blobs,
+        manifest,
+        &stored,
+        &mut Imported::default(),
+    )
+    .await?;
+    let broken: Option<String> =
+        sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    if let Some(table) = broken {
+        bail!("the export's {table} rows name something that isn't in it");
+    }
+    Ok(())
+}
+
 async fn ensure_new(s: &AppState) -> anyhow::Result<()> {
     let used: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media) OR EXISTS (SELECT 1 FROM media_folders)
@@ -139,7 +281,7 @@ async fn ensure_new(s: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `dir` is the unzipped export. The server must be new, and should be stopped.
+/// `dir` is the unzipped export. The server must be new and not running.
 pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
     let dir = dir
         .canonicalize()
@@ -159,7 +301,18 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
 
     let mut tables = vec![];
     for table in data::TABLES.iter().filter(|t| t.imported) {
-        tables.push((table, read_rows(&dir, table.file)?));
+        let mut rows = read_rows(&dir, table.file)?;
+        if table.name == "settings" {
+            rows.retain(|r| {
+                let key = data::text(r, "key");
+                let known = data::SETTING_KEYS.contains(&key);
+                if !known {
+                    tracing::warn!("leaving out the unknown setting {key:?}");
+                }
+                known
+            });
+        }
+        tables.push((table, rows));
     }
     if manifest["include_audit_log"] == true {
         tables.push((&data::AUDIT, read_rows(&dir, data::AUDIT.file)?));
@@ -169,6 +322,28 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
         .iter()
         .find(|(t, _)| t.name == "media")
         .map_or(&[][..], |(_, r)| r.as_slice());
+    for r in media {
+        let key = data::text(r, "object_key");
+        ensure!(
+            plain_key(key),
+            "the export has an unusual storage key: {key}"
+        );
+    }
+    // A named file must stay inside the export; one that simply isn't there is reported later.
+    for name in media.iter().chain(&blobs).map(|r| data::text(r, "file")) {
+        if !name.is_empty() {
+            if let Err(e) = inside(&dir, name) {
+                if Path::new(name)
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                    || dir.join(name).exists()
+                {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    check(s, &tables, &blobs, &manifest).await?;
 
     let mut out = Imported::default();
     let mut stored = HashSet::new();
@@ -178,18 +353,13 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
         let s3 = s.storage().map_err(|e| anyhow::anyhow!("{}", e.message))?;
         for r in media.iter().filter(|r| r.contains_key("file")) {
             let (name, key) = (data::text(r, "file"), data::text(r, "object_key"));
-            ensure!(
-                plain_key(key),
-                "the export has an unusual storage key: {key}"
-            );
             if stored.contains(key) {
                 continue;
             }
             let check = r.get("sha_verified").and_then(Value::as_i64) != Some(0);
             let loaded = match inside(&dir, name) {
                 Ok(path) => put(&s3, key, &path, data::text(r, "sha256"), check).await?,
-                Err(_) if !dir.join(name).exists() => false,
-                Err(e) => return Err(e),
+                Err(_) => false,
             };
             if loaded {
                 stored.insert(key.to_string());
@@ -218,104 +388,9 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
         }
     }
 
-    let emails: HashMap<String, String> = tables
-        .iter()
-        .find(|(t, _)| t.name == "users")
-        .into_iter()
-        .flat_map(|(_, rows)| rows)
-        .filter_map(|r| {
-            let email = data::text(r, "email").trim().to_lowercase();
-            (!email.is_empty()).then(|| (data::text(r, "subject").to_string(), email))
-        })
-        .collect();
-
-    let at = now();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    // Folders may come before their parents.
-    sqlx::query("PRAGMA defer_foreign_keys = ON")
-        .execute(&mut *tx)
-        .await?;
-    // What a new server starts with gives way to the export's own.
-    sqlx::query("DELETE FROM spaces").execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM quality_profiles")
-        .execute(&mut *tx)
-        .await?;
-    let mut invited = HashSet::new();
-    for (table, rows) in &tables {
-        for row in rows {
-            let mut row = row.clone();
-            match table.name {
-                "users" => {
-                    let columns = "INSERT OR IGNORE INTO users
-                        (subject, display_name, email, timezone, last_seen_at) VALUES (?, ?, ?, ?, ?)";
-                    let get = |k: &str| row.get(k).and_then(Value::as_str).map(String::from);
-                    sqlx::query(columns)
-                        .bind(get("subject"))
-                        .bind(get("display_name"))
-                        .bind(get("email"))
-                        .bind(get("timezone"))
-                        .bind(&at)
-                        .execute(&mut *tx)
-                        .await?;
-                    continue;
-                }
-                "media"
-                    if !stored.contains(data::text(&row, "object_key"))
-                        && row["missing_at"].is_null() =>
-                {
-                    row.insert("missing_at".into(), Value::String(at.clone()));
-                }
-                _ => {}
-            }
-            let verb = match table.name {
-                "settings" => "INSERT OR REPLACE",
-                _ => "INSERT",
-            };
-            insert(&mut tx, table, &row, verb).await?;
-            match table.name {
-                "spaces" => out.spaces += 1,
-                "playlists" => out.playlists += 1,
-                "screens" => out.screens += 1,
-                "schedule_entries" => out.schedules += 1,
-                // Sign-in ids differ between providers; an address finds the person again.
-                "space_members" => {
-                    let Some(email) = emails.get(data::text(&row, "subject")) else {
-                        continue;
-                    };
-                    let added = sqlx::query(
-                        "INSERT OR IGNORE INTO space_invites (id, space_id, email, role, created_by, created_at)
-                         VALUES (?, ?, ?, ?, 'bootstrap', ?)",
-                    )
-                    .bind(crate::util::new_id())
-                    .bind(data::text(&row, "space_id"))
-                    .bind(email)
-                    .bind(data::text(&row, "role"))
-                    .bind(&at)
-                    .execute(&mut *tx)
-                    .await?;
-                    if added.rows_affected() > 0 {
-                        invited.insert(email.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for b in &kept_blobs {
-        insert(&mut tx, &data::BLOBS, b, "INSERT OR IGNORE").await?;
-    }
-    // A name or zone set in the old server's configuration isn't among its settings.
-    for (key, field) in [("org_name", "name"), ("org_timezone", "timezone")] {
-        if let Some(value) = manifest["organization"][field].as_str() {
-            sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
-                .bind(key)
-                .bind(value)
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
+    load(&mut tx, &tables, &kept_blobs, &manifest, &stored, &mut out).await?;
     tx.commit().await.context("saving the database")?;
-    out.invited = invited.len();
     crate::audit::record(
         s,
         None,

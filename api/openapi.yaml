@@ -1678,7 +1678,7 @@ paths:
     get:
       operationId: downloadExport
       tags: [exports]
-      description: Org admins. A signed link to a ready copy, good for 6 hours. Ask again for a new one.
+      description: Org admins. A signed link to a ready copy, good for 15 minutes. Ask again for a new one.
       responses:
         '200':
           description: Link

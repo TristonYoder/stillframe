@@ -21,3 +21,12 @@ CREATE TABLE exports (
   missing_files INTEGER NOT NULL DEFAULT 0,
   error TEXT
 );
+
+-- Files of removed or abandoned copies that storage has not let go of yet.
+CREATE TABLE export_leftovers (
+  object_key TEXT PRIMARY KEY,
+  upload_id TEXT,
+  storage TEXT NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0,
+  retry_at TEXT NOT NULL
+);

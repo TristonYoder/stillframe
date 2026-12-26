@@ -41,6 +41,19 @@ pub const MEDIA_KEPT: &str = "(trash_id IS NULL
     OR EXISTS (SELECT 1 FROM playlist_media pm WHERE pm.media_id = media.id)
     OR EXISTS (SELECT 1 FROM soundtrack_media sm WHERE sm.media_id = media.id))";
 
+/// The settings that belong to the organization; an import takes no others.
+pub const SETTING_KEYS: &[&str] = &[
+    "org_name",
+    "org_timezone",
+    "org_image",
+    "org_theme",
+    "org_logo_light",
+    "org_logo_dark",
+    "guest_remote_enabled",
+    "guest_remote_duration_minutes",
+    "screen_alerts",
+];
+
 const SETTINGS: &str = "key IN ('org_name', 'org_timezone', 'org_image', 'org_theme',
     'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes',
     'screen_alerts')";
@@ -393,7 +406,15 @@ pub const BLOBS: Table = table(
     &["sha256", "space_id", "size", "created_at"],
 );
 
-pub async fn rows(conn: &mut SqliteConnection, t: &Table) -> ApiResult<Vec<Map<String, Value>>> {
+/// Rows read at a time, so a large table never sits in memory.
+const PAGE: i64 = 500;
+
+/// The next rows of `t` after row `after`, and the row to go on from. Empty at the end.
+pub async fn page(
+    conn: &mut SqliteConnection,
+    t: &Table,
+    after: i64,
+) -> ApiResult<(Vec<Map<String, Value>>, i64)> {
     let pairs: Vec<String> = t
         .columns
         .iter()
@@ -403,30 +424,21 @@ pub async fn rows(conn: &mut SqliteConnection, t: &Table) -> ApiResult<Vec<Map<S
         })
         .collect();
     let sql = format!(
-        "SELECT json_object({}) FROM {} WHERE {} ORDER BY rowid",
+        "SELECT rowid, json_object({}) FROM {} WHERE ({}) AND rowid > ? ORDER BY rowid LIMIT {PAGE}",
         pairs.join(", "),
         t.name,
         t.filter
     );
-    let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let found: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(after)
         .fetch_all(conn)
         .await?;
-    found
+    let last = found.last().map_or(after, |(id, _)| *id);
+    let rows = found
         .iter()
-        .map(|r| serde_json::from_str(r).map_err(ApiError::internal))
-        .collect()
-}
-
-/// One row to a line.
-pub fn to_json(rows: &[Map<String, Value>]) -> Vec<u8> {
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|r| Value::Object(r.clone()).to_string())
-        .collect();
-    if lines.is_empty() {
-        return b"[]\n".to_vec();
-    }
-    format!("[\n{}\n]\n", lines.join(",\n")).into_bytes()
+        .map(|(_, r)| serde_json::from_str(r).map_err(ApiError::internal))
+        .collect::<ApiResult<_>>()?;
+    Ok((rows, last))
 }
 
 pub fn text<'a>(row: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -659,6 +671,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_settings_filter_names_every_key() {
+        assert_eq!(SETTINGS.matches('\'').count(), SETTING_KEYS.len() * 2);
+        assert!(SETTING_KEYS
+            .iter()
+            .all(|k| SETTINGS.contains(&format!("'{k}'"))));
     }
 
     #[test]
