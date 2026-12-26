@@ -87,6 +87,7 @@ tags:
   - name: floor-plans
   - name: notices
   - name: exports
+  - name: templates
 
 paths:
   /v1/info:
@@ -759,6 +760,138 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/templates:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listTemplates
+      tags: [templates]
+      description: Templates of the spaces the caller can see, without their source.
+      parameters:
+        - name: space_id
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Templates
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Template' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createTemplate
+      tags: [templates]
+      description: Space editor. 422 `invalid_template` when the source is unreadable or over 1 MB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TemplateInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Invalid template or quota reached }
+
+  /v1/templates/{templateId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - name: templateId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getTemplate
+      tags: [templates]
+      responses:
+        '200':
+          description: Template
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      operationId: updateTemplate
+      tags: [templates]
+      description: Space editor. 409 `version_conflict` carries the current template.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TemplateUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { description: Invalid template }
+    delete:
+      operationId: deleteTemplate
+      tags: [templates]
+      description: Space editor. Removed for good; slides made from it keep their design.
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/brand:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getBrand
+      tags: [settings]
+      description: Anyone signed in to the organization, and its API keys.
+      responses:
+        '200':
+          description: Brand
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Brand' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      operationId: putBrand
+      tags: [settings]
+      description: Org admin. A part left out keeps what is stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Brand' }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Brand' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Invalid color, font or logo }
 
   /v1/spaces:
     parameters:
@@ -5281,6 +5414,10 @@ components:
       type: object
       required: [playlists, soundtracks, media_count]
       properties:
+        templates:
+          type: array
+          description: Templates using any of the files
+          items: { $ref: '#/components/schemas/MediaUsageSoundtrack' }
         media_count: { type: integer, description: Files covered (1 for a file; every file under a folder) }
         playlists:
           type: array
@@ -5482,6 +5619,115 @@ components:
           maximum: 1
           description: Clip audio volume. Absent = 1.
         soundtrack: { $ref: '#/components/schemas/SoundtrackCue' }
+        section_id:
+          type: [string, 'null']
+          format: uuid
+          description: >-
+            A section of this playlist. This and the canvas fields below follow one rule in an
+            update: left out keeps the stored value and null clears it.
+        trim_in_ms: { type: [integer, 'null'], minimum: 0, description: Video start; before trim_out_ms }
+        trim_out_ms: { type: [integer, 'null'], minimum: 0, description: Video end; within the video }
+        poster_ms: { type: [integer, 'null'], minimum: 0, description: Poster frame time }
+        notes: { type: [string, 'null'], maxLength: 4000, description: Never sent to players }
+        slide:
+          oneOf:
+            - { $ref: '#/components/schemas/Slide' }
+            - { type: 'null' }
+
+    Slide:
+      type: object
+      description: One composed picture. The item is an image item whose media_id is the flat picture.
+      properties:
+        overlay:
+          type: object
+          description: PNGs with alpha shown over a video, by output height
+          properties:
+            '2160': { type: string, format: uuid }
+            '1080': { type: string, format: uuid }
+        video: { type: string, format: uuid, description: "The slide's own video" }
+        theme_rev: { type: integer, format: int64 }
+        renderer_version: { type: integer, format: int64 }
+        source:
+          type: object
+          additionalProperties: true
+          description: >-
+            The editor's layers, at most 256 KB. Each entry of `layers`, if present, is an object
+            with a string `type`. Every file id in it counts as a use of that file. Never sent to
+            players.
+
+    PlaylistSection:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, maxLength: 255 }
+        backdrop:
+          type: object
+          required: [media_id]
+          properties:
+            media_id: { type: string, format: uuid, description: A video }
+            audio: { type: string, enum: [mute, play, duck_bed, pause_bed], default: mute }
+            shade: { type: string, enum: [none, left, right, top, bottom, full], default: none }
+            fit: { type: string, enum: [fill, fit], default: fill }
+
+    Template:
+      type: object
+      required: [id, space_id, name, version, updated_at, access]
+      properties:
+        id: { type: string, format: uuid }
+        space_id: { type: string }
+        name: { type: string }
+        version: { type: integer, format: int64 }
+        source:
+          type: object
+          additionalProperties: true
+          description: Left out of lists
+        updated_at: { type: string, format: date-time }
+        updated_by: { type: string }
+        access: { $ref: '#/components/schemas/FolderAccess' }
+
+    TemplateInput:
+      type: object
+      required: [space_id, name, source]
+      properties:
+        space_id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        source: { type: object, additionalProperties: true, description: At most 1 MB }
+
+    TemplateUpdate:
+      type: object
+      required: [base_version, name, source]
+      properties:
+        base_version: { type: integer, format: int64 }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        source: { type: object, additionalProperties: true }
+
+    Brand:
+      type: object
+      properties:
+        colors:
+          type: object
+          description: Name to #RRGGBB, at most 24
+          additionalProperties: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        fonts:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required: [role, family]
+            properties:
+              role: { type: string, maxLength: 32 }
+              family: { type: string, maxLength: 128 }
+        logos:
+          type: array
+          maxItems: 16
+          description: Extra logos, uploaded as blobs like the organization's own
+          items:
+            type: object
+            required: [name, sha256]
+            properties:
+              name: { type: string, maxLength: 64 }
+              sha256: { type: string }
 
     PlaylistInput:
       type: object
@@ -5498,6 +5744,10 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/PlaylistItem' }
+        sections:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/PlaylistSection' }
         soundtrack: { $ref: '#/components/schemas/SoundtrackCue' }
 
     PlaylistCopyInput:
@@ -5519,6 +5769,11 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/PlaylistItem' }
+        sections:
+          type: array
+          description: Left out keeps the stored sections
+          maxItems: 200
+          items: { $ref: '#/components/schemas/PlaylistSection' }
         soundtrack: { $ref: '#/components/schemas/SoundtrackCue' }
 
     PlaylistSummary:
@@ -5553,6 +5808,10 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/PlaylistItem' }
+        sections:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/PlaylistSection' }
         soundtrack: { $ref: '#/components/schemas/SoundtrackCue' }
         updated_at: { type: string, format: date-time }
         updated_by: { type: string }
@@ -6578,6 +6837,11 @@ components:
       properties:
         screen_id: { type: string, format: uuid }
         screen_name: { type: string }
+        canvas_version:
+          type: integer
+          description: >-
+            Version of the canvas fields in `playlists` (sections, slide, trim). Players that
+            don't know them ignore them and show each item's media_id.
         timezone: { type: string, description: The screen's zone (its own, else the org's) }
         spaces:
           type: array

@@ -270,6 +270,7 @@ async fn ensure_new(s: &AppState) -> anyhow::Result<()> {
              OR EXISTS (SELECT 1 FROM playlists) OR EXISTS (SELECT 1 FROM soundtracks)
              OR EXISTS (SELECT 1 FROM screens) OR EXISTS (SELECT 1 FROM schedule_entries)
              OR EXISTS (SELECT 1 FROM floor_plans) OR EXISTS (SELECT 1 FROM screen_groups)
+             OR EXISTS (SELECT 1 FROM templates)
              OR EXISTS (SELECT 1 FROM spaces WHERE id != 'main')",
     )
     .fetch_one(&s.db)
@@ -294,13 +295,18 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
         &std::fs::read(dir.join("export.json"))
             .context("this folder has no export.json; point at the unzipped export")?,
     )?;
-    if manifest["format"].as_i64() != Some(FORMAT) {
+    let format = manifest["format"].as_i64().unwrap_or(0);
+    if !(1..=FORMAT).contains(&format) {
         bail!("this export is from a newer server; update this one first");
     }
     ensure_new(s).await?;
 
     let mut tables = vec![];
     for table in data::TABLES.iter().filter(|t| t.imported) {
+        // Format 1 is from before templates.
+        if format < 2 && table.name.starts_with("template") {
+            continue;
+        }
         let mut rows = read_rows(&dir, table.file)?;
         if table.name == "settings" {
             rows.retain(|r| {

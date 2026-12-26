@@ -350,13 +350,22 @@ pub async fn patch(
         .bind(&m.space_id)
         .fetch_all(&s.db)
         .await?;
-        if !users.is_empty() || !st_users.is_empty() {
+        let templates: Vec<String> = sqlx::query_scalar(
+            "SELECT t.id FROM template_media tm JOIN templates t ON t.id = tm.template_id
+             WHERE tm.media_id = ? AND t.space_id = ? ORDER BY t.id",
+        )
+        .bind(&m.id)
+        .bind(&m.space_id)
+        .fetch_all(&s.db)
+        .await?;
+        if !users.is_empty() || !st_users.is_empty() || !templates.is_empty() {
             return Err(ApiError::conflict(
                 "media_in_use",
-                "Playlists or soundtracks use this file, or a playlist in Recently Deleted does. Copy it instead of moving it.",
+                "Playlists, soundtracks or templates use this file, or a playlist in Recently Deleted does. Copy it instead of moving it.",
             )
             .with("playlist_ids", users)
-            .with("soundtrack_ids", st_users));
+            .with("soundtrack_ids", st_users)
+            .with("template_ids", templates));
         }
         if !library::space_holds_object(&s, &dest.space_id, &m.object_key).await? {
             let space = library::space(&s, &dest.space_id).await?;

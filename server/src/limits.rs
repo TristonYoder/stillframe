@@ -17,6 +17,7 @@ fn string_cap(key: Option<&str>) -> usize {
             | "color" | "timezone" | "org_name",
         ) => 255,
         Some("path" | "endpoint" | "cdn_base_url" | "public_url" | "bucket" | "prefix") => 1024,
+        Some("notes") => crate::canvas::MAX_NOTES_CHARS,
         _ => 2048,
     }
 }
@@ -26,6 +27,8 @@ fn array_cap(key: Option<&str>) -> usize {
     match key {
         Some("items") => 2000,
         Some("pages") => 500,
+        Some("sections") => 200,
+        Some("layers") => 200,
         Some("skip_dates") => 500,
         Some("assignments" | "outputs") => 64,
         Some("parts") => 10_000,
@@ -35,7 +38,8 @@ fn array_cap(key: Option<&str>) -> usize {
 }
 
 const MAX_DEPTH: usize = 24;
-const MAX_JSON_NODES: usize = 200_000;
+// Slide layers make playlists the largest bodies; the byte limit bounds every other route.
+const MAX_JSON_NODES: usize = 1_000_000;
 
 fn too_big(code: &'static str, msg: String, field: Option<&str>, max: usize) -> ApiError {
     ApiError::bad_request(msg)

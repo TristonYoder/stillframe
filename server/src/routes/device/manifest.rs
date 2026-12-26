@@ -1,6 +1,7 @@
 //! The manifest a device plays from.
 
 use super::*;
+use crate::canvas;
 
 pub async fn manifest(
     State(s): State<AppState>,
@@ -86,6 +87,7 @@ pub async fn manifest(
                 // Who edited what isn't a guest's business.
                 pl.updated_by = None;
             }
+            canvas::strip_for_player(&mut pl);
             playlist_bytes += serde_json::to_vec(&pl)?.len();
             if playlist_bytes > MAX_MANIFEST_BYTES {
                 // The timeline alone is over the budget; there is nothing left to trim.
@@ -93,7 +95,7 @@ pub async fn manifest(
             }
             // Charged after the hard check: an estimate never refuses what is scheduled, it
             // only leaves less room for optional playlists.
-            for m in media_refs(&pl) {
+            for m in canvas::player_files(&pl) {
                 if charged.insert(m) {
                     playlist_bytes += MEDIA_ESTIMATE;
                 }
@@ -109,10 +111,11 @@ pub async fn manifest(
             if seen.contains(&id) {
                 continue;
             }
-            let Ok(pl) = crate::routes::playlists::fetch(&s, &id).await else {
+            let Ok(mut pl) = crate::routes::playlists::fetch(&s, &id).await else {
                 continue;
             };
-            let new_media: Vec<String> = media_refs(&pl)
+            canvas::strip_for_player(&mut pl);
+            let new_media: Vec<String> = canvas::player_files(&pl)
                 .into_iter()
                 .filter(|m| !charged.contains(m))
                 .collect::<HashSet<_>>()
@@ -137,9 +140,9 @@ pub async fn manifest(
             .collect();
     // A screen is only ever served files from the playing playlist's own space.
     for pl in playlists.iter_mut() {
-        let mut gone = foreign_media(&s, &pl.space_id, &media_refs(pl)).await?;
+        let mut gone = foreign_media(&s, &pl.space_id, &canvas::player_files(pl)).await?;
         gone.extend(missing.iter().cloned());
-        prune_missing(pl, &gone);
+        canvas::prune_missing(pl, &gone);
     }
     // Download order: timeline playlists by start, then the rest by name.
     let on_timeline = |id: &str| {
@@ -264,19 +267,8 @@ pub async fn manifest(
         }
     };
     for pl in &playlists {
-        for item in &pl.items {
-            match item.kind {
-                ItemKind::Video | ItemKind::Image => {
-                    if let Some(m) = &item.media_id {
-                        push_need(m.to_string());
-                    }
-                }
-                ItemKind::Sequence => {
-                    for m in item.pages.iter().flatten() {
-                        push_need(m.to_string());
-                    }
-                }
-            }
+        for m in canvas::player_files(pl) {
+            push_need(m);
         }
     }
     for st in &embedded {
@@ -347,17 +339,9 @@ pub async fn manifest(
                         }
                     }
                 }
-                match item.kind {
-                    ItemKind::Video | ItemKind::Image => {
-                        if let Some(m) = &item.media_id {
-                            add(&m.to_string(), index, &mut media, &mut assets);
-                        }
-                    }
-                    ItemKind::Sequence => {
-                        for m in item.pages.iter().flatten() {
-                            add(&m.to_string(), index, &mut media, &mut assets);
-                        }
-                    }
+                let backdrop = canvas::backdrop_file(&pl.sections, item);
+                for m in backdrop.into_iter().chain(canvas::item_files(item)) {
+                    add(&m.to_string(), index, &mut media, &mut assets);
                 }
             }
         }
@@ -368,6 +352,7 @@ pub async fn manifest(
         .collect::<ApiResult<_>>()?;
 
     let mut body = json!({
+        "canvas_version": canvas::MANIFEST_VERSION,
         "screen_id": screen.id,
         "screen_name": screen.name,
         "organization_id": s.org_id(),
@@ -419,20 +404,6 @@ async fn foreign_media(s: &AppState, space_id: &str, ids: &[String]) -> ApiResul
     .await?
     .into_iter()
     .collect())
-}
-
-/// Drops items with missing files.
-pub(in crate::routes) fn prune_missing(pl: &mut Playlist, missing: &HashSet<String>) {
-    let gone = |m: &uuid::Uuid| missing.contains(&m.to_string());
-    pl.items.retain_mut(|item| match item.kind {
-        ItemKind::Video | ItemKind::Image => !item.media_id.as_ref().is_some_and(gone),
-        ItemKind::Sequence => {
-            if let Some(pages) = item.pages.as_mut() {
-                pages.retain(|m| !gone(m));
-            }
-            item.pages.as_ref().is_some_and(|p| !p.is_empty())
-        }
-    });
 }
 
 /// Referenced soundtrack ids with first-use playlist and item index.

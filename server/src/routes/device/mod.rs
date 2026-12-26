@@ -27,7 +27,6 @@ use crate::{
 };
 
 mod manifest;
-pub(super) use manifest::prune_missing;
 pub use manifest::*;
 
 pub(super) fn device_node(p: &Principal) -> ApiResult<&str> {
@@ -509,7 +508,11 @@ pub async fn playlist_preview(
                             .unwrap_or(pl.defaults.image_duration_ms as i64),
                     )
                 } else {
-                    info.and_then(|m| m.duration_ms)
+                    info.and_then(|m| m.duration_ms).map(|d| {
+                        let from = item.trim_in_ms().map_or(0, |v| v as i64);
+                        let to = item.trim_out_ms().map_or(d, |v| (v as i64).min(d));
+                        (to - from).max(0)
+                    })
                 };
                 let thumb = if missing {
                     None
@@ -875,24 +878,4 @@ pub async fn create_screen(
         StatusCode::CREATED,
         Json(super::screens::screen_from_row(&s, None, row).await?),
     ))
-}
-
-/// The files a playlist's items point at, as the manifest gathers them.
-fn media_refs(pl: &Playlist) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in &pl.items {
-        match item.kind {
-            ItemKind::Video | ItemKind::Image => {
-                if let Some(m) = &item.media_id {
-                    out.push(m.to_string());
-                }
-            }
-            ItemKind::Sequence => {
-                for m in item.pages.iter().flatten() {
-                    out.push(m.to_string());
-                }
-            }
-        }
-    }
-    out
 }

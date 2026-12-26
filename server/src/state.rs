@@ -390,6 +390,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0044_item_show_dates.sql"),
     include_str!("../migrations/0045_exports.sql"),
     include_str!("../migrations/0046_screen_reports.sql"),
+    include_str!("../migrations/0047_canvas.sql"),
 ];
 /// Upgrades a database at version 1 to 38 up to 39; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

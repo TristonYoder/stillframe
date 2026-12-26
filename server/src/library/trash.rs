@@ -213,7 +213,7 @@ pub async fn trash_playlist(
         "UPDATE trash SET data = (SELECT json_object(
            'playlist', json_object('id', p.id, 'space_id', p.space_id, 'folder_id', p.folder_id,
               'name', p.name, 'version', p.version, 'loop', p.loop, 'defaults', p.defaults,
-              'items', p.items, 'soundtrack', p.soundtrack, 'updated_at', p.updated_at,
+              'items', p.items, 'sections', p.sections, 'soundtrack', p.soundtrack, 'updated_at', p.updated_at,
               'updated_by', p.updated_by),
            'media', json((SELECT json_group_array(media_id) FROM playlist_media WHERE playlist_id = p.id)),
            'entries', json((SELECT json_group_array(json_object('id', id, 'title', title,
@@ -537,11 +537,12 @@ async fn restore_playlist(s: &AppState, p: &Principal, row: &TrashRow) -> ApiRes
         .ok_or_else(not_in_trash)?
         .to_owned();
     sqlx::query(
-        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, soundtrack, updated_at, updated_by)
+        "INSERT INTO playlists (id, space_id, folder_id, name, version, loop, defaults, items, sections, soundtrack, updated_at, updated_by)
          SELECT data ->> '$.playlist.id', space_id,
                 (SELECT id FROM media_folders WHERE id = data ->> '$.playlist.folder_id'),
                 data ->> '$.playlist.name', (data ->> '$.playlist.version') + 1, data ->> '$.playlist.loop',
-                data ->> '$.playlist.defaults', data ->> '$.playlist.items', data ->> '$.playlist.soundtrack',
+                data ->> '$.playlist.defaults', data ->> '$.playlist.items',
+                COALESCE(data ->> '$.playlist.sections', '[]'), data ->> '$.playlist.soundtrack',
                 data ->> '$.playlist.updated_at', data ->> '$.playlist.updated_by'
          FROM trash WHERE id = ?",
     )
@@ -780,6 +781,7 @@ pub async fn drop_space_trash(
         "DELETE FROM media WHERE space_id = ? AND (trash_id IS NOT NULL OR missing_at IS NOT NULL)
            AND id NOT IN (SELECT media_id FROM playlist_media)
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
+           AND id NOT IN (SELECT media_id FROM template_media)
          RETURNING object_key, id, thumbnail_sha256",
     )
     .bind(space_id)
