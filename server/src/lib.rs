@@ -6,6 +6,7 @@ pub mod auth;
 pub mod bonjour;
 pub mod config;
 pub mod error;
+pub mod export;
 pub mod hub;
 pub mod library;
 pub mod limits;
@@ -29,4 +30,4 @@ pub const BRAND_DEFAULT_PORT: &str = env!("BRAND_DEFAULT_PORT");
 
 pub use routes::claim::claim_page;
 pub use routes::router;
-pub use state::{build_state, AppState};
+pub use state::{build_state, lock_data_dir, AppState};

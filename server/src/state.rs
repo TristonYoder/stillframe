@@ -46,6 +46,8 @@ pub struct Inner {
     pub node_statuses: Mutex<HashMap<String, NodeStatus>>,
     pub shutdown: watch::Sender<bool>,
     pub schedule_wake: Notify,
+    /// Wakes the export builder.
+    pub export_wake: Notify,
     pub org: Mutex<StoredOrg>,
     /// Serialises checks for unreferenced bucket objects across media changes + playlist saves.
     pub media_gate: tokio::sync::Mutex<()>,
@@ -217,6 +219,26 @@ impl AppState {
     }
 }
 
+/// Holds the data folder for as long as the returned file lives, so an import can't run beside
+/// a server that is using it.
+pub fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("server.lock"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("a server is already using {}; stop it first", dir.display())
+        }
+        // Some network file systems have no locks.
+        Err(std::fs::TryLockError::Error(e)) => tracing::warn!("locking the data folder: {e}"),
+    }
+    Ok(file)
+}
+
 pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
     tokio::fs::create_dir_all(cfg.data_dir.join("tmp")).await?;
     if let Ok(mut rd) = tokio::fs::read_dir(cfg.data_dir.join("tmp")).await {
@@ -328,6 +350,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         node_statuses: Mutex::default(),
         shutdown,
         schedule_wake: Notify::new(),
+        export_wake: Notify::new(),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
         folder_gate: tokio::sync::Mutex::new(()),
@@ -366,6 +389,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0042_screen_alerts.sql"),
     include_str!("../migrations/0043_recently_deleted.sql"),
     include_str!("../migrations/0044_item_show_dates.sql"),
+    include_str!("../migrations/0045_exports.sql"),
 ];
 /// Upgrades a database at version 1 to 38 up to 39; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

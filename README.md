@@ -146,6 +146,30 @@ Playlist items can have `show_from` and `show_until` times in the organization's
 - Players older than show dates ignore them and show every item. Update every player with the server.
 - A Studio older than show dates makes a new item when it duplicates one, so the copy has no dates.
 
+## Download and import
+
+Organization admins can take a copy of everything from Studio or the web console: Organization Settings,
+Download a Copy. It is a zip with your files in their stored formats, your data as JSON and a README, built
+in your file storage under `.stillframe/exports/` and removed after 7 days. Only the database rows pass
+through the data directory while it is built. A copy holds up to about 900 GB; past that, leave media files out. It is not a backup: it has no
+keys, passwords or pairing secrets, and leaves out Recently Deleted.
+
+If a CDN serves your bucket, don't let it serve `.stillframe/exports/`: the CDN's addresses are not signed.
+The server only ever hands out signed links to a copy, straight from the bucket, each good for 15 minutes.
+If storage refuses to delete a copy, the server keeps trying.
+
+To load a copy into a new server, set it up with file storage, unzip the copy, and with the server stopped
+run it once with the same settings (it refuses while a server is using the data folder):
+
+```
+stillframe-server import /path/to/the/unzipped/folder
+```
+
+It refuses a server that already has content. Spaces, media, playlists, soundtracks, schedules, screens,
+floor plans, settings and the audit log come across with their ids. Screens and players pair again (what
+each output did is listed in `data/players.json`), API keys are made again, and people get their spaces back
+when they sign in with the same email address.
+
 ## Health, metrics and backups
 
 - `GET /healthz` (no auth) answers 200 while the database is reachable; use it for container and proxy health checks.

@@ -353,6 +353,115 @@ impl S3 {
         Ok(parsed.upload_id().to_string())
     }
 
+    /// Start multipart for an object with this `Content-Type`.
+    pub async fn create_multipart_typed(
+        &self,
+        path: &str,
+        content_type: &str,
+    ) -> ApiResult<String> {
+        let key = self.key(path);
+        let mut action = CreateMultipartUpload::new(&self.bucket, Some(&self.creds), &key);
+        action
+            .headers_mut()
+            .insert("content-type", content_type.to_string());
+        let resp = self
+            .http
+            .post(action.sign(PRESIGN_TTL))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!(
+                "start multipart upload of {key}: {}",
+                resp.status()
+            )));
+        }
+        let text = resp.text().await.map_err(s3_err)?;
+        let parsed = CreateMultipartUpload::parse_response(&text).map_err(s3_err)?;
+        Ok(parsed.upload_id().to_string())
+    }
+
+    /// Uploads one part from the server itself. Returns its ETag.
+    pub async fn put_part(
+        &self,
+        path: &str,
+        upload_id: &str,
+        number: u16,
+        body: bytes::Bytes,
+    ) -> ApiResult<String> {
+        let url = self.part_url(path, upload_id, number, body.len() as i64);
+        let resp = self
+            .http
+            .put(url)
+            .header(reqwest::header::CONTENT_LENGTH, body.len())
+            .body(body)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        match etag {
+            Some(etag) if resp.status().is_success() => Ok(etag),
+            _ => Err(s3_err(format!("upload part {number}: {}", resp.status()))),
+        }
+    }
+
+    /// An object's bytes from `from` on, as a stream; None when it doesn't exist.
+    pub async fn open(&self, path: &str, from: u64) -> ApiResult<Option<reqwest::Response>> {
+        let key = self.key(path);
+        let url = GetObject::new(&self.bucket, Some(&self.creds), &key).sign(PRESIGN_TTL);
+        let mut req = self.http.get(url);
+        if from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        }
+        let resp = req.send().await.map_err(s3_err)?;
+        match resp.status() {
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            reqwest::StatusCode::PARTIAL_CONTENT if from > 0 => Ok(Some(resp)),
+            reqwest::StatusCode::OK if from == 0 => Ok(Some(resp)),
+            status => Err(s3_err(format!("GET {key}: {status}"))),
+        }
+    }
+
+    /// A signed link that saves the object as `filename`. Never the CDN, which signs nothing.
+    pub fn download_url(&self, path: &str, filename: &str, ttl: Duration) -> String {
+        let key = self.key(path);
+        let mut action = GetObject::new(&self.bucket, Some(&self.creds), &key);
+        let plain: String = filename
+            .chars()
+            .map(|c| match c {
+                ' ' | '.' | '-' | '_' => c,
+                c if c.is_ascii_alphanumeric() => c,
+                _ => '_',
+            })
+            .collect();
+        let query = action.query_mut();
+        query.insert("response-content-type", "application/zip");
+        query.insert(
+            "response-content-disposition",
+            format!(
+                "attachment; filename=\"{plain}\"; filename*=UTF-8''{}",
+                urlencode(filename)
+            ),
+        );
+        action.sign(ttl).to_string()
+    }
+
+    /// Which bucket and prefix this is, to know whether something stored earlier is still here.
+    pub fn location(&self) -> String {
+        format!(
+            "{}{}/{}",
+            self.bucket.base_url(),
+            self.bucket.name(),
+            self.prefix
+        )
+    }
+
     /// A presigned PUT for one part, which S3 only accepts with this length.
     pub fn part_url(&self, path: &str, upload_id: &str, number: u16, size: i64) -> String {
         let key = self.key(path);

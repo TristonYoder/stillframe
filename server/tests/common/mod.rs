@@ -927,6 +927,10 @@ pub type ModifiedTimes = std::collections::HashMap<(String, String), String>;
 /// time of the PUT; objects a test inserts straight into the store were written long ago.
 pub static S3_MODIFIED: std::sync::LazyLock<std::sync::Mutex<ModifiedTimes>> =
     std::sync::LazyLock::new(Default::default);
+/// Endpoints whose fake S3 refuses to delete or abort anything.
+pub static S3_REFUSE_DELETE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 pub const S3_LONG_AGO: &str = "2000-01-01T00:00:00.000Z";
 
 /// Sets when the fake S3 behind `endpoint` says `key` (with its prefix) was last written.
@@ -1082,6 +1086,9 @@ pub async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String,
                             .insert(up.key.clone(), (checksum, up.meta_sha.clone()));
                         return format!("<?xml version=\"1.0\"?><CompleteMultipartUploadResult {xml_ns}><ETag>\"x\"</ETag></CompleteMultipartUploadResult>").into_response();
                     }
+                    "DELETE" if S3_REFUSE_DELETE.lock().unwrap().contains(&ep) => {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
                     "DELETE" => {
                         ups.remove(&upload_id);
                         return StatusCode::NO_CONTENT.into_response();
@@ -1218,6 +1225,9 @@ pub async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String,
                     Some(d) => d.clone().into_response(),
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
+                "DELETE" if S3_REFUSE_DELETE.lock().unwrap().contains(&ep) => {
+                    StatusCode::FORBIDDEN.into_response()
+                }
                 "DELETE" => {
                     S3_MODIFIED
                         .lock()
