@@ -43,10 +43,13 @@ A playlist's items and sections are at most 12 MB together.
 `{ id, space_id, name, version, source }`. Viewers read, editors write, `source` up to 1 MB.
 File ids in `source` count as uses. Lists leave `source` out. Delete is permanent.
 
-`GET|PUT /v1/brand`: `{ colors: { name: "#RRGGBB" }, fonts: [{ role, family }],
-logos: [{ name, sha256 }] }`. People and keys read, organization admins write. Logos are blobs
-(`POST /v1/blobs/uploads` without a folder, up to 1 MB), beside the light and dark logos in
-settings.
+`GET|PUT /v1/brand`: `{ version, colors: { name: "#RRGGBB" }, fonts: [{ role, family }],
+logos: [{ name, sha256 }] }`. People and keys read, organization admins write. A part left out
+keeps what is stored. A PUT with a `version` that isn't the stored one gets 409; removing a logo
+needs the `version`.
+
+`POST /v1/brand/logos`: the image as the request body, `Content-Type` `image/png` or
+`image/jpeg`, up to 1 MB, organization admins. The server stores it and returns `{ sha256 }`.
 
 ## Keeping the fields
 

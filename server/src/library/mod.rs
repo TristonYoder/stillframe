@@ -677,6 +677,46 @@ pub async fn check_logo(s: &AppState, sha: &str, field: &'static str) -> ApiResu
     Ok(())
 }
 
+/// Stores a small org-level blob the server received itself, counted like any upload.
+/// The caller has checked its size and type. Returns its SHA-256.
+pub async fn store_org_blob(s: &AppState, p: &Principal, bytes: Vec<u8>) -> ApiResult<String> {
+    let sha = crate::util::sha256_hex(&bytes);
+    let size = bytes.len() as i64;
+    let bucket = s.storage()?;
+    let key = bucket_blob_key(&sha);
+    let present = bucket.head(&key).await?.is_some_and(|(n, _)| n == size);
+    {
+        let _gate = s.media_gate.lock().await;
+        if !bucket_blob_known(s, &sha).await? {
+            ensure_server_room(s, size, None).await?;
+            if !present {
+                ensure_person_room_in(s, p, None, size, None).await?;
+            }
+        }
+        let mut tx = crate::auth::begin_org_admin(s, p).await?;
+        sqlx::query(
+            "INSERT INTO bucket_blobs (sha256, space_id, size, created_at, created_by, pending) VALUES (?1, NULL, ?2, ?3, ?4, ?5)
+             ON CONFLICT (sha256) DO UPDATE SET size = MAX(size, excluded.size)",
+        )
+        .bind(&sha)
+        .bind(size)
+        .bind(crate::util::now())
+        .bind(&p.subject)
+        .bind(!present)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    if !present {
+        bucket.put_checked(&key, &sha, bytes).await?;
+    }
+    sqlx::query("UPDATE bucket_blobs SET pending = 0 WHERE sha256 = ?")
+        .bind(&sha)
+        .execute(&s.db)
+        .await?;
+    Ok(sha)
+}
+
 /// Key of a thumbnail, floor plan image, org picture or logo.
 pub fn bucket_blob_key(sha: &str) -> String {
     format!(".stillframe/blobs/{sha}")
@@ -1009,6 +1049,17 @@ pub async fn usage(
     .bind(&wanted)
     .fetch_all(&s.db)
     .await?;
+    // A playlist in Recently Deleted still holds its files: putting it back needs them.
+    let deleted_rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.data ->> '$.playlist.id', t.name, t.space_id, sp.name,
+                t.data ->> '$.playlist.items', COALESCE(t.data ->> '$.playlist.sections', '[]')
+         FROM trash t JOIN spaces sp ON sp.id = t.space_id
+         WHERE t.kind = 'playlist' AND EXISTS (SELECT 1 FROM json_each(t.data, '$.media') j
+             WHERE j.value IN (SELECT value FROM json_each(?)))",
+    )
+    .bind(&wanted)
+    .fetch_all(&s.db)
+    .await?;
     let ids: HashSet<String> = media_ids.iter().cloned().collect();
     let st_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT st.id, st.name, st.space_id, sp.name, sm.media_id FROM soundtrack_media sm
@@ -1037,20 +1088,23 @@ pub async fn usage(
     };
     let soundtracks = named(st_rows);
     let templates = named(template_rows);
-    let rows: Vec<(Row, bool)> = rows
+    let rows: Vec<(Row, bool, bool)> = rows
         .into_iter()
-        .map(|r| {
+        .map(|r| (r, false))
+        .chain(deleted_rows.into_iter().map(|r| (r, true)))
+        .map(|(r, deleted)| {
             let member = p.role_in(&r.2).is_some();
-            (r, member)
+            (r, member, deleted)
         })
         .collect();
     // CPU-bound parsing on owned rows; run on blocking thread.
     tokio::task::spawn_blocking(move || {
         let mut list: Vec<serde_json::Value> = rows
             .into_iter()
-            .map(|((id, name, space, space_name, items, sections), member)| {
+            .map(|((id, name, space, space_name, items, sections), member, deleted)| {
                 let items = uses(&items, &sections, &ids);
-                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": member })
+                json!({ "id": id, "name": name, "space_id": space, "space_name": space_name, "items": items, "member": member,
+                        "deleted": deleted })
             })
             .collect();
         list.sort_by(|a, b| {
