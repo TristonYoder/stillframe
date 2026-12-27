@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v48-"));
+        .starts_with("pre-migrate-v10-to-v49-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 48);
+    assert_eq!(v, 49);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -817,7 +817,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 48);
+    assert_eq!(version(&fresh).await, 49);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
@@ -832,7 +832,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     let current = tempfile::tempdir().unwrap();
     database_at(current.path(), 47).await.close().await;
     let db = started(current.path()).await;
-    assert_eq!(version(&db).await, 48);
+    assert_eq!(version(&db).await, 49);
     assert_eq!(schema(&db).await, schema(&fresh).await);
     assert!(current.path().join("backups").exists());
 }
@@ -851,7 +851,7 @@ async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_els
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 48);
+    assert_eq!(version(&db).await, 49);
     let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
     assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
     assert_eq!(
@@ -909,7 +909,74 @@ async fn every_old_version_upgrades_to_the_current_schema() {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 48, "from {from}");
+        assert_eq!(version(&db).await, 49, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
+}
+
+#[tokio::test]
+async fn decklink_outputs_from_before_keep_their_mac_audio_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database_at(dir.path(), 48).await;
+    let row = |key: &str, job: &str, settings: &str| {
+        format!("INSERT INTO assignments (node_id, output_key, job, settings, updated_at) VALUES ('node', '{key}', '{job}', '{settings}', 'now')")
+    };
+    for sql in [
+        "INSERT INTO nodes (id, name, token_hash, created_at) VALUES ('node', 'N', 'hash', 'now')"
+            .to_string(),
+        row("decklink-on", "program", r#"{"audio":{"enabled":true}}"#),
+        row(
+            "decklink-chosen",
+            "program",
+            r#"{"audio":{"enabled":true,"device":"dante"}}"#,
+        ),
+        row("decklink-mirror", "mirror", r#"{"audio":{"enabled":true}}"#),
+        row("decklink-off", "off", "{}"),
+        row("display-1", "program", r#"{"audio":{"enabled":true}}"#),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+    let mut cfg = Config::defaults(dir.path().to_path_buf());
+    cfg.bonjour = false;
+    let db = build_state(cfg).await.unwrap().db.clone();
+    let audio: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT output_key, json_extract(settings, '$.audio') FROM assignments ORDER BY output_key",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let audio: Vec<(&str, Option<serde_json::Value>)> = audio
+        .iter()
+        .map(|(k, a)| {
+            (
+                k.as_str(),
+                a.as_deref().map(|a| serde_json::from_str(a).unwrap()),
+            )
+        })
+        .collect();
+    let json = |enabled: bool, device: Option<&str>| {
+        Some(match device {
+            Some(d) => serde_json::json!({ "enabled": enabled, "device": d }),
+            None => serde_json::json!({ "enabled": enabled }),
+        })
+    };
+    assert_eq!(
+        audio,
+        [
+            ("decklink-chosen", json(true, Some("dante"))),
+            ("decklink-mirror", json(false, Some("default"))),
+            ("decklink-off", None),
+            ("decklink-on", json(true, Some("default"))),
+            ("display-1", json(true, None)),
+        ]
+    );
+    let version: i64 = sqlx::query_scalar("SELECT assignments_version FROM nodes")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(version, 1, "the device reads the change");
 }
