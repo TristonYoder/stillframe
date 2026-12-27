@@ -4121,6 +4121,14 @@ async fn studio_and_the_device_add_edit_and_remove_ndi_outputs() {
         json!({ "ndi_name": "Stage", "ndi_groups": "av", "format": "1920x1080@59.94", "audio": { "enabled": true } })
     );
     assert_eq!(saved["wanted_outputs"][0]["ndi_name"], "Stage");
+    // Turning an NDI output's audio off is kept.
+    let off = json!({ "base_version": saved["version"], "assignments": [
+        { "output_key": key, "job": "program", "screen_id": screen, "settings": { "audio": { "enabled": false } } }] });
+    let quiet = app.call("PUT", &put, Some(off)).await.ok().json();
+    assert_eq!(
+        quiet["assignments"][0]["settings"]["audio"]["enabled"],
+        false
+    );
 
     // Added on the device, twice for a lost answer. A third is one too many.
     let local = json!({ "key": "ndi-local", "name": "Booth" });

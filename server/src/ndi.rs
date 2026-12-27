@@ -75,12 +75,10 @@ pub fn parse(json: &str) -> Vec<WantedOutput> {
 
 /// Makes a set and the wanted list agree. A name, group or format in the set is an edit and is
 /// kept in the list; one the set leaves out comes back from the list, so no save can lose it.
-/// Every wanted output gets an entry, and none plays audio.
+/// Every wanted output gets an entry.
 pub fn carry(wanted: &mut [WantedOutput], set: &mut Vec<Assignment>) {
     for a in set.iter_mut() {
-        if is_key(&a.output_key) {
-            a.settings.audio = None;
-        } else {
+        if !is_key(&a.output_key) {
             a.settings.ndi_name = None;
             a.settings.ndi_groups = None;
         }
