@@ -4271,3 +4271,34 @@ async fn an_older_app_never_sees_ndi_outputs_and_saving_from_it_keeps_them() {
         .expect("kept");
     assert_eq!(ndi["job"], "program");
 }
+
+#[tokio::test]
+async fn ndi_has_no_limit_and_counters_reset_on_an_online_device() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(
+        &token,
+        "PUT",
+        "/v1/device/capabilities",
+        Some(json!({ "platform": "macos", "jobs": ["program"],
+            "max_virtual_outputs": 0, "max_ndi_outputs": 16 })),
+    )
+    .await
+    .ok();
+    let add = format!("/v1/nodes/{node}/ndi-outputs");
+    for n in 0..18 {
+        app.call("POST", &add, Some(json!({ "name": format!("Feed {n}") })))
+            .await
+            .created();
+    }
+
+    let reset = format!("/v1/nodes/{node}/reset-counters");
+    let r = app.call("POST", &reset, None).await.conflict();
+    assert_eq!(r.json()["reason"], "device_offline", "{}", r.json());
+    let (_conn, mut rx) = app.state.hub.register_node(&node);
+    app.call("POST", &reset, None).await.no_content();
+    assert_eq!(recv_json(&mut rx).await["type"], "reset_counters");
+    // A device can't ask for it.
+    app.call_as(&token, "POST", &reset, None).await.forbidden();
+}

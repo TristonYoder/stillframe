@@ -498,11 +498,12 @@ async fn add_ndi(
         if max == 0 {
             return Err(ApiError::unprocessable(
                 "invalid_outputs",
-                "This device can't run NDI outputs. Pick a Mac with Apple silicon and update its app.",
+                "This device can't run NDI outputs. Update its app, or pick a Mac.",
             )
             .because("ndi_unsupported"));
         }
-        if wanted.len() as i64 >= max
+        // An app that reports the most it can sets no limit of its own.
+        if (max < NO_NDI_LIMIT && wanted.len() as i64 >= max)
             || nodes::outputs_of(&node).len() >= super::device::MAX_OUTPUTS
         {
             return Err(ApiError::unprocessable(
@@ -650,6 +651,26 @@ pub async fn node_remove_ndi(
     check_changes(&p, &World::load(&s).await?, &current, &after)?;
     remove_ndi(&s, &node, &key, current, &p.subject, false).await
 }
+
+/// Asks an online device to zero its late and dropped counts; it reports again at once.
+pub async fn node_reset_counters(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    managed(&s, &p, &id).await?;
+    if !s.hub.send_node(&id, &json!({ "type": "reset_counters" })) {
+        return Err(ApiError::conflict(
+            "device_offline",
+            "This device is offline. Try again when it's back.",
+        )
+        .because("device_offline"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `max_ndi_outputs` at or above this is "no limit"; older apps report their own.
+const NO_NDI_LIMIT: i64 = 16;
 
 async fn stale(s: &AppState, target: &NodeRow) -> ApiError {
     match assignments::snapshot(s, target).await {

@@ -214,6 +214,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/nodes/{id}/outputs", get(nodes::list_outputs))
         .route("/v1/nodes/{id}/outputs/{output_key}/assign", post(nodes::assign_output))
         .route("/v1/nodes/{id}/assignments", get(assignments::node_get).put(assignments::node_put))
+        .route("/v1/nodes/{id}/reset-counters", post(assignments::node_reset_counters))
         .route("/v1/nodes/{id}/ndi-outputs", post(assignments::node_add_ndi))
         .route("/v1/nodes/{id}/ndi-outputs/{output_key}", axum::routing::delete(assignments::node_remove_ndi))
         .route("/v1/screens/{id}/move", post(assignments::move_screen))

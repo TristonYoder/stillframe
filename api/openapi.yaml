@@ -2383,6 +2383,22 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
 
+  /v1/nodes/{nodeId}/reset-counters:
+    parameters:
+      - { $ref: '#/components/parameters/NodeId' }
+    post:
+      operationId: resetNodeCounters
+      tags: [nodes]
+      description: |
+        Editor in one of the node's spaces, or org admin. Sends the node `reset_counters`: it zeroes the late and
+        dropped counts of every output, clears `overloaded`, and reports again. 409 `device_offline`.
+      responses:
+        '204': { description: Sent to the device }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /v1/nodes/{nodeId}/ndi-outputs:
     parameters:
       - { $ref: '#/components/parameters/NodeId' }
@@ -6341,7 +6357,7 @@ components:
           description: The supported jobs, each at most once. `off` is always allowed.
           items: { $ref: '#/components/schemas/CapabilityJob' }
         max_virtual_outputs: { type: integer, minimum: 0, maximum: 16 }
-        max_ndi_outputs: { type: integer, minimum: 0, maximum: 16, description: NDI outputs the device can run. Absent or 0 means it can't. }
+        max_ndi_outputs: { type: integer, minimum: 0, maximum: 16, description: 'Absent or 0 means the device can''t run NDI. 16 means no limit; a smaller number is the most outputs its app runs.' }
         audio_devices:
           type: array
           maxItems: 32
@@ -6530,6 +6546,7 @@ components:
         on_program: { type: boolean, description: A receiver has the output on program (NDI tally) }
         on_preview: { type: boolean, description: A receiver has the output on preview (NDI tally) }
         error: { type: string, description: 'The output''s last problem in plain words (mode refused, device busy, no lock); absent when healthy' }
+        overloaded: { type: boolean, description: 'The device keeps missing frames on this output, past startup; absent when it keeps up' }
 
     NodeStatus:
       type: object
@@ -7076,7 +7093,7 @@ components:
 
     WsServerMessageType:
       type: string
-      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, unpaired]
+      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, reset_counters, unpaired]
 
     WsServerMessage:
       type: object

@@ -1041,6 +1041,9 @@ pub struct OutputStatus {
     pub on_program: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_preview: Option<bool>,
+    /// The device says it keeps missing frames on this output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overloaded: Option<bool>,
     /// Last output problem in plain words; absent when healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1125,6 +1128,7 @@ mod tests {
             slow_sends: None,
             on_program: None,
             on_preview: None,
+            overloaded: None,
             error: Some(long.clone()),
         };
         o.clip();
