@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use crate::{
     access,
     assignments::{self, Assignment, AssignmentsInput, Job, Mode},
     auth::{Principal, SpaceRole},
+    client_support,
     error::{ApiError, ApiJson, ApiResult},
     models::{CommandName, NodeRow, Output, Screen, ScreenCommand},
     ndi::{self, NewOutput},
@@ -45,10 +46,15 @@ pub async fn device_get(State(s): State<AppState>, p: Principal) -> ApiResult<Js
 pub async fn device_put(
     State(s): State<AppState>,
     p: Principal,
-    ApiJson(input): ApiJson<AssignmentsInput>,
+    headers: HeaderMap,
+    ApiJson(mut input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
     let node = device_row(&s, &p).await?;
     if input.base_version == node.assignments_version {
+        if !client_support::ndi(&headers) {
+            let current = assignments::load(&s, &node.id).await?;
+            client_support::keep_ndi(&mut input.assignments, &current);
+        }
         let allowed = assignments::assigned_screens(&s, &node.id).await?;
         let foreign = input
             .assignments
@@ -201,6 +207,7 @@ pub async fn node_put(
     State(s): State<AppState>,
     p: Principal,
     Path(id): Path<String>,
+    headers: HeaderMap,
     ApiJson(mut input): ApiJson<AssignmentsInput>,
 ) -> ApiResult<Json<Value>> {
     // Access as it is now that the body is in, not as it was when the request began.
@@ -215,6 +222,9 @@ pub async fn node_put(
     }
     if input.base_version == node.assignments_version {
         let current = assignments::load(&s, &node.id).await?;
+        if !client_support::ndi(&headers) {
+            client_support::keep_ndi(&mut input.assignments, &current);
+        }
         // `current` has its defaults filled in; leaving them out is not a change.
         assignments::normalize_audio(&mut input.assignments);
         check_changes(&p, &w, &current, &input.assignments)?;

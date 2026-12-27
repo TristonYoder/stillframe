@@ -40,6 +40,9 @@ pub fn default_storage(endpoint: &str) -> DefaultStorage {
     }
 }
 
+/// What today's apps send.
+pub const CURRENT_APP: &[(&str, &str)] = &[("x-stillframe-supports", "ndi")];
+
 pub struct App {
     pub router: Router,
     pub token: String,
@@ -263,14 +266,14 @@ impl App {
                     method,
                     uri,
                     Some(token),
-                    &[],
+                    CURRENT_APP,
                     Body::from(v.to_string()),
                     true,
                 )
                 .await
             }
             None => {
-                self.send(method, uri, Some(token), &[], Body::empty(), false)
+                self.send(method, uri, Some(token), CURRENT_APP, Body::empty(), false)
                     .await
             }
         }

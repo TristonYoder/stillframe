@@ -282,6 +282,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/device/screens/{id}/status", get(assignments::device_screen_status))
         .route("/v1/ws", get(ws::upgrade))
         .fallback(|| async { ApiError::missing(crate::error::missing::ADDRESS) })
+        .layer(axum::middleware::from_fn(crate::client_support::filter))
         .layer(axum::middleware::from_fn_with_state(state.clone(), system::count_requests))
         .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
             tracing::info_span!("http", method = %req.method(), path = %req.uri().path())

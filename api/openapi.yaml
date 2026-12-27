@@ -14,6 +14,9 @@ info:
     - Org-scoped requests (user calls, including `GET /v1/ws`) may send `X-Organization: <id>`.
       If present it must equal this server's org id, else `404 organization_not_found`.
       Absent is accepted. Device tokens and unauthenticated endpoints ignore it.
+    - Apps send `X-Stillframe-Supports`, a comma-separated list of what they can read (`ndi`). Without `ndi`, replies
+      from `/v1/nodes*`, `/v1/device*` and `/v1/pairing*` leave out NDI outputs and their assignments, and saving
+      assignments keeps the NDI ones as they are.
     - A **space** holds folders of media and playlists. A screen is in one or more spaces. Screens, nodes and
       floor plans belong to the org.
     - Org roles come from sign-in only: `admin` (admin groups, bootstrap token) and `editor` (editor groups),
@@ -6359,13 +6362,13 @@ components:
       required: [enabled]
       properties:
         enabled: { type: boolean }
-        device: { type: string, description: 'An id from the node''s `audio_devices`, or `default` for the system default. Absent: the output''s own device (its display''s speakers, or embedded audio on DeckLink and NDI).' }
+        device: { type: string, description: 'An id from the node''s `audio_devices`, or `default` for the system default. Absent: the output''s own sound (its display''s speakers, SDI embedded audio on DeckLink, or NDI).' }
         delay_ms: { type: integer, minimum: 0, maximum: 500, description: Plays the sound this much later. Larger values are cut to 500. }
 
     AssignmentSettings:
       type: object
       properties:
-        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. NDI and DeckLink outputs embed it with the picture. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
+        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. NDI outputs, and DeckLink outputs with no `device`, send it with the picture. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }

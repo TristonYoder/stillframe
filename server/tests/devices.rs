@@ -1,6 +1,7 @@
 //! Pairing, devices, outputs, assignments and what a device may read.
 
 mod common;
+use axum::body::Body;
 use common::*;
 
 #[tokio::test]
@@ -4183,4 +4184,90 @@ async fn studio_and_the_device_add_edit_and_remove_ndi_outputs() {
         .ok()
         .json();
     assert_eq!(none["wanted_outputs"], json!([]));
+}
+
+#[tokio::test]
+async fn an_older_app_never_sees_ndi_outputs_and_saving_from_it_keeps_them() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(
+        &token,
+        "PUT",
+        "/v1/device/capabilities",
+        Some(
+            json!({ "platform": "macos", "jobs": ["program", "mirror", "confidence"],
+            "max_virtual_outputs": 0, "max_ndi_outputs": 2 }),
+        ),
+    )
+    .await
+    .ok();
+    outputs(&app, &token).await;
+    let key = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node}/ndi-outputs"),
+            Some(json!({ "name": "Lobby" })),
+        )
+        .await
+        .created()
+        .json()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("/v1/nodes/{node}/assignments");
+    let version = |v: &Value| v["version"].as_i64().unwrap();
+    let now = app.get(&url).await;
+    app.call(
+        "PUT",
+        &url,
+        Some(json!({ "base_version": version(&now),
+            "assignments": [{ "output_key": key, "job": "program", "settings": {} }] })),
+    )
+    .await
+    .ok();
+
+    let owner = app.token.clone();
+    let old = |method: &'static str, uri: String, body: Option<Value>| {
+        let (app, owner) = (&app, owner.clone());
+        async move {
+            let json = body.is_some();
+            let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+            app.send(method, &uri, Some(&owner), &[], body, json)
+                .await
+                .ok()
+                .json()
+        }
+    };
+    for uri in [
+        format!("/v1/nodes/{node}"),
+        "/v1/nodes".to_string(),
+        format!("/v1/nodes/{node}/outputs"),
+        url.clone(),
+    ] {
+        let mut seen = old("GET", uri.clone(), None).await;
+        // Only an app that knows NDI reads the wanted list.
+        if let Some(reply) = seen.as_object_mut() {
+            reply.remove("wanted_outputs");
+        }
+        assert!(!seen.to_string().contains(&key), "{uri}: {seen}");
+        assert!(app.get(&uri).await.to_string().contains(&key), "{uri}");
+    }
+
+    // The older app saves the list it was shown, which has nothing for the NDI output.
+    let shown = old("GET", url.clone(), None).await;
+    old(
+        "PUT",
+        url.clone(),
+        Some(json!({ "base_version": version(&shown), "assignments": [] })),
+    )
+    .await;
+    let kept = app.get(&url).await;
+    let ndi = kept["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["output_key"] == key.as_str())
+        .expect("kept");
+    assert_eq!(ndi["job"], "program");
 }

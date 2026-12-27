@@ -5,6 +5,7 @@ pub mod audit;
 pub mod auth;
 pub mod bonjour;
 pub mod canvas;
+pub mod client_support;
 pub mod config;
 pub mod error;
 pub mod export;

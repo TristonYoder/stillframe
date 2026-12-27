@@ -86,7 +86,8 @@ impl Job {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AudioSettings {
     pub enabled: bool,
-    /// A device id from the node's `audio_devices`, or "default". Ignored for NDI and DeckLink.
+    /// A device id from the node's `audio_devices`, or "default". Ignored for NDI. A DeckLink output
+    /// without one sends the sound with its picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     /// Plays the sound this much later, 0 to 500.
