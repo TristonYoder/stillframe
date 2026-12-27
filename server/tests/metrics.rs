@@ -29,7 +29,8 @@ async fn say(socket: &mut Socket, message: Value) {
 }
 
 async fn reports(app: &App, screen: &str) -> Value {
-    for _ in 0..100 {
+    // Up to 15s: the report is saved after the send returns, slowly on a loaded host.
+    for _ in 0..750 {
         let v = app.get(&format!("/v1/screens/{screen}/report")).await;
         if !v["latest"].is_null() {
             return v;
@@ -330,7 +331,8 @@ async fn the_metrics_listener_waits_for_its_address_and_serves_nothing_else() {
     tokio::spawn(metrics::serve(listen, metrics::router(app.state.clone())));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     drop(taken);
-    for _ in 0..100 {
+    // Up to 15s: the listener's retries back off.
+    for _ in 0..300 {
         if let Ok(r) = reqwest::get(format!("http://{addr}/metrics")).await {
             assert_eq!(r.status(), 200);
             let api = reqwest::get(format!("http://{addr}/v1/screens")).await;

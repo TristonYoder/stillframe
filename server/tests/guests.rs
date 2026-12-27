@@ -1435,6 +1435,44 @@ async fn drain(sock: &mut Socket) -> (Vec<Value>, bool) {
     }
 }
 
+/// The longest wait for something the server does promptly, even on a loaded build host.
+const SOON: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Every message until `done` accepts them and the socket is then quiet, and whether the
+/// server closed it. Waits up to `SOON` for `done`.
+async fn drain_until(sock: &mut Socket, done: impl Fn(&[Value]) -> bool) -> (Vec<Value>, bool) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + SOON;
+    let mut out = vec![];
+    while !done(&out) {
+        match tokio::time::timeout_at(deadline, sock.next()).await {
+            Err(_) => return (out, false),
+            Ok(Some(Ok(Message::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Ok(_) => return (out, true),
+        }
+    }
+    let (rest, closed) = drain(sock).await;
+    out.extend(rest);
+    (out, closed)
+}
+
+/// Every message until the server closes the socket, and whether it did within `SOON`.
+async fn drain_to_close(sock: &mut Socket) -> (Vec<Value>, bool) {
+    drain_until(sock, |_| false).await
+}
+
+fn has_status(messages: &[Value]) -> bool {
+    messages.iter().any(|m| m["type"] == "screen_status")
+}
+
+fn has_item(messages: &[Value], index: i64) -> bool {
+    messages
+        .iter()
+        .any(|m| m["type"] == "screen_status" && m["status"]["item_index"] == index)
+}
+
 async fn report(sock: &mut Socket, index: i64) {
     use futures_util::SinkExt;
     let msg = json!({ "type": "status", "status": { "state": "playing", "item_index": index } });
@@ -1485,11 +1523,9 @@ async fn a_guest_socket_hears_only_its_own_screen() {
     report(&mut tv_a, 1).await;
     drain(&mut tv_a).await;
     let mut remote = connect(addr, &guest).await;
-    let (hello, closed) = drain(&mut remote).await;
+    let (hello, closed) = drain_until(&mut remote, |m| has_item(m, 1)).await;
     assert!(!closed);
-    assert!(hello
-        .iter()
-        .any(|m| m["type"] == "screen_status" && m["status"]["item_index"] == 1));
+    assert!(has_item(&hello, 1), "{hello:?}");
     let mut seen = hello;
 
     // Live traffic for both screens, activity, and organization-wide broadcasts.
@@ -1521,12 +1557,11 @@ async fn a_guest_socket_hears_only_its_own_screen() {
         )
         .await
         .ok();
-    let (more, closed) = drain(&mut remote).await;
+    let changed = |m: &[Value]| m.iter().any(|m| m["type"] == "manifest_changed");
+    let (more, closed) = drain_until(&mut remote, |m| has_item(m, 2) && changed(m)).await;
     assert!(!closed);
-    assert!(more
-        .iter()
-        .any(|m| m["type"] == "screen_status" && m["status"]["item_index"] == 2));
-    assert!(more.iter().any(|m| m["type"] == "manifest_changed"));
+    assert!(has_item(&more, 2), "{more:?}");
+    assert!(changed(&more), "{more:?}");
     seen.extend(more);
 
     let allowed = [
@@ -1549,13 +1584,13 @@ async fn a_guest_socket_hears_only_its_own_screen() {
         .call_as(&guest, "DELETE", "/v1/guest-link", None)
         .await
         .no_content();
-    let (after, closed) = drain(&mut remote).await;
+    let (after, closed) = drain_to_close(&mut remote).await;
     assert!(closed, "{after:?}");
 
     // A command the server has nothing to send for still answers with the screen's status.
     let guest = guest_link(&app, &device_a, &screen_a).await;
     let mut remote = connect(addr, &guest).await;
-    drain(&mut remote).await;
+    drain_until(&mut remote, has_status).await;
     let _r = app
         .call_as(
             &guest,
@@ -1564,11 +1599,8 @@ async fn a_guest_socket_hears_only_its_own_screen() {
             Some(json!({ "name": "blackout", "on": false })),
         )
         .await;
-    let (again, _) = drain(&mut remote).await;
-    assert!(
-        again.iter().any(|m| m["type"] == "screen_status"),
-        "{again:?}"
-    );
+    let (again, _) = drain_until(&mut remote, has_status).await;
+    assert!(has_status(&again), "{again:?}");
     drop(remote);
 
     // One link holds only a few sockets.
@@ -1576,7 +1608,8 @@ async fn a_guest_socket_hears_only_its_own_screen() {
     let mut held = Vec::new();
     for _ in 0..3 {
         let mut socket = connect(addr, &guest).await;
-        drain(&mut socket).await;
+        // The hello follows registration, so this socket counts against the cap.
+        drain_until(&mut socket, |m| !m.is_empty()).await;
         held.push(socket);
     }
     let fourth = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={guest}")).await;
@@ -1586,7 +1619,7 @@ async fn a_guest_socket_hears_only_its_own_screen() {
     // Turning guest remote off silences a link within moments.
     let guest = guest_link(&app, &device_a, &screen_a).await;
     let mut remote = connect(addr, &guest).await;
-    drain(&mut remote).await;
+    drain_until(&mut remote, has_status).await;
     let _r = app
         .call(
             "PATCH",
@@ -1595,14 +1628,14 @@ async fn a_guest_socket_hears_only_its_own_screen() {
         )
         .await
         .ok();
+    // The socket trusts its last look at the link for 2s. This is a minimum wait, so a slow
+    // host only lengthens it. The next message must then close the socket unheard, well
+    // before the 20s ping would.
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     report(&mut tv_a, 3).await;
-    let (after, closed) = drain(&mut remote).await;
-    assert!(closed);
-    assert!(
-        after.iter().all(|m| m["status"]["item_index"] != 3),
-        "{after:?}"
-    );
+    let (after, closed) = drain_to_close(&mut remote).await;
+    assert!(closed, "{after:?}");
+    assert!(!has_item(&after, 3), "{after:?}");
 }
 
 #[tokio::test]

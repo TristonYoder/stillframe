@@ -482,7 +482,8 @@ async fn deleting_or_unpairing_a_screen_closes_its_notices() {
 
 #[tokio::test]
 async fn a_silent_device_is_dropped_and_dated_from_its_last_frame() {
-    let app = App::with(|c| c.device_idle = std::time::Duration::from_secs(1)).await;
+    // Long enough that a slow host doesn't drop the device before it is seen online.
+    let app = App::with(|c| c.device_idle = std::time::Duration::from_secs(3)).await;
     let space = app.space().await;
     let token = app.token.clone();
     let pl = app.playlist(&token, &space, "Loop", json!([])).await;
@@ -498,20 +499,33 @@ async fn a_silent_device_is_dropped_and_dated_from_its_last_frame() {
         .fetch_one(&app.state.db)
         .await
         .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let pause = || async {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    while !app.state.hub.is_online(&node) {
+        pause().await;
+    }
+    // Past the socket's setup, so the last frame heard is dated before `connected`.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let connected = Utc::now();
-    assert!(app.state.hub.is_online(&node));
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-    assert!(!app.state.hub.is_online(&node));
-    let (heard, seen): (String, String) =
-        sqlx::query_as("SELECT last_heard_at, last_seen_at FROM screens WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&app.state.db)
-            .await
-            .unwrap();
     let at = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().to_utc();
+    // Dropped, then dated: the disconnect moves `last_seen_at` just after it goes offline.
+    let heard = loop {
+        let online = app.state.hub.is_online(&node);
+        let (heard, seen): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT last_heard_at, last_seen_at FROM screens WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&app.state.db)
+                .await
+                .unwrap();
+        match (heard, seen) {
+            (Some(heard), Some(seen)) if !online && at(&seen) > at(&heard) => break heard,
+            _ => pause().await,
+        }
+    };
     assert!(at(&heard) <= connected, "{heard}");
-    assert!(at(&seen) > at(&heard), "the disconnect didn't move it");
     tick(&app.state, Utc::now(), start() - mins(60 * 24 * 3650))
         .await
         .unwrap();
