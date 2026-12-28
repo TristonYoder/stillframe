@@ -63,7 +63,7 @@ x509-parser = "0.18"
 
 [dev-dependencies]
 futures-util = "0.3"
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 http-body-util = "0.1"
