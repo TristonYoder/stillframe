@@ -4595,7 +4595,7 @@ components:
             - `unknown_screen`. Try: refresh and pick another screen.
             - `unknown_user`. Try: invite them by email.
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`. Try: upload the file again.
-            - `version_conflict`: `assignments`, `playlist`, `soundtrack`. Try: reload and redo the change.
+            - `version_conflict`: `assignments`, `playlist`, `soundtrack`, `template`. Try: reload and redo the change.
             - `default_profile`: Try: make another profile the default first.
             - `default_required`: Try: make another profile the default.
             - `folder_path_too_long`: Try: use shorter names or fewer levels.
@@ -4629,11 +4629,13 @@ components:
         current:
           description: |
             Present on `version_conflict`. A playlist conflict returns the current Playlist, a soundtrack conflict
-            the current Soundtrack. An assignment conflict returns the current Assignments.
-          oneOf:
+            the current Soundtrack, a template conflict the current Template. An assignment conflict returns the
+            current Assignments.
+          anyOf:
             - { $ref: '#/components/schemas/Playlist' }
             - { $ref: '#/components/schemas/Soundtrack' }
             - { $ref: '#/components/schemas/Assignments' }
+            - { $ref: '#/components/schemas/Template' }
         conflicts:
           type: array
           description: Present on `schedule_conflict`. What already has some of the screens then.
