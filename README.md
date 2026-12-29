@@ -52,6 +52,8 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_UNKNOWN_GROUPS` | trust | what a person's roles are when the server has never seen their sign-in groups (they made a key or an invitation before groups were kept and haven't signed in since). `trust`: their keys and invitations keep the rights they were made with, and the server logs at startup the keys older than 30 days that rely on this. `empty`: no org role, no monitor role, and space roles only from their own space membership rows. Hosted runs `empty` |
 | `STILLFRAME_RECONCILE_BUCKET` | false | turn on the daily job that moves objects nothing in the database owns to `.stillframe/trash/` (see below) |
 
+At the identity provider, register `stillframe-server://oauth/callback` as a redirect URI of the app's public (PKCE) client. The apps use it to sign in to any self-hosted server.
+
 The server is one organization. Its name and timezone come from the env vars above when set (then Studio shows them as read-only), otherwise from first-run setup in Studio (`PATCH /v1/settings`, org admin).
 
 **Bucket reconciliation** (`STILLFRAME_RECONCILE_BUCKET=true`) compares `spaces/` and `.stillframe/blobs/` under the storage prefix with the database once a day and cleans up what a lost race left behind. It is careful by design:
