@@ -658,6 +658,34 @@ async fn the_server_stores_brand_logos_from_admins() {
     let o = org().await;
     let app = &o.app;
     let admin = app.token.clone();
+    // A space admin uploads a logo too, but the brand kit stays the organization admin's.
+    join(app, &o.lobby, "u-lead", "admin").await;
+    let lead = o.idp.token("u-lead", &["staff"]);
+    let sha = send_logo(app, &lead, "image/png", png(7, 1))
+        .await
+        .ok()
+        .json()["sha256"]
+        .clone();
+    app.send(
+        "PATCH",
+        &format!("/v1/spaces/{}", o.lobby),
+        Some(&lead),
+        &[("content-type", "application/json")],
+        Body::from(json!({ "logo_dark_sha256": sha }).to_string()),
+        false,
+    )
+    .await
+    .ok();
+    app.send(
+        "PUT",
+        "/v1/brand",
+        Some(&lead),
+        &[("content-type", "application/json")],
+        Body::from(json!({ "version": 0, "logos": [] }).to_string()),
+        false,
+    )
+    .await
+    .forbidden();
     for token in [&o.le, &o.lo, &o.ke] {
         send_logo(app, token, "image/png", png(6, 1))
             .await

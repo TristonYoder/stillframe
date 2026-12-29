@@ -1,7 +1,7 @@
 mod alerts;
 mod api_keys;
 mod assignments;
-mod blobs;
+pub(crate) mod blobs;
 mod brand;
 pub mod claim;
 mod device;

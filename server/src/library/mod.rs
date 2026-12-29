@@ -682,7 +682,8 @@ pub async fn store_org_blob(s: &AppState, p: &Principal, bytes: Vec<u8>) -> ApiR
                 ensure_person_room_in(s, p, None, size, None).await?;
             }
         }
-        let mut tx = crate::auth::begin_org_admin(s, p).await?;
+        let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::routes::blobs::require_fresh_blob_access(&mut tx, s, p, None, size).await?;
         sqlx::query(
             "INSERT INTO bucket_blobs (sha256, space_id, size, created_at, created_by, pending) VALUES (?1, NULL, ?2, ?3, ?4, ?5)
              ON CONFLICT (sha256) DO UPDATE SET size = MAX(size, excluded.size)",

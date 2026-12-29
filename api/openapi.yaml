@@ -903,7 +903,9 @@ paths:
     post:
       operationId: uploadBrandLogo
       tags: [settings]
-      description: Org admin. Stores a logo, up to 1 MB, in the organization's storage.
+      description: |
+        Org admin or a space admin (403 `admin_required`), the same people who can upload a logo with
+        `createBlobUpload`. Stores a logo, up to 1 MB, in the organization's storage.
       requestBody:
         required: true
         content:

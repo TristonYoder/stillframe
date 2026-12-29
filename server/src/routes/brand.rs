@@ -14,7 +14,9 @@ use crate::{
     auth::Principal,
     canvas,
     error::{ApiError, ApiJson, ApiResult},
-    library, settings,
+    library,
+    routes::blobs,
+    settings,
     state::AppState,
 };
 
@@ -176,7 +178,7 @@ pub async fn upload_logo(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Json<serde_json::Value>> {
-    p.require_admin()?;
+    blobs::require_picture_admin(&p)?;
     let declared = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
