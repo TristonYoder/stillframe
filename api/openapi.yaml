@@ -3685,8 +3685,8 @@ paths:
                 properties:
                   kind: { $ref: '#/components/schemas/PairingKind' }
                   code: { type: string }
-                  model: { type: string, nullable: true }
-                  device_name: { type: string, nullable: true }
+                  model: { type: [string, 'null'] }
+                  device_name: { type: [string, 'null'] }
                   same_network: { type: boolean }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -4745,8 +4745,8 @@ components:
       required: [id, role]
       properties:
         id: { type: string }
-        name: { type: string, nullable: true }
-        email: { type: string, nullable: true }
+        name: { type: [string, 'null'] }
+        email: { type: [string, 'null'] }
         role: { type: string, enum: [admin, editor, member] }
         joined_at: { type: string, format: date-time }
         joined_by_domain: { type: boolean, description: They joined by email domain; as `member` they can operate `everyone` spaces. }
@@ -4934,17 +4934,15 @@ components:
         kind: { type: string, enum: [ours, own], description: The host's storage or the organization's own bucket }
         own_allowed: { type: boolean, description: Whether this organization may use its own bucket }
         own:
-          oneOf:
-            - { $ref: '#/components/schemas/OrganizationOwnBucket' }
-            - { type: 'null' }
-          description: The own bucket's settings, once one was set. Never the secret.
+          $ref: '#/components/schemas/OrganizationOwnBucket'
+          description: The own bucket's settings, once one was set; else null. Never the secret.
         switching: { type: [string, 'null'], enum: [to_own, to_ours, null], description: A move in progress }
         status: { type: string, enum: [ok, unreachable, switch_failed] }
         last_error: { type: [string, 'null'] }
         checked_at: { type: [string, 'null'], format: date-time }
 
     OrganizationOwnBucket:
-      type: object
+      type: [object, 'null']
       required: [bucket]
       properties:
         endpoint: { type: [string, 'null'] }
@@ -6202,10 +6200,22 @@ components:
           type: [string, 'null']
           description: IANA zone; null = the org zone
         placement:
-          oneOf:
-            - $ref: '#/components/schemas/ScreenPlacement'
-            - type: 'null'
+          type: [object, 'null']
+          required: [floor_plan_id, x, y]
           description: Org admins only. null removes the screen from its floor plan
+          properties:
+            floor_plan_id: { type: string, format: uuid }
+            x: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's width from the left }
+            y: { type: number, minimum: 0, maximum: 1, description: Fraction of the plan's height from the top }
+            width:
+              type: number
+              minimum: 0.04
+              maximum: 0.6
+              description: The preview's width as a fraction of the plan's width (default 0.16)
+            style:
+              type: string
+              enum: [preview, icon]
+              description: A picture of what the screen plays (default), or a small icon
 
     ScreenChange:
       type: object
@@ -6317,6 +6327,7 @@ components:
           required: [id, position, created_at]
           properties:
             id: { type: string, format: uuid }
+            position: { type: integer }
             created_at: { type: string, format: date-time }
 
     OutputKind:
@@ -6485,10 +6496,8 @@ components:
           type: array
           items: { type: string }
         assignment:
-          allOf:
-            - { $ref: '#/components/schemas/Assignment' }
-          nullable: true
-          description: The output's current assignment (null when none).
+          $ref: '#/components/schemas/Assignment'
+          description: The output's current assignment; absent when none.
 
     AssignOutputInput:
       type: object
@@ -6699,6 +6708,10 @@ components:
           required: [id, screen_ids, group_ids, skip_screen_ids, enabled, needs_resolution, created_at, updated_at]
           properties:
             id: { type: string, format: uuid }
+            screen_ids: { type: array, items: { type: string, format: uuid } }
+            group_ids: { type: array, items: { type: string } }
+            skip_screen_ids: { type: array, items: { type: string, format: uuid } }
+            enabled: { type: boolean }
             created_by: { type: string, description: Subject of the creator }
             needs_resolution: { type: boolean, description: 'Clashes with another entry of its kind after screens changed spaces or groups; a direct one beats a group one, then the newer plays' }
             access: { $ref: '#/components/schemas/FolderAccess' }
