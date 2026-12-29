@@ -5,10 +5,21 @@ use super::*;
 /// The caller as they are now. The principal is resolved from the token before the request
 /// body arrives, and a body can be held back while the person loses access, so write routes
 /// call this once the body is in, then run their usual checks on the result. Users get their
-/// org role and space memberships re-read; API keys must still exist and be unchanged.
+/// org role and space memberships re-read, and API keys are held again to what their creator
+/// holds now.
 pub async fn refreshed(state: &AppState, p: &Principal) -> ApiResult<Principal> {
     let mut conn = state.db.acquire().await?;
     require_fresh_key_conn(&mut conn, p).await?;
+    if p.kind == Kind::ApiKey {
+        drop(conn);
+        return key_by_subject(state, &p.subject).await.map_err(|e| {
+            if e.status == axum::http::StatusCode::UNAUTHORIZED {
+                ApiError::access_changed()
+            } else {
+                e
+            }
+        });
+    }
     if p.kind != Kind::User {
         return Ok(p.clone());
     }

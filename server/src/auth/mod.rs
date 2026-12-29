@@ -80,23 +80,6 @@ pub enum Kind {
     Guest,
 }
 
-/// Whether the key behind a socket still exists and hasn't expired.
-pub async fn key_still_valid(state: &AppState, subject: &str) -> bool {
-    let Some(id) = subject.strip_prefix("apikey:") else {
-        return true;
-    };
-    let row: Result<Option<(Option<String>,)>, _> =
-        sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await;
-    match row {
-        Ok(Some((exp,))) => exp.is_none_or(|e| e.as_str() > now().as_str()),
-        Ok(None) => false,
-        Err(_) => true, // a failed read must not drop a live socket
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub kind: Kind,
@@ -462,6 +445,24 @@ type KeyRow = (
 async fn key_principal(state: &AppState, hash: &str) -> Result<Principal, ApiError> {
     let row: Option<KeyRow> =
         sqlx::query_as("SELECT id, name, role, space_ids, expires_at, created_by FROM api_keys WHERE token_hash = ?").bind(hash).fetch_optional(&state.db).await?;
+    key_from_row(state, row).await
+}
+
+/// The key behind `subject` with what it holds now; unauthorized once gone or expired.
+pub(crate) async fn key_by_subject(state: &AppState, subject: &str) -> Result<Principal, ApiError> {
+    let id = subject
+        .strip_prefix("apikey:")
+        .ok_or_else(ApiError::unauthorized)?;
+    let row: Option<KeyRow> = sqlx::query_as(
+        "SELECT id, name, role, space_ids, expires_at, created_by FROM api_keys WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    key_from_row(state, row).await
+}
+
+async fn key_from_row(state: &AppState, row: Option<KeyRow>) -> Result<Principal, ApiError> {
     let (id, name, role, space_ids, expires_at, owner) = row.ok_or_else(ApiError::unauthorized)?;
     if expires_at.is_some_and(|e| e.as_str() <= now().as_str()) {
         return Err(ApiError::unauthorized());
@@ -596,6 +597,9 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
     })
 }
 
+/// How far ahead of this server's clock the sign-in provider's may be.
+const IAT_LEEWAY_SECS: i64 = 60;
+
 async fn user_principal(
     state: &AppState,
     oidc: &Oidc,
@@ -636,13 +640,15 @@ async fn user_principal(
     // The groups are kept, so keys, invites and approvals made by this person can be held to
     // what they hold now. Newer information wins: a token issued before the stored groups were
     // written (by a later token, or by the gateway through `PUT /v1/users/{subject}/access`)
-    // neither overwrites them nor acts with its own groups. A token without `iat` counts as issued
-    // now; a future `iat` counts as now.
+    // neither overwrites them nor acts with its own groups. A token that doesn't say when it was
+    // issued, or says it was issued later than now, can't be ordered, so it is refused.
     let now_secs = chrono::Utc::now().timestamp();
     let issued = claims["iat"]
         .as_i64()
         .or_else(|| claims["iat"].as_f64().map(|f| f.floor() as i64))
-        .map_or(now_secs, |iat| iat.min(now_secs));
+        .filter(|iat| *iat <= now_secs + IAT_LEEWAY_SECS)
+        .ok_or_else(ApiError::unauthorized)?
+        .min(now_secs);
     let stored: Option<(Option<String>, Option<i64>)> =
         sqlx::query_as("SELECT idp_groups, idp_groups_at FROM users WHERE subject = ?")
             .bind(&subject)
@@ -700,8 +706,11 @@ async fn user_principal(
     } else {
         Ok(())
     };
-    if let Err(e) = res {
-        tracing::warn!("user upsert failed: {e}");
+    match res {
+        // Their keys are capped by these groups; open key sockets reconnect with what they hold.
+        Ok(()) if write_groups => state.hub.close_keys_of(&subject),
+        Ok(()) => {}
+        Err(e) => tracing::warn!("user upsert failed: {e}"),
     }
 
     Ok(Principal {

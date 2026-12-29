@@ -3021,7 +3021,7 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
     // u-bad signs in as org admin.
     let bad = o
         .idp
-        .token_claims("u-bad", &["admins"], json!({ "iat": now + 100 }));
+        .token_claims("u-bad", &["admins"], json!({ "iat": now + 50 }));
     app.call_as(&bad, "GET", "/v1/me", None).await.ok();
 
     // In-flight hold-body: principal was resolved while u-bad was still an org admin.
@@ -3036,7 +3036,7 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
         monitor: false,
         monitor_metrics: false,
         token_exp: None,
-        token_iat: Some(now + 100),
+        token_iat: Some(now + 50),
         owner: None,
         guest_screen_id: None,
         service: false,
@@ -3330,4 +3330,150 @@ async fn without_a_hosting_gateway_the_domain_member_group_means_nothing() {
         .await;
     let person = o.idp.token("u-joined", &["stillframe-domain-member"]);
     assert!(roles(&me(app, &person).await).is_empty());
+}
+
+#[tokio::test]
+async fn a_token_without_a_sound_issue_time_cannot_bring_groups_back() {
+    let o = org().await;
+    let app = &o.app;
+    let now = chrono::Utc::now().timestamp();
+    gateway_access(&o, "u-boss", json!([])).await.ok();
+    for iat in [Value::Null, json!(now + 3600), json!("yesterday")] {
+        let t = o
+            .idp
+            .token_claims("u-boss", &["admins"], json!({ "iat": iat }));
+        let r = app.call_as(&t, "GET", "/v1/audit-log", None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{iat}");
+    }
+    assert_eq!(stored_groups(app, "u-boss").await.as_deref(), Some("[]"));
+    // A provider whose clock runs a little fast is still heard.
+    let t = o
+        .idp
+        .token_claims("u-fast", &[], json!({ "iat": now + 30 }));
+    app.call_as(&t, "GET", "/v1/me", None).await.ok();
+}
+
+#[tokio::test]
+async fn a_request_in_flight_holds_a_key_to_what_its_creator_holds_now() {
+    let o = org().await;
+    let app = &o.app;
+    let la = space_admin(&o).await;
+    join(app, &o.kitchen, "u-lobby-admin", "editor").await;
+    me(app, &la).await;
+    let token = make_key(
+        app,
+        &la,
+        json!({ "name": "k", "role": "editor", "space_ids": [o.lobby, o.kitchen] }),
+    )
+    .await;
+    let id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE name = 'k'")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert!(!token.is_empty());
+    // The principal as it was resolved before the body arrived.
+    let before = screen_server::auth::refreshed(
+        &app.state,
+        &screen_server::auth::Principal {
+            kind: screen_server::auth::Kind::ApiKey,
+            subject: format!("apikey:{id}"),
+            display_name: None,
+            email: None,
+            org_role: None,
+            memberships: vec![],
+            node_id: None,
+            monitor: false,
+            monitor_metrics: false,
+            token_exp: None,
+            token_iat: None,
+            owner: Some("u-lobby-admin".into()),
+            guest_screen_id: None,
+            service: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(before.role_in(&o.lobby).is_some());
+    sqlx::query("DELETE FROM space_members WHERE space_id = ? AND subject = 'u-lobby-admin'")
+        .bind(&o.lobby)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let after = screen_server::auth::refreshed(&app.state, &before)
+        .await
+        .unwrap();
+    assert!(after.role_in(&o.lobby).is_none());
+    assert!(after.role_in(&o.kitchen).is_some());
+}
+
+#[tokio::test]
+async fn key_sockets_end_when_the_roles_behind_them_fall() {
+    use futures_util::StreamExt;
+    async fn closed(
+        sock: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        within: u64,
+    ) -> bool {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(within);
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match tokio::time::timeout_at(until, sock.next()).await {
+                Err(_) => return false,
+                Ok(Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_)))) => {}
+                Ok(_) => return true,
+            }
+        }
+    }
+    let o = org().await;
+    let app = &o.app;
+    let now = chrono::Utc::now().timestamp();
+    let addr = serve(app).await;
+    let connect = |token: String| async move {
+        tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws?token={token}"))
+            .await
+            .unwrap()
+            .0
+    };
+
+    // The creator's groups, lowered by a newer sign-in.
+    let boss = o
+        .idp
+        .token_claims("u-boss", &["admins"], json!({ "iat": now - 60 }));
+    let all = make_key(app, &boss, json!({ "name": "all", "role": "admin" })).await;
+    let mut sock = connect(all).await;
+    assert!(!closed(&mut sock, 1).await);
+    me(app, &o.idp.token("u-boss", &[])).await;
+    assert!(closed(&mut sock, 10).await, "groups changed");
+
+    // A space no longer open to everyone.
+    app.call(
+        "PATCH",
+        &format!("/v1/spaces/{}", o.kitchen),
+        Some(json!({ "everyone": true })),
+    )
+    .await
+    .ok();
+    let le = o.le.clone();
+    me(app, &le).await;
+    let key = make_key(app, &le, json!({ "name": "lobby", "role": "editor" })).await;
+    let mut sock = connect(key.clone()).await;
+    assert!(!closed(&mut sock, 1).await);
+    app.call(
+        "PATCH",
+        &format!("/v1/spaces/{}", o.kitchen),
+        Some(json!({ "everyone": false })),
+    )
+    .await
+    .ok();
+    assert!(closed(&mut sock, 10).await, "everyone turned off");
+
+    // A change nothing announced is caught at the next tick.
+    let mut sock = connect(key).await;
+    assert!(!closed(&mut sock, 1).await);
+    sqlx::query("UPDATE space_members SET role = 'operator' WHERE subject = 'u-lobby'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert!(closed(&mut sock, 40).await, "role lowered");
 }

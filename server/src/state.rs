@@ -54,6 +54,8 @@ pub struct Inner {
     pub folder_gate: tokio::sync::Mutex<()>,
     /// Serialises conflict check + write for schedule entries + group backgrounds.
     pub schedule_gate: tokio::sync::Mutex<()>,
+    /// One clash recalculation at a time.
+    pub clash_gate: Arc<tokio::sync::Mutex<()>>,
     /// Serializes `PATCH /v1/settings` across read, write + in-memory update.
     pub settings_write: tokio::sync::Mutex<()>,
 }
@@ -354,6 +356,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         media_gate: tokio::sync::Mutex::new(()),
         folder_gate: tokio::sync::Mutex::new(()),
         schedule_gate: tokio::sync::Mutex::new(()),
+        clash_gate: Default::default(),
         settings_write: tokio::sync::Mutex::new(()),
     })))
 }

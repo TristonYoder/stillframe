@@ -177,14 +177,15 @@ fn adopt_ids(
 /// names them. What belongs to the picture is kept only while the item shows the same one.
 pub fn keep_fields(items: &mut [PlaylistItem], sections: &[Section], stored: &[PlaylistItem]) {
     let by_position = stored;
-    let stored: HashMap<Uuid, &PlaylistItem> = stored
+    let mut stored: HashMap<Uuid, &PlaylistItem> = stored
         .iter()
         .filter_map(|item| Some((item.id?, item)))
         .collect();
     let known: HashSet<Uuid> = sections.iter().map(|s| s.id).collect();
     adopt_ids(items, &stored, by_position);
     for item in items {
-        let Some(old) = item.id.and_then(|id| stored.get(&id)) else {
+        // Taken once: this runs before repeated ids are refused, and a slide can be large.
+        let Some(old) = item.id.and_then(|id| stored.remove(&id)) else {
             continue;
         };
         if item.show_from.is_none() {
@@ -550,5 +551,22 @@ mod tests {
             assert_eq!(check_source(&bad, 1024).unwrap_err().0, "source_invalid");
         }
         assert_eq!(check_source(&ok, 10).unwrap_err().0, "source_too_large");
+    }
+
+    #[test]
+    fn a_stored_slide_is_copied_into_one_item_only() {
+        let id = Uuid::new_v4();
+        let item = |extra: serde_json::Value| -> PlaylistItem {
+            let mut v = serde_json::json!({ "id": id, "kind": "image" });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let stored = vec![item(serde_json::json!({ "notes": "n".repeat(1000) }))];
+        let mut sent = vec![item(serde_json::json!({})); 3];
+        keep_fields(&mut sent, &[], &stored);
+        let kept = sent.iter().filter(|i| i.notes.is_some()).count();
+        assert_eq!(kept, 1);
     }
 }

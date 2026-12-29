@@ -704,7 +704,8 @@ impl Idp {
     /// Token with these claims added.
     pub fn token_claims(&self, sub: &str, groups: &[&str], extra: Value) -> String {
         let mut claims = json!({ "sub": sub, "iss": self.issuer, "aud": TEST_CLIENT_ID, "name": sub,
-            "groups": groups, "exp": chrono::Utc::now().timestamp() + 3600 });
+            "groups": groups, "iat": chrono::Utc::now().timestamp(),
+            "exp": chrono::Utc::now().timestamp() + 3600 });
         for (k, v) in extra.as_object().unwrap() {
             claims[k] = v.clone();
         }
@@ -732,7 +733,10 @@ impl Idp {
     }
 
     pub fn token_with_exp(&self, aud: &str, sub: &str, groups: &[&str], exp: Value) -> String {
-        self.sign(json!({ "sub": sub, "iss": self.issuer, "aud": aud, "exp": exp, "name": sub, "groups": groups }))
+        self.sign(
+            json!({ "sub": sub, "iss": self.issuer, "aud": aud, "exp": exp, "name": sub,
+            "groups": groups, "iat": chrono::Utc::now().timestamp() }),
+        )
     }
 }
 

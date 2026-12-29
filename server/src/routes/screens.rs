@@ -1,5 +1,5 @@
 use crate::error::ApiQuery;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::{
     extract::{Path, State},
@@ -732,6 +732,12 @@ struct Target {
     group: Option<String>,
 }
 
+/// `ids` without repeats, in the order first named.
+fn unique(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.iter().filter(|id| seen.insert(*id)).cloned().collect()
+}
+
 /// Collects operable screens by id, space, group, or `all`. `playlist` can use a group.
 fn bulk_targets(
     p: &Principal,
@@ -764,6 +770,8 @@ fn bulk_targets(
             direct.push(id.clone());
         }
     }
+    // A repeated group would multiply every step below.
+    let group_ids = &unique(group_ids);
     for group in group_ids {
         access::require_group(p, w, group, SpaceRole::Operator)?;
     }
@@ -784,14 +792,14 @@ fn bulk_targets(
             Target { screen, group }
         })
         .collect();
-    let mut members: Vec<&String> = group_ids
+    let members: BTreeSet<&String> = group_ids
         .iter()
         .filter_map(|g| w.groups.get(g))
         .flat_map(|g| &g.screens)
         .collect();
-    members.sort();
+    let named: HashSet<String> = targets.iter().map(|t| t.screen.clone()).collect();
     for screen in members {
-        if !targets.iter().any(|t| &t.screen == screen) {
+        if !named.contains(screen) {
             targets.push(Target {
                 screen: screen.clone(),
                 group: through(screen),
@@ -1314,4 +1322,13 @@ pub async fn bulk_command(
         }
     }
     Ok(Json(json!({ "delivered": delivered, "offline": offline })))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_repeated_group_is_counted_once() {
+        let ids: Vec<String> = ["b", "a", "b", "b", "a"].map(String::from).into();
+        assert_eq!(super::unique(&ids), ["b", "a"]);
+    }
 }

@@ -247,6 +247,19 @@ pub fn occurrences(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut skips: Vec<NaiveDate> = e.skip_dates.iter().filter_map(|d| parse_date(d)).collect();
+    skips.sort();
+    occurrences_skipping(e, &skips, tz, from, to)
+}
+
+/// `occurrences` with the entry's skipped dates already parsed and sorted.
+fn occurrences_skipping(
+    e: &Entry,
+    skips: &[NaiveDate],
+    tz: &Tz,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
     if !e.enabled {
         return vec![];
     }
@@ -271,14 +284,13 @@ pub fn occurrences(
             };
             let starts_on = e.starts_on.as_deref().and_then(parse_date);
             let ends_on = e.ends_on.as_deref().and_then(parse_date);
-            let skips: Vec<NaiveDate> = e.skip_dates.iter().filter_map(|d| parse_date(d)).collect();
             let mut day = from.with_timezone(tz).date_naive() - Duration::days(1);
             let last = to.with_timezone(tz).date_naive();
             let mut out = vec![];
             while day <= last {
                 let in_range = starts_on.is_none_or(|d| day >= d)
                     && ends_on.is_none_or(|d| day <= d)
-                    && !skips.contains(&day);
+                    && skips.binary_search(&day).is_err();
                 if in_range && e.days.contains(&(day.weekday().number_from_monday() as u8)) {
                     let end_day = if et <= st {
                         day + Duration::days(1)

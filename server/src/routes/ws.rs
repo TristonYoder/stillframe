@@ -391,6 +391,23 @@ async fn note_heard(s: &AppState, node_id: &str, at: &str) {
     .await;
 }
 
+/// The key still exists and holds what it held when it connected. Catches whatever didn't close
+/// the socket itself, including a change made while it was connecting.
+async fn key_unchanged(s: &AppState, p: &Principal) -> bool {
+    let held = |p: &Principal| {
+        let mut spaces: Vec<(String, crate::auth::SpaceRole)> = p
+            .memberships
+            .iter()
+            .map(|m| (m.space_id.clone(), m.role))
+            .collect();
+        spaces.sort();
+        (p.org_role, spaces)
+    };
+    crate::auth::key_by_subject(s, &p.subject)
+        .await
+        .is_ok_and(|now| held(&now) == held(p))
+}
+
 async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
     let Some((conn, mut rx)) = s.hub.try_register_user(p.clone(), s.cfg.max_user_sockets) else {
         let _ = send(&mut sock, Message::Close(None)).await;
@@ -448,7 +465,7 @@ async fn user_socket(s: AppState, p: Principal, mut sock: WebSocket) {
             // Revoked or expired keys end. User tokens end when expired.
             // Reconnecting needs a fresh one. Removed access doesn't linger.
             _ = tick.tick() => alive = send(&mut sock, Message::Ping(Default::default())).await
-                && (!p.is_key() || crate::auth::key_still_valid(&s, &p.subject).await)
+                && (!p.is_key() || key_unchanged(&s, &p).await)
                 && p.token_exp.is_none_or(|e| e > chrono::Utc::now().timestamp()),
             _ = shutdown.changed() => {
                 let _ = send(&mut sock, Message::Close(None)).await;

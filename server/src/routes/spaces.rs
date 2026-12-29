@@ -324,6 +324,10 @@ pub async fn patch(
         library::remove_unreferenced_bucket_blob(&s, old).await?;
     }
     if everyone != current.everyone {
+        // Roles that came from Everyone are gone; open sockets still hold them.
+        if !everyone {
+            s.hub.close_members();
+        }
         reach_changed(&s, &p).await?;
     } else {
         // Devices show the space's name in their playlist picker.

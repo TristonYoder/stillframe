@@ -193,6 +193,27 @@ impl Hub {
         });
     }
 
+    /// Close the sockets of API keys `owner` made.
+    pub fn close_keys_of(&self, owner: &str) {
+        self.close_where(|p| p.is_key() && p.person() == owner);
+    }
+
+    /// Close every signed-in person's and API key's socket, so each reconnects with the roles
+    /// held now.
+    pub fn close_members(&self) {
+        self.close_where(|p| !p.is_guest());
+    }
+
+    fn close_where(&self, which: impl Fn(&Principal) -> bool) {
+        self.users.lock().retain(|_, u| {
+            let close = which(&u.principal);
+            if close {
+                let _ = push(&u.tx, Out::Close);
+            }
+            !close
+        });
+    }
+
     /// Sockets counted against `subject`; API keys count towards maker.
     pub fn user_sockets(&self, subject: &str) -> usize {
         self.users

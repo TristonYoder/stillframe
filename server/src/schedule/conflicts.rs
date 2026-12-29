@@ -21,12 +21,45 @@ pub(super) fn once_span(e: &Entry, tz: &Tz) -> Option<(DateTime<Utc>, DateTime<U
     Some((local_to_utc(tz, a), local_to_utc(tz, b)))
 }
 
+/// Work one clash check may do, counted in pair comparisons. It grows with the square of the
+/// entries and with their skipped dates, so it has to stop somewhere.
+pub const CLASH_BUDGET: u64 = 20_000_000;
+/// What looking around one date of a pair costs.
+const ANCHOR_COST: u64 = 20;
+/// Pair results remembered for the other screens that hold the same pair.
+const MAX_KNOWN: usize = 200_000;
+
+/// An entry's skipped dates, parsed and sorted.
+fn skips_of(e: &Entry) -> Vec<NaiveDate> {
+    let mut skips: Vec<NaiveDate> = e.skip_dates.iter().filter_map(|d| parse_date(d)).collect();
+    skips.sort();
+    skips
+}
+
 /// First overlap in `tz`; same layer/kind; weekly compared arbitrarily far; `now`.
 pub fn overlap(
     a: &Entry,
     b: &Entry,
     tz: &Tz,
     now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut unlimited = u64::MAX;
+    overlap_within(
+        (a, &skips_of(a)),
+        (b, &skips_of(b)),
+        tz,
+        now,
+        &mut unlimited,
+    )
+}
+
+/// `overlap` with the skipped dates already parsed. Gives up, leaving `budget` at zero.
+fn overlap_within(
+    (a, a_skips): (&Entry, &[NaiveDate]),
+    (b, b_skips): (&Entry, &[NaiveDate]),
+    tz: &Tz,
+    now: DateTime<Utc>,
+    budget: &mut u64,
 ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     if !a.enabled || !b.enabled || a.kind != b.kind {
         return None;
@@ -56,11 +89,10 @@ pub fn overlap(
         .into_iter()
         .flatten()
         .fold(now.with_timezone(tz).date_naive(), NaiveDate::max);
-    let mut anchors: Vec<NaiveDate> = a
-        .skip_dates
+    let mut anchors: Vec<NaiveDate> = a_skips
         .iter()
-        .chain(&b.skip_dates)
-        .filter_map(|d| parse_date(d))
+        .chain(b_skips)
+        .copied()
         .filter(|d| *d >= first)
         .collect();
     anchors.push(first);
@@ -82,9 +114,17 @@ pub fn overlap(
         if done.is_some_and(|d| skip_to <= d) {
             continue;
         }
+        if *budget < ANCHOR_COST {
+            *budget = 0;
+            return None;
+        }
+        *budget -= ANCHOR_COST;
         let from = local_to_utc(tz, start.and_time(NaiveTime::MIN));
         let to = local_to_utc(tz, end.and_time(NaiveTime::MIN));
-        if let Some(found) = meet(&occurrences(a, tz, from, to), &occurrences(b, tz, from, to)) {
+        if let Some(found) = meet(
+            &occurrences_skipping(a, a_skips, tz, from, to),
+            &occurrences_skipping(b, b_skips, tz, from, to),
+        ) {
             return Some(found);
         }
         done = Some(next);
@@ -92,7 +132,8 @@ pub fn overlap(
     None
 }
 
-/// Same-screen clashes in one layer; `only` filters.
+/// Same-screen clashes in one layer; `only` filters. False when the work ran past `budget`, so
+/// there may be clashes that aren't listed.
 pub fn find_clashes(
     w: &World,
     screens: &[ScreenRow],
@@ -100,25 +141,47 @@ pub fn find_clashes(
     org: &Tz,
     now: DateTime<Utc>,
     only: Option<&str>,
-) -> Vec<Clash> {
+    mut budget: u64,
+) -> (Vec<Clash>, bool) {
     let mut sorted: Vec<&Entry> = entries.iter().filter(|e| e.enabled).collect();
     sorted.sort_by(|x, y| x.created_at.cmp(&y.created_at).then(x.id.cmp(&y.id)));
+    let skips: Vec<Vec<NaiveDate>> = sorted.iter().map(|e| skips_of(e)).collect();
     let mut known: HashMap<(usize, usize, Tz), Option<Span>> = HashMap::new();
     let mut out = vec![];
     for row in screens {
+        let Some(left) = budget.checked_sub(sorted.len() as u64) else {
+            return (out, false);
+        };
+        budget = left;
         let tz = screen_tz(row, org);
         let here: Vec<usize> = (0..sorted.len())
             .filter(|i| w.applies(sorted[*i], &row.id).is_some())
             .collect();
         for (n, &i) in here.iter().enumerate() {
             for &j in &here[n + 1..] {
+                let Some(left) = budget.checked_sub(1) else {
+                    return (out, false);
+                };
+                budget = left;
                 let (a, b) = (sorted[i], sorted[j]);
                 if only.is_some_and(|id| a.id != id && b.id != id) {
                     continue;
                 }
-                let found = *known
-                    .entry((i, j, tz))
-                    .or_insert_with(|| overlap(a, b, &tz, now));
+                let found = match known.get(&(i, j, tz)) {
+                    Some(found) => *found,
+                    None => {
+                        let before = budget;
+                        let found =
+                            overlap_within((a, &skips[i]), (b, &skips[j]), &tz, now, &mut budget);
+                        if found.is_none() && budget == 0 {
+                            return (out, false);
+                        }
+                        if before != budget && known.len() < MAX_KNOWN {
+                            known.insert((i, j, tz), found);
+                        }
+                        found
+                    }
+                };
                 if let Some((starts_at, ends_at)) = found {
                     out.push(Clash {
                         entry_ids: [a.id.clone(), b.id.clone()],
@@ -130,7 +193,7 @@ pub fn find_clashes(
             }
         }
     }
-    out
+    (out, true)
 }
 
 /// Something in the way of a save: an older entry, or another group's background.
@@ -332,11 +395,23 @@ async fn sync_background_notices(s: &AppState, w: &World, screens: &[ScreenRow])
 /// Recalculates schedule clashes and updates notices.
 /// Returns clashes that were newly flagged.
 pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResult<Vec<Clash>> {
+    // One at a time: saves queue here rather than each taking a core.
+    let gate = s.clash_gate.clone().lock_owned().await;
     let w = World::load(s).await?;
     let screens = all_screens(s).await?;
     let entries = all_entries(s).await?;
     sync_background_notices(s, &w, &screens).await?;
-    let clashes = find_clashes(&w, &screens, &entries, &s.org_tz(), Utc::now(), None);
+    let org = s.org_tz();
+    // The gate goes with the work, which carries on if the request is dropped.
+    let (_gate, entries, (clashes, complete)) = tokio::task::spawn_blocking(move || {
+        let found = find_clashes(&w, &screens, &entries, &org, Utc::now(), None, CLASH_BUDGET);
+        (gate, entries, found)
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    if !complete {
+        tracing::warn!("the schedule is too large to check in full; keeping earlier clash flags");
+    }
     let flagged: HashSet<&str> = clashes
         .iter()
         .flat_map(|c| c.entry_ids.iter().map(String::as_str))
@@ -344,7 +419,8 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
     let mut newly: HashSet<String> = HashSet::new();
     for e in &entries {
         let now_flagged = flagged.contains(e.id.as_str());
-        if now_flagged == e.needs_resolution {
+        // A check cut short can't show an entry is clear.
+        if now_flagged == e.needs_resolution || (!complete && !now_flagged && e.enabled) {
             continue;
         }
         sqlx::query("UPDATE schedule_entries SET needs_resolution = ? WHERE id = ?")
@@ -390,4 +466,61 @@ pub async fn refresh_clashes(s: &AppState, actor: Option<&Principal>) -> ApiResu
         notify_all(s).await;
     }
     Ok(caused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clash_check_stops_at_its_budget() {
+        let weekly = |skips: Vec<String>| -> Entry {
+            Entry {
+                id: "e".into(),
+                playlist_id: None,
+                playlist_name: None,
+                title: None,
+                screen_ids: vec![],
+                group_ids: vec![],
+                skip_screen_ids: vec![],
+                kind: EntryKind::Weekly,
+                enabled: true,
+                days: vec![1],
+                start_time: Some("09:00".into()),
+                end_time: Some("10:00".into()),
+                starts_on: None,
+                ends_on: None,
+                skip_dates: skips,
+                starts_at: None,
+                ends_at: None,
+                created_by: None,
+                needs_resolution: false,
+                created_at: String::new(),
+                updated_at: String::new(),
+                access: None,
+            }
+        };
+        // Alternate Mondays each, so they only meet once both lists run out.
+        let monday = NaiveDate::from_ymd_opt(2030, 1, 7).unwrap();
+        let every_other = |from: i64| -> Vec<String> {
+            (0..200)
+                .map(|n| (monday + Duration::weeks(from + 2 * n)).to_string())
+                .collect()
+        };
+        let (a, b) = (weekly(every_other(0)), weekly(every_other(1)));
+        let now = local_to_utc(&Tz::UTC, monday.and_time(NaiveTime::MIN));
+        let run = |budget: &mut u64| {
+            overlap_within(
+                (&a, &skips_of(&a)),
+                (&b, &skips_of(&b)),
+                &Tz::UTC,
+                now,
+                budget,
+            )
+        };
+        let mut little = 10 * ANCHOR_COST;
+        assert_eq!(run(&mut little), None);
+        assert_eq!(little, 0, "gave up rather than finding nothing");
+        assert!(run(&mut { CLASH_BUDGET }).is_some());
+    }
 }

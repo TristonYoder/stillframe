@@ -363,15 +363,18 @@ async fn conflicts_with(
         return Ok(vec![]);
     }
     let entries = schedule::all_entries(s).await?;
-    let mut out = schedule::entry_conflicts(
-        w,
-        &schedule::all_screens(s).await?,
-        &entries,
-        cand,
-        &playlist_names(s).await?,
-        &s.org_tz(),
-        Utc::now(),
-    );
+    let screens = schedule::all_screens(s).await?;
+    let names = playlist_names(s).await?;
+    let org = s.org_tz();
+    let (world, cand) = (World::load(s).await?, cand.clone());
+    // CPU-bound, so off the async workers.
+    let (mut out, entries) = tokio::task::spawn_blocking(move || {
+        let out =
+            schedule::entry_conflicts(&world, &screens, &entries, &cand, &names, &org, Utc::now());
+        (out, entries)
+    })
+    .await
+    .map_err(ApiError::internal)?;
     schedule::redact_conflicts(p, w, &entries, &mut out);
     Ok(out)
 }
@@ -877,7 +880,8 @@ pub async fn preview(
     // Run CPU-bound resolution on a blocking thread while holding the permit.
     let out = tokio::task::spawn_blocking(move || {
         let clashes = if cand.enabled {
-            schedule::find_clashes(&w, &rows, &with, &org, start, Some(&id))
+            let budget = schedule::CLASH_BUDGET;
+            schedule::find_clashes(&w, &rows, &with, &org, start, Some(&id), budget).0
         } else {
             vec![]
         };
