@@ -316,11 +316,19 @@ impl World {
 
 /// Non-Everyone spaces for `ids`, from DB; for outside-request broadcasts.
 pub async fn without_everyone(s: &AppState, ids: &[String]) -> ApiResult<Vec<String>> {
+    without_everyone_conn(&mut *s.db.acquire().await?, ids).await
+}
+
+/// The same on the caller's connection, for use inside a transaction.
+pub async fn without_everyone_conn(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &[String],
+) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM spaces WHERE NOT everyone AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(serde_json::to_string(ids)?)
-    .fetch_all(&s.db)
+    .fetch_all(conn)
     .await?)
 }
 

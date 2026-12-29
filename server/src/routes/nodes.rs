@@ -191,16 +191,13 @@ pub async fn patch(
             .because("max_screens_invalid"));
         }
         let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-        let spaces = crate::reach::without_everyone(
-            &s,
-            &sqlx::query_scalar::<_, String>(
-                "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
-            )
-            .bind(&id)
-            .fetch_all(&mut *tx)
-            .await?,
+        let listed: Vec<String> = sqlx::query_scalar(
+            "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
         )
+        .bind(&id)
+        .fetch_all(&mut *tx)
         .await?;
+        let spaces = crate::reach::without_everyone_conn(&mut tx, &listed).await?;
         crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &spaces).await?;
         sqlx::query("UPDATE nodes SET max_screens = ? WHERE id = ?")
             .bind(max)
@@ -694,16 +691,13 @@ pub async fn assign_output(
             let stamp = crate::util::now();
             let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
             crate::auth::require_fresh_key_conn(&mut tx, &p).await?;
-            let audience_now = crate::reach::without_everyone(
-                &s,
-                &sqlx::query_scalar::<_, String>(
-                    "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
-                )
-                .bind(&id)
-                .fetch_all(&mut *tx)
-                .await?,
+            let listed: Vec<String> = sqlx::query_scalar(
+                "SELECT space_id FROM node_spaces WHERE node_id = ? ORDER BY space_id",
             )
+            .bind(&id)
+            .fetch_all(&mut *tx)
             .await?;
+            let audience_now = crate::reach::without_everyone_conn(&mut tx, &listed).await?;
             crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &audience_now).await?;
             crate::auth::require_fresh_admin_of_conn(&mut tx, &s, &p, &space_ids).await?;
             if p.kind == crate::auth::Kind::User {

@@ -126,7 +126,7 @@ async fn memberships_of_conn(
         .collect())
 }
 
-pub(super) async fn roles_for_groups_conn(
+pub(crate) async fn roles_for_groups_conn(
     conn: &mut sqlx::SqliteConnection,
     state: &AppState,
     subject: &str,

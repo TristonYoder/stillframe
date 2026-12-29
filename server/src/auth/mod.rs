@@ -754,7 +754,7 @@ async fn claim_invites(state: &AppState, subject: &str, email: &str) -> Result<(
     for (space_id, role, inviter) in invites {
         // An invitation is worth what its sender may still grant: admin of that space. One whose
         // sender's groups this server has never seen stands, unless `UNKNOWN_GROUPS=empty`.
-        let sender = last_known_roles(state, &inviter).await?;
+        let sender = last_known_roles_conn(&mut tx, state, &inviter).await?;
         if sender.is_some_and(|p| p.role_in(&space_id).is_none_or(|r| r < SpaceRole::Admin)) {
             tracing::info!(target: "audit", space_id, inviter, "invitation dropped: its sender no longer administers the space");
             continue;

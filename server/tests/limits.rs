@@ -632,6 +632,40 @@ async fn a_person_s_key_cap_holds_under_concurrency_and_parallel_approvals() {
     );
 }
 
+// A second connection taken inside a write transaction starves the pool under load.
+#[tokio::test]
+async fn keys_and_the_audit_log_need_only_one_database_connection() {
+    let o = org().await;
+    let app = &o.app;
+    let start = device_start(app).await;
+    let mut held = vec![];
+    for _ in 1..app.state.db.options().get_max_connections() {
+        held.push(app.state.db.acquire().await.unwrap());
+    }
+    let work = async {
+        app.call_as(
+            &o.le,
+            "POST",
+            "/v1/api-keys",
+            Some(json!({ "name": "one" })),
+        )
+        .await
+        .created();
+        app.call_as(
+            &o.le,
+            "POST",
+            "/v1/api-keys/claim",
+            Some(json!({ "user_code": start["user_code"], "name": "two" })),
+        )
+        .await
+        .created();
+        app.call("GET", "/v1/audit-log", None).await.ok();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), work)
+        .await
+        .expect("a request waited for a second connection");
+}
+
 #[tokio::test]
 async fn previews_have_their_own_budget_and_are_audited_once() {
     let o = org().await;

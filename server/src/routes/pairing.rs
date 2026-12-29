@@ -576,10 +576,10 @@ async fn claim_replace(
     .bind(&screen_id)
     .fetch_all(&mut *tx)
     .await?;
-    let target_spaces = reach::without_everyone(s, &spaces).await?;
+    let target_spaces = reach::without_everyone_conn(&mut tx, &spaces).await?;
     crate::auth::require_fresh_admin_of_conn(&mut tx, s, p, &target_spaces).await?;
     if old_node.is_some() {
-        let old_spaces = reach::without_everyone(s, &audience).await?;
+        let old_spaces = reach::without_everyone_conn(&mut tx, &audience).await?;
         crate::auth::require_fresh_admin_of_conn(&mut tx, s, p, &old_spaces).await?;
     }
     if target_spaces.is_empty() && old_node.is_none() && p.kind == crate::auth::Kind::User {

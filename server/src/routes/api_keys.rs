@@ -157,7 +157,12 @@ pub struct Grant {
 
 /// Validates `p`. `via_claim` applies expiry limits.
 /// Claims name currently existing spaces. Admin keys for every space are refused.
-async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) -> ApiResult<Grant> {
+async fn plan(
+    conn: &mut sqlx::SqliteConnection,
+    p: &Principal,
+    input: &KeyInput,
+    via_claim: bool,
+) -> ApiResult<Grant> {
     require_person(p)?;
     let name = clean_name(&input.name)?;
     if name.chars().count() > 80 {
@@ -169,7 +174,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
     let expires_at = expiry_for(p, input.expires_at, input.never, via_claim)?;
     let wanted_role = input.role.unwrap_or(KeyRole::Editor);
     // Keys are credentials that outlive sessions. No one gets an unlimited supply.
-    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&s.db).await?;
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE created_by = ? AND (expires_at IS NULL OR expires_at > ?)").bind(&p.subject).bind(now()).fetch_one(&mut *conn).await?;
     if held >= MAX_KEYS_PER_PERSON {
         return Err(ApiError::unprocessable(
             "too_many_keys",
@@ -196,7 +201,7 @@ async fn plan(s: &AppState, p: &Principal, input: &KeyInput, via_claim: bool) ->
         _ => SpaceRole::Admin,
     };
     let all_spaces: Vec<String> = sqlx::query_scalar("SELECT id FROM spaces ORDER BY id")
-        .fetch_all(&s.db)
+        .fetch_all(&mut *conn)
         .await?;
     let space_ids: Option<Vec<String>> = match &input.space_ids {
         Some(ids) => {
@@ -321,7 +326,7 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_user_conn(&mut tx, p).await?;
     crate::auth::require_fresh_key_conn(&mut tx, p).await?;
-    let grant = plan(s, p, input, false).await?;
+    let grant = plan(&mut tx, p, input, false).await?;
     if input.never {
         crate::auth::require_fresh_org_admin_conn(&mut tx, s, p).await?;
     }
@@ -676,7 +681,8 @@ pub async fn claim(
     // Approving a code creates a key. It uses the creation budget and isn't refunded.
     reserve(&s, "keyops", &p.subject, KEY_OPS_MAX_PER_PERSON)?;
     let pending = find_pending(&s, &p, &input.user_code).await?;
-    let mut grant = plan(&s, &p, &input.key, true).await?;
+    // The connection goes back to the pool before the write below takes one.
+    let mut grant = plan(&mut *s.db.acquire().await?, &p, &input.key, true).await?;
     grant.client_name = pending.client_name.clone();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::auth::require_fresh_user_conn(&mut tx, &p).await?;
@@ -750,7 +756,7 @@ pub async fn audit_log(
     )
     .bind(&q.action)
     .bind(q.limit.unwrap_or(100).clamp(1, 1000))
-    .fetch_all(&s.db)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(Json(
         rows.into_iter()

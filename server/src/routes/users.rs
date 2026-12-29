@@ -65,7 +65,7 @@ pub async fn put_access(
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     // Compute holder inside the gated transaction so membership changes can't slip between
     // reading rights and applying them.
-    let holder = crate::auth::roles_for_groups(&s, &subject, &groups).await?;
+    let holder = crate::auth::roles_for_groups_conn(&mut tx, &s, &subject, &groups).await?;
     let removed_all = groups.is_empty();
     let member_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE subject = ?")
