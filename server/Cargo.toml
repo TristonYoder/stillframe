@@ -69,6 +69,6 @@ tempfile = "3"
 http-body-util = "0.1"
 ring = "0.17"
 # An independent reader, to check the exports we write.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 [build-dependencies]
 toml = "1.2"

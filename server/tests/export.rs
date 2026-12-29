@@ -52,7 +52,7 @@ async fn make(app: &App, body: Value) -> (Value, Zip) {
 }
 
 fn names(zip: &Zip) -> Vec<String> {
-    let mut names: Vec<String> = zip.file_names().map(String::from).collect();
+    let mut names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
     names.sort();
     names
 }
