@@ -243,66 +243,37 @@ async fn org_settings_first_run() {
 }
 
 #[tokio::test]
-async fn org_picture_is_set_shown_and_removed() {
+async fn the_organization_list_names_its_logos() {
     let o = org().await;
     let app = &o.app;
-    let picture = b"a picture";
-    let sha = sha256_hex(picture);
-    let set = |sha: &str| Some(json!({ "image_sha256": sha }));
-
-    let r = app.call("PATCH", "/v1/settings", set(&sha)).await;
-    assert_eq!(
-        r.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "not uploaded yet"
-    );
-    let up = app
+    let listed = || async {
+        app.call("GET", "/v1/me/organizations", None).await.json()["organizations"][0].clone()
+    };
+    assert!(listed().await.get("logo_light_sha256").is_none());
+    let light = logo_blob(app, &app.token, "light", 64).await;
+    let dark = logo_blob(app, &app.token, "dark", 64).await;
+    app.call(
+        "PATCH",
+        "/v1/settings",
+        Some(json!({ "logo_light_sha256": light, "logo_dark_sha256": dark })),
+    )
+    .await
+    .ok();
+    assert_eq!(listed().await["logo_light_sha256"], json!(light));
+    assert_eq!(listed().await["logo_dark_sha256"], json!(dark));
+    // The single picture is gone from the API.
+    let _r = app
         .call(
-            "POST",
-            "/v1/blobs/uploads",
-            Some(json!({ "sha256": sha, "size": picture.len() })),
+            "PATCH",
+            "/v1/settings",
+            Some(json!({ "image_sha256": light })),
         )
         .await
-        .json();
-    assert!(s3_put(&up, picture).await.status().is_success());
-    let _r = app
-        .call("PATCH", "/v1/settings", set("nope"))
-        .await
         .bad_request();
-    let r = app.call_as(&o.le, "PATCH", "/v1/settings", set(&sha)).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "admins only");
-    assert_eq!(
-        app.call("PATCH", "/v1/settings", set(&sha))
-            .await
-            .ok()
-            .json()["image_sha256"],
-        json!(sha)
-    );
-    let orgs = app.call("GET", "/v1/me/organizations", None).await.json();
-    assert_eq!(orgs["organizations"][0]["image_sha256"], json!(sha));
     // The bootstrap token's account has a plain name.
     let plain = App::new().await;
     let me = plain.call("GET", "/v1/me", None).await.json();
     assert_eq!(me["display_name"], "Server Admin", "{me}");
-
-    // Anyone signed in may see it.
-    let _r = app
-        .call_as(&o.le, "GET", &format!("/v1/blobs/{sha}"), None)
-        .await
-        .found();
-
-    assert!(app
-        .call("PATCH", "/v1/settings", set(""))
-        .await
-        .ok()
-        .json()
-        .get("image_sha256")
-        .is_none());
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bucket_blobs")
-        .fetch_one(&app.state.db)
-        .await
-        .unwrap();
-    assert_eq!(n, 0, "the removed picture is deleted");
 }
 
 #[tokio::test]
@@ -402,7 +373,7 @@ async fn health_and_metrics() {
     let text = String::from_utf8(r.body.to_vec()).unwrap();
     for want in [
         "stillframe_screens 0",
-        "stillframe_db_schema_version 49",
+        "stillframe_db_schema_version 50",
         "stillframe_build_info{version=",
         "stillframe_http_responses_total{method=\"GET\",status=\"403\"} 1",
     ] {
@@ -1020,6 +991,12 @@ async fn the_org_logo_is_a_pair_that_devices_may_read() {
     let newer = logo_blob(app, &app.token, "newer", 64).await;
     set(json!({ "logo_light_sha256": newer })).await;
     assert_eq!(blob_status(app, &o.le, &light).await, StatusCode::NOT_FOUND);
+    // One side set: devices get it for both.
+    let m = app
+        .call_as(&front_token, "GET", "/v1/device/manifest", None)
+        .await
+        .json();
+    assert_eq!(m["logos"]["org"], json!({ "light": newer, "dark": newer }));
     set(json!({ "logo_light_sha256": "" })).await;
     let m = app
         .call_as(&front_token, "GET", "/v1/device/manifest", None)

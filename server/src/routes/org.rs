@@ -70,8 +70,12 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
             None => "member",
         },
     });
-    if let Some(sha) = s.org_image() {
-        organization["image_sha256"] = json!(sha);
+    let (light, dark) = s.org_logos();
+    if let Some(sha) = light {
+        organization["logo_light_sha256"] = json!(sha);
+    }
+    if let Some(sha) = dark {
+        organization["logo_dark_sha256"] = json!(sha);
     }
     Ok(Json(json!({
         "organizations": [organization],
@@ -115,9 +119,6 @@ fn settings_json(s: &AppState) -> Value {
         "storage_configured": s.cfg.default_storage.is_some(),
         "theme": s.org_theme(),
     });
-    if let Some(sha) = s.org_image() {
-        settings["image_sha256"] = json!(sha);
-    }
     let (light, dark) = s.org_logos();
     if let Some(sha) = light {
         settings["logo_light_sha256"] = json!(sha);
@@ -147,8 +148,6 @@ pub async fn get_settings(State(s): State<AppState>, p: Principal) -> ApiResult<
 pub struct SettingsPatch {
     org_name: Option<String>,
     timezone: Option<String>,
-    /// A bucket blob for the org's picture. Empty removes it.
-    image_sha256: Option<String>,
     /// One of `THEMES`.
     theme: Option<String>,
     /// Bucket blobs: transparent PNGs, one per theme, max 4096 px and 1 MiB. Empty removes.
@@ -191,23 +190,6 @@ pub async fn patch_settings(
         schedule::check_timezone(t)?;
     }
 
-    let image = input.image_sha256;
-    if let Some(sha) = image.as_deref().filter(|sha| !sha.is_empty()) {
-        if !crate::util::is_sha256(sha) {
-            return Err(ApiError::bad_request(
-                "The image checksum isn't valid. Update the app and try again.",
-            )
-            .because("sha256_invalid"));
-        }
-        if !library::bucket_blob_valid(&s, sha).await? {
-            return Err(ApiError::unprocessable(
-                "blob_missing",
-                "The image hasn't finished uploading. Upload it again, then save.",
-            )
-            .because("image"));
-        }
-    }
-
     let theme = input.theme.map(|t| t.trim().to_string());
     if let Some(t) = &theme {
         check_theme(t)?;
@@ -227,7 +209,6 @@ pub async fn patch_settings(
     }
 
     let _settings = s.settings_write.lock().await;
-    let before_image = s.org_image();
     let before_logos = s.org_logos();
     let before_theme = s.org_theme();
     let before_tz = s.org_tz();
@@ -240,13 +221,6 @@ pub async fn patch_settings(
     ] {
         if let Some(v) = value {
             settings::set(&mut tx, key, v).await?;
-        }
-    }
-    if let Some(sha) = &image {
-        if sha.is_empty() {
-            settings::delete(&mut tx, "org_image").await?;
-        } else {
-            settings::set(&mut tx, "org_image", sha).await?;
         }
     }
     for (key, _, sha) in &logos {
@@ -298,12 +272,6 @@ pub async fn patch_settings(
         if timezone.is_some() {
             org.timezone = timezone;
         }
-        if let Some(sha) = &image {
-            org.image = Some(sha.clone()).filter(|sha| !sha.is_empty());
-        }
-    }
-    if let Some(old) = before_image.filter(|old| s.org_image().as_ref() != Some(old)) {
-        library::remove_unreferenced_bucket_blob(&s, &old).await?;
     }
     let after_logos = s.org_logos();
     for old in [before_logos.0.clone(), before_logos.1.clone()]

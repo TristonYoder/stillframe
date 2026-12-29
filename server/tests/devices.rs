@@ -2626,7 +2626,7 @@ async fn the_pairing_poll_carries_the_hand_off_details() {
     assert_eq!(v["theme"], "charcoal");
     assert_eq!(
         v["logos"],
-        json!({ "org": { "light": light }, "spaces": {} })
+        json!({ "org": { "light": light, "dark": light }, "spaces": {} })
     );
     assert_eq!(v["space_ids"], json!([o.lobby]));
     assert!(v["device_token"].is_string());

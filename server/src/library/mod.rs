@@ -580,12 +580,11 @@ async fn readable_bucket_blob(
     if !bucket_blob_known(s, sha).await? {
         return Ok(None);
     }
-    // Floor plans + org picture are people-only; logos use `logo_readable`.
+    // Floor plans are people-only; logos use `logo_readable`.
     let org_wide = if p.is_device() {
         "0"
     } else {
         "EXISTS (SELECT 1 FROM floor_plans WHERE image_sha256 = ?1)
-         OR EXISTS (SELECT 1 FROM settings WHERE key = 'org_image' AND value = ?1)
          OR EXISTS (SELECT 1 FROM settings st, json_each(st.value, '$.logos') l
                     WHERE st.key = 'org_brand' AND l.value ->> '$.sha256' = ?1)"
     };
@@ -707,7 +706,7 @@ pub async fn store_org_blob(s: &AppState, p: &Principal, bytes: Vec<u8>) -> ApiR
     Ok(sha)
 }
 
-/// Key of a thumbnail, floor plan image, org picture or logo.
+/// Key of a thumbnail, floor plan image or logo.
 pub fn bucket_blob_key(sha: &str) -> String {
     format!(".stillframe/blobs/{sha}")
 }

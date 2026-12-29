@@ -46,7 +46,6 @@ pub const MEDIA_KEPT: &str = "(trash_id IS NULL
 pub const SETTING_KEYS: &[&str] = &[
     "org_name",
     "org_timezone",
-    "org_image",
     "org_theme",
     "org_logo_light",
     "org_logo_dark",
@@ -56,7 +55,7 @@ pub const SETTING_KEYS: &[&str] = &[
     "org_brand",
 ];
 
-const SETTINGS: &str = "key IN ('org_name', 'org_timezone', 'org_image', 'org_theme',
+const SETTINGS: &str = "key IN ('org_name', 'org_timezone', 'org_theme',
     'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes',
     'screen_alerts', 'org_brand')";
 

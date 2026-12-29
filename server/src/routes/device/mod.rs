@@ -157,7 +157,9 @@ pub async fn logos_json(s: &AppState, space_ids: &[String]) -> ApiResult<serde_j
         }
     }
     let mut out = serde_json::Map::new();
-    if let Some(pair) = logo_pair(light.as_ref(), dark.as_ref()) {
+    // The org's one logo serves both sides.
+    let (light, dark) = (light.as_ref(), dark.as_ref());
+    if let Some(pair) = logo_pair(light.or(dark), dark.or(light)) {
         out.insert("org".into(), pair);
     }
     out.insert("spaces".into(), serde_json::Value::Object(spaces));

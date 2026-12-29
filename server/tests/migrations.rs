@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v49-"));
+        .starts_with("pre-migrate-v10-to-v50-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 49);
+    assert_eq!(v, 50);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -817,7 +817,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 49);
+    assert_eq!(version(&fresh).await, 50);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
@@ -832,7 +832,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     let current = tempfile::tempdir().unwrap();
     database_at(current.path(), 47).await.close().await;
     let db = started(current.path()).await;
-    assert_eq!(version(&db).await, 49);
+    assert_eq!(version(&db).await, 50);
     assert_eq!(schema(&db).await, schema(&fresh).await);
     assert!(current.path().join("backups").exists());
 }
@@ -851,7 +851,7 @@ async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_els
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 49);
+    assert_eq!(version(&db).await, 50);
     let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
     assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
     assert_eq!(
@@ -909,7 +909,7 @@ async fn every_old_version_upgrades_to_the_current_schema() {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 49, "from {from}");
+        assert_eq!(version(&db).await, 50, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
 }
@@ -979,4 +979,50 @@ async fn decklink_outputs_from_before_keep_their_mac_audio_device() {
         .await
         .unwrap();
     assert_eq!(version, 1, "the device reads the change");
+}
+
+#[tokio::test]
+async fn the_single_organization_picture_becomes_the_light_logo_and_its_file_stays() {
+    // (light logo already there, settings afterwards)
+    for (light, want) in [
+        (None, vec!["org_logo_light picture"]),
+        (
+            Some("mine"),
+            vec!["org_logo_light mine", "retired_org_image picture"],
+        ),
+        (Some("picture"), vec!["org_logo_light picture"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database_at(dir.path(), 47).await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('org_image', 'picture')")
+            .execute(&db)
+            .await
+            .unwrap();
+        if let Some(light) = light {
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('org_logo_light', ?)")
+                .bind(light)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO bucket_blobs (sha256, size, created_at) VALUES ('picture', 1, '2000-01-01T00:00:00Z'), ('mine', 1, '2000-01-01T00:00:00Z')")
+            .execute(&db)
+            .await
+            .unwrap();
+        db.close().await;
+        let mut cfg = Config::defaults(dir.path().to_path_buf());
+        cfg.bonjour = false;
+        let state = build_state(cfg).await.unwrap();
+        assert_eq!(
+            lines(
+                &state.db,
+                "SELECT key || ' ' || value FROM settings WHERE key IN ('org_image', 'org_logo_light', 'retired_org_image') ORDER BY key"
+            )
+            .await,
+            want
+        );
+        screen_server::library::sweep_bucket_blobs_once(&state).await;
+        let kept = lines(&state.db, "SELECT sha256 FROM bucket_blobs ORDER BY sha256").await;
+        assert!(kept.iter().any(|s| s == "picture"), "{light:?}: {kept:?}");
+    }
 }

@@ -29,7 +29,7 @@ pub struct UploadInput {
     folder_id: Option<String>,
 }
 
-/// Without a folder a blob is a floor plan, org picture or logo: org and space admins set those.
+/// Without a folder a blob is a floor plan or logo: org and space admins set those.
 pub(crate) fn require_picture_admin(p: &Principal) -> ApiResult<()> {
     if p.is_org_admin() || p.memberships.iter().any(|m| m.role == SpaceRole::Admin) {
         Ok(())
@@ -125,7 +125,7 @@ pub async fn upload(
         )
         .with("max_bytes", max));
     }
-    // A thumbnail belongs to its folder's space. Floor plans and org pictures belong to no space.
+    // A thumbnail belongs to its folder's space. Floor plans and org logos belong to no space.
     let space_id = match &input.folder_id {
         Some(folder_id) => {
             let tree = Tree::load(&s).await?;

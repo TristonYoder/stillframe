@@ -647,7 +647,7 @@ paths:
       operationId: getSettings
       tags: [settings]
       description: |
-        Any signed-in user. The org's name, timezone, picture, theme and logo, and whether storage is configured.
+        Any signed-in user. The org's name, timezone, theme and logos, and whether storage is configured.
       responses:
         '200':
           description: Settings
@@ -1140,7 +1140,7 @@ paths:
       operationId: createBlobUpload
       tags: [blobs]
       description: |
-        With `folder_id` (a thumbnail), editor in that folder's space; without it (a floor plan image, org picture or
+        With `folder_id` (a thumbnail), editor in that folder's space; without it (a floor plan image or
         logo), an org admin or a space admin (403 `admin_required`). Says where to upload: a presigned S3 `PUT` to
         `.stillframe/blobs/<sha256>` under the configured prefix. 422 `storage_not_configured`. A blob is at most
         5 MiB, or 25 MiB for an org admin's blob without `folder_id` (413 `file_too_large`, `params.max_bytes`).
@@ -1195,10 +1195,10 @@ paths:
         Who may read a blob; everyone else gets the same `404` as for a blob that doesn't exist:
         - Org admins: any blob, including one no record refers to.
         - People and API keys: the file or thumbnail of media in a space they have a role in (including through an
-          Everyone space), every floor plan image, the org picture, and every logo (the org's and any space's).
+          Everyone space), every floor plan image, and every logo (the org's and any space's).
         - Devices: the file or thumbnail of media in a playlist available on one of their own screens, or on a screen
           they hold a `control` or `confidence` assignment on; the org logo; and the logos of the spaces of those same
-          screens (`Manifest.logos`). Not floor plans, the org picture, or the logo of a space they do not play in.
+          screens (`Manifest.logos`). Not floor plans, or the logo of a space they do not play in.
         - Guest links: thumbnails (never the media itself) of media in playlists available on the link's screen, the
           org logo, and the logos of that screen's spaces.
       responses:
@@ -4696,7 +4696,8 @@ components:
         name: { type: string }
         space_count: { type: integer, description: Spaces the caller has a role in (all of them with an org role) }
         role: { $ref: '#/components/schemas/OrganizationRole' }
-        image_sha256: { type: string, description: 'The org picture, fetched with `getBlob`' }
+        logo_light_sha256: { type: string, description: 'The org logo for dark backgrounds, fetched with `getBlob`; absent when not set' }
+        logo_dark_sha256: { type: string, description: 'The org logo for light backgrounds; absent when not set' }
 
     Invite:
       type: object
@@ -4999,7 +5000,8 @@ components:
       type: object
       required: [spaces]
       description: |
-        The logos a device may show: the org's pair (`org`, absent when the org has none) and the pairs of the
+        The logos a device may show: the org's pair (`org`, absent when the org has none; when only one side is set
+        it is given as both) and the pairs of the
         screen's own spaces, keyed by space id (only spaces that have a logo). The Player decides which to show: one
         space = that space's, several = the org's, a space open in the picker = that space's. Devices may read exactly
         these blobs, nothing else that is not media.
@@ -5031,7 +5033,6 @@ components:
             used_bytes:
               type: integer
               description: 'Bytes stored and signed for upload across every space; a file shared by spaces counts once'
-        image_sha256: { type: string, description: The org picture, fetched with `getBlob` }
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The org logo for light themes; absent when not set' }
@@ -5043,9 +5044,6 @@ components:
       properties:
         org_name: { type: string, minLength: 1 }
         timezone: { type: string, description: IANA zone }
-        image_sha256:
-          type: string
-          description: 'The org picture: a blob uploaded with `createBlobUpload`. An empty string removes it.'
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256:
           type: string

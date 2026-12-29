@@ -208,12 +208,7 @@ fn want(wanted: &mut HashSet<String>, table: &str, media: bool, row: &Map<String
         "spaces" => &["logo_light_sha256", "logo_dark_sha256"],
         "floor_plans" => &["image_sha256"],
         "media" if media => &["thumbnail_sha256"],
-        "settings"
-            if matches!(
-                data::text(row, "key"),
-                "org_image" | "org_logo_light" | "org_logo_dark"
-            ) =>
-        {
+        "settings" if matches!(data::text(row, "key"), "org_logo_light" | "org_logo_dark") => {
             &["value"]
         }
         _ => &[],
