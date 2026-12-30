@@ -527,7 +527,7 @@ async fn guest_blob_readable(
              JOIN media m ON m.id = pm.media_id AND m.space_id = pl.space_id
              WHERE pl.id IN (SELECT value FROM json_each(?2))
                AND m.missing_at IS NULL AND m.thumbnail_sha256 = ?1)
-         OR EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark') AND value = ?1)
+         OR EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark') AND value = ?1)
          OR EXISTS (
              SELECT 1 FROM spaces sp
              WHERE (sp.logo_light_sha256 = ?1 OR sp.logo_dark_sha256 = ?1)
@@ -607,7 +607,7 @@ async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool
     if !bucket_blob_known(s, sha).await? {
         return Ok(false);
     }
-    let org = "EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark') AND value = ?1)";
+    let org = "EXISTS (SELECT 1 FROM settings WHERE key IN ('org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark') AND value = ?1)";
     let (found,): (bool,) = if p.is_device() {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH mine(id) AS (

@@ -381,7 +381,7 @@ pub async fn remove_unreferenced_bucket_blob(s: &AppState, sha: &str) -> ApiResu
     let n: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM media WHERE thumbnail_sha256 = ?1)
               + (SELECT COUNT(*) FROM floor_plans WHERE image_sha256 = ?1)
-              + (SELECT COUNT(*) FROM settings WHERE key IN ('retired_org_image', 'org_logo_light', 'org_logo_dark') AND value = ?1)
+              + (SELECT COUNT(*) FROM settings WHERE key IN ('retired_org_image', 'org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark') AND value = ?1)
               + (SELECT COUNT(*) FROM settings, json_each(settings.value, '$.logos') l
                   WHERE settings.key = 'org_brand' AND l.value ->> '$.sha256' = ?1)
               + (SELECT COUNT(*) FROM spaces WHERE logo_light_sha256 = ?1 OR logo_dark_sha256 = ?1)",
@@ -403,7 +403,7 @@ pub async fn sweep_bucket_blobs_once(s: &AppState) {
          WHERE b.created_at < ?
            AND NOT EXISTS (SELECT 1 FROM media m WHERE m.thumbnail_sha256 = b.sha256)
            AND NOT EXISTS (SELECT 1 FROM floor_plans f WHERE f.image_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM settings WHERE key IN ('retired_org_image', 'org_logo_light', 'org_logo_dark') AND value = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key IN ('retired_org_image', 'org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark') AND value = b.sha256)
            AND NOT EXISTS (SELECT 1 FROM settings st, json_each(st.value, '$.logos') l
                            WHERE st.key = 'org_brand' AND l.value ->> '$.sha256' = b.sha256)
            AND NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.logo_light_sha256 = b.sha256 OR sp.logo_dark_sha256 = b.sha256)",

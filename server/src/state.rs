@@ -76,6 +76,9 @@ pub struct StoredOrg {
     /// Logo SHA-256s (bucket blobs); `light` for dark themes, `dark` for light.
     pub logo_light: Option<String>,
     pub logo_dark: Option<String>,
+    /// A square mark for small spots, beside the logo. Either side serves both.
+    pub icon_light: Option<String>,
+    pub icon_dark: Option<String>,
     /// Guest remote links, screen-scoped + expiring; default off, 48 hours.
     pub guest_remote_enabled: Option<bool>,
     pub guest_remote_duration_minutes: Option<i64>,
@@ -126,6 +129,11 @@ impl AppState {
     }
 
     /// The org's logo pair, `(light, dark)`.
+    pub fn org_icons(&self) -> (Option<String>, Option<String>) {
+        let org = self.org.lock();
+        (org.icon_light.clone(), org.icon_dark.clone())
+    }
+
     pub fn org_logos(&self) -> (Option<String>, Option<String>) {
         let org = self.org.lock();
         (org.logo_light.clone(), org.logo_dark.clone())
@@ -243,7 +251,7 @@ pub fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
 /// The organization's settings as they are stored.
 pub async fn stored_org(db: &SqlitePool) -> sqlx::Result<StoredOrg> {
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_theme', 'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes')",
+        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_theme', 'org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes')",
     )
     .fetch_all(db)
     .await?;
@@ -256,6 +264,8 @@ pub async fn stored_org(db: &SqlitePool) -> sqlx::Result<StoredOrg> {
             }
             "org_logo_light" => org.logo_light = Some(v),
             "org_logo_dark" => org.logo_dark = Some(v),
+            "org_icon_light" => org.icon_light = Some(v),
+            "org_icon_dark" => org.icon_dark = Some(v),
             "guest_remote_enabled" => org.guest_remote_enabled = Some(v == "true" || v == "1"),
             "guest_remote_duration_minutes" => org.guest_remote_duration_minutes = v.parse().ok(),
             _ => org.timezone = Some(v),

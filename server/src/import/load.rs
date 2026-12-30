@@ -603,7 +603,9 @@ fn setting(key: &str, value: &str, images: &HashMap<String, Blob>) -> R<Option<S
     Ok(match key {
         "org_timezone" => zone(Some(value.to_string())),
         "org_theme" => theme(Some(value.to_string())),
-        "org_logo_light" | "org_logo_dark" => images.contains_key(value).then(|| value.to_string()),
+        "org_logo_light" | "org_logo_dark" | "org_icon_light" | "org_icon_dark" => {
+            images.contains_key(value).then(|| value.to_string())
+        }
         "guest_remote_enabled" => matches!(value, "true" | "false").then(|| value.to_string()),
         "guest_remote_duration_minutes" => {
             duration(FILE, value.parse().ok())?.map(|m| m.to_string())
@@ -1507,7 +1509,10 @@ impl Plan {
                 "a value is too long",
             )?;
             if let Some(value) = setting(&row.key, &row.value, &images)? {
-                if matches!(row.key.as_str(), "org_logo_light" | "org_logo_dark") {
+                if matches!(
+                    row.key.as_str(),
+                    "org_logo_light" | "org_logo_dark" | "org_icon_light" | "org_icon_dark"
+                ) {
                     if let Some(b) = images.get_mut(&value) {
                         b.logo = true;
                     }

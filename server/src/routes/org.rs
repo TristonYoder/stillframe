@@ -77,6 +77,13 @@ pub async fn mine(State(s): State<AppState>, Unscoped(p): Unscoped) -> ApiResult
     if let Some(sha) = dark {
         organization["logo_dark_sha256"] = json!(sha);
     }
+    let (light, dark) = s.org_icons();
+    if let Some(sha) = light {
+        organization["icon_light_sha256"] = json!(sha);
+    }
+    if let Some(sha) = dark {
+        organization["icon_dark_sha256"] = json!(sha);
+    }
     Ok(Json(json!({
         "organizations": [organization],
         "can_create": false,
@@ -126,6 +133,13 @@ fn settings_json(s: &AppState) -> Value {
     if let Some(sha) = dark {
         settings["logo_dark_sha256"] = json!(sha);
     }
+    let (light, dark) = s.org_icons();
+    if let Some(sha) = light {
+        settings["icon_light_sha256"] = json!(sha);
+    }
+    if let Some(sha) = dark {
+        settings["icon_dark_sha256"] = json!(sha);
+    }
     settings["guest_remote_enabled"] = json!(s.org_guest_remote_enabled());
     settings["guest_remote_duration_minutes"] = json!(s.org_guest_remote_duration_minutes());
     settings
@@ -153,6 +167,8 @@ pub struct SettingsPatch {
     /// Bucket blobs: transparent PNGs, one per theme, max 4096 px and 1 MiB. Empty removes.
     logo_light_sha256: Option<String>,
     logo_dark_sha256: Option<String>,
+    icon_light_sha256: Option<String>,
+    icon_dark_sha256: Option<String>,
     /// Guest remote links for one screen, with an expiry.
     guest_remote_enabled: Option<bool>,
     guest_remote_duration_minutes: Option<i64>,
@@ -201,6 +217,12 @@ pub async fn patch_settings(
             input.logo_light_sha256,
         ),
         ("org_logo_dark", "logo_dark_sha256", input.logo_dark_sha256),
+        (
+            "org_icon_light",
+            "icon_light_sha256",
+            input.icon_light_sha256,
+        ),
+        ("org_icon_dark", "icon_dark_sha256", input.icon_dark_sha256),
     ];
     for (_, field, sha) in &logos {
         if let Some(sha) = sha.as_deref().filter(|sha| !sha.is_empty()) {
@@ -210,6 +232,7 @@ pub async fn patch_settings(
 
     let _settings = s.settings_write.lock().await;
     let before_logos = s.org_logos();
+    let before_icons = s.org_icons();
     let before_theme = s.org_theme();
     let before_tz = s.org_tz();
     let before_name = s.org_name();
@@ -263,7 +286,9 @@ pub async fn patch_settings(
             let sha = Some(sha.clone()).filter(|sha| !sha.is_empty());
             match *key {
                 "org_logo_light" => org.logo_light = sha,
-                _ => org.logo_dark = sha,
+                "org_logo_dark" => org.logo_dark = sha,
+                "org_icon_light" => org.icon_light = sha,
+                _ => org.icon_dark = sha,
             }
         }
         if name.is_some() {
@@ -274,13 +299,17 @@ pub async fn patch_settings(
         }
     }
     let after_logos = s.org_logos();
-    for old in [before_logos.0.clone(), before_logos.1.clone()]
-        .into_iter()
-        .flatten()
+    // Each is removed only if nothing else names it.
+    for old in [
+        before_logos.0.clone(),
+        before_logos.1.clone(),
+        before_icons.0,
+        before_icons.1,
+    ]
+    .into_iter()
+    .flatten()
     {
-        if after_logos.0.as_ref() != Some(&old) && after_logos.1.as_ref() != Some(&old) {
-            library::remove_unreferenced_bucket_blob(&s, &old).await?;
-        }
+        library::remove_unreferenced_bucket_blob(&s, &old).await?;
     }
     if s.org_tz() != before_tz
         || s.org_name() != before_name

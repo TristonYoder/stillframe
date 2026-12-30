@@ -51,6 +51,8 @@ pub const SETTING_KEYS: &[&str] = &[
     "org_theme",
     "org_logo_light",
     "org_logo_dark",
+    "org_icon_light",
+    "org_icon_dark",
     "guest_remote_enabled",
     "guest_remote_duration_minutes",
     "screen_alerts",
@@ -58,7 +60,7 @@ pub const SETTING_KEYS: &[&str] = &[
 ];
 
 const SETTINGS: &str = "key IN ('org_name', 'org_timezone', 'org_theme',
-    'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes',
+    'org_logo_light', 'org_logo_dark', 'org_icon_light', 'org_icon_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes',
     'screen_alerts', 'org_brand')";
 
 /// In the order an import inserts them.

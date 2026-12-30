@@ -666,7 +666,8 @@ paths:
         `theme` is one of the ids of `Theme` (422 `invalid_theme`, with `params.themes`); it applies to every
         screen whose space has no theme of its own (see `SpacePatch.theme`). The org logo is a pair of blobs (`logo_light_sha256`, `logo_dark_sha256`; see `SettingsPatch`): 422
         `blob_missing` when not uploaded, 422 `logo_too_large` over 1 MiB (`params.max_bytes`); an empty string
-        removes that side and its blob is deleted once nothing refers to it. Changing the name, theme or logo
+        removes that side and its blob is deleted once nothing refers to it. `icon_light_sha256` and
+        `icon_dark_sha256` are an optional square icon for small spots, with the same rules. Changing the name, theme or logo
         sends devices `manifest_changed`.
       requestBody:
         required: true
@@ -5110,6 +5111,8 @@ components:
         role: { $ref: '#/components/schemas/OrganizationRole' }
         logo_light_sha256: { type: string, description: 'The org logo for dark backgrounds, fetched with `getBlob`; absent when not set' }
         logo_dark_sha256: { type: string, description: 'The org logo for light backgrounds; absent when not set' }
+        icon_light_sha256: { type: string, description: 'The square icon for small spots, for dark backgrounds; absent when not set' }
+        icon_dark_sha256: { type: string, description: 'The square icon for light backgrounds; absent when not set' }
 
     Invite:
       type: object
@@ -5448,6 +5451,8 @@ components:
         theme: { $ref: '#/components/schemas/Theme' }
         logo_light_sha256: { type: string, description: 'The org logo for dark themes (a transparent PNG blob); absent when not set' }
         logo_dark_sha256: { type: string, description: 'The org logo for light themes; absent when not set' }
+        icon_light_sha256: { type: string, description: 'The square icon for small spots, for dark themes; absent when not set' }
+        icon_dark_sha256: { type: string, description: 'The square icon for light themes; absent when not set' }
         guest_remote_enabled: { type: boolean, description: 'Org default: whether guest remote links may be created for screens.' }
         guest_remote_duration_minutes: { type: integer, minimum: 5, maximum: 43200, description: 'Org default guest remote link lifetime, in minutes.' }
 
@@ -5463,6 +5468,12 @@ components:
         logo_dark_sha256:
           type: string
           description: 'The org logo for light themes, as `logo_light_sha256`. An empty string removes it.'
+        icon_light_sha256:
+          type: string
+          description: 'Optional square icon for small spots, the version for dark themes; same rules as `logo_light_sha256`. Either icon serves both when the other is not set. An empty string removes it.'
+        icon_dark_sha256:
+          type: string
+          description: 'The square icon for light themes. An empty string removes it.'
         guest_remote_enabled: { type: boolean, description: 'Org default: whether guest remote links may be created for screens.' }
         guest_remote_duration_minutes: { type: integer, minimum: 5, maximum: 43200, description: 'Org default guest remote link lifetime, in minutes.' }
 
