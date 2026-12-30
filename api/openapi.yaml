@@ -1987,6 +1987,114 @@ paths:
       responses:
         '204': { description: Gone }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/app-updates:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getAppUpdates
+      tags: [nodes]
+      description: |
+        Any signed-in person. The newest release the server has heard of and the oldest app each platform may run.
+        Each device's own standing is in `Node.app`.
+      responses:
+        '200':
+          description: What is known
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppUpdates' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: requestAppUpdates
+      tags: [nodes]
+      description: |
+        Org admins signed in as themselves. Asks Mac players to install the newest release, now or at `run_at`
+        (within 30 days). Name the devices or set `all`. Devices that can't are listed in `skipped`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppUpdateRequest' }
+      responses:
+        '200':
+          description: What was asked, and what was left out
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppUpdateResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/app-updates/{nodeId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: cancelAppUpdate
+      tags: [nodes]
+      description: Org admins. Withdraws an update the device hasn't started, or clears a finished one.
+      responses:
+        '204': { description: Gone }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/device/app:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getDeviceApp
+      tags: [device]
+      description: Device token only. The update to run now, and whether this app is older than the server needs.
+      responses:
+        '200':
+          description: What the device is told
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceAppAnswer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      operationId: putDeviceApp
+      tags: [device]
+      description: |
+        Device token only. The device says what it runs, on connecting. Reaching the version asked for ends its
+        update as `succeeded`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceApp' }
+      responses:
+        '200':
+          description: What the device is told
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceAppAnswer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/device/update:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: reportDeviceUpdate
+      tags: [device]
+      description: Device token only. Where the update stands.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceUpdateStep' }
+      responses:
+        '204': { description: Noted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/device/move:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -6943,6 +7051,109 @@ components:
           items: { $ref: '#/components/schemas/OutputStatus' }
         updated_at: { type: string, format: date-time }
 
+    AppRelease:
+      type: [object, 'null']
+      properties:
+        version: { type: string }
+        build: { type: integer, format: int64 }
+
+    AppUpdates:
+      type: object
+      required: [enabled, latest, minimum]
+      properties:
+        enabled: { type: boolean, description: False when the server never asks for new releases }
+        checked_at: { type: [string, 'null'], format: date-time }
+        latest:
+          type: object
+          properties:
+            macos: { $ref: '#/components/schemas/AppRelease' }
+            ios: { $ref: '#/components/schemas/AppRelease' }
+            tvos: { $ref: '#/components/schemas/AppRelease' }
+        minimum:
+          type: object
+          properties:
+            macos: { type: [string, 'null'] }
+            ios: { type: [string, 'null'] }
+            tvos: { type: [string, 'null'] }
+
+    AppUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        node_ids: { type: array, items: { type: string }, maxItems: 1000 }
+        all: { type: boolean }
+        run_at: { type: string, format: date-time }
+
+    AppUpdateResult:
+      type: object
+      required: [updates, skipped]
+      properties:
+        updates:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id: { type: string }
+              state: { type: string }
+        skipped:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id: { type: string }
+              reason: { type: string, description: not_macos, no_release, up_to_date, cannot_update or already_updating }
+
+    DeviceApp:
+      type: object
+      required: [version, platform]
+      properties:
+        version: { type: string }
+        build: { type: integer, format: int64 }
+        platform: { type: string, enum: [tvos, ios, ipados, macos, other] }
+        can_update: { type: boolean, description: A Mac player that can update itself }
+        blocker: { type: string, description: not_writable, not_signed, no_key or other }
+
+    DeviceAppAnswer:
+      type: object
+      required: [below_minimum]
+      properties:
+        update:
+          type: [object, 'null']
+          properties:
+            version: { type: string }
+            build: { type: [integer, 'null'], format: int64 }
+        update_available: { type: [string, 'null'] }
+        below_minimum: { type: boolean }
+        minimum: { type: [string, 'null'] }
+
+    DeviceUpdateStep:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [downloading, installing, restarting, failed, rolled_back] }
+        error: { type: string }
+
+    NodeApp:
+      type: object
+      required: [below_minimum, can_update]
+      properties:
+        platform: { type: string }
+        build: { type: integer, format: int64 }
+        update_available: { type: string, description: The newer version there is for this device }
+        below_minimum: { type: boolean }
+        minimum: { type: string }
+        can_update: { type: boolean }
+        blocker: { type: string }
+        update:
+          type: object
+          required: [version, state, updated_at]
+          properties:
+            version: { type: string }
+            state: { type: string, description: scheduled, requested, downloading, installing, restarting, succeeded, failed or rolled_back }
+            error: { type: string }
+            run_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+
     Node:
       type: object
       description: Hardware. Permissions follow the screens it serves.
@@ -6958,6 +7169,7 @@ components:
         model: { type: string }
         os_version: { type: string }
         app_version: { type: string }
+        app: { $ref: '#/components/schemas/NodeApp' }
         outputs:
           type: array
           items: { $ref: '#/components/schemas/Output' }

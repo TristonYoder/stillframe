@@ -38,6 +38,8 @@ Environment variables (or a TOML file via `STILLFRAME_CONFIG` using the same key
 | `STILLFRAME_METRICS_LISTEN` | | a second listener serving only `/metrics`, without sign-in (see [Metrics](#metrics)) |
 | `STILLFRAME_TELEMETRY` | false | send the daily anonymous report (see [What a server reports](#what-a-server-reports)) |
 | `STILLFRAME_TELEMETRY_URL` | `https://telemetry.stillfra.me/v1/report` | where it goes |
+| `STILLFRAME_UPDATE_CHECK_URL` | `https://downloads.stillfra.me/mac/latest.json` | where the newest app release is read; `off` never asks (see [App updates](#app-updates)) |
+| `STILLFRAME_MIN_APP_VERSION_MACOS`, `_IOS`, `_TVOS` | | raise the oldest app version that platform may run |
 | `STILLFRAME_LISTEN` | | `unix:/path/to.sock` listens on a unix socket instead of `BIND`:`PORT` (no Bonjour) |
 | `STILLFRAME_PUBLIC_URL` | | externally reachable base URL when behind a reverse proxy; reported in `/v1/info`. Setting it turns on the pairing claim link and QR code on the TV (see Pairing and the TV menus) |
 | `STILLFRAME_S3_ENDPOINT` | | file storage (any S3-compatible store); with any `S3_*` set, endpoint, bucket, key id and secret are all required |
@@ -158,6 +160,20 @@ Each upload gets a key of its own (`spaces/<space>/<random>/<name>`) that never 
 Players download from the bucket directly, so they need access to it. Studio uploads straight to the bucket, in parts for files over 64 MiB (up to S3's 5 TiB per file). Add a lifecycle rule that aborts incomplete multipart uploads after a few days; the server also aborts its own after 24 hours. The bucket's CORS settings don't matter (the apps aren't browsers). The access key needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the prefix.
 
 To move a server to another installation, copy the database and the bucket objects, then point the configuration at the new bucket.
+
+## App updates
+
+The server asks one public address for the newest release, at start and every six hours, and sends nothing about
+itself. For a server with no internet access set `STILLFRAME_UPDATE_CHECK_URL=off`, or point it at your own copy:
+`{"version":"1.2.3","build":45,"ios":"1.2.3","tvos":"1.2.3"}`. Only `version` (the Mac release) is required;
+without `ios` and `tvos` no update is shown for iPhone, iPad or Apple TV.
+
+An organization admin can then update Mac players from Studio or the web console, now or at a chosen time. A player
+that doesn't come back after an update returns to the version it had. iPhone, iPad and Apple TV update from the App
+Store.
+
+A version stops being supported only when a newer feature can't work with it, never on a timeline. Such a device
+is marked "must update" and keeps playing.
 
 ## API keys
 

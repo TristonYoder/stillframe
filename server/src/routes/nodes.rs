@@ -114,7 +114,16 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
     let space_ids = paired_spaces(s, &row.id).await?;
     let outputs = outputs_of(&row);
     let capabilities = crate::assignments::capabilities_of(&row);
+    let app = super::updates::node_app(
+        s,
+        &row.id,
+        row.app_version.as_deref(),
+        row.capabilities.as_deref(),
+        row.model.as_deref(),
+    )
+    .await?;
     Ok(Node {
+        app,
         online: s.hub.is_online(&row.id),
         status: s.node_statuses.lock().get(&row.id).cloned(),
         id: row.id,

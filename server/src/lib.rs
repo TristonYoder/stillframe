@@ -27,6 +27,7 @@ pub mod state;
 pub mod storage;
 pub mod telemetry;
 pub mod tls;
+pub mod updates;
 pub mod util;
 
 pub const BRAND_NAME: &str = env!("BRAND_NAME");

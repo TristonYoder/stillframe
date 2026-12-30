@@ -30,6 +30,7 @@ mod spaces;
 mod system;
 mod templates;
 mod trash;
+mod updates;
 mod users;
 mod ws;
 
@@ -278,6 +279,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/pairing/claim", post(pairing::claim))
         .route("/v1/pairing/preview", get(pairing::preview))
         .route("/v1/pairing/{id}", get(pairing::poll).post(pairing::poll_post))
+        .route("/v1/app-updates", get(updates::get).post(updates::request))
+        .route("/v1/app-updates/{nodeId}", axum::routing::delete(updates::cancel))
+        .route("/v1/device/app", get(updates::device_get).put(updates::device_put))
+        .route("/v1/device/update", post(updates::device_report))
         .route("/v1/device", axum::routing::delete(nodes::device_disconnect))
         .route("/v1/device/manifest", get(device::manifest))
         .route("/v1/device/playlists", get(device::playlists))

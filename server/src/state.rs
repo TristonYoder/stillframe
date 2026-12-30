@@ -49,6 +49,8 @@ pub struct Inner {
     pub export_wake: Notify,
     /// Wakes the import runner.
     pub import_wake: Notify,
+    /// The newest releases, as last heard.
+    pub latest: Mutex<crate::updates::Latest>,
     /// One uploaded part in memory at a time.
     pub import_parts: tokio::sync::Mutex<()>,
     pub org: Mutex<StoredOrg>,
@@ -356,6 +358,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         schedule_wake: Notify::new(),
         export_wake: Notify::new(),
         import_wake: Notify::new(),
+        latest: Mutex::default(),
         import_parts: tokio::sync::Mutex::new(()),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
@@ -397,6 +400,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0051_imports.sql"),
     include_str!("../migrations/0052_keep_original.sql"),
     include_str!("../migrations/0053_move.sql"),
+    include_str!("../migrations/0054_app_updates.sql"),
 ];
 /// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

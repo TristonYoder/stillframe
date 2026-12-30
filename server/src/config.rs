@@ -105,6 +105,10 @@ pub struct Config {
     pub tls_key_file: Option<PathBuf>,
     /// `<SLUG>_METRICS_LISTEN`: a second listener serving only `/metrics`, without sign-in.
     pub metrics_listen: Option<crate::metrics::Listen>,
+    /// `<SLUG>_UPDATE_CHECK_URL`: where the newest app release is read; `off` never asks.
+    pub update_check_url: Option<String>,
+    /// `<SLUG>_MIN_APP_VERSION_{MACOS,IOS,TVOS}`, by platform.
+    pub min_app_versions: HashMap<String, String>,
     /// `<SLUG>_TELEMETRY`: send the daily anonymous report. Off unless turned on.
     pub telemetry: bool,
     /// `<SLUG>_TELEMETRY_URL`.
@@ -149,6 +153,8 @@ impl Config {
             tls_cert_file: None,
             tls_key_file: None,
             metrics_listen: None,
+            update_check_url: None,
+            min_app_versions: HashMap::new(),
             telemetry: false,
             telemetry_url: crate::telemetry::ENDPOINT.into(),
             max_storage_bytes: None,
@@ -346,6 +352,16 @@ impl Config {
         if let Some(v) = get("metrics_listen") {
             cfg.metrics_listen = Some(crate::metrics::Listen::parse(&v)?);
         }
+        cfg.update_check_url = parse_update_check(get("update_check_url").as_deref())?;
+        for platform in ["macos", "ios", "tvos"] {
+            if let Some(v) = get(&format!("min_app_version_{platform}")) {
+                anyhow::ensure!(
+                    crate::updates::Version::parse(&v).is_some(),
+                    "min_app_version_{platform} must be a version like 1.2.0, not {v}"
+                );
+                cfg.min_app_versions.insert(platform.into(), v);
+            }
+        }
         if let Some(v) = get("telemetry") {
             cfg.telemetry = truthy(&v);
         }
@@ -372,6 +388,20 @@ impl Config {
     }
 }
 
+fn parse_update_check(v: Option<&str>) -> anyhow::Result<Option<String>> {
+    match v.map(str::trim) {
+        None => Ok(Some(crate::updates::DEFAULT_CHECK_URL.into())),
+        Some(v) if v.eq_ignore_ascii_case("off") => Ok(None),
+        Some(v) => {
+            anyhow::ensure!(
+                v.starts_with("https://") || v.starts_with("http://127.0.0.1"),
+                "update_check_url must be https or off"
+            );
+            Ok(Some(v.into()))
+        }
+    }
+}
+
 fn parse_tls(v: &str) -> Option<bool> {
     match v.trim().to_lowercase().as_str() {
         "auto" => Some(true),
@@ -382,7 +412,19 @@ fn parse_tls(v: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_tls, UnknownGroups};
+    use super::{parse_tls, parse_update_check, UnknownGroups};
+
+    #[test]
+    fn the_update_check_is_public_by_default_and_can_be_off() {
+        let url = |v| parse_update_check(v).unwrap();
+        assert_eq!(
+            url(None).as_deref(),
+            Some(crate::updates::DEFAULT_CHECK_URL)
+        );
+        assert_eq!(url(Some(" OFF ")), None);
+        assert!(url(Some("https://mirror.example/latest.json")).is_some());
+        assert!(parse_update_check(Some("http://example.com/x")).is_err());
+    }
 
     #[test]
     fn tls_takes_auto_or_off_only() {

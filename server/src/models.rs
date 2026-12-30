@@ -1098,6 +1098,39 @@ pub struct Node {
     /// The name of the person who paired the device, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paired_by: Option<String>,
+    pub app: NodeApp,
+}
+
+/// The app a device runs, and where an update of it stands.
+#[derive(Serialize)]
+pub struct NodeApp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<i64>,
+    /// The newer version there is for this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    pub below_minimum: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<String>,
+    /// The device can be updated from here.
+    pub can_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<NodeUpdate>,
+}
+
+#[derive(Serialize)]
+pub struct NodeUpdate {
+    pub version: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<String>,
+    pub updated_at: String,
 }
 
 #[cfg(test)]
