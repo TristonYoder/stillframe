@@ -2,7 +2,7 @@
 
 Digital signage server for Apple TV players. This README covers deployment and troubleshooting only.
 
-Status: alpha. The server serves TLS with a self-signed certificate on the same port as plain HTTP (see [TLS](#tls)); for anything beyond a trusted LAN, put it behind a TLS reverse proxy. The Apple TV player and Studio editor apps live in a separate repository.
+Status: early access. The server serves TLS with a self-signed certificate on the same port as plain HTTP (see [TLS](#tls)); for anything beyond a trusted LAN, put it behind a TLS reverse proxy. The Apple TV player and Studio editor apps live in a separate repository.
 
 ## Run
 
