@@ -441,6 +441,8 @@ pub struct FileCopy {
     pub key: String,
     pub sha: String,
     pub size: u64,
+    /// Only slides' pictures, which aren't counted as files.
+    pub render: bool,
 }
 
 #[derive(Clone)]
@@ -986,6 +988,7 @@ impl Plan {
                                     "copies of a file that differ",
                                 )?;
                                 key = files[*at].key.clone();
+                                files[*at].render &= r.slide_render == Some(true);
                             }
                             None => {
                                 objects.insert(r.object_key.clone(), (files.len(), vec![]));
@@ -994,6 +997,7 @@ impl Plan {
                                     key: key.clone(),
                                     sha: r.sha256.clone(),
                                     size,
+                                    render: r.slide_render == Some(true),
                                 });
                             }
                         }
@@ -1015,7 +1019,7 @@ impl Plan {
                 key,
             });
         }
-        summary.files = files.len();
+        summary.files = files.iter().filter(|f| !f.render).count();
 
         // Playlists name soundtracks and soundtracks name files, so ids come first.
         let soundtracks: Vec<SoundtrackRow> = rows(data, "soundtracks", MAX_SOUNDTRACKS, true)?;

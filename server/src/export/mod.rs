@@ -142,7 +142,7 @@ pub async fn list(s: &AppState) -> ApiResult<(Vec<Export>, Estimate)> {
     .fetch_all(&s.db)
     .await?;
     let (files, bytes): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media
+        "SELECT COUNT(*) FILTER (WHERE slide_render = 0), COALESCE(SUM(size), 0) FROM media
          WHERE missing_at IS NULL AND trash_id IS NULL",
     )
     .fetch_one(&s.db)

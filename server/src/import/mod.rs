@@ -872,7 +872,7 @@ async fn load_copy(s: &AppState, row: &Row) -> Result<(), Stop> {
     let files = plan
         .files
         .iter()
-        .filter(|f| !failed.contains(&f.key))
+        .filter(|f| !f.render && !failed.contains(&f.key))
         .count();
     summary["files"] = json!(files);
 

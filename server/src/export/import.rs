@@ -392,7 +392,9 @@ pub async fn import(s: &AppState, dir: &Path) -> anyhow::Result<Imported> {
             };
             if loaded {
                 stored.insert(key.to_string());
-                out.files += 1;
+                if r.get("slide_render").and_then(Value::as_i64) != Some(1) {
+                    out.files += 1;
+                }
             } else {
                 out.missing.push(name.to_string());
             }
