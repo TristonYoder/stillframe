@@ -1229,7 +1229,12 @@ pub async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String,
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
                 "GET" => match store.lock().unwrap().get(&key) {
-                    Some(d) => d.clone().into_response(),
+                    Some(d) => match header("range").and_then(|r| byte_range(&r, d.len())) {
+                        Some((a, b)) => {
+                            (StatusCode::PARTIAL_CONTENT, d[a..b].to_vec()).into_response()
+                        }
+                        None => d.clone().into_response(),
+                    },
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
                 "DELETE" if S3_REFUSE_DELETE.lock().unwrap().contains(&ep) => {
@@ -1254,6 +1259,14 @@ pub async fn fake_s3_serve(r2: bool, bad_checksum: bool, log: S3Log) -> (String,
             .unwrap();
     });
     (endpoint, store)
+}
+
+/// `bytes=a-b` or `bytes=a-` as a slice range.
+pub fn byte_range(header: &str, len: usize) -> Option<(usize, usize)> {
+    let (a, b) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let a: usize = a.parse().ok()?;
+    let b = b.parse::<usize>().map_or(len, |b| (b + 1).min(len));
+    (a < b).then_some((a, b))
 }
 
 pub fn percent_decode(s: &str) -> String {

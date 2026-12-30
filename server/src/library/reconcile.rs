@@ -167,6 +167,7 @@ async fn owned_keys(s: &AppState) -> ApiResult<HashSet<String>> {
          UNION SELECT object_key FROM media_upload_targets WHERE object_key IS NOT NULL
          UNION SELECT object_key FROM media_uploads
          UNION SELECT object_key FROM object_tombstones
+         UNION SELECT object_key FROM import_objects
          UNION SELECT '.stillframe/blobs/' || sha256 FROM bucket_blobs",
     )
     .bind(&missing_since)
@@ -186,6 +187,7 @@ async fn owns_exactly(s: &AppState, key: &str) -> ApiResult<bool> {
              OR EXISTS (SELECT 1 FROM media_upload_targets WHERE object_key = ?1)
              OR EXISTS (SELECT 1 FROM media_uploads WHERE object_key = ?1)
              OR EXISTS (SELECT 1 FROM object_tombstones WHERE object_key = ?1)
+             OR EXISTS (SELECT 1 FROM import_objects WHERE object_key = ?1)
              OR EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?2)",
     )
     .bind(key)

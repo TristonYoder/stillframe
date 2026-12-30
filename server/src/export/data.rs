@@ -651,7 +651,12 @@ pub fn readme(r: &Readme) -> String {
         out.push_str("- The audit log. You left it out of this copy.\n");
     }
     out.push_str(&format!(
-        "\nLOAD IT INTO YOUR OWN SERVER\n\n\
+        "\nIMPORT IT INTO ANOTHER ORGANIZATION\n\n\
+         Keep this zip as it is. In {brand} Studio, or in the web console where there is one,\n\
+         open Settings of a new, empty organization and choose Import a Copy. People are not\n\
+         added: invite them again. Screens keep their names and schedules; connect their devices\n\
+         again. The audit log stays behind.\n\
+         \nLOAD IT INTO YOUR OWN SERVER\n\n\
          1. Set up a new {brand} server with its file storage. Do not add anything to it.\n\
          2. Stop the server.\n\
          3. Unzip this file.\n\

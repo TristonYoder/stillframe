@@ -5,15 +5,13 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::{
-    access, canvas,
+    access,
+    canvas::{self, MAX_DURATION_MS, MAX_ITEMS},
     error::{ApiError, ApiResult},
     models::{CueMode, ItemKind, Overlay, PlaylistDefaults, PlaylistItem, Section, SoundtrackCue},
     show_dates,
     state::AppState,
 };
-
-const MAX_ITEMS: usize = 1000;
-const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn invalid(msg: impl Into<String>) -> ApiError {
     ApiError::unprocessable("invalid_playlist", msg)

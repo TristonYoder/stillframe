@@ -442,6 +442,29 @@ impl S3 {
         }
     }
 
+    /// Exactly `len` bytes from `from`, as a stream.
+    pub async fn open_range(
+        &self,
+        path: &str,
+        from: u64,
+        len: u64,
+    ) -> ApiResult<reqwest::Response> {
+        let key = self.key(path);
+        let url = GetObject::new(&self.bucket, Some(&self.creds), &key).sign(PRESIGN_TTL);
+        let range = format!("bytes={from}-{}", from + len.max(1) - 1);
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::RANGE, range)
+            .send()
+            .await
+            .map_err(s3_err)?;
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(s3_err(format!("GET {key}: {}", resp.status())));
+        }
+        Ok(resp)
+    }
+
     /// A signed link that saves the object as `filename`. Never the CDN, which signs nothing.
     pub fn download_url(&self, path: &str, filename: &str, ttl: Duration) -> String {
         let key = self.key(path);

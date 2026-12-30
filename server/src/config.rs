@@ -77,6 +77,8 @@ pub struct Config {
     pub max_nodes_per_person: i64,
     /// Smallest upload part an export sends; tests lower it.
     pub export_min_part: u64,
+    /// The smallest part of an uploaded copy.
+    pub import_min_part: u64,
     /// Server-wide storage cap in bytes (`<SLUG>_MAX_STORAGE_BYTES`); None = no cap.
     pub max_storage_bytes: Option<i64>,
     /// Open sockets per person, shared across sessions + keys; tests lower it.
@@ -133,6 +135,7 @@ impl Config {
             max_media_per_person: crate::limits::MAX_MEDIA_PER_PERSON,
             max_nodes_per_person: crate::limits::MAX_NODES_PER_PERSON,
             export_min_part: crate::export::upload::MIN_PART,
+            import_min_part: crate::import::MIN_PART,
             max_user_sockets: crate::limits::MAX_USER_SOCKETS,
             listen_mode: 0o666,
             trust_forwarded_for: false,

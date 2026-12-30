@@ -85,7 +85,8 @@ fn short(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.chars().count() <= max
 }
 
-async fn check(s: &AppState, brand: &Brand) -> ApiResult<()> {
+/// Limits on the colors, fonts and logos themselves.
+pub fn check_values(brand: &Brand) -> ApiResult<()> {
     let color = |c: &str| {
         c.strip_prefix('#')
             .is_some_and(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -124,6 +125,11 @@ async fn check(s: &AppState, brand: &Brand) -> ApiResult<()> {
             "Each brand logo needs its own image and a name.",
         ));
     }
+    Ok(())
+}
+
+async fn check(s: &AppState, brand: &Brand) -> ApiResult<()> {
+    check_values(brand)?;
     for logo in &brand.logos {
         library::check_logo(s, &logo.sha256, "logos").await?;
     }

@@ -163,6 +163,27 @@ If a CDN serves your bucket, don't let it serve `.stillframe/exports/`: the CDN'
 The server only ever hands out signed links to a copy, straight from the bucket, each good for 15 minutes.
 If storage refuses to delete a copy, the server keeps trying.
 
+### Import a Copy
+
+An organization admin can load the zip, as downloaded, into an **empty** organization on another server or a
+hosted one: Organization Settings, Import a Copy (Studio or the web console; `POST /v1/imports` in the API).
+The zip is uploaded into file storage in parts, so an interrupted upload carries on when the same file is
+chosen again. The server then checks it, copies each file while verifying its SHA-256, and adds everything
+in one step; if anything is wrong, nothing is added. A restart resumes it.
+
+- Comes across: spaces, media and folders, playlists, soundtracks, templates, screens (names, spaces,
+  groups, floor plan places), schedules, floor plans, quality profiles, time zone, theme, logos, brand,
+  screen alerts and guest remote settings. Every id is new.
+- Doesn't: people, invites and roles (a copy never gives anyone access; invite them), API keys, device
+  pairings, the audit log and the organization's name.
+- The copy must include media and fit in the organization's storage.
+- Screens arrive with no device. On each, choose Connect a Device and enter the code its Apple TV shows.
+
+The server reads the zip as untrusted: it refuses paths that lead elsewhere, links, encrypted or duplicate
+entries and entries that unpack past their stated size, and checks every value in the data files.
+
+### Load an unzipped copy from the command line
+
 To load a copy into a new server, set it up with file storage, unzip the copy, and with the server stopped
 run it once with the same settings (it refuses while a server is using the data folder):
 

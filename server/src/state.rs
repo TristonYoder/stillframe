@@ -47,6 +47,10 @@ pub struct Inner {
     pub schedule_wake: Notify,
     /// Wakes the export builder.
     pub export_wake: Notify,
+    /// Wakes the import runner.
+    pub import_wake: Notify,
+    /// One uploaded part in memory at a time.
+    pub import_parts: tokio::sync::Mutex<()>,
     pub org: Mutex<StoredOrg>,
     /// Serialises checks for unreferenced bucket objects across media changes + playlist saves.
     pub media_gate: tokio::sync::Mutex<()>,
@@ -234,6 +238,30 @@ pub fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
     Ok(file)
 }
 
+/// The organization's settings as they are stored.
+pub async fn stored_org(db: &SqlitePool) -> sqlx::Result<StoredOrg> {
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_theme', 'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes')",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut org = StoredOrg::default();
+    for (k, v) in stored {
+        match k.as_str() {
+            "org_name" => org.name = Some(v),
+            "org_theme" => {
+                org.theme = Some(v).filter(|t| crate::routes::THEMES.contains(&t.as_str()));
+            }
+            "org_logo_light" => org.logo_light = Some(v),
+            "org_logo_dark" => org.logo_dark = Some(v),
+            "guest_remote_enabled" => org.guest_remote_enabled = Some(v == "true" || v == "1"),
+            "guest_remote_duration_minutes" => org.guest_remote_duration_minutes = v.parse().ok(),
+            _ => org.timezone = Some(v),
+        }
+    }
+    Ok(org)
+}
+
 pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
     tokio::fs::create_dir_all(cfg.data_dir.join("tmp")).await?;
     if let Ok(mut rd) = tokio::fs::read_dir(cfg.data_dir.join("tmp")).await {
@@ -276,25 +304,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         }
     };
 
-    let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key IN ('org_name', 'org_timezone', 'org_theme', 'org_logo_light', 'org_logo_dark', 'guest_remote_enabled', 'guest_remote_duration_minutes')",
-    )
-    .fetch_all(&db)
-    .await?;
-    let mut org = StoredOrg::default();
-    for (k, v) in stored {
-        match k.as_str() {
-            "org_name" => org.name = Some(v),
-            "org_theme" => {
-                org.theme = Some(v).filter(|t| crate::routes::THEMES.contains(&t.as_str()));
-            }
-            "org_logo_light" => org.logo_light = Some(v),
-            "org_logo_dark" => org.logo_dark = Some(v),
-            "guest_remote_enabled" => org.guest_remote_enabled = Some(v == "true" || v == "1"),
-            "guest_remote_duration_minutes" => org.guest_remote_duration_minutes = v.parse().ok(),
-            _ => org.timezone = Some(v),
-        }
-    }
+    let org = stored_org(&db).await?;
 
     let oidc = cfg
         .oidc_issuer
@@ -345,6 +355,8 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         shutdown,
         schedule_wake: Notify::new(),
         export_wake: Notify::new(),
+        import_wake: Notify::new(),
+        import_parts: tokio::sync::Mutex::new(()),
         org: Mutex::new(org),
         media_gate: tokio::sync::Mutex::new(()),
         folder_gate: tokio::sync::Mutex::new(()),
@@ -382,6 +394,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0048_ndi_outputs.sql"),
     include_str!("../migrations/0049_decklink_audio_device.sql"),
     include_str!("../migrations/0050_one_logo.sql"),
+    include_str!("../migrations/0051_imports.sql"),
 ];
 /// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

@@ -3,6 +3,7 @@ mod api_keys;
 mod assignments;
 pub(crate) mod blobs;
 mod brand;
+pub(crate) use brand::{check_values as check_brand, Brand};
 pub mod claim;
 mod device;
 pub(crate) mod device_auth;
@@ -11,6 +12,7 @@ mod floor_plans;
 mod folders;
 mod getting_started;
 pub(crate) mod guest_links;
+mod imports;
 mod media;
 mod media_folders;
 pub mod nodes;
@@ -199,6 +201,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(soundtracks::delete),
         )
         .route("/v1/soundtracks/{id}/copy", post(soundtracks::copy))
+        .route("/v1/imports", get(imports::list).post(imports::create))
+        .route("/v1/imports/{id}", get(imports::get).delete(imports::delete))
+        .route("/v1/imports/{id}/parts/{number}", axum::routing::put(imports::part))
+        .route("/v1/imports/{id}/start", post(imports::start))
         .route("/v1/exports", get(exports::list).post(exports::create))
         .route("/v1/exports/{id}", axum::routing::delete(exports::delete))
         .route("/v1/exports/{id}/download", get(exports::download))

@@ -1770,6 +1770,129 @@ paths:
         '422': { $ref: '#/components/responses/Unprocessable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
 
+  /v1/imports:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listImports
+      tags: [exports]
+      description: |
+        Imports of a downloaded copy, newest first, and whether this organization can take one. Org admins,
+        signed in as themselves: API keys get 403.
+      responses:
+        '200':
+          description: Imports and whether the organization is empty
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imports, empty]
+                properties:
+                  imports: { type: array, items: { $ref: '#/components/schemas/Import' } }
+                  empty: { type: boolean, description: 'No files, playlists, screens, schedules or other content yet' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createImport
+      tags: [exports]
+      description: |
+        Org admins. Starts loading a copy made with Download a Copy into this organization, which must be empty.
+        Send the zip in `part_count` parts of `part_size` bytes (the last one shorter), then `start` it.
+        Asking again with the same `size_bytes` while one is still uploading returns that one, so an upload can
+        carry on. Nothing in the copy gives anyone access: people, invites, roles, API keys, pairings and the
+        audit log are not loaded, and every id is new. Screens arrive with no device.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [size_bytes]
+              properties:
+                size_bytes: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: The upload already started for this size
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '201':
+          description: Ready for parts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: '`organization_not_empty` or `import_in_progress`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: '`storage_not_configured` or `invalid_import` (`too_large`)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
+
+  /v1/imports/{importId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: importId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getImport
+      tags: [exports]
+      description: Org admins. Progress, and which parts have arrived.
+      responses:
+        '200':
+          description: The import
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteImport
+      tags: [exports]
+      description: Org admins. Cancels an upload or a running import, or clears a finished one. Imported content stays.
+      responses:
+        '204': { description: Removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/imports/{importId}/parts/{number}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: importId, in: path, required: true, schema: { type: string } }
+      - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    put:
+      operationId: putImportPart
+      tags: [exports]
+      description: Org admins. One part of the zip, as the raw bytes. Sending a part again replaces it.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '204': { description: Stored }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`import_in_progress` (it is no longer uploading)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/imports/{importId}/start:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: importId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: startImport
+      tags: [exports]
+      description: |
+        Org admins. Queues the import once every part has arrived. The copy is checked, its files are copied and
+        verified, and everything appears at once when it is done. Nothing is added if it fails.
+      responses:
+        '202':
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`organization_not_empty` or `import_in_progress`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: '`upload_incomplete` (`parts_missing`)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /v1/exports:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -4537,6 +4660,9 @@ components:
             - `busy`: the server is working on other large reads; retry shortly (503); reason `per_principal_limit` means this principal already has one large read in flight (503). Try: wait a moment and retry.
             - `control_needs_input`. Try: pick an output that takes input.
             - `export_in_progress`: a copy is already being prepared (409). Try: wait for it to finish.
+            - `import_in_progress`: an import is already uploading or running (409). Try: wait for it, or cancel it.
+            - `invalid_import`: `too_large` (the file is bigger than this organization can take). Try: choose the zip from Download a Copy.
+            - `organization_not_empty`: an import needs an organization with no content (409). Try: import into a new organization.
             - `file_too_large`. Try: pick a smaller file.
             - `forbidden`: `admin_required`, `confidence_command_not_allowed`, `folder_edit_required`, `group_editor_required`, `group_manage_required`, `group_operator_required`, `playlist_edit_required`, `rights_lost`, `screen_editor_required`, `screen_not_controlled`, `screen_not_yours`, `screen_operator_required`, `soundtrack_edit_required`, `space_admin_required`, `space_editor_required`. Try: ask an admin for the needed role.
             - `hash_mismatch`: `joined`, `object`. Try: upload the file again.
@@ -4596,7 +4722,7 @@ components:
             - `unknown_output`. Try: refresh and pick another output.
             - `unknown_screen`. Try: refresh and pick another screen.
             - `unknown_user`. Try: invite them by email.
-            - `upload_incomplete`: `not_joined`, `part_unsigned`, `s3_refused`. Try: upload the file again.
+            - `upload_incomplete`: `not_joined`, `part_unsigned`, `parts_missing`, `s3_refused`. Try: upload the file again.
             - `version_conflict`: `assignments`, `playlist`, `soundtrack`, `template`. Try: reload and redo the change.
             - `default_profile`: Try: make another profile the default first.
             - `default_required`: Try: make another profile the default.
@@ -5595,6 +5721,36 @@ components:
       type: string
       description: '`edit`: editor in the space. `view`: operator.'
       enum: [edit, view]
+
+    Import:
+      type: object
+      required: [id, status, size_bytes, part_size, part_count, received_parts, created_at, bytes_done, bytes_total]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [uploading, queued, running, done, failed] }
+        size_bytes: { type: integer, format: int64 }
+        part_size: { type: integer, format: int64 }
+        part_count: { type: integer }
+        received_parts: { type: array, items: { type: integer }, description: While uploading }
+        created_at: { type: string, format: date-time }
+        requested_by_name: { type: string }
+        finished_at: { type: string, format: date-time }
+        bytes_done: { type: integer, format: int64, description: 'File bytes copied so far, of `bytes_total`' }
+        bytes_total: { type: integer, format: int64 }
+        error: { type: string, description: 'Why it failed, in plain English' }
+        result: { $ref: '#/components/schemas/ImportResult' }
+
+    ImportResult:
+      type: object
+      required: [spaces, files, playlists, screens, schedules, people, missing_files]
+      properties:
+        spaces: { type: integer }
+        files: { type: integer }
+        playlists: { type: integer }
+        screens: { type: integer }
+        schedules: { type: integer }
+        people: { type: integer, description: 'People the copy names. None of them get access; invite them.' }
+        missing_files: { type: array, items: { type: string }, description: Files the copy lists but could not supply }
 
     Export:
       type: object

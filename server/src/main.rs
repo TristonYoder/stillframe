@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(screen_server::limits::run(state.clone()));
     tokio::spawn(screen_server::alerts::run(state.clone()));
     tokio::spawn(screen_server::export::run(state.clone()));
+    tokio::spawn(screen_server::import::run(state.clone()));
     if cfg.telemetry {
         tokio::spawn(telemetry::run(state.clone(), errors));
     }

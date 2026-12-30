@@ -16,6 +16,8 @@ use crate::{
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MAX_NOTES_CHARS: usize = 4000;
 pub const MAX_SECTIONS: usize = 200;
+pub const MAX_ITEMS: usize = 1000;
+pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_SLIDE_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_TEMPLATE_SOURCE_BYTES: usize = 1024 * 1024;
 /// A playlist's items and sections together, as stored.
