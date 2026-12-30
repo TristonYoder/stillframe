@@ -775,6 +775,101 @@ async fn delete_bucket_blob(s: &AppState, sha: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// The folder at a space's top level where the editor keeps slides' pictures.
+pub const RENDER_FOLDER: &str = "Slides";
+
+/// Marks a top-level "Slides" folder as the renders' own, hidden while it holds nothing else.
+pub async fn mark_render_folder(s: &AppState, folder_id: &str) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE media_folders SET slide_renders = 1
+         WHERE id = ? AND parent_id IS NULL AND name = ?2 COLLATE NOCASE",
+    )
+    .bind(folder_id)
+    .bind(RENDER_FOLDER)
+    .execute(&s.db)
+    .await?;
+    Ok(())
+}
+
+/// Folders that only hold slides' pictures, or nothing: not shown to anyone.
+pub async fn hidden_folders(s: &AppState) -> ApiResult<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_folders f WHERE slide_renders = 1
+           AND NOT EXISTS (SELECT 1 FROM media m
+               WHERE m.folder_id = f.id AND m.slide_render = 0 AND m.trash_id IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM media_folders c WHERE c.parent_id = f.id)
+           AND NOT EXISTS (SELECT 1 FROM playlists p WHERE p.folder_id = f.id)
+           AND NOT EXISTS (SELECT 1 FROM soundtracks t WHERE t.folder_id = f.id)",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Marks slides' pictures in data imported from before they had a mark.
+pub async fn tag_slide_renders(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(include_str!("../../migrations/0058_tag_slide_renders.sql"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// How long a render nothing uses is kept, so Undo and Recently Deleted still find it.
+const RENDER_GRACE_HOURS: i64 = 24;
+
+/// Anything that still names a file: playlists, a slide's design, soundtracks, templates and
+/// deleted playlists that can still be restored.
+const MEDIA_USED: &str = "(id IN (SELECT media_id FROM playlist_uses)
+    OR id IN (SELECT media_id FROM playlist_source_media)
+    OR id IN (SELECT media_id FROM soundtrack_media)
+    OR id IN (SELECT media_id FROM template_media)
+    OR id IN (SELECT j.value FROM trash t, json_each(t.data, '$.media') j)
+    OR id IN (SELECT j.value FROM trash t, json_each(t.data, '$.design_media') j))";
+
+/// Deletes slides' pictures that nothing has used for a day: a deleted slide's, and those a
+/// later drawing replaced. Only renders, never a file someone added.
+pub async fn sweep_renders(s: &AppState, at: chrono::DateTime<chrono::Utc>) -> ApiResult<usize> {
+    let _gate = s.media_gate.lock().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE media SET render_unused_at = NULL
+         WHERE slide_render = 1 AND render_unused_at IS NOT NULL AND {MEDIA_USED}"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE media SET render_unused_at = ?
+         WHERE slide_render = 1 AND render_unused_at IS NULL AND trash_id IS NULL
+           AND NOT {MEDIA_USED}"
+    )))
+    .bind(crate::util::stamp(at))
+    .execute(&mut *tx)
+    .await?;
+    let gone: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM media WHERE slide_render = 1 AND trash_id IS NULL AND render_unused_at <= ?
+           AND NOT {MEDIA_USED}
+         RETURNING id, object_key, space_id"
+    )))
+    .bind(crate::util::stamp(
+        at - chrono::Duration::hours(RENDER_GRACE_HOURS),
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, _, _) in &gone {
+        notices::resolve_media_missing(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    for (id, key, _) in &gone {
+        if let Err(e) = release_object(s, key, id).await {
+            tracing::warn!("deleting slide picture {key}: {}", e.message);
+        }
+    }
+    for space in gone.iter().map(|g| &g.2).collect::<HashSet<_>>() {
+        notify_media_changed(s, space, None);
+    }
+    Ok(gone.len())
+}
+
 /// Deletes a storage object unless another media row still uses it.
 /// The caller must hold `media_gate`.
 pub async fn release_object(s: &AppState, object_key: &str, except: &str) -> ApiResult<()> {

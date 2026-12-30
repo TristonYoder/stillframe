@@ -48,6 +48,9 @@ pub struct MediaInput {
     pub source_sha256: Option<String>,
     pub source_fingerprint: Option<String>,
     pub thumbnail_sha256: Option<String>,
+    /// A slide's picture, made by the editor: served to players, never listed.
+    #[serde(default)]
+    pub slide_render: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +89,8 @@ pub struct Media {
     pub missing_at: Option<String>,
     pub created_by: Option<String>,
     pub created_at: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub slide_render: bool,
     #[sqlx(skip)]
     pub missing: bool,
     #[sqlx(skip)]
@@ -100,7 +105,7 @@ impl Media {
     }
 }
 
-pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, missing_at, created_by, created_at";
+pub const MEDIA_COLUMNS: &str = "id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, missing_at, created_by, created_at, slide_render";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]

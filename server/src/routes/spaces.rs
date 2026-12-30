@@ -380,7 +380,7 @@ pub async fn delete(
         .fetch_one(&s.db)
         .await?;
     let (media, playlists, soundtracks, spaces): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1 AND trash_id IS NULL), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
+        "SELECT (SELECT COUNT(*) FROM media WHERE space_id = ?1 AND trash_id IS NULL AND slide_render = 0), (SELECT COUNT(*) FROM playlists WHERE space_id = ?1),
                 (SELECT COUNT(*) FROM soundtracks WHERE space_id = ?1), (SELECT COUNT(*) FROM spaces)",
     )
     .bind(&id)

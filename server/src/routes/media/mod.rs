@@ -32,6 +32,8 @@ pub struct ListQuery {
     kind: Option<String>,
     source_sha256: Option<String>,
     source_fingerprint: Option<String>,
+    /// Slides' own pictures, which only an editor drawing them needs.
+    include_renders: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -77,6 +79,7 @@ pub async fn list(
            AND (?4 IS NULL OR space_id = ?4)
            AND (?5 IS NULL OR source_fingerprint = ?5)
            AND (?6 IS NULL OR space_id IN (SELECT value FROM json_each(?6)))
+           AND (?9 OR slide_render = 0)
          ORDER BY path COLLATE NOCASE
          LIMIT ?7 OFFSET ?8"
     )))
@@ -88,6 +91,7 @@ pub async fn list(
     .bind(&space_filter_json)
     .bind(limit)
     .bind(offset)
+    .bind(q.include_renders.unwrap_or(false))
     .fetch_all(&s.db)
     .await?;
     Ok(Json(
@@ -214,7 +218,7 @@ async fn check_media_caps(s: &AppState, p: &Principal) -> ApiResult<()> {
     crate::limits::quota_for_person(
         s,
         p,
-        "SELECT COUNT(*) FROM media WHERE created_by = ? AND trash_id IS NULL",
+        "SELECT COUNT(*) FROM media WHERE created_by = ? AND trash_id IS NULL AND slide_render = 0",
         s.cfg.max_media_per_person,
         "media files",
     )
@@ -255,12 +259,13 @@ pub async fn create(
     let gate = s.media_gate.lock().await;
     require_target(&s, &key).await?;
     let id = new_id();
+    let render = input.slide_render && input.kind.as_str() == "image";
     let mut tx = crate::auth::begin_space_edit(&s, &p, &space.id).await?;
     sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
             codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
-            sha_verified)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            sha_verified, slide_render)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&space.id)
@@ -286,10 +291,14 @@ pub async fn create(
     .bind(p.person())
     .bind(now())
     .bind(sha_verified)
+    .bind(render)
     .execute(&mut *tx)
     .await
     .map_err(taken_or)?;
     tx.commit().await?;
+    if render {
+        library::mark_render_folder(&s, &input.folder_id).await?;
+    }
     forget_target(&s, &key).await?;
     drop(gate);
     library::notify_media_changed(&s, &space.id, Some(&input.folder_id));
@@ -302,6 +311,10 @@ pub async fn create(
 async fn editable(s: &AppState, p: &Principal, id: &str) -> ApiResult<(Media, Tree)> {
     super::assignments::require_user(p)?;
     let m = library::fetch_media(s, id).await?;
+    // Not a file anyone manages: it goes with its slide.
+    if m.slide_render {
+        return Err(ApiError::missing(crate::error::missing::FILE));
+    }
     let tree = Tree::load(s).await?;
     match &m.folder_id {
         Some(f) => access::require_folder(p, &tree, f, Access::Edit)?,
@@ -494,10 +507,12 @@ pub(super) async fn copy_into_space(
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
             .fetch_one(&s.db)
             .await?;
-        let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE created_by = ?")
-            .bind(p.person())
-            .fetch_one(&s.db)
-            .await?;
+        let mine: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE created_by = ? AND slide_render = 0",
+        )
+        .bind(p.person())
+        .fetch_one(&s.db)
+        .await?;
         let adding = to_copy.len() as i64;
         let over = [
             (count, crate::limits::MAX_MEDIA),
@@ -514,22 +529,38 @@ pub(super) async fn copy_into_space(
             .with("max", max));
         }
         crate::limits::charge_rows(s, p, to_copy.len())?;
-        let folder =
-            super::media_folders::landing_folder(s, p, &dest_space.id, &folder_name(source_name))
-                .await?;
-        let tree = Tree::load(s).await?;
-        let path = tree.path(&folder);
         // Rows that share an object share the copy too.
         let mut by_key: HashMap<&str, String> = HashMap::new();
-        for m in to_copy {
-            let new = match by_key.get(m.object_key.as_str()) {
-                Some(new) => new.clone(),
-                None => super::media::copy_row(s, p, m, &dest_space.id, &folder, &path).await?,
-            };
-            by_key.insert(&m.object_key, new.clone());
-            map.insert(m.id.clone(), new);
+        // Slides' pictures go to the folder the editor keeps them in, not in with the files.
+        for (renders, folder_name) in [
+            (false, folder_name(source_name)),
+            (true, library::RENDER_FOLDER.to_string()),
+        ] {
+            let batch: Vec<&Media> = to_copy
+                .iter()
+                .copied()
+                .filter(|m| m.slide_render == renders)
+                .collect();
+            if batch.is_empty() {
+                continue;
+            }
+            let folder =
+                super::media_folders::landing_folder(s, p, &dest_space.id, &folder_name).await?;
+            if renders {
+                library::mark_render_folder(s, &folder).await?;
+            }
+            let tree = Tree::load(s).await?;
+            let path = tree.path(&folder);
+            for m in batch {
+                let new = match by_key.get(m.object_key.as_str()) {
+                    Some(new) => new.clone(),
+                    None => super::media::copy_row(s, p, m, &dest_space.id, &folder, &path).await?,
+                };
+                by_key.insert(&m.object_key, new.clone());
+                map.insert(m.id.clone(), new);
+            }
+            library::notify_media_changed(s, &dest_space.id, Some(&folder));
         }
-        library::notify_media_changed(s, &dest_space.id, Some(&folder));
     }
     Ok(map)
 }
@@ -569,9 +600,9 @@ pub(super) async fn copy_row(
     let done = sqlx::query(
         "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width, height, duration_ms,
             codec, hdr, frame_rate, source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, created_by, created_at,
-            sha_verified)
+            sha_verified, slide_render)
          SELECT ?, ?, ?, ?, ?, object_key, kind, sha256, mime, width, height, duration_ms, codec, hdr, frame_rate,
-            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?, sha_verified
+            source_filename, source_sha256, source_fingerprint, thumbnail_sha256, size, ?, ?, sha_verified, slide_render
          FROM media WHERE id = ? AND missing_at IS NULL",
     )
     .bind(&id)
@@ -611,6 +642,9 @@ pub async fn copy(
     check_media_caps(&s, &p).await?;
     let gate = s.media_gate.lock().await;
     let (source, _) = visible(&s, &p, &id).await?;
+    if source.slide_render {
+        return Err(ApiError::missing(crate::error::missing::FILE));
+    }
     if source.missing_at.is_some() {
         return Err(file_deleted());
     }

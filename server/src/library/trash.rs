@@ -279,6 +279,9 @@ pub async fn list_trash(
     type Extra = (i64, i64, i64, i64, Option<String>);
     let rows: Vec<TrashRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TRASH_COLUMNS} FROM trash WHERE (?1 IS NULL OR space_id = ?1)
+           -- Not an entry that holds nothing but slides' pictures.
+           AND NOT (EXISTS (SELECT 1 FROM media m WHERE m.trash_id = trash.id AND m.slide_render = 1)
+             AND NOT EXISTS (SELECT 1 FROM media m WHERE m.trash_id = trash.id AND m.slide_render = 0))
          ORDER BY deleted_at DESC, rowid DESC"
     )))
     .bind(space_id)
@@ -294,12 +297,12 @@ pub async fn list_trash(
         let kind = TrashKind::parse(&r.kind);
         let (file_count, size, playlist_count, schedule_count, thumbnail): Extra = sqlx::query_as(
             "SELECT
-               (SELECT COUNT(*) FROM media WHERE trash_id = ?1),
+               (SELECT COUNT(*) FROM media WHERE trash_id = ?1 AND slide_render = 0),
                (SELECT COALESCE(SUM(size), 0) FROM media WHERE trash_id = ?1),
                (SELECT COUNT(DISTINCT pm.playlist_id) FROM playlist_uses pm
                   JOIN media m ON m.id = pm.media_id WHERE m.trash_id = ?1),
                (SELECT COALESCE(json_array_length(data, '$.entries'), 0) FROM trash WHERE id = ?1),
-               (SELECT thumbnail_sha256 FROM media WHERE thumbnail_sha256 IS NOT NULL
+               (SELECT thumbnail_sha256 FROM media WHERE thumbnail_sha256 IS NOT NULL AND slide_render = 0
                   AND (trash_id = ?1 OR id IN (SELECT j.value FROM trash t,
                        json_each(t.data, '$.media') j WHERE t.id = ?1))
                   ORDER BY path LIMIT 1)",
@@ -764,7 +767,8 @@ pub async fn drop_space_trash(
     .fetch_all(&mut *conn)
     .await?;
     let files: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "DELETE FROM media WHERE space_id = ? AND (trash_id IS NOT NULL OR missing_at IS NOT NULL)
+        "DELETE FROM media WHERE space_id = ?
+           AND (trash_id IS NOT NULL OR missing_at IS NOT NULL OR slide_render = 1)
            AND id NOT IN (SELECT media_id FROM playlist_uses)
            AND id NOT IN (SELECT media_id FROM soundtrack_media)
            AND id NOT IN (SELECT media_id FROM template_media)

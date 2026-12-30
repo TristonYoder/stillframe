@@ -225,6 +225,7 @@ async fn load(
         insert(conn, &data::BLOBS, b, "INSERT OR IGNORE").await?;
     }
     add_keep_original(conn).await?;
+    crate::library::tag_slide_renders(conn).await?;
     // A name or zone set in the old server's configuration isn't among its settings.
     for (key, field) in [("org_name", "name"), ("org_timezone", "timezone")] {
         if let Some(value) = manifest["organization"][field].as_str() {

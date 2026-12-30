@@ -589,6 +589,9 @@ pub async fn run(s: AppState) {
         if let Err(e) = sweep(&s).await {
             tracing::warn!("retention sweep failed: {e}");
         }
+        if let Err(e) = crate::library::sweep_renders(&s, chrono::Utc::now()).await {
+            tracing::warn!("removing unused slide pictures failed: {}", e.message);
+        }
     }
 }
 

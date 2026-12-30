@@ -199,7 +199,7 @@ pub(super) fn name_taken(e: sqlx::Error) -> ApiError {
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<super::ListQuery>,
+    ApiQuery(q): ApiQuery<FolderQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {
@@ -208,10 +208,12 @@ pub async fn list(
     // Paths are walked and lowercased for every visible folder; don't let listings pile up.
     let _heavy = crate::limits::heavy(&s, &p).await?;
     let tree = Tree::load(&s).await?;
+    let hidden = library::hidden_folders(&s).await?;
     let mut out: Vec<(String, String, Value)> = tree
         .folders
         .values()
         .filter(|f| q.space_id.as_ref().is_none_or(|sp| *sp == f.space_id))
+        .filter(|f| q.include_renders.unwrap_or(false) || !hidden.contains(&f.id))
         .filter_map(|f| {
             let a = access::folder_access(&p, &tree, &f.id);
             (a != Access::None).then(|| {
@@ -225,6 +227,13 @@ pub async fn list(
         .collect();
     out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     Ok(Json(out.into_iter().map(|(_, _, v)| v).collect()))
+}
+
+#[derive(Deserialize)]
+pub struct FolderQuery {
+    space_id: Option<String>,
+    /// Also the folders that only hold slides' pictures.
+    include_renders: Option<bool>,
 }
 
 /// The folder tree, for a caller with at least `min` on the folder.
@@ -281,6 +290,33 @@ pub async fn create(
     )
     .await?;
     let name = library::check_name(&input.name)?;
+    // A hidden folder of slides' pictures by this name becomes the person's own.
+    if input.parent_id.is_none() {
+        let hidden = library::hidden_folders(&s).await?;
+        let tree = Tree::load(&s).await?;
+        let taken = tree.folders.values().find(|f| {
+            hidden.contains(&f.id)
+                && f.space_id == input.space_id
+                && f.parent_id.is_none()
+                && f.name.eq_ignore_ascii_case(&name)
+        });
+        if let Some(f) = taken {
+            drop(crate::auth::begin_space_edit(&s, &p, &input.space_id).await?);
+            sqlx::query("UPDATE media_folders SET slide_renders = 0 WHERE id = ?")
+                .bind(&f.id)
+                .execute(&s.db)
+                .await?;
+            library::notify_media_changed(&s, &input.space_id, None);
+            return Ok((
+                StatusCode::CREATED,
+                Json(folder_json(
+                    &tree,
+                    &f.id,
+                    access::folder_access(&p, &tree, &f.id),
+                )),
+            ));
+        }
+    }
     if let Some(pid) = &input.parent_id {
         let tree = Tree::load(&s).await?;
         let parent = tree.get(pid)?;

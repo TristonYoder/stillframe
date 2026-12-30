@@ -58,7 +58,7 @@ async fn checklist(s: &AppState) -> ApiResult<Value> {
     .await?;
     let content = exists(
         s,
-        "SELECT EXISTS(SELECT 1 FROM media WHERE missing_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM media WHERE missing_at IS NULL AND slide_render = 0)",
     )
     .await?;
     let schedule = scheduled(s).await?;

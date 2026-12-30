@@ -37,7 +37,9 @@ const fn table(name: &'static str, file: &'static str, columns: &'static [&'stat
 
 /// Files that are part of the organization: not deleted, or still named by a playlist or
 /// soundtrack. The latter travel without their bytes.
-pub const MEDIA_KEPT: &str = "(trash_id IS NULL
+pub const MEDIA_KEPT: &str = "((trash_id IS NULL
+      AND (slide_render = 0
+        OR EXISTS (SELECT 1 FROM playlist_source_media ps WHERE ps.media_id = media.id)))
     OR EXISTS (SELECT 1 FROM playlist_uses pm WHERE pm.media_id = media.id)
     OR EXISTS (SELECT 1 FROM soundtrack_media sm WHERE sm.media_id = media.id)
     OR EXISTS (SELECT 1 FROM template_media tm WHERE tm.media_id = media.id))";
@@ -134,6 +136,7 @@ pub const TABLES: &[Table] = &[
             "name",
             "created_at",
             "position",
+            "slide_renders",
         ],
     ),
     Table {
@@ -167,6 +170,8 @@ pub const TABLES: &[Table] = &[
                 "created_at",
                 "source_fingerprint",
                 "sha_verified",
+                "slide_render",
+                "render_unused_at",
             ],
         )
     },
@@ -572,6 +577,20 @@ impl Names {
     }
 
     pub fn media(&mut self, row: &Map<String, Value>) -> String {
+        // Slides' pictures are for the importing server, not files to browse.
+        if row
+            .get("slide_render")
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v != 0)
+        {
+            let id = safe_name(text(row, "id"), "slide");
+            let ext = mime_extension(text(row, "mime")).unwrap_or("bin");
+            return unique(
+                &mut self.used,
+                &format!("data/slide-renders/{id}"),
+                &format!(".{ext}"),
+            );
+        }
         let mut parts = vec![];
         let mut folder = row.get("folder_id").and_then(Value::as_str);
         while let Some((name, parent)) = folder.and_then(|id| self.folders.get(id)) {

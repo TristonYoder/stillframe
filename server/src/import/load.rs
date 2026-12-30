@@ -179,6 +179,8 @@ fn address(email: Option<&str>) -> Option<String> {
 
 #[derive(Deserialize)]
 struct FolderRow {
+    #[serde(default, deserialize_with = "maybe_flag")]
+    slide_renders: Option<bool>,
     id: String,
     space_id: String,
     parent_id: Option<String>,
@@ -189,6 +191,8 @@ struct FolderRow {
 
 #[derive(Deserialize)]
 struct MediaRow {
+    #[serde(default, deserialize_with = "maybe_flag")]
+    slide_render: Option<bool>,
     id: String,
     space_id: String,
     folder_id: Option<String>,
@@ -916,13 +920,14 @@ impl Plan {
             }
             insert!(
                 out,
-                "INSERT INTO media_folders (id, space_id, parent_id, name, created_at, position) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO media_folders (id, space_id, parent_id, name, created_at, position, slide_renders) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 ids.need("folder", &f.id, FILE)?,
                 ids.need("space", &f.space_id, FILE)?,
                 ids.opt("folder", f.parent_id.as_deref()),
                 file_name(FILE, &f.name)?,
                 util::now(),
                 f.position,
+                i64::from(f.slide_renders.unwrap_or(false)),
             );
         }
         // A folder an item may sit in: known, and in that space.
@@ -1581,8 +1586,8 @@ impl Plan {
             sqlx::query(
                 "INSERT INTO media (id, space_id, folder_id, name, path, object_key, kind, sha256, mime, width,
                  height, duration_ms, codec, hdr, frame_rate, source_filename, source_sha256, thumbnail_sha256,
-                 size, missing_at, created_at, source_fingerprint) VALUES
-                 (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 size, missing_at, created_at, source_fingerprint, slide_render) VALUES
+                 (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&m.id)
             .bind(&m.space)
@@ -1606,6 +1611,7 @@ impl Plan {
             .bind(gone.then(util::now))
             .bind(r.created_at.clone().unwrap_or_else(util::now))
             .bind(&r.source_fingerprint)
+            .bind(r.slide_render.unwrap_or(false))
             .execute(&mut *conn)
             .await?;
         }
@@ -1642,6 +1648,7 @@ impl Plan {
             .execute(&mut *conn)
             .await?;
         }
+        crate::library::tag_slide_renders(conn).await?;
         Ok(())
     }
 }
