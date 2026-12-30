@@ -929,6 +929,25 @@ paths:
         '413': { description: 'Over 1 MB' }
         '422': { description: 'Not a PNG or JPEG' }
 
+  /v1/brand/logos/{sha256}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: sha256, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getBrandLogo
+      tags: [settings]
+      description: |
+        The bytes of a logo or icon the caller may see, served by this server itself (not a redirect to
+        storage). The web console uses it.
+      responses:
+        '200':
+          description: The picture
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /v1/spaces:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }

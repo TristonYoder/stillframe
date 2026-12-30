@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     Json,
 };
@@ -216,4 +216,30 @@ pub async fn upload_logo(
     }
     let sha = library::store_org_blob(&s, &p, bytes.to_vec()).await?;
     Ok(Json(serde_json::json!({ "sha256": sha })))
+}
+
+/// A logo or icon's bytes, for a page that may only load from this server: the web console.
+pub async fn logo(
+    State(s): State<AppState>,
+    p: Principal,
+    Path(sha): Path<String>,
+) -> ApiResult<([(header::HeaderName, &'static str); 1], Vec<u8>)> {
+    let missing = || ApiError::missing(crate::error::missing::LOGO);
+    if !library::logo_readable(&s, &p, &sha).await? {
+        return Err(missing());
+    }
+    let bytes = s
+        .storage()?
+        .get_small(
+            &library::bucket_blob_key(&sha),
+            library::LOGO_MAX_BYTES as usize,
+        )
+        .await?
+        .ok_or_else(missing)?;
+    let kind = if bytes.starts_with(canvas::PNG_SIGNATURE) {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    Ok(([(header::CONTENT_TYPE, kind)], bytes))
 }

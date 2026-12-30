@@ -603,7 +603,7 @@ async fn readable_bucket_blob(
 }
 
 /// Whether `p` may read `sha` as a logo; devices only read relevant org/space logos.
-async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
+pub(crate) async fn logo_readable(s: &AppState, p: &Principal, sha: &str) -> ApiResult<bool> {
     if !bucket_blob_known(s, sha).await? {
         return Ok(false);
     }

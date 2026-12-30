@@ -24,7 +24,17 @@ async fn an_icon_is_kept_like_the_logo_and_stays_out_of_the_library() {
     let listed = app.get("/v1/me/organizations").await;
     assert_eq!(listed["organizations"][0]["icon_light_sha256"], icon);
     assert_eq!(app.get("/v1/media").await, json!([]));
-
+    // The console reads the picture from the server itself.
+    let served = app
+        .call("GET", &format!("/v1/brand/logos/{icon}"), None)
+        .await
+        .ok();
+    assert_eq!(&served.body[..], b"square icon");
+    let other = app.upload_bucket(b"not a logo").await;
+    let refused = app
+        .call("GET", &format!("/v1/brand/logos/{other}"), None)
+        .await;
+    assert_eq!(refused.status, 404);
     let made = app
         .call("POST", "/v1/exports", Some(json!({})))
         .await
