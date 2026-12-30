@@ -28,6 +28,10 @@ pub struct Folder {
     /// What the caller may do: `edit` or `view`.
     #[sqlx(skip)]
     access: &'static str,
+    /// Holds nothing but slides' pictures.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
 }
 
 impl Folder {
@@ -57,7 +61,7 @@ async fn notify_folders_changed(s: &AppState) {
 pub async fn list(
     State(s): State<AppState>,
     p: Principal,
-    ApiQuery(q): ApiQuery<super::ListQuery>,
+    ApiQuery(q): ApiQuery<super::media_folders::FolderQuery>,
 ) -> ApiResult<Json<Vec<Folder>>> {
     super::assignments::require_user(&p)?;
     if let Some(space) = &q.space_id {
@@ -69,9 +73,16 @@ pub async fn list(
     .bind(&q.space_id)
     .fetch_all(&s.db)
     .await?;
+    let hidden = crate::library::hidden_folders(&s).await?;
+    let all = q.include_renders.unwrap_or(false);
     Ok(Json(
         rows.into_iter()
             .filter(|f| access::can_see_space(&p, &f.space_id))
+            .filter(|f| all || !hidden.contains(&f.id))
+            .map(|mut f| {
+                f.hidden = hidden.contains(&f.id);
+                f
+            })
             .map(|f| f.for_caller(&p))
             .collect(),
     ))
@@ -125,6 +136,17 @@ pub async fn create(
     )
     .await?;
     let name = clean_name(&input.name)?;
+    if input.parent_id.is_none() {
+        if let Some(id) =
+            crate::library::adopt_hidden_folder(&s, &p, &input.space_id, &name).await?
+        {
+            notify_folders_changed(&s).await;
+            return Ok((
+                StatusCode::CREATED,
+                Json(fetch(&s, &id).await?.for_caller(&p)),
+            ));
+        }
+    }
     let id = new_id();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     require_fresh_editor(&mut tx, &s, &p, &input.space_id).await?;

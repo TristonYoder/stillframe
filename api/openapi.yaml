@@ -2458,6 +2458,11 @@ paths:
       tags: [playlists]
       description: Folders of the spaces the caller has a role in, or of one with `space_id`. One tree for media and playlists.
       parameters:
+        - name: include_renders
+          in: query
+          required: false
+          description: Also the folders that hold nothing but slides' pictures, which are otherwise left out.
+          schema: { type: boolean }
         - name: space_id
           in: query
           required: false
@@ -6147,6 +6152,7 @@ components:
       type: object
       required: [id, space_id, name, path, access, created_at]
       properties:
+        hidden: { type: boolean, description: Holds nothing but slides' pictures; only listed with `include_renders` }
         id: { type: string, format: uuid }
         space_id: { type: string }
         parent_id: { type: string, format: uuid, description: Absent for a top-level folder }
@@ -6564,6 +6570,7 @@ components:
       type: object
       required: [id, space_id, name, position, created_at, access]
       properties:
+        hidden: { type: boolean, description: Holds nothing but slides' pictures; only listed with `include_renders` }
         id: { type: string, format: uuid }
         space_id: { type: string }
         parent_id: { type: string, format: uuid, description: Absent = top level }

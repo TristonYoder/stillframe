@@ -814,6 +814,35 @@ pub async fn tag_slide_renders(conn: &mut sqlx::SqliteConnection) -> sqlx::Resul
     Ok(())
 }
 
+/// A person making a top-level folder by the name of a hidden one gets that one, now in sight.
+pub async fn adopt_hidden_folder(
+    s: &AppState,
+    p: &Principal,
+    space_id: &str,
+    name: &str,
+) -> ApiResult<Option<String>> {
+    let hidden = hidden_folders(s).await?;
+    let found: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM media_folders WHERE space_id = ? AND parent_id IS NULL",
+    )
+    .bind(space_id)
+    .fetch_all(&s.db)
+    .await?;
+    let Some((id, _)) = found
+        .into_iter()
+        .find(|(id, n)| hidden.contains(id) && n.eq_ignore_ascii_case(name))
+    else {
+        return Ok(None);
+    };
+    drop(crate::auth::begin_space_edit(s, p, space_id).await?);
+    sqlx::query("UPDATE media_folders SET slide_renders = 0 WHERE id = ?")
+        .bind(&id)
+        .execute(&s.db)
+        .await?;
+    notify_media_changed(s, space_id, None);
+    Ok(Some(id))
+}
+
 /// How long a render nothing uses is kept, so Undo and Recently Deleted still find it.
 const RENDER_GRACE_HOURS: i64 = 24;
 

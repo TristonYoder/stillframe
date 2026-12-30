@@ -217,11 +217,13 @@ pub async fn list(
         .filter_map(|f| {
             let a = access::folder_access(&p, &tree, &f.id);
             (a != Access::None).then(|| {
-                (
-                    f.space_id.clone(),
-                    tree.path(&f.id).to_lowercase(),
-                    folder_json(&tree, &f.id, a),
-                )
+                (f.space_id.clone(), tree.path(&f.id).to_lowercase(), {
+                    let mut v = folder_json(&tree, &f.id, a);
+                    if hidden.contains(&f.id) {
+                        v["hidden"] = json!(true);
+                    }
+                    v
+                })
             })
         })
         .collect();
@@ -231,9 +233,9 @@ pub async fn list(
 
 #[derive(Deserialize)]
 pub struct FolderQuery {
-    space_id: Option<String>,
+    pub(super) space_id: Option<String>,
     /// Also the folders that only hold slides' pictures.
-    include_renders: Option<bool>,
+    pub(super) include_renders: Option<bool>,
 }
 
 /// The folder tree, for a caller with at least `min` on the folder.
@@ -290,29 +292,15 @@ pub async fn create(
     )
     .await?;
     let name = library::check_name(&input.name)?;
-    // A hidden folder of slides' pictures by this name becomes the person's own.
     if input.parent_id.is_none() {
-        let hidden = library::hidden_folders(&s).await?;
-        let tree = Tree::load(&s).await?;
-        let taken = tree.folders.values().find(|f| {
-            hidden.contains(&f.id)
-                && f.space_id == input.space_id
-                && f.parent_id.is_none()
-                && f.name.eq_ignore_ascii_case(&name)
-        });
-        if let Some(f) = taken {
-            drop(crate::auth::begin_space_edit(&s, &p, &input.space_id).await?);
-            sqlx::query("UPDATE media_folders SET slide_renders = 0 WHERE id = ?")
-                .bind(&f.id)
-                .execute(&s.db)
-                .await?;
-            library::notify_media_changed(&s, &input.space_id, None);
+        if let Some(id) = library::adopt_hidden_folder(&s, &p, &input.space_id, &name).await? {
+            let tree = Tree::load(&s).await?;
             return Ok((
                 StatusCode::CREATED,
                 Json(folder_json(
                     &tree,
-                    &f.id,
-                    access::folder_access(&p, &tree, &f.id),
+                    &id,
+                    access::folder_access(&p, &tree, &id),
                 )),
             ));
         }

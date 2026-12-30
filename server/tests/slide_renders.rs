@@ -94,6 +94,13 @@ async fn renders_are_served_but_never_listed_or_managed() {
     assert_eq!(ids(&all), [render.as_str()]);
     assert_eq!(all[0]["slide_render"], true);
     assert_eq!(app.get("/v1/media-folders").await, json!([]));
+    assert_eq!(app.get("/v1/folders").await, json!([]));
+    assert_eq!(
+        app.get("/v1/folders?include_renders=true").await[0]["hidden"],
+        true
+    );
+    let folders = app.get("/v1/media-folders?include_renders=true").await;
+    assert_eq!(folders[0]["hidden"], true);
     assert_eq!(app.get(&format!("/v1/media/{render}")).await["id"], render);
     // Its bytes count.
     let spaces = app.get("/v1/spaces").await;
@@ -144,6 +151,7 @@ async fn renders_are_served_but_never_listed_or_managed() {
     assert_eq!(made, folder);
     assert_eq!(ids(&app.get("/v1/media-folders").await), [folder.as_str()]);
     assert_eq!(app.get("/v1/media").await, json!([]));
+    assert_eq!(ids(&app.get("/v1/folders").await), [folder.as_str()]);
 }
 
 #[tokio::test]
