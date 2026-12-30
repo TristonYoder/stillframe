@@ -706,7 +706,6 @@ mod tests {
             owner: owner.map(str::to_string),
             guest_screen_id: None,
             service: false,
-            acting_pairer: false,
         }
     }
 

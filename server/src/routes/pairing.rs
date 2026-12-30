@@ -212,12 +212,8 @@ pub async fn claim(
     p: Principal,
     ApiJson(input): ApiJson<Claim>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    // People pair screens, and so do keys given the pairing scope. Nothing else.
-    let p = match crate::auth::as_pairer(&s, &p).await? {
-        Some(pairer) if input.replace_screen_id.is_none() => pairer,
-        _ => p,
-    };
-    if p.is_device() || (p.is_key() && !p.acting_pairer) {
+    // People pair screens, and API keys with the same rights. Devices never do.
+    if p.is_device() {
         return Err(ApiError::forbidden());
     }
     if let Some(screen_id) = input.replace_screen_id.clone() {
@@ -366,16 +362,7 @@ pub async fn claim(
     }
     tx.commit().await?;
     super::screens::node_updated(&s, &node_id).await;
-    if p.acting_pairer {
-        crate::audit::record(
-            &s,
-            Some(&p),
-            "node.paired",
-            Some(&node_id),
-            serde_json::json!({ "name": name, "space_ids": spaces }),
-        )
-        .await;
-    }
+    record_key_pairing(&s, &p, &node_id, &name, &spaces).await;
     let body = match screen_id {
         Some(sid) => {
             let w = World::load(&s).await?;
@@ -398,6 +385,20 @@ pub async fn claim(
         )?,
     };
     Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// A screen added by a key is in the audit log under the key's name.
+async fn record_key_pairing(
+    s: &AppState,
+    p: &Principal,
+    node_id: &str,
+    name: &str,
+    spaces: &[String],
+) {
+    if p.is_key() {
+        let detail = serde_json::json!({ "name": name, "space_ids": spaces });
+        crate::audit::record(s, Some(p), "node.paired", Some(node_id), detail).await;
+    }
 }
 
 /// Old and new device addresses. A match only suggests one network.
@@ -464,7 +465,7 @@ pub async fn preview(
     p: Principal,
     ApiQuery(q): ApiQuery<PreviewQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if p.is_device() || p.is_key() {
+    if p.is_device() {
         return Err(ApiError::forbidden());
     }
     let screen = match &q.replace_screen_id {
@@ -671,6 +672,7 @@ async fn claim_replace(
         return Err(code_not_found());
     }
     tx.commit().await?;
+    record_key_pairing(s, p, &node_id, &name, &spaces).await;
 
     if let Some(old) = &old_node {
         s.forget_device_tokens(old);

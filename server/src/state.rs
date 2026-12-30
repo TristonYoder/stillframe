@@ -402,6 +402,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0053_move.sql"),
     include_str!("../migrations/0054_app_updates.sql"),
     include_str!("../migrations/0055_key_pairing.sql"),
+    include_str!("../migrations/0056_drop_key_pairing.sql"),
 ];
 /// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[
@@ -471,8 +472,11 @@ async fn migrate(db: &SqlitePool, data_dir: &std::path::Path) -> anyhow::Result<
         (1..).zip(LEGACY.iter().copied()).collect()
     };
     let next = (BASELINE_VERSION + 1..).zip(NEXT.iter().copied());
+    // One connection throughout: another may still hold the schema from before an earlier step, and
+    // SQLite then refuses to alter a column that step added.
+    let mut conn = db.acquire().await?;
     for (version, sql) in start.into_iter().chain(next).filter(|(v, _)| *v > current) {
-        let mut tx = db.begin().await?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         sqlx::raw_sql(sql).execute(&mut *tx).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {version}"

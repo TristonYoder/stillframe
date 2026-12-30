@@ -67,19 +67,6 @@ pub async fn visible(s: &AppState, p: &Principal, node_id: &str) -> ApiResult<No
     Ok(row)
 }
 
-/// `p` acting as the pairer of the device, if it is the key that paired it; otherwise `p`.
-async fn own_pairer(s: &AppState, p: Principal, node_id: &str) -> ApiResult<Principal> {
-    let made_by: Option<Option<String>> =
-        sqlx::query_scalar("SELECT created_by FROM nodes WHERE id = ?")
-            .bind(node_id)
-            .fetch_optional(&s.db)
-            .await?;
-    if made_by.flatten().as_deref() != Some(p.subject.as_str()) {
-        return Ok(p);
-    }
-    Ok(crate::auth::as_pairer(s, &p).await?.unwrap_or(p))
-}
-
 /// Remembers why a token stopped working. Run in-transaction before removing or changing it.
 pub async fn tombstone(
     tx: &mut sqlx::SqliteConnection,
@@ -298,8 +285,6 @@ pub async fn delete(
     ApiQuery(q): ApiQuery<DeleteQuery>,
 ) -> ApiResult<StatusCode> {
     fetch_row(&s, &id).await?;
-    // A key with the pairing scope unpairs what it paired, while it stays in its spaces.
-    let p = own_pairer(&s, p, &id).await?;
     // An org admin, or an admin of every space the device's screens are in.
     let audience = s.node_spaces(&id).await;
     access::require_device_admin(&p, &crate::reach::without_everyone(&s, &audience).await?)?;
@@ -313,7 +298,7 @@ pub async fn delete(
     let screen_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let keep = matches!(q.screens, ScreensMode::Keep);
     // Deleting screens needs what `DELETE /v1/screens/{id}` needs.
-    if !keep && !rows.is_empty() && !p.acting_pairer {
+    if !keep && !rows.is_empty() {
         p.require_admin()?;
     }
     let removed_by_helper = if keep {
@@ -524,12 +509,6 @@ pub async fn assign_output(
     // Access as it is now that the body is in, not as it was when the request began.
     let p = crate::auth::refreshed(&s, &p).await?;
     super::assignments::require_user(&p)?;
-    // A pairing key may give a device it paired its first screen; nothing else here is wider.
-    let p = if input.action == "new_screen" {
-        own_pairer(&s, p, &id).await?
-    } else {
-        p
-    };
     let node = visible(&s, &p, &id).await?;
     if !super::assignments::can_manage_node(&p, &s.node_spaces(&id).await) {
         return Err(ApiError::forbidden()

@@ -1986,32 +1986,117 @@ async fn text_shown_to_the_approver_cannot_spoof() {
 }
 
 #[tokio::test]
-async fn keys_cannot_claim_pairings() {
+async fn keys_pair_exactly_as_a_person_with_their_role_would() {
     let o = org().await;
     let app = &o.app;
+    let la = space_admin(&o).await;
+    let key = |token: &str, body: Value| {
+        let token = token.to_string();
+        async move {
+            let r = app
+                .call_as(&token, "POST", "/v1/api-keys", Some(body))
+                .await
+                .created();
+            r.json()["token"].as_str().unwrap().to_string()
+        }
+    };
+    let editor = key(
+        &la,
+        json!({ "name": "e", "role": "editor", "space_ids": [o.lobby] }),
+    )
+    .await;
+    let admin = key(
+        &la,
+        json!({ "name": "a", "role": "admin", "space_ids": [o.lobby] }),
+    )
+    .await;
+    let code = || async { app.public("POST", "/v1/pairing").await.json()["code"].clone() };
+    let claim = |token: &str, body: Value| {
+        let token = token.to_string();
+        async move {
+            app.call_as(&token, "POST", "/v1/pairing/claim", Some(body))
+                .await
+        }
+    };
+    let lobby = |code: Value| json!({ "code": code, "name": "TV", "space_ids": [o.lobby] });
+
+    let r = claim(&editor, lobby(code().await)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    // A space-scoped Admin key pairs nowhere else, and not into no space.
+    let kitchen = json!({ "code": code().await, "name": "TV", "space_ids": [o.kitchen] });
+    let r = claim(&admin, kitchen).await;
+    assert!(r.status.is_client_error(), "{:?}", r.body);
+    let r = claim(&admin, json!({ "code": code().await, "name": "TV" })).await;
+    assert!(r.status.is_client_error(), "{:?}", r.body);
+
+    let mine = claim(&admin, lobby(code().await)).await.created().json();
+    let screen = mine["id"].as_str().unwrap().to_string();
+    let node = mine["node_id"].as_str().unwrap().to_string();
+    // Unpairing as a space admin: the device goes, the screen stays.
+    let path = format!("/v1/nodes/{node}?screens=delete");
+    let r = app.call_as(&editor, "DELETE", &path, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    let r = app.call_as(&admin, "DELETE", &path, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
     let r = app
         .call_as(
-            &o.le,
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "Deck" })),
+            &admin,
+            "DELETE",
+            &format!("/v1/nodes/{node}?screens=keep"),
+            None,
         )
         .await;
-    let key = r.json()["token"].as_str().unwrap().to_string();
-    let s = app.public("POST", "/v1/pairing").await.json();
-    let r = app
-        .call_as(
-            &key,
-            "POST",
-            "/v1/pairing/claim",
-            Some(json!({ "code": s["code"], "name": "TV", "space_ids": [o.lobby] })),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "a control surface's key does not add screens"
+    assert!(r.status.is_success(), "{:?}", r.body);
+    let replace =
+        json!({ "code": code().await, "name": "New", "replace_screen_id": screen.clone() });
+    let r = claim(&editor, replace.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    claim(&admin, replace).await.created();
+
+    // Nothing belonging to the organization.
+    for (method, path) in [
+        ("GET", "/v1/audit-log"),
+        ("GET", "/v1/api-keys"),
+        ("GET", "/v1/users"),
+    ] {
+        let r = app.call_as(&admin, method, path, None).await;
+        assert!(!r.status.is_success(), "{path}: {:?}", r.body);
+    }
+    for (method, path, body) in [
+        ("PATCH", "/v1/org", json!({ "name": "Taken" })),
+        (
+            "PUT",
+            "/v1/spaces/{lobby}/members/u-new",
+            json!({ "role": "admin" }),
+        ),
+    ] {
+        let path = path.replace("{lobby}", &o.lobby);
+        let r = app.call_as(&admin, method, &path, Some(body)).await;
+        assert!(!r.status.is_success(), "{path}: {:?}", r.body);
+    }
+
+    let log = app
+        .call("GET", "/v1/audit-log?limit=200", None)
+        .await
+        .json()
+        .to_string();
+    assert!(
+        log.contains("node.paired") && log.contains("(API key)"),
+        "{log}"
     );
+
+    // Its creator stops being an admin there, and the key stops pairing.
+    sqlx::query("UPDATE space_members SET role = 'editor' WHERE space_id = ?")
+        .bind(&o.lobby)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET groups = '[]'")
+        .execute(&app.state.db)
+        .await
+        .ok();
+    let r = claim(&admin, lobby(code().await)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
 }
 
 #[tokio::test]
@@ -2994,7 +3079,6 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
         owner: None,
         guest_screen_id: None,
         service: false,
-        acting_pairer: false,
     };
 
     // Demotion happens after auth but before the granting write tx (no idp_groups_at bump).
@@ -3041,7 +3125,6 @@ async fn a_write_rechecks_rights_lost_since_the_caller_was_authenticated() {
         owner: None,
         guest_screen_id: None,
         service: false,
-        acting_pairer: false,
     };
 
     // Org removal in DB without bumping idp_groups_at (stale in-flight window).
@@ -3391,7 +3474,6 @@ async fn a_request_in_flight_holds_a_key_to_what_its_creator_holds_now() {
             owner: Some("u-lobby-admin".into()),
             guest_screen_id: None,
             service: false,
-            acting_pairer: false,
         },
     )
     .await
@@ -3479,167 +3561,4 @@ async fn key_sockets_end_when_the_roles_behind_them_fall() {
         .await
         .unwrap();
     assert!(closed(&mut sock, 40).await, "role lowered");
-}
-
-#[tokio::test]
-async fn a_pairing_key_pairs_into_its_spaces_and_unpairs_only_its_own() {
-    let o = org().await;
-    let app = &o.app;
-    let la = space_admin(&o).await;
-    let mint = |token: &str, body: Value| {
-        let token = token.to_string();
-        async move {
-            app.call_as(&token, "POST", "/v1/api-keys", Some(body))
-                .await
-        }
-    };
-
-    // Only an admin of every space the key reaches may give it pairing, and monitors never.
-    for (token, body, want) in [
-        (
-            &o.le,
-            json!({ "name": "k", "role": "editor", "space_ids": [o.lobby], "pairing": true }),
-            "pairing_needs_admin",
-        ),
-        (
-            &la,
-            json!({ "name": "k", "space_ids": [o.kitchen], "pairing": true }),
-            "space_not_held",
-        ),
-    ] {
-        let r = mint(token, body.clone()).await;
-        assert_eq!(r.json()["code"], want, "{body}: {:?}", r.body);
-    }
-    let r = app
-        .call(
-            "POST",
-            "/v1/api-keys",
-            Some(json!({ "name": "k", "role": "monitor", "pairing": true })),
-        )
-        .await;
-    assert_eq!(r.json()["code"], "monitor_cannot_pair", "{:?}", r.body);
-
-    let key_for = |pairing: bool| {
-        let body =
-            json!({ "name": "k", "role": "editor", "space_ids": [o.lobby], "pairing": pairing });
-        let mint = &mint;
-        let la = &la;
-        async move {
-            let r = mint(la, body).await.created();
-            assert_eq!(r.json()["key"]["pairing"], pairing);
-            r.json()["token"].as_str().unwrap().to_string()
-        }
-    };
-    let plain = key_for(false).await;
-    let key = key_for(true).await;
-
-    let code = || async { app.public("POST", "/v1/pairing").await.json()["code"].clone() };
-    let claim = |token: &str, body: Value| {
-        let token = token.to_string();
-        async move {
-            app.call_as(&token, "POST", "/v1/pairing/claim", Some(body))
-                .await
-        }
-    };
-
-    // Without the scope a key pairs nothing.
-    let r = claim(
-        &plain,
-        json!({ "code": code().await, "name": "A", "space_ids": [o.lobby] }),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // Never outside its spaces, never with none, never taking over a screen.
-    let r = claim(
-        &key,
-        json!({ "code": code().await, "name": "A", "space_ids": [o.kitchen] }),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{:?}", r.body);
-    let r = claim(&key, json!({ "code": code().await, "name": "A" })).await;
-    assert_ne!(r.status, StatusCode::CREATED, "{:?}", r.body);
-
-    let mine = claim(
-        &key,
-        json!({ "code": code().await, "name": "Mine", "space_ids": [o.lobby] }),
-    )
-    .await
-    .created()
-    .json();
-    let (theirs, _) = pair_into(app, "Theirs", json!([o.lobby])).await;
-    let r = claim(
-        &key,
-        json!({ "code": code().await, "name": "B", "replace_screen_id": theirs }),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-
-    let node = mine["node_id"].as_str().unwrap().to_string();
-    let other = app
-        .call("GET", &format!("/v1/screens/{theirs}"), None)
-        .await
-        .json()["node_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let drop = |token: &str, node: &str| {
-        let (token, path) = (
-            token.to_string(),
-            format!("/v1/nodes/{node}?screens=delete"),
-        );
-        async move { app.call_as(&token, "DELETE", &path, None).await }
-    };
-    assert_eq!(drop(&key, &other).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(drop(&plain, &node).await.status, StatusCode::FORBIDDEN);
-    // The scope widens nothing else.
-    let r = app
-        .call_as(&key, "DELETE", &format!("/v1/screens/{theirs}"), None)
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
-    assert!(drop(&key, &node).await.status.is_success());
-
-    // A device with its own outputs: the key may put a screen on one it paired.
-    let s = start_pairing(app, Some(json!({ "kind": "node" }))).await;
-    let r = claim(
-        &key,
-        json!({ "code": s["code"], "name": "Box", "space_ids": [o.lobby] }),
-    )
-    .await
-    .created()
-    .json();
-    let boxed = r["id"].as_str().unwrap().to_string();
-    let token = app.public("GET", &pairing_poll(&s)).await.json()["device_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    app.call_as(
-        &token,
-        "PUT",
-        "/v1/device/outputs",
-        Some(json!([{ "key": "d", "kind": "display", "name": "Display" }])),
-    )
-    .await
-    .ok();
-    let assign = |who: &str, spaces: Value| {
-        let (who, path) = (
-            who.to_string(),
-            format!("/v1/nodes/{boxed}/outputs/d/assign"),
-        );
-        let body = json!({ "action": "new_screen", "name": "Box", "space_ids": spaces });
-        async move { app.call_as(&who, "POST", &path, Some(body)).await }
-    };
-    assert!(!assign(&plain, json!([o.lobby])).await.status.is_success());
-    assert!(!assign(&key, json!([o.kitchen])).await.status.is_success());
-    let r = assign(&key, json!([o.lobby])).await;
-    assert!(r.status.is_success(), "{:?}", r.body);
-    assert!(drop(&key, &boxed).await.status.is_success());
-
-    let log = app
-        .call("GET", "/v1/audit-log?limit=200", None)
-        .await
-        .json()
-        .to_string();
-    for want in ["node.paired", "node.deleted", "(API key)"] {
-        assert!(log.contains(want), "{want}: {log}");
-    }
 }

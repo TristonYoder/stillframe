@@ -149,7 +149,6 @@ pub(crate) async fn roles_for_groups_conn(
         owner: None,
         guest_screen_id: None,
         service: false,
-        acting_pairer: false,
     })
 }
 
@@ -184,71 +183,11 @@ async fn key_grant_row(
     let Some(key_id) = p.subject.strip_prefix("apikey:") else {
         return Err(ApiError::access_changed());
     };
-    let (role, space_ids, created_by, pairing): (String, Option<String>, String, bool) =
-        sqlx::query_as("SELECT role, space_ids, created_by, pairing FROM api_keys WHERE id = ?")
-            .bind(key_id)
-            .fetch_optional(conn)
-            .await?
-            .ok_or_else(ApiError::access_changed)?;
-    if !p.acting_pairer {
-        return Ok((role, space_ids, created_by));
-    }
-    if !pairing {
-        return Err(ApiError::access_changed());
-    }
-    // Admin of the pairing spaces only; `KeyGrant` still caps that at what the creator holds.
-    let spaces: Vec<&str> = p.memberships.iter().map(|m| m.space_id.as_str()).collect();
-    Ok((
-        "admin".into(),
-        Some(serde_json::to_string(&spaces)?),
-        created_by,
-    ))
-}
-
-/// `p` acting as a pairer, when it is a key with that scope and its maker still admins one of
-/// its spaces.
-pub async fn as_pairer(state: &AppState, p: &Principal) -> ApiResult<Option<Principal>> {
-    let Some(key_id) = p.subject.strip_prefix("apikey:") else {
-        return Ok(None);
-    };
-    let row: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT space_ids, created_by FROM api_keys WHERE id = ? AND pairing")
-            .bind(key_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((space_ids, created_by)) = row else {
-        return Ok(None);
-    };
-    let mut conn = state.db.acquire().await?;
-    let creator = last_known_roles_conn(&mut conn, state, &created_by).await?;
-    // Unreadable list = none, never wider.
-    let listed: Option<Vec<String>> =
-        space_ids.map(|j| serde_json::from_str(&j).unwrap_or_default());
-    let all: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, name FROM spaces ORDER BY position, name")
-            .fetch_all(&mut *conn)
-            .await?;
-    let memberships: Vec<Membership> = all
-        .into_iter()
-        .filter(|(id, _)| listed.as_ref().is_none_or(|l| l.contains(id)))
-        .filter(|(id, _)| {
-            creator
-                .as_ref()
-                .is_none_or(|c| c.role_in(id).is_some_and(|r| r >= SpaceRole::Admin))
-        })
-        .map(|(space_id, space_name)| Membership {
-            space_id,
-            space_name,
-            role: SpaceRole::Admin,
-        })
-        .collect();
-    Ok((!memberships.is_empty()).then(|| Principal {
-        org_role: None,
-        memberships,
-        monitor: false,
-        acting_pairer: true,
-        ..p.clone()
-    }))
+    sqlx::query_as("SELECT role, space_ids, created_by FROM api_keys WHERE id = ?")
+        .bind(key_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(ApiError::access_changed)
 }
 
 /// What a calling key may do now: its own role, capped by what its creator holds.
