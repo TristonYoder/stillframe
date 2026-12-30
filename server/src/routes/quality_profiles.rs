@@ -25,11 +25,12 @@ pub struct QualityProfileRow {
     pub codec: String,
     pub reencode_within_limits: i64,
     pub is_default: i64,
+    pub keep_original: i64,
     pub created_at: String,
     pub updated_at: String,
 }
 
-pub const COLUMNS: &str = "id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, created_at, updated_at";
+pub const COLUMNS: &str = "id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, keep_original, created_at, updated_at";
 
 pub fn to_json(row: &QualityProfileRow) -> Value {
     json!({
@@ -40,6 +41,7 @@ pub fn to_json(row: &QualityProfileRow) -> Value {
         "codec": row.codec,
         "reencode_within_limits": row.reencode_within_limits != 0,
         "is_default": row.is_default != 0,
+        "keep_original": row.keep_original != 0,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     })
@@ -105,6 +107,14 @@ fn check_codec(codec: &str) -> ApiResult<String> {
         );
     }
     Ok(c)
+}
+
+fn builtin() -> ApiError {
+    ApiError::conflict(
+        "builtin_profile",
+        "Keep original is built in. It can be chosen, but not changed or deleted.",
+    )
+    .because("builtin_profile")
 }
 
 pub async fn list(State(s): State<AppState>, p: Principal) -> ApiResult<Json<Vec<Value>>> {
@@ -203,6 +213,14 @@ pub async fn patch(
 ) -> ApiResult<Json<Value>> {
     p.require_admin()?;
     let cur = fetch(&s, &id).await?;
+    let changes_settings = input.name.is_some()
+        || input.max_long_edge.is_some()
+        || input.video_bitrate_bps.is_some()
+        || input.codec.is_some()
+        || input.reencode_within_limits.is_some();
+    if cur.keep_original != 0 && changes_settings {
+        return Err(builtin());
+    }
     let name = match &input.name {
         Some(n) => check_name(n)?,
         None => cur.name.clone(),
@@ -287,6 +305,9 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     p.require_admin()?;
     let cur = fetch(&s, &id).await?;
+    if cur.keep_original != 0 {
+        return Err(builtin());
+    }
     if cur.is_default != 0 {
         return Err(ApiError::conflict(
             "default_profile",

@@ -111,6 +111,42 @@ A **screen group** is a target like a screen: it can be scheduled, overridden, s
 
 What a screen plays, strongest first: manual override, one-off, weekly, background (the screen's own, else a group's). A screen holds one item per layer at a time, so saving a second is refused until you choose to replace the older one or skip those screens. Clashes that appear because a screen joined a group or space are flagged in notices instead.
 
+### Quality profiles
+
+The server never converts media; Studio applies a profile when it imports a file. The organization's profile
+is the default one (`/v1/quality-profiles`); an organization admin picks it in Studio or the web console, and
+a space may have its own.
+
+| Profile | On import |
+|---|---|
+| Keep original (default) | Files upload as they are unless an Apple TV 4K can't play them |
+| 1080p (save storage) | Video larger than 1920 px or over 12 Mbps becomes 1080p HEVC |
+| 4K | Video larger than 3840 px or over 40 Mbps is converted to HEVC |
+| Your own | Longest side, bitrate and codec you set |
+
+Upgrading moves an organization to Keep original unless someone had chosen or edited the default. Spaces
+keep a profile they picked. Stored files are never converted again.
+
+**What uploads untouched** (every profile starts from this line; anything else is converted on the Mac or iPad):
+
+| | Untouched | Converted |
+|---|---|---|
+| Video file | `.mov`, `.mp4`, `.m4v` | other containers (copied into `.mov` without re-encoding when the video itself is fine) |
+| Video codec | H.264 (`avc1`) Baseline, Main or High, level 5.2 or lower; HEVC (`hvc1`, `dvh1`) Main or Main 10, level 5.1 or lower | ProRes, AV1, VP9, MPEG-4, `hev1`, `avc3`, 10-bit or 4:2:2 H.264, 4:2:2 HEVC |
+| Picture | up to 4096 x 2160, either way up, up to 60 fps | larger or faster (scaled and, above 60 fps, halved) |
+| Sound in video | AAC, Apple Lossless, MP3, PCM, AC-3, E-AC-3, FLAC | others (to Apple Lossless; the picture is not touched) |
+| Audio | AAC, HE-AAC, Apple Lossless, MP3, FLAC, WAV, AIFF | others, including bare `.ac3` and `.caf` (to Apple Lossless) |
+| Images | JPEG, PNG, HEIC/HEIF, GIF (first frame), TIFF | others (to HEIC, or PNG when transparent) |
+| PDF | | always: players show images, so each page becomes a HEIC up to 3840 px on its long side |
+
+Keep original converts video to HEVC Main 10 at 80 Mbps for 4K, 40 for 1080p and 20 below, keeping HDR.
+The limits follow Apple's [Apple TV 4K](https://support.apple.com/en-us/111929) formats (up to 2160p60,
+H.264/HEVC Main and Main 10) and the [HLS authoring specification](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices)
+levels. **Apple TV HD is not covered**: Apple limits it to 1080p, H.264 level 4.2 and HEVC SDR at 30 fps, so
+give its spaces an H.264 profile with a 1920 px longest side and re-encoding turned on.
+
+Originals are larger than converted files and count toward storage limits.
+
 ### Media storage
 
 Files are in one S3 bucket (AWS or any S3-compatible store), set by the `STILLFRAME_S3_*` variables; nothing about storage is kept in the database, so the endpoint, bucket, credentials and prefix can be changed in configuration. Media bytes go directly between the apps and the bucket, not through the server. Without storage, uploads are refused (`storage_not_configured`).

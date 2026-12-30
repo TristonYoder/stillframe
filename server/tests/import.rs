@@ -706,3 +706,41 @@ async fn a_hostile_zip_adds_nothing() {
         untouched(&app).await;
     }
 }
+
+/// The profile rows as a server from before "Keep original" wrote them.
+fn old_profiles(rows: &[Value], default: &str) -> Vec<Value> {
+    rows.iter()
+        .filter(|p| p["id"] != "keep-original")
+        .map(|p| {
+            let mut p = p.clone();
+            p.as_object_mut().unwrap().remove("keep_original");
+            p["name"] = match p["id"].as_str() {
+                Some("standard-1080p") => json!("Standard (1080p)"),
+                _ => json!("High (4K)"),
+            };
+            p["is_default"] = json!(i64::from(p["id"] == default));
+            if p["id"] != default || default == "standard-1080p" {
+                p["updated_at"] = p["created_at"].clone();
+            }
+            p
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_older_copy_keeps_only_a_profile_someone_chose() {
+    let s = source().await;
+    let files = unpack(&s.zip);
+    for (default, expected) in [("standard-1080p", "Keep original"), ("high-4k", "4K")] {
+        let mut files = files.clone();
+        let profiles = old_profiles(&rows(&files, "quality-profiles"), default);
+        set_rows(&mut files, "quality-profiles", &profiles);
+        let app = App::with(small_parts).await;
+        let done = load(&app, &pack(&files, "")).await;
+        assert_eq!(done["status"], "done", "{done}");
+        let list = app.get("/v1/quality-profiles").await;
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0]["name"], expected, "{list:?}");
+    }
+}

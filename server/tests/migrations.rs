@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v51-"));
+        .starts_with("pre-migrate-v10-to-v52-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 51);
+    assert_eq!(v, 52);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -381,12 +381,12 @@ async fn migrating_keeps_rows_and_seeds_quality_profiles() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[0],
         (
             "high-4k".to_string(),
-            "High (4K)".to_string(),
+            "4K".to_string(),
             Some(3840),
             40_000_000,
             "hevc".to_string(),
@@ -397,13 +397,25 @@ async fn migrating_keeps_rows_and_seeds_quality_profiles() {
     assert_eq!(
         rows[1],
         (
+            "keep-original".to_string(),
+            "Keep original".to_string(),
+            None,
+            80_000_000,
+            "hevc".to_string(),
+            0,
+            1
+        )
+    );
+    assert_eq!(
+        rows[2],
+        (
             "standard-1080p".to_string(),
-            "Standard (1080p)".to_string(),
+            "1080p (save storage)".to_string(),
             Some(1920),
             12_000_000,
             "hevc".to_string(),
             0,
-            1
+            0
         )
     );
     let qp: Option<Option<String>> =
@@ -817,13 +829,13 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 51);
+    assert_eq!(version(&fresh).await, 52);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
         seeded.len(),
-        4,
-        "space, two profiles, server id: {seeded:?}"
+        5,
+        "space, three profiles, server id: {seeded:?}"
     );
     assert_eq!(seeded, rows(&old).await);
     assert!(!new.path().join("backups").exists());
@@ -832,7 +844,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     let current = tempfile::tempdir().unwrap();
     database_at(current.path(), 47).await.close().await;
     let db = started(current.path()).await;
-    assert_eq!(version(&db).await, 51);
+    assert_eq!(version(&db).await, 52);
     assert_eq!(schema(&db).await, schema(&fresh).await);
     assert!(current.path().join("backups").exists());
 }
@@ -851,7 +863,7 @@ async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_els
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 51);
+    assert_eq!(version(&db).await, 52);
     let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
     assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
     assert_eq!(
@@ -909,7 +921,7 @@ async fn every_old_version_upgrades_to_the_current_schema() {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 51, "from {from}");
+        assert_eq!(version(&db).await, 52, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
 }
@@ -1025,4 +1037,83 @@ async fn the_single_organization_picture_becomes_the_light_logo_and_its_file_sta
         let kept = lines(&state.db, "SELECT sha256 FROM bucket_blobs ORDER BY sha256").await;
         assert!(kept.iter().any(|s| s == "picture"), "{light:?}: {kept:?}");
     }
+}
+
+/// A version 51 database with `change` applied, then upgraded: (name of the default, space profile).
+async fn default_after_upgrade(change: &str) -> (String, Option<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = started(dir.path()).await;
+    // Back to version 51.
+    for sql in [
+        "DELETE FROM quality_profiles WHERE id = 'keep-original'",
+        "ALTER TABLE quality_profiles DROP COLUMN keep_original",
+        "UPDATE quality_profiles SET name = 'Standard (1080p)', is_default = 1, updated_at = created_at WHERE id = 'standard-1080p'",
+        "UPDATE quality_profiles SET name = 'High (4K)' WHERE id = 'high-4k'",
+        "INSERT INTO media (id, space_id, name, path, object_key, kind, sha256, mime, size, created_at)
+         VALUES ('m', 'main', 'a.mp4', 'a.mp4', 'k', 'video', 'aa', 'video/mp4', 7, 'then')",
+        "PRAGMA user_version = 51",
+        change,
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&db)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().await;
+    let db = started(dir.path()).await;
+    assert_eq!(version(&db).await, 52);
+    let default = sqlx::query_scalar("SELECT name FROM quality_profiles WHERE is_default = 1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let space = sqlx::query_scalar("SELECT quality_profile_id FROM spaces WHERE id = 'main'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let media: (String, i64, String) =
+        sqlx::query_as("SELECT sha256, size, object_key FROM media WHERE id = 'm'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(media, ("aa".into(), 7, "k".into()), "stored files are left");
+    (default, space)
+}
+
+#[tokio::test]
+async fn keep_original_becomes_the_default_only_where_nobody_chose() {
+    let (default, space) = default_after_upgrade("SELECT 1").await;
+    assert_eq!((default.as_str(), space), ("Keep original", None));
+    // A space that picked a profile keeps it.
+    let (default, space) = default_after_upgrade(
+        "UPDATE spaces SET quality_profile_id = 'standard-1080p' WHERE id = 'main'",
+    )
+    .await;
+    assert_eq!(default, "Keep original");
+    assert_eq!(space.as_deref(), Some("standard-1080p"));
+    for (change, kept) in [
+        // Another default.
+        (
+            "UPDATE quality_profiles SET is_default = (id = 'high-4k')",
+            "4K",
+        ),
+        // The seeded one, edited.
+        (
+            "UPDATE quality_profiles SET video_bitrate_bps = 20000000, updated_at = 'later' WHERE id = 'standard-1080p'",
+            "1080p (save storage)",
+        ),
+        // Switched away and back.
+        (
+            "UPDATE quality_profiles SET updated_at = 'later' WHERE id = 'standard-1080p'",
+            "1080p (save storage)",
+        ),
+    ] {
+        assert_eq!(default_after_upgrade(change).await.0, kept, "{change}");
+    }
+    // A profile already called that keeps its settings under another name.
+    let (default, _) = default_after_upgrade(
+        "INSERT INTO quality_profiles (id, name, video_bitrate_bps, codec, is_default, created_at, updated_at)
+         VALUES ('mine', 'keep Original', 5000000, 'h264', 0, 'a', 'a')",
+    )
+    .await;
+    assert_eq!(default, "Keep original");
 }

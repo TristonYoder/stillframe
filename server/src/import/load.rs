@@ -93,6 +93,31 @@ pub struct ProfileRow {
     reencode_within_limits: bool,
     #[serde(default, deserialize_with = "flag")]
     is_default: bool,
+    #[serde(default, deserialize_with = "flag")]
+    keep_original: bool,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl ProfileRow {
+    /// A profile every organization once started with, settings and name as they were.
+    fn is_old_seed(&self) -> bool {
+        let (name, edge, bitrate) = match self.id.as_str() {
+            "standard-1080p" => ("Standard (1080p)", 1920, 12_000_000),
+            "high-4k" => ("High (4K)", 3840, 40_000_000),
+            _ => return false,
+        };
+        self.name == name
+            && self.max_long_edge == Some(edge)
+            && self.video_bitrate_bps == bitrate
+            && self.codec == "hevc"
+            && !self.reencode_within_limits
+    }
+
+    /// The old default, never edited or picked again: nobody chose it.
+    fn is_untouched_old_default(&self) -> bool {
+        self.id == "standard-1080p" && self.is_old_seed() && self.created_at == self.updated_at
+    }
 }
 
 #[derive(Deserialize)]
@@ -620,18 +645,38 @@ impl Plan {
                 "a quality profile",
             )?;
             let at = util::now();
-            if p.is_default {
+            // A copy from before "Keep original" that never chose one leaves the choice here.
+            let untouched = p.is_untouched_old_default();
+            let chosen = p.is_default && !untouched;
+            if chosen {
                 out.push(Insert {
                     sql: "UPDATE quality_profiles SET is_default = 0",
                     values: vec![],
                 });
             }
-            match here.get(&title.to_lowercase()) {
+            // Built-in rows are found by id, since their names have changed.
+            let built_in = dest
+                .profiles
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .find(|id| *id == p.id && (p.keep_original || p.is_old_seed()));
+            match built_in.or_else(|| here.get(&title.to_lowercase()).copied()) {
                 Some(id) => {
                     ids.maps
                         .entry("profile")
                         .or_default()
-                        .insert(p.id.clone(), (*id).to_string());
+                        .insert(p.id.clone(), id.to_string());
+                    if p.keep_original || id == "keep-original" || p.is_old_seed() {
+                        if chosen {
+                            insert!(
+                                out,
+                                "UPDATE quality_profiles SET is_default = 1, updated_at = ? WHERE id = ?",
+                                at,
+                                id,
+                            );
+                        }
+                        continue;
+                    }
                     insert!(
                         out,
                         "UPDATE quality_profiles SET max_long_edge = ?, video_bitrate_bps = ?, codec = ?,
@@ -640,9 +685,9 @@ impl Plan {
                         p.video_bitrate_bps,
                         p.codec.as_str(),
                         p.reencode_within_limits,
-                        p.is_default,
+                        chosen,
                         at,
-                        *id,
+                        id,
                     );
                 }
                 None => {
@@ -657,7 +702,7 @@ impl Plan {
                         p.video_bitrate_bps,
                         p.codec.as_str(),
                         p.reencode_within_limits,
-                        p.is_default,
+                        chosen,
                         at.clone(),
                         at,
                     );

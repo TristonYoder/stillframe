@@ -472,6 +472,18 @@ async fn a_new_server_takes_the_copy() {
     let mut settings: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     settings.push(json!({ "key": "not_a_setting", "value": "x" }));
     std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    // As a server from before "Keep original" wrote it.
+    let path = dir.path().join("data/quality-profiles.json");
+    let mut profiles: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    profiles.retain(|p| p["id"] != "keep-original");
+    for p in &mut profiles {
+        p.as_object_mut().unwrap().remove("keep_original");
+        if p["id"] == "standard-1080p" {
+            p["name"] = json!("Standard (1080p)");
+            p["is_default"] = json!(1);
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&profiles).unwrap()).unwrap();
 
     let new = App::new().await;
     let done = export::import(&new.state, dir.path()).await.unwrap();
@@ -494,6 +506,9 @@ async fn a_new_server_takes_the_copy() {
             .unwrap();
     assert_eq!(unknown, 0);
 
+    let profiles = new.get("/v1/quality-profiles").await;
+    assert_eq!(profiles[0]["name"], "Keep original", "{profiles}");
+    assert_eq!(profiles.as_array().unwrap().len(), 3);
     let spaces = new.get("/v1/spaces").await.to_string();
     assert!(
         spaces.contains("Lobby") && spaces.contains("Kitchen"),

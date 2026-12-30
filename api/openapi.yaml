@@ -692,7 +692,9 @@ paths:
     get:
       operationId: listQualityProfiles
       tags: [settings]
-      description: Any signed-in member.
+      description: |
+        Any signed-in member. The default is the organization's profile; a space may use its own.
+        Apps apply it when they import a file; the server never converts anything.
       responses:
         '200':
           description: Quality profiles
@@ -734,7 +736,8 @@ paths:
       tags: [settings]
       description: |
         Org admin. 409 `name_taken` when the name is already used. 409 `default_required` when the
-        change would leave no default. Setting `is_default` clears it on the others.
+        change would leave no default. Setting `is_default` clears it on the others. 409
+        `builtin_profile` when changing anything but `is_default` on "Keep original".
       requestBody:
         required: true
         content:
@@ -756,7 +759,7 @@ paths:
       tags: [settings]
       description: |
         Org admin. 409 `default_profile` when deleting the default. 409 `profile_in_use` when any
-        space uses the profile.
+        space uses the profile. 409 `builtin_profile` for the built-in "Keep original".
       responses:
         '204': { description: Deleted }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -4625,7 +4628,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     InsufficientStorage:
-      description: 'Not enough room (code `insufficient_storage`; reason `space` for the space''s quota, `organization` for the server''s storage cap, or `unfinished_uploads` when the caller''s own unfinished uploads already hold half of what is left; `free_bytes` says how much is left)'
+      description: 'Not enough room (code `insufficient_storage`; reason `space` for the space''s quota, `organization` for the server''s storage cap, or `unfinished_uploads` when the caller''s own unfinished uploads already hold half of what is left; `free_bytes` says how much is left; for `space` and `organization`, `params.size_bytes` says how much was asked for)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -4724,6 +4727,7 @@ components:
             - `unknown_user`. Try: invite them by email.
             - `upload_incomplete`: `not_joined`, `part_unsigned`, `parts_missing`, `s3_refused`. Try: upload the file again.
             - `version_conflict`: `assignments`, `playlist`, `soundtrack`, `template`. Try: reload and redo the change.
+            - `builtin_profile`: Try: choose it as it is, or make a new profile.
             - `default_profile`: Try: make another profile the default first.
             - `default_required`: Try: make another profile the default.
             - `folder_path_too_long`: Try: use shorter names or fewer levels.
@@ -5325,7 +5329,7 @@ components:
 
     QualityProfile:
       type: object
-      required: [id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, created_at, updated_at]
+      required: [id, name, max_long_edge, video_bitrate_bps, codec, reencode_within_limits, is_default, keep_original, created_at, updated_at]
       properties:
         id: { type: string }
         name: { type: string }
@@ -5338,6 +5342,11 @@ components:
           type: boolean
           description: Re-encode even when the source is already within limits.
         is_default: { type: boolean }
+        keep_original:
+          type: boolean
+          description: |
+            The built-in "Keep original": files upload untouched unless an Apple TV 4K can't play
+            them. `max_long_edge`, `video_bitrate_bps` and `reencode_within_limits` don't apply.
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 

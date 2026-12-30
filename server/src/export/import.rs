@@ -224,6 +224,7 @@ async fn load(
     for b in blobs {
         insert(conn, &data::BLOBS, b, "INSERT OR IGNORE").await?;
     }
+    add_keep_original(conn).await?;
     // A name or zone set in the old server's configuration isn't among its settings.
     for (key, field) in [("org_name", "name"), ("org_timezone", "timezone")] {
         if let Some(value) = manifest["organization"][field].as_str() {
@@ -235,6 +236,22 @@ async fn load(
         }
     }
     out.invited = invited.len();
+    Ok(())
+}
+
+/// An export from before the built-in profile gets it, by the rule its migration follows.
+async fn add_keep_original(conn: &mut sqlx::SqliteConnection) -> anyhow::Result<()> {
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM quality_profiles WHERE keep_original = 1)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has {
+        // Everything after the first line, which adds the column this database already has.
+        let sql = include_str!("../../migrations/0052_keep_original.sql");
+        let (_, rows) = sql.split_once('\n').context("the migration is one line")?;
+        sqlx::raw_sql(rows).execute(conn).await?;
+    }
     Ok(())
 }
 

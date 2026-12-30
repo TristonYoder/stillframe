@@ -114,7 +114,9 @@ pub async fn ensure_server_room(
     if let Some(max) = s.cfg.max_storage_bytes {
         let free = (max - server_used_bytes(s, exclude_key).await?).max(0);
         if free < size {
-            let mut e = insufficient(free).because("organization");
+            let mut e = insufficient(free)
+                .because("organization")
+                .with("size_bytes", size);
             e.message =
                 "Your organization is out of storage. Delete some files, then remove them from Recently Deleted.".into();
             return Err(e);
@@ -156,7 +158,9 @@ pub fn insufficient(free: i64) -> ApiError {
 
 pub async fn ensure_space(s: &AppState, space: &SpaceRow, size: i64) -> ApiResult<()> {
     match free_bytes(s, space).await? {
-        Some(free) if free < size => Err(insufficient(free).because("space")),
+        Some(free) if free < size => {
+            Err(insufficient(free).because("space").with("size_bytes", size))
+        }
         _ => Ok(()),
     }
 }
@@ -191,7 +195,7 @@ pub async fn ensure_space_room(
         let pending = pending_bytes(s, &space.id, exclude_key).await?;
         let free = (q - used - pending).max(0);
         if free < size {
-            return Err(insufficient(free).because("space"));
+            return Err(insufficient(free).because("space").with("size_bytes", size));
         }
     }
     Ok(())

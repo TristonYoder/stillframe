@@ -395,6 +395,7 @@ const NEXT: &[&str] = &[
     include_str!("../migrations/0049_decklink_audio_device.sql"),
     include_str!("../migrations/0050_one_logo.sql"),
     include_str!("../migrations/0051_imports.sql"),
+    include_str!("../migrations/0052_keep_original.sql"),
 ];
 /// Upgrades an older database up to the baseline; step `n` leaves it at version `n`. Never edit.
 const LEGACY: &[&str] = &[

@@ -2784,14 +2784,31 @@ async fn quality_profiles_crud_and_space_assignment() {
     // Seeds present.
     let r = app.call("GET", "/v1/quality-profiles", None).await.ok();
     let list = r.json().as_array().unwrap().clone();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 3);
     let stdp = list.iter().find(|p| p["id"] == "standard-1080p").unwrap();
-    assert_eq!(stdp["name"], "Standard (1080p)");
+    assert_eq!(stdp["name"], "1080p (save storage)");
     assert_eq!(stdp["max_long_edge"], 1920);
     assert_eq!(stdp["video_bitrate_bps"], 12_000_000);
     assert_eq!(stdp["codec"], "hevc");
     assert_eq!(stdp["reencode_within_limits"], false);
-    assert_eq!(stdp["is_default"], true);
+    assert_eq!(stdp["is_default"], false);
+    assert_eq!(stdp["keep_original"], false);
+    let keep = list.iter().find(|p| p["id"] == "keep-original").unwrap();
+    assert_eq!(keep["name"], "Keep original");
+    assert_eq!(keep["keep_original"], true);
+    assert_eq!(keep["is_default"], true);
+    // Built in: it can be chosen, but not changed or deleted.
+    for (method, body) in [
+        ("PATCH", Some(json!({"name": "Mine"}))),
+        ("PATCH", Some(json!({"max_long_edge": 1920}))),
+        ("DELETE", None),
+    ] {
+        let r = app
+            .call(method, "/v1/quality-profiles/keep-original", body)
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{method}");
+        assert_eq!(r.json()["code"], "builtin_profile");
+    }
     let high = list.iter().find(|p| p["id"] == "high-4k").unwrap();
     assert_eq!(high["is_default"], false);
 
@@ -2970,7 +2987,7 @@ async fn quality_profiles_crud_and_space_assignment() {
         .call(
             "POST",
             "/v1/quality-profiles",
-            Some(json!({"name":"Standard (1080p)","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
+            Some(json!({"name":"keep original","max_long_edge":1920,"video_bitrate_bps":1000000,"codec":"hevc"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
