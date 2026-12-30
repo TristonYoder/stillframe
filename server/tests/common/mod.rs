@@ -118,6 +118,17 @@ impl Resp {
     }
 
     #[track_caller]
+    pub fn unprocessable_or_bad_request(self) -> Self {
+        assert!(
+            self.status == StatusCode::UNPROCESSABLE_ENTITY
+                || self.status == StatusCode::BAD_REQUEST,
+            "{:?}",
+            self.body
+        );
+        self
+    }
+
+    #[track_caller]
     pub fn unprocessable(self) -> Self {
         self.expect(StatusCode::UNPROCESSABLE_ENTITY)
     }

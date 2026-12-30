@@ -113,6 +113,20 @@ async fn source() -> Source {
         .execute(&app.state.db)
         .await
         .unwrap();
+    sqlx::query("INSERT INTO users (subject, display_name, email, last_seen_at, idp_groups) VALUES ('u-boss', 'Pat Admin', 'Boss@Example.org', '2026-01-01T00:00:00.000Z', '[\"admins\"]')")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO space_members (space_id, subject, role, created_at) VALUES (?, 'u-boss', 'editor', '2026-01-01T00:00:00.000Z')",
+        "INSERT INTO space_invites (id, space_id, email, role, created_by, created_at) VALUES ('i-1', ?, 'new@example.org', 'operator', 'u-boss', '2026-01-01T00:00:00.000Z')",
+    ] {
+        sqlx::query(sql)
+            .bind(&org.lobby)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+    }
     let made = app
         .call("POST", "/v1/exports", Some(json!({})))
         .await
@@ -268,7 +282,7 @@ async fn a_copy_loads_into_an_empty_server() {
     assert_eq!(result["screens"], 1);
     assert_eq!(result["schedules"], 1);
     assert_eq!(result["missing_files"], json!([]));
-    assert_eq!(result["people"], 1, "{result}");
+    assert_eq!(result["people"], 3, "{result}");
     assert_eq!(done["bytes_done"], done["bytes_total"]);
 
     // The same content, and every id new.
@@ -743,4 +757,64 @@ async fn an_older_copy_keeps_only_a_profile_someone_chose() {
         assert_eq!(list.len(), 3, "{list:?}");
         assert_eq!(list[0]["name"], expected, "{list:?}");
     }
+}
+
+#[tokio::test]
+async fn people_and_screen_ids_come_across_for_inviting_and_moving() {
+    let s = source().await;
+    let app = App::with(small_parts).await;
+    let done = load(&app, &s.zip).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let people = app.get("/v1/imported/people").await;
+    let people = people["people"].as_array().unwrap();
+    let by = |email: &str| {
+        people
+            .iter()
+            .find(|p| p["email"] == email)
+            .unwrap_or_else(|| panic!("{email} in {people:?}"))
+    };
+    let boss = by("boss@example.org");
+    assert_eq!(boss["org_role"], "admin", "{boss}");
+    assert_eq!(boss["name"], "Pat Admin");
+    assert_eq!(boss["spaces"][0]["role"], "editor");
+    assert_eq!(by("new@example.org")["spaces"][0]["role"], "operator");
+    assert_eq!(by("new@example.org")["org_role"], Value::Null);
+    assert_eq!(by("lobby@example.org")["org_role"], Value::Null);
+    assert_eq!(done["result"]["people"], people.len());
+    // Nothing is granted by importing.
+    assert_eq!(count(&app, "SELECT COUNT(*) FROM space_invites").await, 0);
+    assert_eq!(count(&app, "SELECT COUNT(*) FROM space_members").await, 0);
+    let screens = app.get("/v1/imported/screens").await;
+    assert_eq!(screens["screens"][0]["source_id"], s.screen);
+    assert_eq!(screens["screens"][0]["has_device"], false);
+    assert_ne!(screens["screens"][0]["screen_id"], s.screen);
+}
+
+#[tokio::test]
+async fn a_first_import_may_go_over_the_storage_and_uploads_then_pause() {
+    let s = source().await;
+    let app = App::with(|c| {
+        small_parts(c);
+        c.max_storage_bytes = Some(1000);
+        c.import_max_bytes = Some(50_000_000);
+    })
+    .await;
+    let done = load(&app, &s.zip).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let settings = app.get("/v1/settings").await;
+    assert_eq!(settings["storage"]["limit_bytes"], 1000);
+    assert!(settings["storage"]["used_bytes"].as_i64().unwrap() > 1000);
+    let refused = app
+        .call(
+            "POST",
+            "/v1/blobs/uploads",
+            Some(json!({ "sha256": "a".repeat(64), "size": 10 })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{:?}",
+        refused.body
+    );
 }

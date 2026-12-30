@@ -1896,6 +1896,160 @@ paths:
         '409': { description: '`organization_not_empty` or `import_in_progress`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '422': { description: '`upload_incomplete` (`parts_missing`)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+  /v1/imported/people:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listImportedPeople
+      tags: [exports]
+      description: |
+        Org admins, signed in as themselves. The people the imported copy named, with the role each had there and
+        this server's ids for their spaces. Nothing is granted and no one is told: inviting them is the caller's job.
+      responses:
+        '200':
+          description: People, by email
+          content:
+            application/json:
+              schema: { type: object, required: [people], properties: { people: { type: array, items: { $ref: '#/components/schemas/ImportedPerson' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/imported/screens:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listImportedScreens
+      tags: [exports]
+      description: Org admins. The id each imported screen had in the copy, beside its id here.
+      responses:
+        '200':
+          description: Screens by name
+          content:
+            application/json:
+              schema: { type: object, required: [screens], properties: { screens: { type: array, items: { $ref: '#/components/schemas/ImportedScreen' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/device-moves:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: listPlayerMoves
+      tags: [nodes]
+      description: Org admins. Players told to move to the hosted service, and how each got on.
+      responses:
+        '200':
+          description: Moves
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayerMoves' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: offerPlayerMoves
+      tags: [nodes]
+      description: |
+        Org admins. Hands each player a one-time grant from the hosted service and tells it to fetch it. No server
+        address is sent or accepted: a player only ever takes a grant to the hosted address built into its app.
+        Offering again replaces the earlier offer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [moves]
+              properties:
+                expires_at: { type: string, format: date-time }
+                moves:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [node_id, grant]
+                    properties:
+                      node_id: { type: string }
+                      grant: { type: string, minLength: 32, maxLength: 200, pattern: '^[A-Za-z0-9_-]+$' }
+      responses:
+        '200':
+          description: Moves
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayerMoves' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/device-moves/{nodeId}:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: cancelPlayerMove
+      tags: [nodes]
+      description: Org admins. Withdraws a move the player hasn't made, or clears a finished one.
+      responses:
+        '204': { description: Gone }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/device/move:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    get:
+      operationId: getDeviceMove
+      tags: [device]
+      description: |
+        Device token only. The move grant waiting for this player. The player takes it to the hosted address built
+        into its app and nowhere else.
+      responses:
+        '200':
+          description: A move is waiting
+          content:
+            application/json:
+              schema: { type: object, required: [grant], properties: { grant: { type: string } } }
+        '204': { description: Nothing to do }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: reportDeviceMove
+      tags: [device]
+      description: |
+        Device token only. `moved` once the player is paired on the hosted service, which ends its pairing here;
+        `failed` when the grant was refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                state: { type: string, enum: [moved, failed] }
+                error: { type: string, maxLength: 200 }
+      responses:
+        '204': { description: Noted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/players/adopt:
+    parameters:
+      - { $ref: '#/components/parameters/OrganizationHeader' }
+    post:
+      operationId: adoptPlayer
+      tags: [pairing]
+      description: |
+        For the hosting gateway only (as `PUT /v1/users/{subject}/access`). Pairs a player that redeemed a move
+        grant: creates it with a new device token and the jobs the admin chose. Only screens without a device can be
+        given a player. `replaces_node_id` first removes the player an earlier try made.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdoptPlayer' }
+      responses:
+        '201':
+          description: As a claimed pairing poll, device token included
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
   /v1/exports:
     parameters:
       - { $ref: '#/components/parameters/OrganizationHeader' }
@@ -5749,6 +5903,62 @@ components:
         error: { type: string, description: 'Why it failed, in plain English' }
         result: { $ref: '#/components/schemas/ImportResult' }
 
+    ImportedPerson:
+      type: object
+      required: [email, spaces]
+      properties:
+        email: { type: string }
+        name: { type: [string, 'null'] }
+        org_role: { type: [string, 'null'], enum: [admin, editor, null] }
+        spaces:
+          type: array
+          items:
+            type: object
+            required: [space_id, space_name, role]
+            properties:
+              space_id: { type: string }
+              space_name: { type: string }
+              role: { type: string, enum: [operator, editor, admin] }
+    ImportedScreen:
+      type: object
+      required: [source_id, screen_id, name, has_device]
+      properties:
+        source_id: { type: string }
+        screen_id: { type: string }
+        name: { type: string }
+        has_device: { type: boolean }
+    PlayerMoves:
+      type: object
+      required: [moves]
+      properties:
+        moves:
+          type: array
+          items:
+            type: object
+            required: [node_id, name, state, online, updated_at]
+            properties:
+              node_id: { type: string }
+              name: { type: string }
+              state: { type: string, enum: [offered, seen, moved, failed, expired] }
+              online: { type: boolean }
+              error: { type: [string, 'null'] }
+              expires_at: { type: [string, 'null'], format: date-time }
+              updated_at: { type: string, format: date-time }
+    AdoptPlayer:
+      type: object
+      additionalProperties: false
+      required: [name, kind, outputs, assignments, created_by]
+      properties:
+        name: { type: string }
+        model: { type: [string, 'null'] }
+        kind: { type: string, enum: [single, node] }
+        mode: { type: string, enum: [player, controller, stage] }
+        outputs: { type: array, maxItems: 64, items: { type: object } }
+        capabilities: { type: [object, 'null'] }
+        wanted_outputs: { type: array, maxItems: 16, items: { type: object } }
+        assignments: { type: array, maxItems: 64, items: { type: object } }
+        created_by: { type: string }
+        replaces_node_id: { type: [string, 'null'] }
     ImportResult:
       type: object
       required: [spaces, files, playlists, screens, schedules, people, missing_files]
@@ -7273,7 +7483,7 @@ components:
 
     WsServerMessageType:
       type: string
-      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, reset_counters, unpaired]
+      enum: [hello, manifest_changed, command, screen_status, screen_online, screen_offline, screen_updated, screen_activity, node_online, node_offline, node_updated, node_status, schedule_changed, floor_plans_changed, spaces_changed, screen_groups_changed, media_changed, notice, assignments_changed, reset_counters, unpaired, move_offered]
 
     WsServerMessage:
       type: object

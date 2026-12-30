@@ -81,6 +81,8 @@ pub struct Config {
     pub import_min_part: u64,
     /// Server-wide storage cap in bytes (`<SLUG>_MAX_STORAGE_BYTES`); None = no cap.
     pub max_storage_bytes: Option<i64>,
+    /// How far past the cap a first import may go; uploads stay refused while over.
+    pub import_max_bytes: Option<i64>,
     /// Open sockets per person, shared across sessions + keys; tests lower it.
     pub max_user_sockets: usize,
     /// Unix socket permission bits (`<SLUG>_LISTEN_MODE`, octal); default 666.
@@ -150,6 +152,7 @@ impl Config {
             telemetry: false,
             telemetry_url: crate::telemetry::ENDPOINT.into(),
             max_storage_bytes: None,
+            import_max_bytes: None,
             default_timezone: iana_time_zone::get_timezone()
                 .ok()
                 .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
@@ -355,6 +358,11 @@ impl Config {
         }
         cfg.tls_cert_file = get("tls_cert_file").map(PathBuf::from);
         cfg.tls_key_file = get("tls_key_file").map(PathBuf::from);
+        if let Some(v) = get("import_max_bytes") {
+            let v: i64 = v.parse()?;
+            anyhow::ensure!(v > 0, "import_max_bytes must be positive if set");
+            cfg.import_max_bytes = Some(v);
+        }
         if let Some(v) = get("max_storage_bytes") {
             let v: i64 = v.parse()?;
             anyhow::ensure!(v > 0, "max_storage_bytes must be positive if set");

@@ -10,7 +10,9 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::{
-    alerts, canvas, library, limits,
+    alerts,
+    auth::SpaceRole,
+    canvas, library, limits,
     models::{CueMode, ItemKind, PlaylistDefaults, PlaylistItem, Section, SoundtrackCue},
     routes, schedule, show_dates,
     util::{self, is_sha256},
@@ -22,6 +24,8 @@ pub const FILES: &[&str] = &[
     "quality-profiles",
     "spaces",
     "people",
+    "space-members",
+    "space-invites",
     "media-folders",
     "media",
     "playlists",
@@ -140,7 +144,37 @@ struct SpaceRow {
 
 #[derive(Deserialize)]
 struct PersonRow {
+    subject: Option<String>,
+    display_name: Option<String>,
     email: Option<String>,
+    org_role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SpaceMemberRow {
+    space_id: String,
+    subject: Option<String>,
+    email: Option<String>,
+    role: String,
+}
+
+/// One person to invite, keyed by address.
+#[derive(Default)]
+struct Member {
+    name: Option<String>,
+    org_role: Option<SpaceRole>,
+    spaces: BTreeMap<String, SpaceRole>,
+}
+
+const MAX_PEOPLE: usize = 5000;
+
+/// The address as the invitation will use it, or nothing when it isn't one mailbox.
+fn address(email: Option<&str>) -> Option<String> {
+    let e = email?.trim().to_lowercase();
+    let (a, b) = e.split_once('@')?;
+    let odd = |c: char| c.is_whitespace() || c.is_control() || ",;<>\"()".contains(c);
+    (!a.is_empty() && b.contains('.') && !b.contains('@') && e.len() <= 254 && !e.contains(odd))
+        .then_some(e)
 }
 
 #[derive(Deserialize)]
@@ -794,14 +828,64 @@ impl Plan {
             }
         }
 
-        let people: Vec<PersonRow> = rows(data, "people", 100_000, false)?;
-        summary.people = people
-            .iter()
-            .filter_map(|p| p.email.as_deref())
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect::<HashSet<_>>()
-            .len();
+        let people: Vec<PersonRow> = rows(data, "people", MAX_PEOPLE, false)?;
+        let joined: Vec<SpaceMemberRow> = rows(data, "space-members", 100_000, false)?;
+        let invited: Vec<SpaceMemberRow> = rows(data, "space-invites", 100_000, false)?;
+        let mut members: BTreeMap<String, Member> = BTreeMap::new();
+        let mut by_subject: HashMap<&str, String> = HashMap::new();
+        for p in &people {
+            let Some(email) = address(p.email.as_deref()) else {
+                continue;
+            };
+            if let Some(subject) = p.subject.as_deref() {
+                by_subject.insert(subject, email.clone());
+            }
+            let m = members.entry(email).or_default();
+            let shown = p.display_name.as_deref().map(str::trim);
+            m.name = m.name.take().or_else(|| {
+                shown
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.chars().take(100).collect())
+            });
+            let role = p.org_role.as_deref().and_then(SpaceRole::parse);
+            m.org_role = m.org_role.max(role.filter(|r| *r != SpaceRole::Operator));
+        }
+        for r in joined.iter().chain(&invited) {
+            let email = match r.subject.as_deref() {
+                Some(subject) => by_subject.get(subject).cloned(),
+                None => address(r.email.as_deref()),
+            };
+            let (Some(email), Some(role)) = (email, SpaceRole::parse(&r.role)) else {
+                continue;
+            };
+            let Some(space) = ids.opt("space", Some(&r.space_id)) else {
+                continue;
+            };
+            let held = members
+                .entry(email)
+                .or_default()
+                .spaces
+                .entry(space)
+                .or_insert(role);
+            *held = (*held).max(role);
+        }
+        ensure(members.len() <= MAX_PEOPLE, "people", "too many rows")?;
+        summary.people = members.len();
+        for (email, m) in members {
+            let spaces: Vec<_> = m
+                .spaces
+                .iter()
+                .map(|(id, role)| serde_json::json!({ "space_id": id, "role": role.as_str() }))
+                .collect();
+            insert!(
+                out,
+                "INSERT OR REPLACE INTO imported_people (email, name, org_role, spaces) VALUES (?, ?, ?, ?)",
+                email,
+                m.name,
+                m.org_role.map(|r| r.as_str().to_string()),
+                serde_json::Value::from(spaces).to_string(),
+            );
+        }
 
         let folders: Vec<FolderRow> = rows(
             data,
@@ -1244,6 +1328,14 @@ impl Plan {
                 y,
                 width,
                 style,
+            );
+        }
+        for r in &screens {
+            insert!(
+                out,
+                "INSERT OR REPLACE INTO imported_screens (source_id, screen_id) VALUES (?, ?)",
+                r.id.chars().take(100).collect::<String>(),
+                ids.need("screen", &r.id, "screens")?,
             );
         }
         summary.screens = screens.len();

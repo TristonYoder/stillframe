@@ -15,6 +15,7 @@ pub(crate) mod guest_links;
 mod imports;
 mod media;
 mod media_folders;
+mod moves;
 pub mod nodes;
 mod notices;
 mod org;
@@ -144,6 +145,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/quality-profiles/{id}",
             patch(quality_profiles::patch).delete(quality_profiles::delete),
         )
+        .route("/v1/imported/people", get(moves::people))
+        .route("/v1/imported/screens", get(moves::screens))
+        .route("/v1/device-moves", get(moves::list).post(moves::offer))
+        .route("/v1/device-moves/{nodeId}", axum::routing::delete(moves::cancel))
+        .route("/v1/device/move", get(moves::device_get).post(moves::device_report))
+        .route("/v1/players/adopt", post(moves::adopt))
         .route("/v1/spaces", get(spaces::list).post(spaces::create))
         .route("/v1/spaces/{id}", get(spaces::get).patch(spaces::patch).delete(spaces::delete))
         .route("/v1/spaces/{id}/members", get(spaces::members))

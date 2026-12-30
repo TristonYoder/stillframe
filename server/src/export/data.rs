@@ -658,9 +658,10 @@ pub fn readme(r: &Readme) -> String {
     out.push_str(&format!(
         "\nIMPORT IT INTO ANOTHER ORGANIZATION\n\n\
          Keep this zip as it is. In {brand} Studio, or in the web console where there is one,\n\
-         open Settings of a new, empty organization and choose Import a Copy. People are not\n\
-         added: invite them again. Screens keep their names and schedules; connect their devices\n\
-         again. The audit log stays behind.\n\
+         open Settings of a new, empty organization and choose Import a Copy. Then invite your\n\
+         people from the list it shows. Screens keep their names and schedules; move their\n\
+         players from the server they came from, or connect them again. API keys and the audit\n\
+         log stay behind.\n\
          \nLOAD IT INTO YOUR OWN SERVER\n\n\
          1. Set up a new {brand} server with its file storage. Do not add anything to it.\n\
          2. Stop the server.\n\

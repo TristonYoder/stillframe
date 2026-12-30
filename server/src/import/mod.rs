@@ -206,6 +206,7 @@ async fn free_bytes(s: &AppState) -> ApiResult<Option<u64>> {
         return Ok(None);
     };
     let used = library::server_used_bytes(s, None).await?;
+    let max = max.max(s.cfg.import_max_bytes.unwrap_or(0));
     Ok(Some(u64::try_from(max - used).unwrap_or(0)))
 }
 

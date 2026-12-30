@@ -316,7 +316,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
     assert!(snaps[0]
         .file_name()
         .to_string_lossy()
-        .starts_with("pre-migrate-v10-to-v52-"));
+        .starts_with("pre-migrate-v10-to-v53-"));
     assert_eq!(
         snaps[0].metadata().unwrap().permissions().mode() & 0o777,
         0o600
@@ -325,7 +325,7 @@ async fn the_server_refuses_a_newer_database_and_snapshots_before_migrating() {
         .fetch_one(&again.db)
         .await
         .unwrap();
-    assert_eq!(v, 52);
+    assert_eq!(v, 53);
 
     // Newer database refused. Left alone.
     sqlx::query("PRAGMA user_version = 99")
@@ -829,7 +829,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     database_at(old.path(), 39).await.close().await;
     let old = started(old.path()).await;
     let fresh = started(new.path()).await;
-    assert_eq!(version(&fresh).await, 52);
+    assert_eq!(version(&fresh).await, 53);
     assert_eq!(schema(&fresh).await, schema(&old).await);
     let seeded = rows(&fresh).await;
     assert_eq!(
@@ -844,7 +844,7 @@ async fn a_new_database_matches_one_built_by_the_legacy_chain() {
     let current = tempfile::tempdir().unwrap();
     database_at(current.path(), 47).await.close().await;
     let db = started(current.path()).await;
-    assert_eq!(version(&db).await, 52);
+    assert_eq!(version(&db).await, 53);
     assert_eq!(schema(&db).await, schema(&fresh).await);
     assert!(current.path().join("backups").exists());
 }
@@ -863,7 +863,7 @@ async fn a_version_39_database_loses_its_space_bindings_and_keeps_everything_els
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 52);
+    assert_eq!(version(&db).await, 53);
     let columns = lines(&db, "SELECT name FROM pragma_table_info('spaces')").await;
     assert!(!columns.iter().any(|c| c == "oidc_bindings"), "{columns:?}");
     assert_eq!(
@@ -921,7 +921,7 @@ async fn every_old_version_upgrades_to_the_current_schema() {
         let old = tempfile::tempdir().unwrap();
         database_at(old.path(), from).await.close().await;
         let db = started(old.path()).await;
-        assert_eq!(version(&db).await, 52, "from {from}");
+        assert_eq!(version(&db).await, 53, "from {from}");
         assert_eq!(schema(&db).await, want, "from {from}");
     }
 }
@@ -1045,6 +1045,9 @@ async fn default_after_upgrade(change: &str) -> (String, Option<String>) {
     let db = started(dir.path()).await;
     // Back to version 51.
     for sql in [
+        "DROP TABLE imported_people",
+        "DROP TABLE imported_screens",
+        "DROP TABLE node_moves",
         "DELETE FROM quality_profiles WHERE id = 'keep-original'",
         "ALTER TABLE quality_profiles DROP COLUMN keep_original",
         "UPDATE quality_profiles SET name = 'Standard (1080p)', is_default = 1, updated_at = created_at WHERE id = 'standard-1080p'",
@@ -1061,7 +1064,7 @@ async fn default_after_upgrade(change: &str) -> (String, Option<String>) {
     }
     db.close().await;
     let db = started(dir.path()).await;
-    assert_eq!(version(&db).await, 52);
+    assert_eq!(version(&db).await, 53);
     let default = sqlx::query_scalar("SELECT name FROM quality_profiles WHERE is_default = 1")
         .fetch_one(&db)
         .await

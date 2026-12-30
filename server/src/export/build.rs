@@ -134,6 +134,7 @@ async fn snapshot(s: &AppState, row: &Row) -> Result<Snapshot, Stop> {
     let mut tables = vec![];
     let (mut spaces, mut folders, mut media, mut media_bytes) = (vec![], vec![], None, 0);
     let audit = row.include_audit_log.then_some(&data::AUDIT);
+    let roles = org_roles(&mut tx, s).await?;
     for table in data::TABLES.iter().chain(audit) {
         let mut spool = Spool::create(&dir, table.file).await.map_err(local)?;
         let mut after = 0;
@@ -150,6 +151,11 @@ async fn snapshot(s: &AppState, row: &Row) -> Result<Snapshot, Stop> {
                         r.insert("thumbnail_sha256".into(), Value::Null);
                     } else if row.include_media {
                         media_bytes += size_of(&r);
+                    }
+                }
+                if table.name == "users" {
+                    if let Some(role) = roles.get(data::text(&r, "subject")) {
+                        r.insert("org_role".into(), json!(role));
                     }
                 }
                 want(&mut wanted, table.name, row.include_media, &r);
@@ -194,6 +200,31 @@ async fn snapshot(s: &AppState, row: &Row) -> Result<Snapshot, Stop> {
         media_bytes,
         blob_bytes,
     })
+}
+
+/// Each person's organization role, as their sign-in groups last gave it.
+async fn org_roles(
+    conn: &mut sqlx::SqliteConnection,
+    s: &AppState,
+) -> Result<std::collections::HashMap<String, &'static str>, Stop> {
+    let Some(oidc) = s.oidc.as_ref() else {
+        return Ok(Default::default());
+    };
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT subject, idp_groups FROM users WHERE idp_groups IS NOT NULL")
+            .fetch_all(conn)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(subject, groups)| {
+            let groups: Vec<String> = serde_json::from_str(&groups).ok()?;
+            let role = match oidc.org_role_for(&groups)? {
+                crate::auth::OrgRole::Admin => "admin",
+                crate::auth::OrgRole::Editor => "editor",
+            };
+            Some((subject, role))
+        })
+        .collect())
 }
 
 /// Notes the stored images a row names.
