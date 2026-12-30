@@ -483,6 +483,7 @@ mod tests {
             owner: None,
             guest_screen_id: None,
             service: false,
+            acting_pairer: false,
         }
     }
 

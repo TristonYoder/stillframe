@@ -102,6 +102,8 @@ pub struct Principal {
     pub owner: Option<String>,
     /// A guest remote link is scoped to this one screen.
     pub guest_screen_id: Option<String>,
+    /// A key using its pairing scope: admin of the spaces it may pair into, for this request.
+    pub acting_pairer: bool,
     /// The hosting gateway's own identity: subject `SERVICE_SUBJECT` with `SERVICE_GROUP` in the
     /// groups of the token it signed. Only it may set a person's groups.
     pub service: bool,
@@ -339,6 +341,7 @@ fn bootstrap_principal() -> Principal {
         owner: None,
         guest_screen_id: None,
         service: false,
+        acting_pairer: false,
     }
 }
 
@@ -394,6 +397,7 @@ pub async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Ap
             owner: None,
             guest_screen_id: None,
             service: false,
+            acting_pairer: false,
         });
     }
 
@@ -528,6 +532,7 @@ async fn key_from_row(state: &AppState, row: Option<KeyRow>) -> Result<Principal
         owner: Some(owner),
         guest_screen_id: None,
         service: false,
+        acting_pairer: false,
     })
 }
 
@@ -594,6 +599,7 @@ async fn guest_principal(state: &AppState, hash: &str) -> Result<Principal, ApiE
         owner: None,
         guest_screen_id: Some(screen_id),
         service: false,
+        acting_pairer: false,
     })
 }
 
@@ -731,6 +737,7 @@ async fn user_principal(
         owner: None,
         guest_screen_id: None,
         service,
+        acting_pairer: false,
     })
 }
 

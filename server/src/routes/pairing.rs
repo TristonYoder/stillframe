@@ -212,8 +212,12 @@ pub async fn claim(
     p: Principal,
     ApiJson(input): ApiJson<Claim>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    // Only people can pair players. Control-surface keys can't add screens.
-    if p.is_device() || p.is_key() {
+    // People pair screens, and so do keys given the pairing scope. Nothing else.
+    let p = match crate::auth::as_pairer(&s, &p).await? {
+        Some(pairer) if input.replace_screen_id.is_none() => pairer,
+        _ => p,
+    };
+    if p.is_device() || (p.is_key() && !p.acting_pairer) {
         return Err(ApiError::forbidden());
     }
     if let Some(screen_id) = input.replace_screen_id.clone() {
@@ -362,6 +366,16 @@ pub async fn claim(
     }
     tx.commit().await?;
     super::screens::node_updated(&s, &node_id).await;
+    if p.acting_pairer {
+        crate::audit::record(
+            &s,
+            Some(&p),
+            "node.paired",
+            Some(&node_id),
+            serde_json::json!({ "name": name, "space_ids": spaces }),
+        )
+        .await;
+    }
     let body = match screen_id {
         Some(sid) => {
             let w = World::load(&s).await?;

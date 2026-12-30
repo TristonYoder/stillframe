@@ -4010,6 +4010,10 @@ paths:
       operationId: claimPairing
       tags: [pairing]
       description: |
+        People, and API keys made with `pairing`. A pairing key must name `space_ids`, each one of its own spaces whose
+        admin its creator still is (403 or 404 otherwise), and cannot use `replace_screen_id` (403). It may later
+        delete the node it paired, and `new_screen` on that node's outputs, while the node stays in those spaces.
+
         With `replace_screen_id` the code binds to that existing screen instead (see below). Otherwise: An org admin (into any `space_ids`, or none) or a space admin (into spaces they administer, at least one:
         422 `space_required`). Creates the node. For a `single` pairing it also creates the node's one Screen
         (program output `main`) in `space_ids` and returns that Screen; `playlist_id` sets the background and must be
@@ -7481,6 +7485,7 @@ components:
       type: object
       required: [name]
       properties:
+        pairing: { type: boolean, default: false, description: "May pair screens into its spaces and unpair those it paired. 422 `pairing_needs_admin` unless the maker admins every space it reaches; 422 `monitor_cannot_pair`." }
         name: { type: string, maxLength: 80, description: 'What it is for, e.g. "Stream Deck"' }
         role: { type: string, enum: [operator, editor, admin, monitor], default: editor, description: 'A space role in `space_ids`; admin for every space is an org admin; monitor may read /v1/metrics and nothing else (admin and monitor never through a device code)' }
         space_ids:
@@ -7494,6 +7499,7 @@ components:
       type: object
       required: [id, name, role, created_by, created_at]
       properties:
+        pairing: { type: boolean, default: false, description: "May pair screens into its spaces and unpair those it paired. 422 `pairing_needs_admin` unless the maker admins every space it reaches; 422 `monitor_cannot_pair`." }
         id: { type: string, format: uuid }
         name: { type: string }
         role: { type: string, enum: [operator, editor, admin, monitor] }

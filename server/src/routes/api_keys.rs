@@ -55,6 +55,9 @@ pub struct KeyInput {
     /// Spaces the key acts in. Absent means every space the creator holds it in.
     /// Org admins with no list get all spaces, including ones made later.
     space_ids: Option<Vec<String>>,
+    /// Also pair screens into its spaces. Needs admin of each of them.
+    #[serde(default)]
+    pairing: bool,
     /// Default: one year from now.
     expires_at: Option<DateTime<Utc>>,
     /// No expiry. Org admins only.
@@ -77,9 +80,11 @@ pub struct ApiKey {
     pub created_at: String,
     pub expires_at: Option<String>,
     pub last_used_at: Option<String>,
+    /// May pair screens into its spaces, and unpair those it paired.
+    pub pairing: bool,
 }
 
-const COLUMNS: &str = "id, name, role, space_ids AS space_ids_json, created_by, created_by_name, created_at, expires_at, last_used_at";
+const COLUMNS: &str = "id, name, role, pairing, space_ids AS space_ids_json, created_by, created_by_name, created_at, expires_at, last_used_at";
 
 impl ApiKey {
     fn parse(mut self) -> Self {
@@ -153,6 +158,8 @@ pub struct Grant {
     pub created_by: String,
     pub created_by_name: Option<String>,
     pub client_name: Option<String>,
+    #[serde(default)]
+    pub pairing: bool,
 }
 
 /// Validates `p`. `via_claim` applies expiry limits.
@@ -182,6 +189,12 @@ async fn plan(
         )
         .with("max", MAX_KEYS_PER_PERSON));
     }
+    if input.pairing && wanted_role == KeyRole::Monitor {
+        return Err(ApiError::unprocessable(
+            "monitor_cannot_pair",
+            "A monitor key only reads status. Pick another role to let it pair screens.",
+        ));
+    }
     let grant = |role: &str, space_ids: Option<Vec<String>>| Grant {
         name: name.clone(),
         role: role.to_string(),
@@ -190,6 +203,7 @@ async fn plan(
         created_by: p.subject.clone(),
         created_by_name: p.display_name.clone(),
         client_name: None,
+        pairing: input.pairing,
     };
     if wanted_role == KeyRole::Monitor {
         p.require_admin()?;
@@ -232,7 +246,7 @@ async fn plan(
     };
     // Claims name currently existing spaces. Admin keys for every space are refused.
     let space_ids = match space_ids {
-        None if via_claim => Some(all_spaces),
+        None if via_claim => Some(all_spaces.clone()),
         other => other,
     };
     if space_ids.as_ref().is_some_and(Vec::is_empty) {
@@ -243,6 +257,17 @@ async fn plan(
                 role.as_str()
             ),
         ));
+    }
+    // Pairing is an admin's right, so only an admin of every space the key reaches may pass it on.
+    if input.pairing {
+        let reached = space_ids.as_ref().unwrap_or(&all_spaces);
+        if let Some(bad) = access::spaces_not_held(p, SpaceRole::Admin, reached) {
+            return Err(ApiError::unprocessable(
+                "pairing_needs_admin",
+                "Only an admin of a space can let a key pair screens into it.",
+            )
+            .with("space", bad));
+        }
     }
     Ok(grant(role.as_str(), space_ids))
 }
@@ -268,7 +293,7 @@ pub async fn insert_key(
     .execute(&mut *ex)
     .await?;
     sqlx::query(
-        "INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_by_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, name, token_hash, role, space_ids, created_by, created_by_name, created_at, expires_at, pairing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(&g.name)
@@ -279,6 +304,7 @@ pub async fn insert_key(
     .bind(&g.created_by_name)
     .bind(now())
     .bind(&g.expires_at)
+    .bind(g.pairing)
     .execute(&mut *ex)
     .await?;
     Ok(())
@@ -351,7 +377,7 @@ async fn mint(s: &AppState, p: &Principal, input: &KeyInput) -> ApiResult<(ApiKe
     let token = generate_key();
     insert_key(&mut tx, &id, &token, &grant).await?;
     tx.commit().await?;
-    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "expires_at": grant.expires_at, "via": "direct" })).await;
+    audit::record(s, Some(p), "api_key.created", Some(&id), json!({ "name": grant.name, "role": grant.role, "space_ids": grant.space_ids, "pairing": grant.pairing, "expires_at": grant.expires_at, "via": "direct" })).await;
     Ok((fetch(s, &id).await?, token))
 }
 

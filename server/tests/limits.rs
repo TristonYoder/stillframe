@@ -1191,6 +1191,7 @@ async fn heavy_requests_are_capped_per_principal() {
         owner: owner.map(str::to_string),
         guest_screen_id: None,
         service: false,
+        acting_pairer: false,
     };
     let alice = principal("alice", None);
     let held = screen_server::limits::heavy(&app.state, &alice)
