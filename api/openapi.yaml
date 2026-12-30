@@ -6969,6 +6969,7 @@ components:
           description: Spaces it was paired into; screens it creates later start in them
           items: { type: string }
         online: { type: boolean }
+        single: { type: boolean, description: A one-screen player such as an Apple TV }
         status: { $ref: '#/components/schemas/NodeStatus' }
         last_seen_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }

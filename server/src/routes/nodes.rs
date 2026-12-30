@@ -130,6 +130,7 @@ pub async fn to_node(s: &AppState, row: NodeRow) -> ApiResult<Node> {
         applied_assignments_version: row.applied_assignments_version,
         capabilities,
         max_screens: row.max_screens,
+        single: row.single,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
         paired_by,

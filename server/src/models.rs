@@ -1087,6 +1087,8 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
     pub max_screens: i64,
+    /// A one-screen player such as an Apple TV.
+    pub single: bool,
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<NodeStatus>,
