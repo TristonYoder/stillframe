@@ -4099,12 +4099,12 @@ async fn studio_and_the_device_add_edit_and_remove_ndi_outputs() {
             { "output_key": key, "job": job, "screen_id": screen, "settings": settings }] })
     };
     let put = format!("/v1/nodes/{node}/assignments");
-    for job in ["control", "confidence"] {
-        let _r = app
-            .call("PUT", &put, Some(edit(job, json!({}))))
-            .await
-            .unprocessable();
-    }
+    // A Mac takes no control job on any output.
+    let r = app
+        .call("PUT", &put, Some(edit("control", json!({}))))
+        .await
+        .unprocessable();
+    assert_eq!(r.json()["reason"], "job_not_supported");
     let saved = app
         .call(
             "PUT",
@@ -4270,6 +4270,80 @@ async fn an_older_app_never_sees_ndi_outputs_and_saving_from_it_keeps_them() {
         .find(|a| a["output_key"] == key.as_str())
         .expect("kept");
     assert_eq!(ndi["job"], "program");
+}
+
+#[tokio::test]
+async fn an_ndi_output_takes_the_confidence_job_like_sdi() {
+    let app = App::new().await;
+    let g = app.space().await;
+    let (node, token) = pair_node(&app, &g, "Mac mini").await;
+    app.call_as(
+        &token,
+        "PUT",
+        "/v1/device/capabilities",
+        Some(
+            json!({ "platform": "macos", "jobs": ["program", "mirror", "confidence"],
+            "max_virtual_outputs": 0, "max_ndi_outputs": 2 }),
+        ),
+    )
+    .await
+    .ok();
+    outputs(&app, &token).await;
+    let key = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node}/ndi-outputs"),
+            Some(json!({ "name": "Stage feed" })),
+        )
+        .await
+        .created()
+        .json()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let made = app
+        .call(
+            "POST",
+            &format!("/v1/nodes/{node}/outputs/a/assign"),
+            Some(json!({ "action": "new_screen", "name": "Hall" })),
+        )
+        .await
+        .created()
+        .json();
+    let screen = made["screen"]["id"].as_str().unwrap().to_string();
+    let url = format!("/v1/nodes/{node}/assignments");
+    let put = |base: i64| {
+        json!({ "base_version": base, "assignments": [
+            { "output_key": "a", "job": "program", "screen_id": screen },
+            { "output_key": key, "job": "confidence", "screen_id": screen,
+              "settings": { "clock": 12, "idle": "hold" } }] })
+    };
+    let version = made["assignments"]["version"].as_i64().unwrap();
+    let saved = app.call("PUT", &url, Some(put(version))).await.ok().json();
+    let ndi = |v: &Value| {
+        v["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["output_key"] == key.as_str())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(ndi(&saved)["job"], "confidence");
+    assert_eq!(ndi(&saved)["settings"]["clock"], 12);
+    assert_eq!(saved["wanted_outputs"][0]["key"], key.as_str());
+
+    // A Stage device has only confidence outputs, NDI included.
+    let stage = app
+        .call(
+            "PATCH",
+            &format!("/v1/nodes/{node}"),
+            Some(json!({ "mode": "stage" })),
+        )
+        .await;
+    stage.ok();
+    let now = app.get(&url).await;
+    assert_eq!(ndi(&now)["job"], "confidence", "{now}");
 }
 
 #[tokio::test]

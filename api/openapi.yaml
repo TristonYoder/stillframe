@@ -2836,8 +2836,8 @@ paths:
         Editor in one of the node's spaces, or org admin.
         Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
         and is pending until the node has made it and applied the new assignments version. Set its job, name,
-        groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
-        play the screen's audio with the picture. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        groups, format and idle picture with `putNodeAssignments`. NDI outputs take the same jobs as DeckLink outputs
+        (`program`, `mirror`, `confidence`, `off`) and send the screen's audio with the picture unless a device is set. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
         `ndi_output_invalid`.
       requestBody:
         required: true
@@ -4431,8 +4431,8 @@ paths:
         Device token only. For an output added on the device itself. Send the same `key` to retry.
         Adds an NDI output to a Mac node whose capabilities report `max_ndi_outputs` above 0. It is listed at once,
         and is pending until the node has made it and applied the new assignments version. Set its job, name,
-        groups, format and idle picture with `putNodeAssignments`. NDI outputs take `program` and `mirror` only, and
-        play the screen's audio with the picture. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
+        groups, format and idle picture with `putNodeAssignments`. NDI outputs take the same jobs as DeckLink outputs
+        (`program`, `mirror`, `confidence`, `off`) and send the screen's audio with the picture unless a device is set. 422 `invalid_outputs` reasons: `ndi_unsupported`, `ndi_output_limit`, `ndi_name_taken`,
         `ndi_output_invalid`.
       requestBody:
         required: true
@@ -6932,13 +6932,13 @@ components:
       required: [enabled]
       properties:
         enabled: { type: boolean }
-        device: { type: string, description: 'An id from the node''s `audio_devices`, or `default` for the system default. Absent: the output''s own sound (its display''s speakers, SDI embedded audio on DeckLink, or NDI).' }
+        device: { type: string, description: 'An id from the node''s `audio_devices`, or `default` for the system default. Absent: the output''s own sound (its display''s speakers, SDI embedded audio on DeckLink, or sent with the picture on NDI).' }
         delay_ms: { type: integer, minimum: 0, maximum: 500, description: Plays the sound this much later. Larger values are cut to 500. }
 
     AssignmentSettings:
       type: object
       properties:
-        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. NDI outputs, and DeckLink outputs with no `device`, send it with the picture. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
+        audio: { $ref: '#/components/schemas/AudioSettings', description: 'Absent on a `program` assignment means on, unless another assignment already plays that screen''s audio; the server then fills it in. NDI and DeckLink outputs with no `device` send it with the picture. A `mirror`, `confidence` or `off` assignment never gets audio by default, and `{enabled: false}` with no device is dropped from it. Send `{enabled: false}` to keep a program output silent.' }
         view: { $ref: '#/components/schemas/AssignmentView' }
         clock: { type: integer, enum: [12, 24] }
         format: { type: string, description: 'Video format, one of the output''s `supported_formats` (resolution and frame rate, e.g. `1920x1080@50`)' }

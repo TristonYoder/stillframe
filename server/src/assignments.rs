@@ -86,8 +86,8 @@ impl Job {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AudioSettings {
     pub enabled: bool,
-    /// A device id from the node's `audio_devices`, or "default". Ignored for NDI. A DeckLink output
-    /// without one sends the sound with its picture.
+    /// A device id from the node's `audio_devices`, or "default". A DeckLink or NDI output without
+    /// one sends the sound with its picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     /// Plays the sound this much later, 0 to 500.
@@ -606,14 +606,6 @@ async fn check(
                     output.key
                 ),
             )
-            .with("output", &output.key));
-        }
-        if a.job == Job::Confidence && output.kind == OutputKind::Ndi {
-            return Err(invalid(
-                "An NDI output can play a screen or mirror one. Pick another job.",
-            )
-            .because("job_not_supported")
-            .with("job", a.job.as_str())
             .with("output", &output.key));
         }
         if a.job == Job::Mirror {
